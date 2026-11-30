@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import type { CapabilityFundingSession, ForegroundChatFundingSession } from "@nautilo/agent";
-import type { OrganizerEvidenceBudget } from "@nautilo/reflection";
+import { DurableSleepOrganizationUnavailableError, type OrganizerEvidenceBudget } from "@nautilo/reflection";
 import type { DurableModelExposureDependency } from "@nautilo/reflection/durable";
 import { classifyPersonalMemoryEvidence, assertSamePersonalMemoryEvidence, PersonalMemoryEvidenceChangedError,
   type PersonalMemoryEvidencePort } from "@nautilo/reflection-bridge/server";
@@ -215,4 +215,16 @@ export async function openMemoryOperation(input: OpenMemoryOperationInput): Prom
       }
     },
   };
+}
+
+
+/** Missing or changed funding evidence is a durable Reflection authority hold.
+ * Preserve backend and programming errors so unrelated failures stay diagnosable. */
+export async function withReflectionFundingEvidence<T>(read: () => Promise<T>): Promise<T> {
+  try {
+    return await read();
+  } catch (error) {
+    if (error instanceof PersonalMemoryEvidenceChangedError) throw new DurableSleepOrganizationUnavailableError();
+    throw error;
+  }
 }

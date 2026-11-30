@@ -66,6 +66,7 @@ import { setWorkspaceArtifactCreatedSink } from "@nautilo/agent";
 import { getCurrentProtectedMemoryEvidence } from "./lib/protected-memory-model-evidence";
 import {
   memoryOperationBatchCompatibilityKey,
+  withReflectionFundingEvidence,
   openMemoryOperation,
   ordinaryHistoricalMemoryEvidenceReaders,
 } from "./lib/personal-memory-operation";
@@ -2273,7 +2274,7 @@ export async function createApp(options?: CreateAppOptions) {
         },
         resolveMemoryModelBatchKey: async (request) => {
           const protectedEvidence = getCurrentProtectedMemoryEvidence();
-          const current = await memoryOperationBatchCompatibilityKey({
+          const current = await withReflectionFundingEvidence(() => memoryOperationBatchCompatibilityKey({
             role: "memoryReflection",
             origin: request.roomId,
             dependencies: request.dependencies,
@@ -2291,14 +2292,14 @@ export async function createApp(options?: CreateAppOptions) {
                 ),
             }),
             resolveServiceModel: resolveReflectionModel,
-          });
+          }));
           return request.retainedFamilyKey === undefined
             ? current
             : `${request.retainedFamilyKey}:${current}`;
         },
         admitMemoryModel: async (request) => {
           const protectedEvidence = getCurrentProtectedMemoryEvidence();
-          return openMemoryOperation({
+          const operation = await withReflectionFundingEvidence(() => openMemoryOperation({
             role: "memoryReflection", bindingScope: "claim_family",
             operationKey: `reflection:${[...request.claims].sort((left, right) => left.recordRef.localeCompare(right.recordRef)).map(claim => `${claim.recordRef}:${claim.generation}`).join(":")}`,
             dependencies: () => Promise.resolve(request.dependencies),
@@ -2317,7 +2318,12 @@ export async function createApp(options?: CreateAppOptions) {
             }),
             assertCurrent: async () => { await maintenanceGate.assertAcceptingNewWork(); await request.assertCurrent(); },
             resolveServiceModel: resolveReflectionModel,
-          });
+          }));
+          return {
+            ...operation,
+            assertCurrent: () => withReflectionFundingEvidence(() => operation.assertCurrent()),
+            assertExposure: dependencies => withReflectionFundingEvidence(() => operation.assertExposure(dependencies)),
+          };
         },
       });
       reflectionRuntimePromise = pending;

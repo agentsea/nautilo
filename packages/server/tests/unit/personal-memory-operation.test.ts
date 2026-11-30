@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   memoryOperationBatchCompatibilityKey,
+  withReflectionFundingEvidence,
   openMemoryOperation,
   ordinaryHistoricalMemoryEvidenceReaders,
   type OpenMemoryOperationInput,
@@ -347,4 +348,20 @@ describe("existing Memory operation admission", () => {
     expect(result.binding).toMatchObject({ kind: "service", modelId });
     expect(result.fundingSession).toBeUndefined();
   });
+});
+
+test("Reflection holds an unreadable organizer ancestor before payer binding or model dispatch", async () => {
+  const { options } = fixture();
+  const dependency = { kind: "record" as const, recordRef: "ancestor", observedProcessingGeneration: 1, terminalAuthorityLeafHandles: ["private"] };
+  let bindings = 0;
+  const current = { ...options, role: "memoryReflection" as const, dependencies: () => Promise.resolve([dependency]) };
+  expect(await withReflectionFundingEvidence(() => memoryOperationBatchCompatibilityKey({
+    ...current, origin: "room", dependencies: [dependency],
+  })).catch((error: unknown) => error)).toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+  expect(await withReflectionFundingEvidence(() => openMemoryOperation({
+    ...current, bind: resolve => { bindings++; return resolve(); },
+  })).catch((error: unknown) => error)).toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+  expect(bindings).toBe(0);
+  const backendError = new Error("storage unavailable");
+  expect(await withReflectionFundingEvidence(() => Promise.reject(backendError)).catch((error: unknown) => error)).toBe(backendError);
 });
