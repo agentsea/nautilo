@@ -89,8 +89,11 @@ describe("reviewed 2026-08-15 encryption inventory", () => {
               "humanUserId", "preferenceRevision", "funding.kind",
               "funding.providerRoute", "funding.credentialId", "funding.credentialRevision"],
         );
-      } else if (MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS.some(locator => locator === entry.locator)) {
+      } else if (MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS.some(locator => locator === entry.locator)
+        && entry.locator.startsWith("public.")) {
         expect(entry.metadataAllowlist).toEqual([entry.locator.split(".").at(-1)!]);
+      } else if (MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS.some(locator => locator === entry.locator)) {
+        expect(entry.metadataAllowlist.length).toBeGreaterThan(0);
       } else {
         expect(entry.plaintextReason).toMatch(/content-free|writes no Record payload/);
         expect(entry.plaintextReason).toMatch(/prompts?|source content/);

@@ -3,8 +3,8 @@
 // and OfficeCLI scratch payloads remain explicit release-blocking alarm debt
 // in the review manifest.
 export const SOURCE_ALARM_BASELINE = {
-  "count": 3367,
-  "sha256": "7082465d4182595bf58475471cb3c823f4ca1cf040f5ab067004dc1fefbcb3d6"
+  "count": 3370,
+  "sha256": "76f78e1c85033c48a09e27f89d938ac032849e3338d5166db784a35d5c3fc089"
 } as const;
 
 // The complete immutable migration tree includes the reviewed protected-Task
@@ -93,13 +93,18 @@ export const MIGRATION_TREE_BASELINE = {
 // remove an unspent extraction grant when its source disappears.
 // A Memory review records when the approved transcript snapshot changes.
 // Only the funding check on the claimed turns can replace a typed commitment.
+// Recovery continuity adds disposable integration fixtures for cold authority
+// traversal and exact metadata-only production claims/expiry cleanup. The
+// fixture runner refuses non-test-looking databases, and its product-like
+// source values are fixed synthetic evidence. Three new warnings are fixed
+// literals without caught exceptions, identifiers, content, or provider data.
 export const DATABASE_WRITER_BASELINE = {
-  "count": 1712,
-  "insert": 539,
-  "update": 961,
-  "delete": 194,
-  "unresolved": 18,
-  "sha256": "22ac7a0d977dac05f138f446f9995eea1baf615055a58be5e8ee4b0e91d376cd"
+  "count": 1766,
+  "insert": 556,
+  "update": 991,
+  "delete": 200,
+  "unresolved": 19,
+  "sha256": "b59f8e6b8c4351a5e3dbf644d17eb69f6c48695b3390bc8efaff6d0ec107603d"
 } as const;
 
 /**
