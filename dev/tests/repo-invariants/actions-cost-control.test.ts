@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { typecheckEnvironment } from "../../scripts/typecheck.ts";
+import { withoutGitLocalEnvironment } from "./git-local-environment";
 
 const repositoryRoot = join(import.meta.dir, "../../..");
 const workflowsRoot = join(repositoryRoot, ".github/workflows");
@@ -45,31 +46,6 @@ function eventConfig(value: unknown): Record<string, unknown> {
 
 function eventPaths(value: unknown): string[] {
   return (eventConfig(value)["paths"] ?? []) as string[];
-}
-
-const gitLocalEnvironmentNames = [
-  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-  "GIT_COMMON_DIR",
-  "GIT_CONFIG",
-  "GIT_CONFIG_COUNT",
-  "GIT_CONFIG_PARAMETERS",
-  "GIT_DIR",
-  "GIT_GRAFT_FILE",
-  "GIT_IMPLICIT_WORK_TREE",
-  "GIT_INDEX_FILE",
-  "GIT_INTERNAL_SUPER_PREFIX",
-  "GIT_NO_REPLACE_OBJECTS",
-  "GIT_OBJECT_DIRECTORY",
-  "GIT_PREFIX",
-  "GIT_REPLACE_REF_BASE",
-  "GIT_SHALLOW_FILE",
-  "GIT_WORK_TREE",
-] as const;
-
-function withoutGitLocalEnvironment(): NodeJS.ProcessEnv {
-  const env = { ...process.env };
-  for (const name of gitLocalEnvironmentNames) delete env[name];
-  return env;
 }
 
 async function spawnText(
