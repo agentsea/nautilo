@@ -65,6 +65,7 @@ import { resolveArtifactFeedAuthor, resolveArtifactFeedPeople, resolveArtifactCr
 import { setWorkspaceArtifactCreatedSink } from "@nautilo/agent";
 import { getCurrentProtectedMemoryEvidence } from "./lib/protected-memory-model-evidence";
 import {
+  memoryOperationBatchCompatibilityKey,
   openMemoryOperation,
   ordinaryHistoricalMemoryEvidenceReaders,
 } from "./lib/personal-memory-operation";
@@ -2260,6 +2261,31 @@ export async function createApp(options?: CreateAppOptions) {
           } catch {
             app.log.warn("[reflection] automatic provider recovery scan failed");
           }
+        },
+        resolveMemoryModelBatchKey: async (request) => {
+          const protectedEvidence = getCurrentProtectedMemoryEvidence();
+          const current = await memoryOperationBatchCompatibilityKey({
+            role: "memoryReflection",
+            origin: request.roomId,
+            dependencies: request.dependencies,
+            ports: protectedEvidence ?? memoryEvidence,
+            budget: REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.budget.hierarchy,
+            commitmentKey: getReflectionCommitmentKey(),
+            ...ordinaryHistoricalMemoryEvidenceReaders(protectedEvidence, {
+              readHistoricalOrganizerPredecessor: dependency =>
+                reflectionRuntime().then(runtime =>
+                  runtime.readHistoricalOrganizerEvidenceRecord(dependency)
+                ),
+              readRetiredJournalPredecessor: dependency =>
+                reflectionRuntime().then(runtime =>
+                  runtime.readHistoricalJournalEvidenceRecord(dependency)
+                ),
+            }),
+            resolveServiceModel: resolveReflectionModel,
+          });
+          return request.retainedFamilyKey === undefined
+            ? current
+            : `${request.retainedFamilyKey}:${current}`;
         },
         admitMemoryModel: async (request) => {
           const protectedEvidence = getCurrentProtectedMemoryEvidence();

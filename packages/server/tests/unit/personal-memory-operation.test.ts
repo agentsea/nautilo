@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  memoryOperationBatchCompatibilityKey,
   openMemoryOperation,
   ordinaryHistoricalMemoryEvidenceReaders,
   type OpenMemoryOperationInput,
@@ -77,6 +78,60 @@ const historicalOrganizerRecord = (): DurableRecordEnvelope => ({
 });
 
 describe("existing Memory operation admission", () => {
+  test("keys provider batches by current origin, evidence, payer, model, and funding", async () => {
+    const f = fixture();
+    const openHumanSession = f.options.openHumanSession;
+    const key = (
+      origin: string,
+      dependencies: readonly (typeof source)[] = [source],
+    ) => memoryOperationBatchCompatibilityKey({
+      role: f.options.role,
+      origin,
+      dependencies,
+      ports: f.options.ports,
+      budget: f.options.budget,
+      commitmentKey: f.options.commitmentKey,
+      resolveServiceModel: f.options.resolveServiceModel,
+      ...(openHumanSession === undefined ? {} : { openHumanSession }),
+    });
+    const first = await key("room:one");
+    expect(await key("room:one")).toBe(first);
+    expect(await key("room:one", [{ ...source, logicalSourceRef: "message:2" }]))
+      .toBe(first);
+    expect(await key("room:two")).not.toBe(first);
+    f.shared();
+    expect(await key("room:one")).not.toBe(first);
+  });
+
+  test.each([
+    "openai:gpt-5.6-sol",
+    "venice:llama-3.3-70b",
+  ])("batches distinct healthy same-room service evidence on %s", async modelId => {
+    const f = fixture();
+    f.shared();
+    const openHumanSession = f.options.openHumanSession;
+    const key = (
+      logicalSourceRef: string,
+      selectedModelId = modelId,
+    ) => memoryOperationBatchCompatibilityKey({
+      role: f.options.role,
+      origin: "room:one",
+      dependencies: [{ ...source, logicalSourceRef }],
+      ports: f.options.ports,
+      budget: f.options.budget,
+      commitmentKey: f.options.commitmentKey,
+      resolveServiceModel: () => selectedModelId,
+      ...(openHumanSession === undefined ? {} : { openHumanSession }),
+    });
+    expect(await key("message:one")).toBe(await key("message:two"));
+    expect(await key(
+      "message:two",
+      modelId.startsWith("openai:")
+        ? "venice:llama-3.3-70b"
+        : "openai:gpt-5.6-sol",
+    )).not.toBe(await key("message:one"));
+  });
+
   test("manual service recovery keeps an exact typed binding without reopening funding", async () => {
     const f = fixture();
     f.shared();

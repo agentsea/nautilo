@@ -140,9 +140,14 @@ function reflectionHealth(status: ReflectionAdminStatus): RecoverySummary {
     holds?.missingAuthority ? `${holds.missingAuthority.toLocaleString()} missing current access evidence` : null,
     holds?.stalePlan ? `${holds.stalePlan.toLocaleString()} with outdated publication plans` : null,
     holds?.unavailableSource ? `${holds.unavailableSource.toLocaleString()} missing a publication source` : null,
+    holds?.capacity ? `${holds.capacity.toLocaleString()} over the publication capacity` : null,
+    holds?.unknown ? `${holds.unknown.toLocaleString()} with an unknown failure cause` : null,
   ].filter(Boolean).join(" · ");
   const planAction = holds?.stalePlan
     ? " Recover all memory can request one fresh model attempt per eligible job using the current records."
+    : "";
+  const capacityAction = holds?.capacity
+    ? " Over-capacity proposals stay held without another model call until their qualifying records change."
     : "";
   const recovery = status.resumedFromSavedProposal === undefined
     ? undefined
@@ -158,7 +163,7 @@ function reflectionHealth(status: ReflectionAdminStatus): RecoverySummary {
     ].filter((value): value is string => value !== null).join(". ");
     return {
       state: "needs_attention",
-      detail: `${reasons}. Automatic retries are on hold.${sourceHolds ? ` Quarantined: ${sourceHolds}.` : ""}${planAction}`,
+      detail: `${reasons}. Automatic retries are on hold.${sourceHolds ? ` Quarantined: ${sourceHolds}.` : ""}${planAction}${capacityAction}`,
       ...(recovery === undefined ? {} : { recovery }),
     };
   }
@@ -170,7 +175,7 @@ function reflectionHealth(status: ReflectionAdminStatus): RecoverySummary {
     || status.current.currentParentViolations > 0 || status.currentFailures.some(({ errorCode }) => errorCode === "retry_exhausted")) {
     return {
       state: "needs_attention",
-      detail: sourceHolds ? `Quarantined: ${sourceHolds}.${planAction}` : "Reflection details show the current failures and their causes.",
+      detail: sourceHolds ? `Quarantined: ${sourceHolds}.${planAction}${capacityAction}` : "Reflection details show the current failures and their causes.",
       recovery,
     };
   }

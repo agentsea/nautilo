@@ -13,7 +13,14 @@ export type ReflectionRecoveryDiagnostics = Readonly<{
   providerSucceededResultMissing: number;
   providerOutcomeUnknown: number;
   resumedFromSavedProposal: number;
-  quarantinedByReason: { invalidSelection: number; missingAuthority: number; stalePlan: number; unavailableSource: number };
+  quarantinedByReason: {
+    invalidSelection: number;
+    missingAuthority: number;
+    stalePlan: number;
+    unavailableSource: number;
+    capacity: number;
+    unknown: number;
+  };
 }>;
 
 function serviceBinding(value: unknown): ServiceBinding | null {
@@ -190,12 +197,22 @@ export async function readReflectionRecoveryDiagnostics(
       eq(work.failureCode, "publication_unavailable"),
       eq(work.failureDetail, "publication_source_unavailable"),
     )})`.mapWith(Number),
+    capacity: sql<number>`count(*) filter (where ${eq(
+      work.failureDetail,
+      "publication_budget_exhausted",
+    )})`.mapWith(Number),
+    unknown: sql<number>`count(*) filter (where ${eq(
+      work.failureCode,
+      "unexpected_failure",
+    )})`.mapWith(Number),
   }).from(work).where(eq(work.state, "quarantined"));
   const quarantinedByReason = {
     invalidSelection: diagnosticCount(reasons?.invalidSelection),
     missingAuthority: diagnosticCount(reasons?.missingAuthority),
     stalePlan: diagnosticCount(reasons?.stalePlan),
     unavailableSource: diagnosticCount(reasons?.unavailableSource),
+    capacity: diagnosticCount(reasons?.capacity),
+    unknown: diagnosticCount(reasons?.unknown),
   };
   return {
     providerSucceededResultMissing,

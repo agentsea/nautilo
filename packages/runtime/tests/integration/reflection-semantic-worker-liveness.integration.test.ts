@@ -6,6 +6,7 @@ import {
   type DurableSleepClaim,
   type DurableSleepOrganizerView,
   type DurableSleepSemanticPort,
+  type DurableOrganizerProposalCheckpoint,
 } from "@nautilo/reflection";
 import {
   PostgresSemanticWorkStore,
@@ -356,6 +357,79 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
         [firstRecordRef],
       );
       expect(new Date(String(row?.["due_since"])).getTime()).toBe(preservedDueSince);
+    });
+  }, 15_000);
+
+  test("parent-conflict admission reaches the seventeenth unresolved child after restart", async () => {
+    if (connectionString === undefined) throw new Error("missing integration database URL");
+    process.env["DB_DIRECT_CONNECTION"] = connectionString;
+    await withIsolatedRecordProductTransaction(async ({ handle, executor }) => {
+      const now = new Date("1900-01-01T01:00:00.000Z");
+      const prefix = `000-runtime-integration:parent-page:${randomUUID()}`;
+      const childRefs = Array.from(
+        { length: 17 },
+        (_, index) => `${prefix}:child:${String(index).padStart(2, "0")}`,
+      );
+      for (const [index, childRef] of childRefs.entries()) {
+        const parentRefs = [
+          `${prefix}:parent:${String(index).padStart(2, "0")}:a`,
+          `${prefix}:parent:${String(index).padStart(2, "0")}:b`,
+        ];
+        for (const recordRef of [childRef, ...parentRefs]) {
+          await executor.query(
+            `INSERT INTO reflection_records (
+               record_id, lifecycle, structural_height, producer_policy_version,
+               processing_generation, payload_version, disposition, created_at, updated_at
+             ) VALUES ($1, 'current', $2, 'runtime-integration', 1, 1,
+                       'available', $3, $3)`,
+            [recordRef, recordRef === childRef ? 0 : 1, now],
+          );
+        }
+        for (const parentRef of parentRefs) {
+          await executor.query(
+            `INSERT INTO reflection_record_dependencies (
+               parent_record_id, child_record_id
+             ) VALUES ($1, $2)`,
+            [parentRef, childRef],
+          );
+        }
+      }
+
+      const firstStore = new PostgresSemanticWorkStore({
+        handle,
+        commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(30)),
+        clock: () => now,
+      });
+      expect(await firstStore.admitParentConflictsPage({ limit: 16 }))
+        .toEqual({ admitted: 16 });
+      const firstRows = await executor.query(
+        `SELECT record_id FROM reflection_record_semantic_work
+          WHERE record_id = ANY($1::text[])
+            AND change_reason = 'parent_conflict'
+            AND state <> 'complete'
+          ORDER BY record_id`,
+        [childRefs],
+      );
+      expect(firstRows.map(row => row["record_id"])).toEqual(childRefs.slice(0, 16));
+
+      const restartedStore = new PostgresSemanticWorkStore({
+        handle,
+        commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(30)),
+        clock: () => now,
+      });
+      expect(await restartedStore.admitParentConflictsPage({ limit: 16 }))
+        .toEqual({ admitted: 1 });
+      expect(await restartedStore.admitParentConflictsPage({ limit: 16 }))
+        .toEqual({ admitted: 0 });
+      const allRows = await executor.query(
+        `SELECT record_id FROM reflection_record_semantic_work
+          WHERE record_id = ANY($1::text[])
+            AND change_reason = 'parent_conflict'
+            AND state <> 'complete'
+          ORDER BY record_id`,
+        [childRefs],
+      );
+      expect(allRows.map(row => row["record_id"])).toEqual(childRefs);
     });
   }, 15_000);
 
@@ -898,6 +972,346 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
         organizer_proposal_resumed_at: null,
       });
       await expectStaleLease(store.readOrganizerProposalCheckpoint(superseded));
+    });
+  }, 15_000);
+
+  test("isolates paid sibling checkpoints and blocks revoked shared exposure after restart", async () => {
+    if (connectionString === undefined) throw new Error("missing integration database URL");
+    process.env["DB_DIRECT_CONNECTION"] = connectionString;
+    await withIsolatedRecordProductTransaction(async ({ handle, executor }) => {
+      let now = new Date("1970-01-06T13:00:00.000Z");
+      const prefix = `runtime-integration:reflection-checkpoint-isolation:${randomUUID()}`;
+      const binding = {
+        version: 1 as const,
+        kind: "service" as const,
+        role: "memoryReflection" as const,
+        modelId: "runtime-integration-model",
+        inputCommitment: `hmac-sha256:${"C".repeat(43)}`,
+      };
+      const source = {
+        kind: "source" as const,
+        sourceKind: "message",
+        logicalSourceRef: `${prefix}:shared-source`,
+        observedRevision: "1",
+        observedContentFingerprint: "sha256:shared-source",
+        terminalAuthorityLeafHandle: `${prefix}:namespace`,
+      };
+      const insertDue = async (suffixes: readonly string[]) => {
+        const refs = suffixes.map(suffix => `${prefix}:${suffix}`);
+        for (const recordRef of refs) {
+          await executor.query(
+            `INSERT INTO reflection_records (
+               record_id, lifecycle, structural_height, producer_policy_version,
+               processing_generation, payload_version, disposition, created_at, updated_at
+             ) VALUES ($1, 'current', 0, 'runtime-integration', 1, 1,
+                       'available', $2, $2)`,
+            [recordRef, now],
+          );
+          await executor.query(
+            `INSERT INTO reflection_record_semantic_work (
+               record_id, generation, completed_generation, change_reason, stage,
+               state, attempt_count, next_attempt_at, due_since, created_at, updated_at
+             ) VALUES ($1, 1, 0, 'created', 'organization', 'checkpointed',
+                       0, $2, $2, $2, $2)`,
+            [recordRef, now],
+          );
+        }
+        return refs;
+      };
+      const viewFor = (recordRef: string): DurableSleepOrganizerView => ({
+        changed: {
+          handle: "R1",
+          snapshot: {
+            recordRef,
+            observedContentFingerprint: `fingerprint:${recordRef}`,
+            posture: "derived",
+            anchors: ["room:integration"],
+            statement: `Evidence ${recordRef}`,
+            sourceRefs: [],
+            childRecordRefs: [],
+            structuralHeight: 0,
+            lifecycle: "current",
+          },
+          dependency: { kind: "record", recordRef },
+        },
+        candidates: [{
+          handle: "R2",
+          snapshot: {
+            recordRef: `${recordRef}:neighbor`,
+            observedContentFingerprint: `fingerprint:${recordRef}:neighbor`,
+            posture: "derived",
+            anchors: ["room:integration"],
+            statement: `Neighbor ${recordRef}`,
+            sourceRefs: [],
+            childRecordRefs: [],
+            structuralHeight: 0,
+            lifecycle: "current",
+          },
+          dependency: { kind: "record", recordRef: `${recordRef}:neighbor` },
+        }],
+        existingParents: [],
+        maxSelectedChildren: 2,
+        applicationPlanToken: `plan:${recordRef}`,
+        modelExposureDependencies: [source],
+      });
+
+      const liveRefs = await insertDue(["a-lease-lost", "b-healthy"]);
+      const liveStore = new PostgresSemanticWorkStore({
+        handle,
+        commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(61)),
+        clock: () => now,
+      });
+      let providerCalls = 0;
+      const published: string[] = [];
+      const liveSemantic: DurableSleepSemanticPort = {
+        ...SEMANTIC,
+        organizerCheckpoints: {
+          read: async () => null,
+          save: async (items) => {
+            await liveStore.pause({
+              claim: items[0]!.claim,
+              nextAttemptAt: now.getTime() + 86_400_000,
+            });
+            const saved: DurableSleepClaim[] = [];
+            for (const item of items) {
+              const sealed = new TextEncoder().encode(JSON.stringify(item.checkpoint));
+              try {
+                await liveStore.saveOrganizerProposalCheckpoints([{
+                  claim: item.claim,
+                  binding,
+                  sealed,
+                }]);
+                saved.push(item.claim);
+              } catch (error) {
+                if (!(error instanceof DurableSleepOrganizationUnavailableError)) throw error;
+              }
+            }
+            return saved;
+          },
+        },
+        loadOrganizerView: async claim => ({ status: "ready", view: viewFor(claim.recordRef) }),
+        invokeOrganizerBatch: async claims => {
+          providerCalls += 1;
+          await liveStore.bindAcceptedModelOperation(claims, async () => binding);
+          return JSON.stringify({
+            answers: claims.map((_, index) => ({
+              question: `Q${index + 1}`,
+              proposal: { operation: "no_change" },
+            })),
+          });
+        },
+        applyProposal: async ({ claim }) => {
+          published.push(claim.recordRef);
+          return {
+            status: "applied",
+            operation: "no_change",
+            replayed: false,
+            usage: { modelCalls: 0, visitedRecords: 0, createdRecords: 0, traversalWork: 0 },
+          };
+        },
+      };
+      const liveResult = await runDurableHierarchySleep({
+        work: liveStore,
+        semantic: liveSemantic,
+        budget: {
+          maxWorkItems: 2,
+          hierarchy: {
+            maxModelCalls: 2,
+            maxVisitedRecords: 32,
+            maxCreatedRecords: 2,
+            maxTraversalWork: 32,
+            maxStatementCharacters: 800,
+          },
+        },
+      });
+      expect(providerCalls).toBe(1);
+      expect(published).toEqual([liveRefs[1]!]);
+      expect(liveResult).toMatchObject({ completed: 1, leaseLost: 1 });
+
+      const restartRefs = await insertDue(["revoked-a", "revoked-b"]);
+      const beforeCrash = new PostgresSemanticWorkStore({
+        handle,
+        commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(62)),
+        clock: () => now,
+      });
+      const crashClaims: DurableSleepClaim[] = [];
+      for (let index = 0; index < restartRefs.length; index += 1) {
+        const claimed = await beforeCrash.claimNext();
+        expect(claimed.status).toBe("claimed");
+        if (claimed.status !== "claimed") throw new Error("expected pre-crash claim");
+        crashClaims.push(claimed.claim);
+      }
+      await beforeCrash.bindAcceptedModelOperation(crashClaims, async () => binding);
+      const checkpoint = (claim: DurableSleepClaim): DurableOrganizerProposalCheckpoint => ({
+        proposal: { operation: "no_change" },
+        applicationPlanToken: `plan:${claim.recordRef}`,
+        modelExposureDependencies: [source],
+      });
+      await beforeCrash.saveOrganizerProposalCheckpoints(crashClaims.map(claim => ({
+        claim,
+        binding,
+        sealed: new TextEncoder().encode(JSON.stringify(checkpoint(claim))),
+      })));
+
+      now = new Date(now.getTime() + 700_000);
+      const restarted = new PostgresSemanticWorkStore({
+        handle,
+        commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(62)),
+        clock: () => now,
+      });
+      let resumedModelCalls = 0;
+      let publicationAttempts = 0;
+      const restartedSemantic: DurableSleepSemanticPort = {
+        ...SEMANTIC,
+        organizerCheckpoints: {
+          read: async claim => {
+            const saved = await restarted.readOrganizerProposalCheckpoint(claim);
+            return saved === null
+              ? null
+              : JSON.parse(new TextDecoder().decode(saved.sealed)) as DurableOrganizerProposalCheckpoint;
+          },
+          save: async () => { throw new Error("resumed checkpoints must not be saved again"); },
+        },
+        loadOrganizerView: async () => {
+          throw new Error("a saved proposal must resume before rebuilding a view");
+        },
+        invokeOrganizerBatch: async () => {
+          resumedModelCalls += 1;
+          throw new Error("revoked saved exposure must not invoke the provider");
+        },
+        applyProposal: async ({ modelExposureDependencies }) => {
+          expect(modelExposureDependencies).toEqual([source]);
+          publicationAttempts += 1;
+          return {
+            status: "unavailable",
+            failureCode: "publication_unavailable",
+            failureDetail: "publication_source_unavailable",
+          };
+        },
+      };
+      const restartedResult = await runDurableHierarchySleep({
+        work: restarted,
+        semantic: restartedSemantic,
+        budget: {
+          maxWorkItems: 2,
+          hierarchy: {
+            maxModelCalls: 2,
+            maxVisitedRecords: 32,
+            maxCreatedRecords: 2,
+            maxTraversalWork: 32,
+            maxStatementCharacters: 800,
+          },
+        },
+      });
+      expect(resumedModelCalls).toBe(0);
+      expect(publicationAttempts).toBe(2);
+      expect(restartedResult).toMatchObject({ completed: 0, deferred: 2, usage: { modelCalls: 0 } });
+    });
+  }, 15_000);
+
+  test("keeps an over-capacity publication checkpoint durably held until a new generation", async () => {
+    if (connectionString === undefined) throw new Error("missing integration database URL");
+    process.env["DB_DIRECT_CONNECTION"] = connectionString;
+    await withIsolatedRecordProductTransaction(async ({ handle, executor }) => {
+      let now = new Date("1970-01-07T00:00:00.000Z");
+      const recordRef = `runtime-integration:reflection-capacity-hold:${randomUUID()}`;
+      const leaseToken = randomUUID();
+      const binding = {
+        version: 1 as const,
+        kind: "service" as const,
+        role: "memoryReflection" as const,
+        modelId: "runtime-integration-model",
+        inputCommitment: `hmac-sha256:${"D".repeat(43)}`,
+      };
+      const claim: DurableSleepClaim = {
+        logicalObjectRef: recordRef,
+        recordRef,
+        generation: 1,
+        changeReason: "created",
+        stage: "organization",
+        leaseToken,
+      };
+      await executor.query(
+        `INSERT INTO reflection_records (
+           record_id, lifecycle, structural_height, producer_policy_version,
+           processing_generation, payload_version, disposition, created_at, updated_at
+         ) VALUES ($1, 'current', 0, 'runtime-integration', 1, 1, 'available', $2, $2)`,
+        [recordRef, now],
+      );
+      await executor.query(
+        `INSERT INTO reflection_record_semantic_work (
+           record_id, generation, completed_generation, change_reason, stage, state,
+           claim_generation, accepted_model_binding, accepted_model_binding_generation,
+           attempt_count, lease_token, lease_expires_at, due_since, started_at,
+           created_at, updated_at
+         ) VALUES ($1, 1, 0, 'created', 'organization', 'claimed', 1,
+                   $2::jsonb, 1, 1, $3, $4, $5, $5, $5, $5)`,
+        [
+          recordRef,
+          JSON.stringify(binding),
+          leaseToken,
+          new Date(now.getTime() + 610_000),
+          now,
+        ],
+      );
+      const store = new PostgresSemanticWorkStore({
+        handle,
+        commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(63)),
+        clock: () => now,
+      });
+      const sealed = Uint8Array.of(2, 4, 6, 8);
+      await store.saveOrganizerProposalCheckpoints([{ claim, binding, sealed }]);
+      expect(await store.defer({
+        claim,
+        failureCode: "publication_unavailable",
+        failureDetail: "publication_budget_exhausted",
+        stableCapacityHold: true,
+      })).toEqual({ status: "quarantined" });
+
+      const [held] = await executor.query(
+        `SELECT state, failure_code, failure_detail, recover_after::text AS recover_after,
+                recovery_policy_version, organizer_proposal_checkpoint
+           FROM reflection_record_semantic_work
+          WHERE record_id = $1`,
+        [recordRef],
+      );
+      expect(held).toMatchObject({
+        state: "quarantined",
+        failure_code: "publication_unavailable",
+        failure_detail: "publication_budget_exhausted",
+        recover_after: "infinity",
+      });
+      expect(Number(held?.["recovery_policy_version"])).toBeGreaterThan(0);
+      expect(Array.from(held?.["organizer_proposal_checkpoint"] as Uint8Array))
+        .toEqual(Array.from(sealed));
+
+      now = new Date(now.getTime() + 86_400_000);
+      const restarted = new PostgresSemanticWorkStore({
+        handle,
+        commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(63)),
+        clock: () => now,
+      });
+      await restarted.enqueue({
+        logicalObjectRef: recordRef,
+        recordRef,
+        generation: 2,
+        changeReason: "revised",
+      });
+      const [advanced] = await executor.query(
+        `SELECT generation, state, recover_after, failure_code, failure_detail,
+                organizer_proposal_checkpoint
+           FROM reflection_record_semantic_work
+          WHERE record_id = $1`,
+        [recordRef],
+      );
+      expect(advanced).toMatchObject({
+        generation: 2,
+        state: "due",
+        recover_after: null,
+        failure_code: null,
+        failure_detail: null,
+        organizer_proposal_checkpoint: null,
+      });
     });
   }, 15_000);
 

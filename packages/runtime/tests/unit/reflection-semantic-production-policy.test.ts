@@ -15,6 +15,7 @@ import {
   REFLECTION_SEMANTIC_RUNTIME_POLICY_V1,
   ReflectionModelInvocationState,
   createProductionReflectionMemoryRuntime,
+  reflectionAdmissionFamilyLimits,
   selectRetainedReflectionRepair,
   classifyReflectionModelInvocationFailure,
   reflectionModelOperationId,
@@ -357,6 +358,17 @@ describe("production Reflection semantic policy", () => {
 
   test("uses the executor-owned durable work-item ceiling", () => {
     expect(REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.budget.maxWorkItems).toBe(
+      DURABLE_SLEEP_MAX_WORK_ITEMS_PER_RUN,
+    );
+  });
+
+  test("accounts one admission budget across every maintenance family", () => {
+    const limits = reflectionAdmissionFamilyLimits(
+      DURABLE_SLEEP_MAX_WORK_ITEMS_PER_RUN,
+    );
+    expect(limits).toHaveLength(6);
+    expect(limits.every(limit => limit > 0)).toBeTrue();
+    expect(limits.reduce((sum, limit) => sum + limit, 0)).toBe(
       DURABLE_SLEEP_MAX_WORK_ITEMS_PER_RUN,
     );
   });

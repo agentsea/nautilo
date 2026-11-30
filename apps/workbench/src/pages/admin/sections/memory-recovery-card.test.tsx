@@ -239,6 +239,24 @@ describe("MemoryRecoveryCard", () => {
     expect(summary.detail).toContain("2 missing a publication source");
   });
 
+  test("explains stable capacity holds without promising an automatic replay", () => {
+    const summary = summarizeReflection({
+      ...reflectionFixture(),
+      current: { ...reflectionFixture().current, quarantined: 3 },
+      quarantinedByReason: {
+        invalidSelection: 0,
+        missingAuthority: 0,
+        capacity: 2,
+        unknown: 1,
+      },
+    });
+    expect(summary.state).toBe("needs_attention");
+    expect(summary.detail).toContain("2 over the publication capacity");
+    expect(summary.detail).toContain("held without another model call");
+    expect(summary.detail).toContain("1 with an unknown failure cause");
+    expect(summary.detail).not.toContain("one fresh model attempt");
+  });
+
   test("resolved historical failures do not keep the recovery indicators red", () => {
     expect(summarizeStenographer({ ...stenographerFixture(), unresolvedProviderOutcomes: 0,
       recentFailures: [{ stage: "extraction", errorCode: "provider_outcome_unknown", occurredAt: receipt.observedThrough, attemptCount: 1, modelId: null }] }).state).toBe("catching_up");

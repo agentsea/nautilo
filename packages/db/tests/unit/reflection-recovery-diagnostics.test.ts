@@ -135,7 +135,8 @@ describe("Reflection recovery diagnostics", () => {
                 return Promise.resolve(evidence).then(resolve, reject);
               }
               if (kind === "reasons") return Promise.resolve([{
-                invalidSelection: 7, missingAuthority: 8, stalePlan: 9, unavailableSource: 10,
+                invalidSelection: 7, missingAuthority: 8, stalePlan: 9,
+                unavailableSource: 10, capacity: 12, unknown: 13,
               }]).then(resolve, reject);
               return Promise.resolve([{ count: 11 }]).then(resolve, reject);
             } catch (error) {
@@ -164,6 +165,7 @@ describe("Reflection recovery diagnostics", () => {
       resumedFromSavedProposal: 11,
       quarantinedByReason: {
         invalidSelection: 7, missingAuthority: 8, stalePlan: 9, unavailableSource: 10,
+        capacity: 12, unknown: 13,
       },
     });
     expect(limits).toEqual([100, 100]);

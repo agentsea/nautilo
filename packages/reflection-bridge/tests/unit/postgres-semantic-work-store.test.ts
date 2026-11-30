@@ -1950,6 +1950,46 @@ describe("PostgreSQL semantic work leases", () => {
       .toBeTrue();
   });
 
+  test("holds an over-capacity saved publication until its generation changes", async () => {
+    const value = await verifiedConnection(async <Row extends RecordProductPostgresRow>(
+      statement: string,
+    ) => {
+      const normalized = normalizedSql(statement);
+      if (normalized.startsWith("update reflection_record_semantic_work")
+        && normalized.includes("returning state")) {
+        return [{ state: "quarantined" }] as unknown as Row[];
+      }
+      throw new Error(`unexpected SQL: ${statement}`);
+    });
+    const store = new PostgresSemanticWorkStore({
+      handle: value.handle,
+      commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(4)),
+      clock: () => new Date("2026-11-30T10:00:00.000Z"),
+    });
+    expect(await store.defer({
+      claim: {
+        logicalObjectRef: "record:over-capacity",
+        generation: 5,
+        recordRef: "record:over-capacity",
+        changeReason: "revised",
+        stage: "organization",
+        leaseToken: "11111111-1111-4111-8111-111111111111",
+      },
+      failureCode: "publication_unavailable",
+      failureDetail: "publication_budget_exhausted",
+      stableCapacityHold: true,
+    })).toEqual({ status: "quarantined" });
+    const query = value.queries.find((candidate) =>
+      normalizedSql(candidate.statement).includes("returning state")
+    );
+    const statement = normalizedSql(query?.statement ?? "");
+    expect(statement).toContain("state = case when true then 'quarantined'");
+    expect(statement).toContain("recover_after = 'infinity'::timestamptz");
+    expect(statement).toContain("recovery_policy_version =");
+    expect(statement).not.toContain("organizer_proposal_checkpoint =");
+    expect(statement).not.toContain("organizer_proposal_resumed_at =");
+  });
+
   test.each([
     "recoverable_availability",
     "key_waiting",
@@ -2229,6 +2269,12 @@ describe("PostgreSQL semantic work repair and publication", () => {
     );
     expect(normalizedSql(discovery?.statement ?? "")).not.toContain(
       "join reflection_records as child",
+    );
+    expect(normalizedSql(discovery?.statement ?? "")).toContain(
+      "not exists ( select 1 from reflection_record_semantic_work as admitted",
+    );
+    expect(normalizedSql(discovery?.statement ?? "")).toContain(
+      "admitted.change_reason = 'parent_conflict' and admitted.state <> 'complete'",
     );
     expect(discovery?.parameters).toEqual([16, 32]);
   });
