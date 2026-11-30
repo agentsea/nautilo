@@ -301,7 +301,6 @@ describe("GitHub Actions cost controls", () => {
       "lattice-storage-integration",
     ]);
     expect(mutation.on).toEqual({
-      schedule: [{ cron: "0 3 1 * *" }],
       workflow_dispatch: null,
     });
     expect(mutation.jobs["encryption-mutation"]).toBeDefined();

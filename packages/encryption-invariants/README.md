@@ -36,8 +36,8 @@ invitations, enrollment, and moderation, decision coverage, real-boundary
 integration, and property tests. A separate GitHub workflow runs these
 indicators Sundays at 23:30 Athens time. Failures remain visible without blocking
 ordinary development or PR merges. `encryption:assurance` adds mutation testing
-for an explicit complete local audit. Mutation assurance is scheduled only on
-the first day of each month and remains manually dispatchable. Neither command
+for an explicit complete local audit. Mutation assurance also runs on demand
+through the separate GitHub Actions workflow. Neither command
 is part of commit hooks, pre-push, `ci-gates.sh all`, `ci:local`, or the
 pull-request aggregate.
 
