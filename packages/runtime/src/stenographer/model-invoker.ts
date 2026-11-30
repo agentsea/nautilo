@@ -57,6 +57,8 @@ export function createRoomSideModelInvoker(opts: {
   fundingSession?: ForegroundChatFundingSession;
   /** Trusted admission for one same-model marketplace retry without a provider pin. */
   allowUnpinnedSurplusRetry?: true;
+  /** Injectable Surplus transport for hermetic wire acceptance. */
+  surplusFetchImpl?: typeof fetch;
   /** Final live fence at the direct or marketplace provider-attempt seam. */
   beforeProviderDispatch?: (signal?: AbortSignal) => Promise<void>;
   assertCurrent?: () => Promise<void>;
@@ -94,6 +96,9 @@ export function createRoomSideModelInvoker(opts: {
                 : {}),
               ...(opts.beforeProviderDispatch === undefined ? {} : {
                 beforeProviderDispatch: opts.beforeProviderDispatch,
+              }),
+              ...(opts.surplusFetchImpl === undefined ? {} : {
+                surplusFetchImpl: opts.surplusFetchImpl,
               }),
               modelFallbackMode: opts.fundingSession === undefined ? opts.invocationPolicy?.modelFallbackMode ?? "agent_chain" : "none",
               ...(opts.invocationPolicy === undefined ? {} : {

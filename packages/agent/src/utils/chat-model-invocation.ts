@@ -236,6 +236,12 @@ function usageProviderRoute(modelId: string): string {
   return route;
 }
 
+function isMemoryMaintenanceCall(): boolean {
+  return [
+    "memory_review", "room_stenographer", "room_reflection", "room_event_compaction",
+  ].includes(getUsageContext()?.callType ?? "");
+}
+
 function serverUsageFunding(
   modelId: string,
   humanUserId: string | undefined,
@@ -928,6 +934,8 @@ async function invokeScopedChatModelWithFallback(
     recoverContext?: RecoverPreparedContext;
     /** Trusted live fence run at the final direct or marketplace provider-attempt seam. */
     beforeProviderDispatch?: (signal?: AbortSignal) => Promise<void>;
+    /** Injectable Surplus transport for hermetic lane acceptance. */
+    surplusFetchImpl?: typeof fetch;
   },
 ): Promise<{ response: AIMessage; modelUsed: string }> {
   const callerProviderTimeoutMs = invokeOptions?.providerTimeoutMs;
@@ -1220,6 +1228,9 @@ async function invokeScopedChatModelWithFallback(
                 ...(providerMode ? { providerMode } : {}),
                 route: surplus.route,
                 apiKey: surplusKey,
+                ...(invokeOptions?.surplusFetchImpl === undefined ? {} : {
+                  fetchImpl: invokeOptions.surplusFetchImpl,
+                }),
                 messages: attemptMessages,
                 tools,
                 ...(invokeOptions?.toolBindingOptions ? { toolBindingOptions: invokeOptions.toolBindingOptions } : {}),
@@ -1230,6 +1241,9 @@ async function invokeScopedChatModelWithFallback(
                 ...(openRouterSessionId === undefined ? {} : { openrouterSessionId: openRouterSessionId }),
                 funding: surplusFunding,
                 hasDeliveredOutput: attemptVisibility.hasVisibleOutput,
+                ...(isMemoryMaintenanceCall()
+                  ? { directFallbackPolicy: "pre_service_only" as const }
+                  : {}),
                 ...(providerMode === "any" || invokeOptions?.beforeProviderDispatch !== undefined ? {
                   assertStillAuthorized: async () => {
                     assertNotCancelled();
@@ -1470,9 +1484,7 @@ async function invokeScopedChatModelWithFallback(
       const personalAttemptError = providerError instanceof PersonalAttemptInvocationError
         ? providerError : undefined;
       const providerFailure = personalAttemptError?.cause ?? providerError;
-      const memoryMaintenance = [
-        "memory_review", "room_stenographer", "room_reflection", "room_event_compaction",
-      ].includes(getUsageContext()?.callType ?? "");
+      const memoryMaintenance = isMemoryMaintenanceCall();
       if (providerFailure instanceof MindSwapperRequestError && (
         providerFailure.outcomeUnknown || providerFailure.status === 401 || providerFailure.status === 402 || providerFailure.status === 403
       )) throw providerFailure;

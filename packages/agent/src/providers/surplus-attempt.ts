@@ -37,6 +37,8 @@ type InvokeModel = (
 export interface SurplusChatAttemptInput {
   readonly route: QualifiedSurplusChatRoute;
   readonly apiKey: string;
+  /** Injectable transport for hermetic wire acceptance; production uses global fetch. */
+  readonly fetchImpl?: typeof fetch;
   /** Omit the provider pin for the one admitted same-model marketplace retry. */
   readonly providerMode?: "any";
   readonly messages: BaseMessage[];
@@ -452,6 +454,7 @@ export async function invokeSurplusChatAttempt(input: SurplusChatAttemptInput): 
     const model = createSurplusChatModel({
       route: input.route,
       apiKey: input.apiKey,
+      ...(input.fetchImpl === undefined ? {} : { fetchImpl: input.fetchImpl }),
       ...(input.providerMode === undefined ? {} : { providerMode: input.providerMode }),
       maxOutputTokens: input.maxOutputTokens,
       ...(input.reasoningEffort === undefined ? {} : { reasoningEffort: input.reasoningEffort }),
