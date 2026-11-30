@@ -1,9 +1,9 @@
 import {
-  acquireEncryptionConsumptionFence, and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, memoryReviewModelRecoveries,
+  acquireEncryptionConsumptionFence, and, asc, eq, gt, inArray, isNotNull, isNull, memoryReviewModelRecoveries,
   getServerContextConfig, memoryReviewReceipts, memoryReviewTurns, users, type DirectDatabase,
 } from "@nautilo/db";
 import { memoryReviewOrdinaryPolicyAvailable, readMemoryReviewSourceRevisionSnapshot } from "@nautilo/runtime";
-import { notExists, or, sql } from "drizzle-orm";
+import { notExists, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { parseMemoryOperationBinding, type MemoryOperationBinding } from "@nautilo/types";
 
@@ -100,6 +100,14 @@ function exactBlockedPrefix(turns: readonly Turn[], now: Date): Turn[] {
   return prefix;
 }
 
+function isIndependentReviewGap(turn: Turn, now: Date): boolean {
+  return turn.failureCode === "provider_outcome_unknown"
+    && (turn.state === "completed" || turn.state === "interrupted")
+    && turn.attemptId !== null
+    && turn.retryAt === null
+    && (turn.leaseUntil === null || turn.leaseUntil <= now);
+}
+
 function canReplaceRecovery(recovery: Recovery, blockedAttemptId: string): boolean {
   if (recovery.blockedAttemptId === blockedAttemptId) {
     return recovery.spentAt === null && recovery.recoveryAttemptId === null;
@@ -153,17 +161,34 @@ export async function requestManualReviewRecovery(input: Readonly<{
       isNull(users.disabledAt),
     )).limit(1);
     if (!authorizer) throw new Error("Memory review recovery authorizer is unavailable");
-    // A scope has one earliest unreceipted head. Page by that stable turn ID.
-    // Healthy accumulating scopes are never locked by this operator command.
+    // Discover one stable head per failed attempt without taking row locks.
+    // Every selected scope is then locked in canonical source order, matching
+    // the worker, before this snapshot is trusted or recovery metadata locks.
     const predecessor = alias(memoryReviewTurns, "manual_memory_recovery_predecessor");
     const prior = tx.select({ one: sql`1` }).from(predecessor).where(and(
       eq(predecessor.sessionId, memoryReviewTurns.sessionId),
       eq(predecessor.agentId, memoryReviewTurns.agentId),
       eq(predecessor.ownerId, memoryReviewTurns.ownerId),
       eq(predecessor.accessScope, memoryReviewTurns.accessScope),
+      eq(predecessor.attemptId, memoryReviewTurns.attemptId),
       isNull(predecessor.receiptId),
       sql`(${predecessor.firstMessageId}, ${predecessor.id}) <
         (${memoryReviewTurns.firstMessageId}, ${memoryReviewTurns.id})`,
+    ));
+    const blockingPredecessor = alias(memoryReviewTurns, "manual_memory_recovery_blocking_predecessor");
+    const priorBarrier = tx.select({ one: sql`1` }).from(blockingPredecessor).where(and(
+      eq(blockingPredecessor.sessionId, memoryReviewTurns.sessionId),
+      eq(blockingPredecessor.agentId, memoryReviewTurns.agentId),
+      eq(blockingPredecessor.ownerId, memoryReviewTurns.ownerId),
+      eq(blockingPredecessor.accessScope, memoryReviewTurns.accessScope),
+      isNull(blockingPredecessor.receiptId),
+      sql`(${blockingPredecessor.firstMessageId}, ${blockingPredecessor.id}) <
+        (${memoryReviewTurns.firstMessageId}, ${memoryReviewTurns.id})`,
+      sql`NOT (${blockingPredecessor.failureCode} IS NOT DISTINCT FROM 'provider_outcome_unknown'
+        AND ${blockingPredecessor.state} IN ('completed','interrupted')
+        AND ${blockingPredecessor.attemptId} IS NOT NULL
+        AND ${blockingPredecessor.retryAt} IS NULL
+        AND (${blockingPredecessor.leaseUntil} IS NULL OR ${blockingPredecessor.leaseUntil} <= ${now.toISOString()}))`,
     ));
     const heads = tx.select({
       attemptId: memoryReviewTurns.attemptId,
@@ -177,36 +202,40 @@ export async function requestManualReviewRecovery(input: Readonly<{
       isNotNull(memoryReviewTurns.failureCode),
       isNotNull(memoryReviewTurns.attemptId),
       inArray(memoryReviewTurns.state, ["completed", "interrupted"]),
-      or(isNull(memoryReviewTurns.leaseUntil), lte(memoryReviewTurns.leaseUntil, now)),
       input.page?.after ? gt(memoryReviewTurns.id, input.page.after) : undefined,
       notExists(prior),
-    )).orderBy(asc(memoryReviewTurns.id)).for("update", { of: memoryReviewTurns });
+      notExists(priorBarrier),
+    )).orderBy(asc(memoryReviewTurns.id));
     const candidates = await (input.page ? heads.limit(input.page.limit) : heads);
 
     let queued = 0;
     let held = 0;
+    const lockedScopes = new Map<string, Turn[]>();
     for (const candidate of candidates) {
       if (!candidate.attemptId) continue;
-      // Read through the last member of this attempt, including intervening
-      // turns so the existing contiguous-prefix check sees any broken family.
-      const member = alias(memoryReviewTurns, "manual_recovery_attempt_member");
-      const lastMember = tx.select({ position: member.firstMessageId, id: member.id }).from(member).where(and(
-        eq(member.attemptId, candidate.attemptId), isNull(member.receiptId),
-        eq(member.sessionId, candidate.sessionId), eq(member.agentId, candidate.agentId),
-        eq(member.ownerId, candidate.ownerId), eq(member.accessScope, candidate.accessScope),
-      )).orderBy(desc(member.firstMessageId), desc(member.id)).limit(1);
-      const turns = await tx.select().from(memoryReviewTurns).where(and(
-        eq(memoryReviewTurns.sessionId, candidate.sessionId),
-        eq(memoryReviewTurns.agentId, candidate.agentId),
-        eq(memoryReviewTurns.ownerId, candidate.ownerId),
-        eq(memoryReviewTurns.accessScope, candidate.accessScope),
-        sql`(${memoryReviewTurns.firstMessageId}, ${memoryReviewTurns.id}) <= ${lastMember}`,
-        isNull(memoryReviewTurns.receiptId),
-      )).orderBy(asc(memoryReviewTurns.firstMessageId), asc(memoryReviewTurns.id)).for("update");
-      const head = turns[0];
-      if (!head?.failureCode || head.id !== candidate.id || scopeKey(head) !== JSON.stringify([
+      const candidateScope = JSON.stringify([
         candidate.sessionId, candidate.agentId, candidate.ownerId, candidate.accessScope,
-      ])) continue;
+      ]);
+      let scopeTurns = lockedScopes.get(candidateScope);
+      if (!scopeTurns) {
+        scopeTurns = await tx.select().from(memoryReviewTurns).where(and(
+          eq(memoryReviewTurns.sessionId, candidate.sessionId),
+          eq(memoryReviewTurns.agentId, candidate.agentId),
+          eq(memoryReviewTurns.ownerId, candidate.ownerId),
+          eq(memoryReviewTurns.accessScope, candidate.accessScope),
+          isNull(memoryReviewTurns.receiptId),
+        )).orderBy(asc(memoryReviewTurns.firstMessageId), asc(memoryReviewTurns.id)).for("update");
+        lockedScopes.set(candidateScope, scopeTurns);
+      }
+      const headIndex = scopeTurns.findIndex(turn => turn.id === candidate.id);
+      const head = scopeTurns[headIndex];
+      if (!head?.failureCode || scopeKey(head) !== candidateScope) continue;
+      if (scopeTurns.some(turn => turn.leaseUntil !== null && turn.leaseUntil > now)
+        || scopeTurns.slice(0, headIndex).some(turn => !isIndependentReviewGap(turn, now))) {
+        held += 1;
+        continue;
+      }
+      const turns = scopeTurns.slice(headIndex);
       const prefix = exactBlockedPrefix(turns, now);
       const blockedAttemptId = head.attemptId;
       if (prefix.length === 0 || blockedAttemptId === null) {

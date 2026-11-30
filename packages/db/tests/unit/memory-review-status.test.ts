@@ -25,6 +25,9 @@ test("missing or malformed observations fail closed instead of becoming empty gr
 test("status uses exact scope, source-order barrier, published outcomes, and typed metadata", () => {
   const { sql: query, params } = new PgDialect().sqlToQuery(buildMemoryReviewStatusQuery(input));
   expect(query).toContain("PARTITION BY session_id, agent_id, owner_id, access_scope");
+  expect(query).toContain("review_segment");
+  expect(query).toContain("failure_code = 'provider_outcome_unknown'");
+  expect(query).toContain("state = 'completed' AND failure_code IS NULL");
   expect(query).toContain("first_message_id < barrier");
   expect(query).toContain("outcome = 'published'");
   expect(query).toContain("outcome = 'failed'");
@@ -39,9 +42,7 @@ test("retry is atomic, excludes live scopes and protected publication failures, 
   expect(query).toContain("t.receipt_id IS NULL");
   expect(query).toContain("active.lease_until >");
   expect(query).toContain("SELECT DISTINCT session_id, agent_id, owner_id, access_scope");
-  expect(params.filter(Array.isArray)).toEqual([
-    [...MEMORY_REVIEW_MANUAL_RETRY_CODES], [...MEMORY_REVIEW_MANUAL_RETRY_CODES],
-  ]);
+  expect(params.filter(Array.isArray)).toEqual([[...MEMORY_REVIEW_MANUAL_RETRY_CODES]]);
 });
 
 

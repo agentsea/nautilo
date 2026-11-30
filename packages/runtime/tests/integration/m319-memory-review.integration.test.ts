@@ -7,7 +7,7 @@ import {
   compareAndSwapEncryptionTransitionPolicy, cryptoObjects, getEncryptionTransitionPolicy,
   groups, groupMembers, memoryReviewTurns, memoryReviewReceipts, memoryReviewModelRecoveries, llmUsageEvents,
   admitMemoryReviewSourceInTx, markMemoryReviewTurnInTx, retryFailedMemoryReviews,
-  getSharedDirectDb, eq, inArray, sql,
+  getSharedDirectDb, and, desc, eq, inArray, sql,
 } from "@nautilo/db";
 import { bootstrapTestDbInstance } from "@nautilo/db/testing";
 import { appendTranscriptMessages, withSerializableAgentTrustContext, type PreparedMemoryReview } from "@nautilo/agent";
@@ -529,6 +529,71 @@ describe("M319 durable Memory processing on PostgreSQL", () => {
     })).toBe("published");
   });
 
+  test("a false old-model recovery signal rotates fairly and cannot starve another ready scope", async () => {
+    const falseSessionId = randomUUID();
+    const readySessionId = randomUUID();
+    const falseThreadId = `${threadId}:false-auto:${randomUUID()}`;
+    const readyThreadId = `${threadId}:ready-after-false:${randomUUID()}`;
+    await db.insert(sessions).values([
+      { id: falseSessionId, threadId: falseThreadId, ownerId: userId, agentId, roomId },
+      { id: readySessionId, threadId: readyThreadId, ownerId: userId, agentId, roomId },
+    ]);
+    try {
+      const messages = await db.insert(sessionMessages).values([
+        { sessionId: falseSessionId, role: "user", content: "False automatic recovery one", humanTurnId: randomUUID() },
+        { sessionId: falseSessionId, role: "user", content: "False automatic recovery two", humanTurnId: randomUUID() },
+        { sessionId: readySessionId, role: "user", content: "Independent ready one", humanTurnId: randomUUID() },
+        { sessionId: readySessionId, role: "user", content: "Independent ready two", humanTurnId: randomUUID() },
+      ]).returning({ id: sessionMessages.id, sessionId: sessionMessages.sessionId, turnId: sessionMessages.humanTurnId });
+      const falseAttemptId = randomUUID();
+      const falseBinding = {
+        version: 1 as const,
+        kind: "service" as const,
+        role: "memoryReview" as const,
+        modelId: "openai:old-without-proof",
+        inputCommitment: `hmac-sha256:${"f".repeat(43)}`,
+      };
+      const old = new Date(Date.now() - 60_000);
+      const values = messages.map((message) => {
+        const falseCandidate = message.sessionId === falseSessionId;
+        return {
+          sessionId: message.sessionId,
+          agentId,
+          roomId,
+          ownerId: userId,
+          actorId,
+          accessScope: "namespace",
+          threadId: falseCandidate ? falseThreadId : readyThreadId,
+          checkpointThreadId: falseCandidate ? falseThreadId : readyThreadId,
+          turnId: message.turnId!,
+          sourceIds: [message.id],
+          firstMessageId: message.id,
+          hasHuman: 1,
+          state: "completed" as const,
+          completedAt: old,
+          createdAt: old,
+          updatedAt: falseCandidate ? old : new Date(old.getTime() + 1_000),
+          ...(falseCandidate ? {
+            acceptedModelBinding: falseBinding,
+            attemptId: falseAttemptId,
+            failurePhase: "model",
+            failureCode: "invalid_proposal",
+          } : {}),
+        };
+      });
+      const inserted = await db.insert(memoryReviewTurns).values(values)
+        .returning({ id: memoryReviewTurns.id, sessionId: memoryReviewTurns.sessionId });
+      const readyTurnIds = inserted.filter(turn => turn.sessionId === readySessionId).map(turn => turn.id);
+      expect(await repo.claimNext({ now: new Date(), currentServiceModelId: "openai:new-model" })).toBeNull();
+      const ready = await repo.claimNext({ now: new Date(), currentServiceModelId: "openai:new-model" });
+      expect(ready && [...ready.turnIds].sort()).toEqual([...readyTurnIds].sort());
+    } finally {
+      await db.delete(memoryReviewTurns).where(inArray(memoryReviewTurns.sessionId, [falseSessionId, readySessionId]));
+      await db.delete(sessionMessages).where(inArray(sessionMessages.sessionId, [falseSessionId, readySessionId]));
+      await db.delete(sessions).where(inArray(sessions.id, [falseSessionId, readySessionId]));
+    }
+  });
+
   test("a proven pre-service refusal bypasses remaining backoff on config change", async () => {
     await admit(randomUUID());
     await admit(randomUUID());
@@ -649,6 +714,226 @@ describe("M319 durable Memory processing on PostgreSQL", () => {
     })).toBe("published");
     expect(await repo.claimNext({ now: new Date() })).toBeNull();
   });
+
+  test("an ambiguous ten-turn review leaves a durable gap while a 322-turn backlog advances and late recovery remains fenced", async () => {
+    const backlogThreadId = `${threadId}:unknown-gap:${randomUUID()}`;
+    const [backlogSession] = await db.insert(sessions).values({
+      threadId: backlogThreadId, ownerId: userId, agentId, roomId,
+    }).returning({ id: sessions.id });
+    if (!backlogSession) throw new Error("expected backlog session");
+    const backlogRepo = new PostgresMemoryReviewRepository({ ...policy, threshold: () => 10 }, getSharedDirectDb());
+    try {
+      await db.transaction(async (tx) => {
+        const messages = await tx.insert(sessionMessages).values(
+          Array.from({ length: 332 }, (_, index) => ({
+            sessionId: backlogSession.id,
+            role: "user",
+            content: `Synthetic Memory backlog evidence ${index}`,
+            humanTurnId: randomUUID(),
+          })),
+        ).returning({ id: sessionMessages.id, turnId: sessionMessages.humanTurnId });
+        if (messages.length !== 332 || messages.some((message) => message.turnId === null)) {
+          throw new Error("expected complete backlog messages");
+        }
+        await tx.insert(memoryReviewTurns).values(messages.map((message) => ({
+            sessionId: backlogSession.id,
+            threadId: backlogThreadId,
+            ownerId: userId,
+            actorId,
+            agentId,
+            roomId,
+            accessScope: "namespace",
+            checkpointThreadId: backlogThreadId,
+            turnId: message.turnId!,
+            sourceIds: [message.id],
+            firstMessageId: message.id,
+            hasHuman: 1,
+            state: "completed" as const,
+            completedAt: new Date(),
+          })));
+      });
+
+      const initial = await backlogRepo.claimNext({ now: new Date() });
+      if (!initial) throw new Error("expected initial ten-turn review");
+      expect(initial.turnIds).toHaveLength(10);
+      const originalModel = "fixture:unknown-gap";
+      await backlogRepo.bindServiceModel(initial, () => originalModel);
+      const failedAt = new Date();
+      await backlogRepo.fail({
+        claim: initial,
+        phase: "model",
+        reason: "provider_outcome_unknown",
+        retryable: false,
+        now: failedAt,
+      });
+      const durableGap = await db.select({
+        id: memoryReviewTurns.id,
+        generationId: memoryReviewTurns.generationId,
+        attemptId: memoryReviewTurns.attemptId,
+        failureCode: memoryReviewTurns.failureCode,
+      }).from(memoryReviewTurns).where(inArray(memoryReviewTurns.id, initial.turnIds));
+      expect(durableGap).toHaveLength(10);
+      expect(durableGap.every((turn) => turn.attemptId === initial.attemptId
+        && turn.failureCode === "provider_outcome_unknown")).toBe(true);
+
+      await db.update(memoryReviewTurns).set({ failureCode: null, failurePhase: null })
+        .where(eq(memoryReviewTurns.id, initial.turnIds[0]!));
+      expect(await backlogRepo.claimNext({ now: new Date() })).toBeNull();
+      await db.update(memoryReviewTurns).set({ state: "awaiting", completedAt: null })
+        .where(eq(memoryReviewTurns.id, initial.turnIds[0]!));
+      expect(await backlogRepo.claimNext({ now: new Date() })).toBeNull();
+      await db.update(memoryReviewTurns).set({
+        state: "completed", completedAt: failedAt,
+        failureCode: "provider_outcome_unknown", failurePhase: "model",
+      }).where(eq(memoryReviewTurns.id, initial.turnIds[0]!));
+
+      const [leasedTail] = await db.select({ id: memoryReviewTurns.id }).from(memoryReviewTurns)
+        .where(eq(memoryReviewTurns.sessionId, backlogSession.id))
+        .orderBy(desc(memoryReviewTurns.firstMessageId)).limit(1);
+      if (!leasedTail) throw new Error("expected backlog lease fixture");
+      await db.update(memoryReviewTurns).set({
+        attemptId: randomUUID(), leaseUntil: new Date(Date.now() + 60_000),
+      }).where(eq(memoryReviewTurns.id, leasedTail.id));
+      expect(await backlogRepo.claimNext({ now: new Date() })).toBeNull();
+      await db.update(memoryReviewTurns).set({ attemptId: null, leaseUntil: null })
+        .where(eq(memoryReviewTurns.id, leasedTail.id));
+
+      const contenders = await Promise.all([
+        backlogRepo.claimNext({ now: new Date() }),
+        backlogRepo.claimNext({ now: new Date() }),
+      ]);
+      const laterClaims = contenders.filter((candidate) => candidate !== null);
+      expect(laterClaims).toHaveLength(1);
+      const later = laterClaims[0]!;
+      expect(later.turnIds).toHaveLength(10);
+      expect(later.turnIds.some((turnId) => initial.turnIds.includes(turnId))).toBe(false);
+      expect(await backlogRepo.claimNext({ now: new Date() })).toBeNull();
+      await backlogRepo.load(later);
+      expect(await backlogRepo.publish({
+        claim: later,
+        proposal: { envelope, speakerUserId: userId, operations: [], snapshots: [] },
+        modelId: "fixture:later-backlog",
+        now: new Date(),
+        durationMs: 0,
+      })).toBe("published");
+
+      const unchangedGap = await db.select({
+        id: memoryReviewTurns.id,
+        generationId: memoryReviewTurns.generationId,
+        attemptId: memoryReviewTurns.attemptId,
+        failureCode: memoryReviewTurns.failureCode,
+      }).from(memoryReviewTurns).where(inArray(memoryReviewTurns.id, initial.turnIds));
+      const byId = (rows: typeof durableGap) => [...rows].sort((left, right) => left.id.localeCompare(right.id));
+      expect(byId(unchangedGap)).toEqual(byId(durableGap));
+
+      const laterGap = await backlogRepo.claimNext({ now: new Date() });
+      if (!laterGap) throw new Error("expected a second independently claimable batch");
+      expect(laterGap.turnIds.some((turnId) => initial.turnIds.includes(turnId)
+        || later.turnIds.includes(turnId))).toBe(false);
+      const laterGapModel = "fixture:later-unknown-gap";
+      await backlogRepo.bindServiceModel(laterGap, () => laterGapModel);
+      await backlogRepo.fail({
+        claim: laterGap,
+        phase: "model",
+        reason: "provider_outcome_unknown",
+        retryable: false,
+        now: new Date(),
+      });
+
+      await db.insert(llmUsageEvents).values({
+        roomId,
+        callType: "memory_review",
+        model: laterGapModel,
+        provider: "fixture",
+        fundingKind: "service",
+        providerRoute: "surplus",
+        providerRequestId: randomUUID(),
+        endpoint: "/v1/chat/completions",
+        attemptOutcome: "succeeded",
+        costState: "actual",
+        actualCostUsd: "0.01",
+        metadata: { workId: laterGap.workId, attemptId: laterGap.attemptId },
+      });
+      const recoveryRequest = {
+        workId: laterGap.workId,
+        headTurnId: laterGap.turnIds[0]!,
+        authorizedBy: userId,
+        now: new Date(),
+      };
+      expect(await backlogRepo.requestModelRecovery(recoveryRequest)).toBe("queued");
+      const recovery = await backlogRepo.claimNext({ now: new Date() });
+      if (!recovery) throw new Error("expected late approved recovery");
+      expect(recovery).toMatchObject({
+        workId: laterGap.workId,
+        turnIds: laterGap.turnIds,
+        modelRecovery: "authorized",
+      });
+      expect(await backlogRepo.claimNext({ now: new Date() })).toBeNull();
+      expect(await backlogRepo.publish({
+        claim: laterGap,
+        proposal: { envelope, speakerUserId: userId, operations: [], snapshots: [] },
+        modelId: laterGapModel,
+        now: new Date(),
+        durationMs: 0,
+      }).then(() => false, () => true)).toBe(true);
+      await backlogRepo.beginModelRecoveryDispatch(recovery);
+      await backlogRepo.load(recovery);
+      expect(await backlogRepo.publish({
+        claim: recovery,
+        proposal: { envelope, speakerUserId: userId, operations: [], snapshots: [] },
+        modelId: laterGapModel,
+        now: new Date(),
+        durationMs: 0,
+      })).toBe("published");
+
+      let drainedTurns = 0;
+      while (true) {
+        const next = await backlogRepo.claimNext({ now: new Date() });
+        if (!next) break;
+        await backlogRepo.load(next);
+        expect(await backlogRepo.publish({
+          claim: next,
+          proposal: { envelope, speakerUserId: userId, operations: [], snapshots: [] },
+          modelId: "fixture:backlog-drain",
+          now: new Date(),
+          durationMs: 0,
+        })).toBe("published");
+        drainedTurns += next.turnIds.length;
+      }
+      expect(drainedTurns).toBe(300);
+      const finalTurns = await db.select({
+        generationId: memoryReviewTurns.generationId,
+        state: memoryReviewTurns.state,
+        failureCode: memoryReviewTurns.failureCode,
+      }).from(memoryReviewTurns).where(eq(memoryReviewTurns.sessionId, backlogSession.id));
+      expect(finalTurns).toHaveLength(332);
+      expect(finalTurns.filter(turn => turn.state === "covered")).toHaveLength(320);
+      expect(finalTurns.filter(turn => turn.state !== "covered"
+        && turn.failureCode === "provider_outcome_unknown")).toHaveLength(10);
+      expect(finalTurns.filter(turn => turn.state === "completed"
+        && turn.failureCode === null)).toHaveLength(2);
+      expect(await backlogRepo.claimNext({ now: new Date() })).toBeNull();
+
+      const workIds = finalTurns.map(turn => turn.generationId);
+      const published = await db.select({ workId: memoryReviewReceipts.workId })
+        .from(memoryReviewReceipts).where(and(
+          inArray(memoryReviewReceipts.workId, workIds),
+          eq(memoryReviewReceipts.outcome, "published"),
+        ));
+      expect(published).toHaveLength(32);
+      expect(published.filter((receipt) => receipt.workId === initial.workId)).toHaveLength(0);
+      expect(published.filter((receipt) => receipt.workId === later.workId)).toHaveLength(1);
+      expect(published.filter((receipt) => receipt.workId === laterGap.workId)).toHaveLength(1);
+    } finally {
+      const work = await db.select({ workId: memoryReviewTurns.generationId })
+        .from(memoryReviewTurns).where(eq(memoryReviewTurns.sessionId, backlogSession.id));
+      const workIds = [...new Set(work.map((row) => row.workId))];
+      await db.delete(memoryReviewTurns).where(eq(memoryReviewTurns.sessionId, backlogSession.id));
+      if (workIds.length) await db.delete(memoryReviewReceipts).where(inArray(memoryReviewReceipts.workId, workIds));
+      await db.delete(sessionMessages).where(eq(sessionMessages.sessionId, backlogSession.id));
+      await db.delete(sessions).where(eq(sessions.id, backlogSession.id));
+    }
+  }, 60_000);
 
   test("Agent guard observes disabled users and only the server can record failed review receipts", async () => {
     const trust = { userId, agentId };
