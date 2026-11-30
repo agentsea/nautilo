@@ -30,6 +30,10 @@ export interface MemoryReviewClaim {
   modelRecovery?: "authorized" | "spent";
   /** One service-funded retry bound to a newly effective configured model. */
   automaticModelRecovery?: true;
+  /** Read-only live payer/model recheck for one unchanged personal capacity hold. */
+  capacityRecheck?: true;
+  capacityHoldAttemptId?: string;
+  capacityHoldFingerprint?: string;
   ownerId: string;
   actorId: string;
   agentId: string;
@@ -54,6 +58,8 @@ export interface MemoryReviewInput {
 
 export interface AdmittedMemoryReviewModel {
   modelId: string;
+  /** Preview-only classification; this is never a persisted payer grant. */
+  fundingKind?: "service" | "human";
   invokeModel(
     input: Parameters<NonNullable<MemoryReviewOptions["invokeModel"]>>[0],
     beforeProviderDispatch?: () => Promise<void>,
@@ -85,7 +91,11 @@ function retryableMemoryFailure(reason: string): boolean {
 }
 
 export interface MemoryReviewRepository {
-  claimNext(input: { now: Date; currentServiceModelId?: string }): Promise<MemoryReviewClaim | null>;
+  claimNext(input: {
+    now: Date;
+    currentServiceModelId?: string;
+    currentServiceInputBudget?: number;
+  }): Promise<MemoryReviewClaim | null>;
   assertCurrent(claim: MemoryReviewClaim): Promise<void>;
   load(claim: MemoryReviewClaim): Promise<MemoryReviewInput>;
   applyInputPlan?(claim: MemoryReviewClaim, input: {
@@ -93,6 +103,7 @@ export interface MemoryReviewRepository {
     oversizedTurnIds: string[];
     modelId: string;
     inputBudget: number;
+    serviceFunded: boolean;
     now: Date;
   }): Promise<void>;
   modelReplaySafety?(claim: MemoryReviewClaim): Promise<"allow" | "block_unknown">;
@@ -194,9 +205,19 @@ export class MemoryReviewWorker {
     this.scheduleEffects();
     if (this.stopped || !(await this.deps.checkAvailable())) return;
     const currentServiceModelId = this.currentServiceModelId();
+    let currentServiceInputBudget: number | undefined;
+    if (currentServiceModelId !== undefined && this.deps.resolveInputBudget !== undefined) {
+      try { currentServiceInputBudget = await this.deps.resolveInputBudget(currentServiceModelId); }
+      catch { /* Admission records the typed model/input failure after a claim. */ }
+    }
+    const resolveInputBudget = (modelId: string) => modelId === currentServiceModelId
+      && currentServiceInputBudget !== undefined
+      ? Promise.resolve(currentServiceInputBudget)
+      : this.deps.resolveInputBudget?.(modelId);
     const claim = await this.deps.repository.claimNext({
       now: this.now(),
       ...(currentServiceModelId === undefined ? {} : { currentServiceModelId }),
+      ...(currentServiceInputBudget === undefined ? {} : { currentServiceInputBudget }),
     });
     if (!claim) return;
     let phase: MemoryReviewPhase = "reconciliation";
@@ -255,7 +276,7 @@ export class MemoryReviewWorker {
                 ? await this.deps.admitModel(claim, input, () => context.assertCurrent())
                 : null)
               ?? await this.admitServiceModel(claim, () => context.assertCurrent());
-          let inputBudget = await this.deps.resolveInputBudget?.(planned.modelId);
+          let inputBudget = await resolveInputBudget(planned.modelId);
           while (inputBudget !== undefined && input.reviewSegments && input.baseMessages
             && this.deps.repository.applyInputPlan) {
             const plan = selectMemoryReviewInputSegments(
@@ -282,6 +303,7 @@ export class MemoryReviewWorker {
               oversizedTurnIds: oversized,
               modelId: planned.modelId,
               inputBudget,
+              serviceFunded: planned.fundingKind === "service",
               now: this.now(),
             });
             if (selected.length === 0) return "unavailable";
@@ -296,8 +318,14 @@ export class MemoryReviewWorker {
               throw new MemoryReviewError("source_changed");
             }
             planned = await previewModel();
-            inputBudget = await this.deps.resolveInputBudget?.(planned.modelId);
+            inputBudget = await resolveInputBudget(planned.modelId);
           }
+          // A personal capacity preview may cross the provider boundary only
+          // after current source/model/budget prove the old hold no longer
+          // applies. From here onward ordinary replay and failure rules own it.
+          delete claim.capacityRecheck;
+          delete claim.capacityHoldAttemptId;
+          delete claim.capacityHoldFingerprint;
           const admitted = previewOrdinary
             ? (this.deps.admitModel
                 ? await this.deps.admitModel(claim, input, () => context.assertCurrent())
@@ -413,6 +441,7 @@ export class MemoryReviewWorker {
     const invokeModel = this.createServiceInvoker(claim);
     return {
       modelId,
+      fundingKind: "service",
       invokeModel,
       assertCurrent: async () => {
         await assertCurrent();

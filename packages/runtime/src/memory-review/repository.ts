@@ -215,6 +215,31 @@ function memoryReviewSourceHoldFingerprint(
     .digest("hex");
 }
 
+type MemoryReviewInputHold = Readonly<{
+  version: 1;
+  modelId: string;
+  inputBudget: number;
+  serviceFunded: boolean;
+  sourceRevisionFingerprint: string;
+}>;
+
+function memoryReviewInputHoldFingerprint(input: MemoryReviewInputHold): string {
+  return `memory-input-v1:${Buffer.from(JSON.stringify(input), "utf8").toString("base64url")}`;
+}
+
+function parseMemoryReviewInputHoldFingerprint(value: string | null): MemoryReviewInputHold | null {
+  if (!value?.startsWith("memory-input-v1:")) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(value.slice("memory-input-v1:".length), "base64url").toString("utf8")) as Partial<MemoryReviewInputHold>;
+    return parsed.version === 1 && typeof parsed.modelId === "string" && parsed.modelId.length > 0
+      && Number.isSafeInteger(parsed.inputBudget) && (parsed.inputBudget ?? 0) > 0
+      && typeof parsed.serviceFunded === "boolean"
+      && typeof parsed.sourceRevisionFingerprint === "string"
+      && /^[0-9a-f]{64}$/.test(parsed.sourceRevisionFingerprint)
+      ? parsed as MemoryReviewInputHold : null;
+  } catch { return null; }
+}
+
 export type MemoryReviewSourceTurn = Pick<Turn,
   "id" | "sessionId" | "threadId" | "agentId" | "ownerId" | "accessScope" | "sourceIds"
 >;
@@ -508,9 +533,10 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
     });
   }
 
-  async claimNext({ now, currentServiceModelId }: {
+  async claimNext({ now, currentServiceModelId, currentServiceInputBudget }: {
     now: Date;
     currentServiceModelId?: string;
+    currentServiceInputBudget?: number;
   }): Promise<MemoryReviewClaim | null> {
     // One scope per scan; SQL groups only durable metadata, never transcript text.
     const recoveryPending = sql`(t.failure_code IS NOT NULL AND t.failure_code<>'publication_uncertain' AND EXISTS (
@@ -546,6 +572,9 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
           OR ${recoveryPending}
           OR ${recoveryNeedsHold}
           OR ${automaticModelRecovery}
+          OR (t.failure_code='input_too_large' AND t.hold_fingerprint IS NOT NULL AND t.retry_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM memory_review_model_recoveries held_recovery
+              WHERE held_recovery.work_id=t.generation_id AND held_recovery.spent_at IS NULL))
           OR (t.retry_at IS NOT NULL AND t.retry_at <= ${now.toISOString()}))
         AND (t.lease_until IS NULL OR t.lease_until <= ${now.toISOString()})
         AND NOT EXISTS (SELECT 1 FROM memory_review_turns active
@@ -568,6 +597,9 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
       )
       SELECT t.id FROM candidate_heads t
       WHERE (${recoveryPending} OR ${recoveryNeedsHold} OR ${automaticModelRecovery}
+          OR (t.failure_code='input_too_large' AND t.hold_fingerprint IS NOT NULL AND t.retry_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM memory_review_model_recoveries held_recovery
+              WHERE held_recovery.work_id=t.generation_id AND held_recovery.spent_at IS NULL))
           OR (t.failure_code='publication_uncertain' AND t.retry_at IS NULL)
           OR (t.failure_code IN ('source_changed','input_too_large')
             AND t.retry_at IS NOT NULL AND t.retry_at <= ${now.toISOString()})
@@ -592,7 +624,7 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
                       AND barrier.attempt_id IS NOT NULL
                       AND (barrier.lease_until IS NULL OR barrier.lease_until <= ${now.toISOString()})))))))
             >= ${this.policy.threshold()})
-      ORDER BY t.updated_at, t.first_message_id, t.id
+      ORDER BY coalesce(t.retry_at,t.updated_at), t.first_message_id, t.id
       LIMIT ${this.policy.retentionBatchSize}`);
     for (const { id } of candidates) {
       const claim = await this.db.transaction(async (tx) => {
@@ -618,24 +650,55 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
         && serviceModelId(head.acceptedModelBinding) !== currentServiceModelId;
       const normallyDue = !head.failureCode
         || (head.retryAt ? head.retryAt <= now : head.failureCode === "publication_uncertain");
-      if (recovery === undefined && head.failureCode === "input_too_large"
-        && currentServiceModelId !== undefined
-        && serviceModelId(head.acceptedModelBinding) !== null
-        && serviceModelId(head.acceptedModelBinding) !== currentServiceModelId) {
-        await tx.update(memoryReviewTurns).set({
-          acceptedModelBinding: null,
-          attemptId: null,
-          retryAt: null,
-          failurePhase: null,
-          failureCode: null,
-          holdFingerprint: null,
-          updatedAt: now,
-        }).where(and(eq(memoryReviewTurns.id, head.id), isNull(memoryReviewTurns.receiptId)));
-        return null;
-      }
-      if (!recovering && !legacyRecoveryNeedsHold && !automaticRecoveryCandidate && !normallyDue) return null;
+      const legacyInputHold = recovery === undefined && head.failureCode === "input_too_large"
+        && head.holdFingerprint !== null && head.retryAt === null;
+      if (!recovering && !legacyRecoveryNeedsHold && !automaticRecoveryCandidate
+        && !legacyInputHold && !normallyDue) return null;
       const turns = claimableScopeSuffix(scopeTurns, head, now);
       if (turns[0]?.id !== head.id) return null;
+      let capacityRecheck: { attemptId: string; fingerprint: string } | null = null;
+      if (!recovering && !legacyRecoveryNeedsHold
+        && head.failureCode === "input_too_large"
+        && (legacyInputHold || head.retryAt !== null && head.retryAt <= now)) {
+        const held = parseMemoryReviewInputHoldFingerprint(head.holdFingerprint);
+        const snapshot = await readMemoryReviewSourceRevisionSnapshot(tx, { head, turns: [head] });
+        const sourceChanged = held !== null && snapshot !== null
+          && snapshot.fingerprint !== held.sourceRevisionFingerprint;
+        const serviceCapacityChanged = held?.serviceFunded === true
+          && currentServiceModelId !== undefined && currentServiceInputBudget !== undefined
+          && (held.modelId !== currentServiceModelId || held.inputBudget !== currentServiceInputBudget);
+        const acceptedServiceModel = serviceModelId(head.acceptedModelBinding);
+        const legacyServiceModelChanged = held === null && acceptedServiceModel !== null
+          && currentServiceModelId !== undefined && acceptedServiceModel !== currentServiceModelId;
+        // Old ordinary capacity holds carried neither a revision observation nor
+        // an accepted payer. Re-measure each once after upgrade through fresh
+        // live admission; this does not authorize a provider dispatch.
+        const legacyUnboundHold = held === null && acceptedServiceModel === null;
+        if (sourceChanged || serviceCapacityChanged || legacyServiceModelChanged || legacyUnboundHold) {
+          await tx.update(memoryReviewTurns).set({
+            ...(legacyServiceModelChanged ? { acceptedModelBinding: null } : {}),
+            attemptId: null,
+            retryAt: null,
+            failurePhase: null,
+            failureCode: null,
+            holdFingerprint: null,
+            updatedAt: now,
+          }).where(and(eq(memoryReviewTurns.id, head.id), isNull(memoryReviewTurns.receiptId)));
+        } else if (held?.serviceFunded === false && head.attemptId !== null && head.holdFingerprint !== null) {
+          // The current personal model/budget belongs to live funding
+          // admission, not server configuration. Give the exact held source a
+          // read-only preview opportunity; applyInputPlan restores an unchanged
+          // hold without reaching the provider or growing failure state.
+          capacityRecheck = { attemptId: head.attemptId, fingerprint: head.holdFingerprint };
+        } else {
+          // Revisit exact source revisions without manufacturing a payer/model
+          // grant or creating another attempt/receipt for an unchanged hold.
+          await tx.update(memoryReviewTurns).set({
+            retryAt: new Date(now.getTime() + this.policy.retryMs),
+          }).where(and(eq(memoryReviewTurns.id, head.id), isNull(memoryReviewTurns.receiptId)));
+        }
+        if (capacityRecheck === null) return null;
+      }
       if (!recovering && !legacyRecoveryNeedsHold
         && head.failureCode === "source_changed" && head.retryAt !== null && head.retryAt <= now) {
         const invalid = await this.sourceHolds(tx, [head]);
@@ -685,7 +748,13 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
       const automaticBinding = automaticRecoveryCandidate && exactAttemptedPrefix
         ? await this.automaticModelRecoveryBinding(tx, head, attemptedPrefix, currentServiceModelId, now)
         : null;
+      const capacityPrefix = capacityRecheck === null || head.attemptId === null ? null
+        : turns.filter((turn) => turn.attemptId === head.attemptId);
+      const exactCapacityPrefix = capacityPrefix !== null && capacityPrefix.length > 0
+        && capacityPrefix.every((turn, index) => turn.id === turns[index]?.id
+          && (turn.state === "completed" || turn.state === "interrupted"));
       const prefix = operatorPrefix ?? (automaticBinding !== null ? attemptedPrefix
+        : exactCapacityPrefix ? capacityPrefix
         : normallyDue ? selectMemoryReviewPrefix(turns, this.policy.threshold(), now) : []);
       // Rotate ineligible scopes fairly without inventing overdue work.
       if (!prefix.length) {
@@ -719,6 +788,11 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
       return { workId: head.generationId, attemptId,
         ...(recovery ? { modelRecovery: recovering ? "authorized" as const : "spent" as const } : {}),
         ...(automaticBinding === null ? {} : { automaticModelRecovery: true as const }),
+        ...(capacityRecheck === null ? {} : {
+          capacityRecheck: true as const,
+          capacityHoldAttemptId: capacityRecheck.attemptId,
+          capacityHoldFingerprint: capacityRecheck.fingerprint,
+        }),
         ownerId: head.ownerId, actorId: head.actorId,
         agentId: head.agentId, roomId: head.roomId, threadId: head.threadId,
         scopeId: head.accessScope === "namespace" ? null : head.accessScope,
@@ -1089,6 +1163,7 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
     oversizedTurnIds: string[];
     modelId: string;
     inputBudget: number;
+    serviceFunded: boolean;
     now: Date;
   }): Promise<void> {
     const selected = new Set(input.selectedTurnIds);
@@ -1145,18 +1220,29 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
         isNull(memoryReviewTurns.receiptId),
       ));
       for (const turn of released.filter((candidate) => oversized.has(candidate.id))) {
-        const fingerprint = createHash("sha256").update(JSON.stringify([
-          "memory-review-input-hold-v1", input.modelId, input.inputBudget,
-          turn.id, turn.sourceIds,
-        ])).digest("hex");
+        const source = await readMemoryReviewSourceRevisionSnapshot(tx, { head: turn, turns: [turn] });
+        if (source === null) throw new MemoryReviewError("source_changed");
+        const fingerprint = memoryReviewInputHoldFingerprint({
+          version: 1,
+          modelId: input.modelId,
+          inputBudget: input.inputBudget,
+          serviceFunded: input.serviceFunded,
+          sourceRevisionFingerprint: source.fingerprint,
+        });
+        const unchangedCapacityRecheck = claim.capacityRecheck === true
+          && claim.capacityHoldAttemptId !== undefined
+          && claim.capacityHoldFingerprint === fingerprint;
         await tx.update(memoryReviewTurns).set({
-          attemptId: randomUUID(),
+          attemptId: unchangedCapacityRecheck ? claim.capacityHoldAttemptId : randomUUID(),
+          retryAt: new Date(input.now.getTime() + this.policy.retryMs),
           failurePhase: "input",
           failureCode: "input_too_large",
           holdFingerprint: fingerprint,
-          failureCount: sql`${memoryReviewTurns.failureCount} + 1`,
-          lastAttemptAt: input.now,
-          updatedAt: input.now,
+          ...(unchangedCapacityRecheck ? {} : {
+            failureCount: sql`${memoryReviewTurns.failureCount} + 1`,
+            lastAttemptAt: input.now,
+            updatedAt: input.now,
+          }),
         }).where(and(eq(memoryReviewTurns.id, turn.id), isNull(memoryReviewTurns.receiptId)));
       }
       return selectedTurns;
@@ -1219,6 +1305,23 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
       const order = new Map(input.claim.turnIds.map((turnId, index) => [turnId, index]));
       const current = [...selected].sort((left, right) => order.get(left.id)! - order.get(right.id)!);
       if (current.length !== input.claim.turnIds.length) return;
+      if (input.claim.capacityRecheck === true
+        && input.claim.capacityHoldAttemptId !== undefined
+        && input.claim.capacityHoldFingerprint !== undefined) {
+        await tx.update(memoryReviewTurns).set({
+          attemptId: input.claim.capacityHoldAttemptId,
+          leaseUntil: null,
+          retryAt: new Date(input.now.getTime() + this.policy.retryMs),
+          failurePhase: "input",
+          failureCode: "input_too_large",
+          holdFingerprint: input.claim.capacityHoldFingerprint,
+        }).where(and(
+          inArray(memoryReviewTurns.id, input.claim.turnIds),
+          eq(memoryReviewTurns.attemptId, input.claim.attemptId),
+          isNull(memoryReviewTurns.receiptId),
+        ));
+        return;
+      }
       await tx.insert(memoryReviewReceipts).values({
         id: input.claim.attemptId, workId: input.claim.workId, actorId: input.claim.actorId, ownerId: input.claim.ownerId, agentId: input.claim.agentId,
         outcome: "failed", phase: input.phase, code: input.reason, modelId: "",

@@ -115,6 +115,7 @@ export function createPersonalMemoryReviewAdmitter(options: PersonalMemoryReview
     }));
     return {
       modelId: operation.modelId,
+      fundingKind: operation.humanUserId === null ? "service" : "human",
       invokeModel,
       assertCurrent: () => translatePersonalEvidenceLoss(() => operation.assertCurrent()),
       resolveMemoryExposureDependencies: (snapshots) => translatePersonalEvidenceLoss(async () => {

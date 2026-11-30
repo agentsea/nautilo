@@ -1140,6 +1140,199 @@ describe("M319 durable Memory processing on PostgreSQL", () => {
     }
   });
 
+  test("ordinary oversized holds wake only for their exact source or effective service capacity", async () => {
+    const base = new Date();
+    const runInitialHold = async (kind: "service" | "human") => {
+      const fixtureThread = `${threadId}:capacity-${kind}:${randomUUID()}`;
+      const [fixtureSession] = await db.insert(sessions).values({
+        threadId: fixtureThread, ownerId: userId, agentId, roomId,
+      }).returning({ id: sessions.id });
+      if (!fixtureSession) throw new Error("expected capacity fixture session");
+      additionalSessionIds.push(fixtureSession.id);
+      const sourceId = await admitFor(fixtureSession.id, fixtureThread, randomUUID(), "oversized ".repeat(4_000));
+      const fixtureRepo = new PostgresMemoryReviewRepository({ ...policy, threshold: () => 1 }, getSharedDirectDb());
+      let providerCalls = 0;
+      const checked = Promise.withResolvers<void>();
+      const repository: MemoryReviewRepository = {
+        claimNext: async input => { const claim = await fixtureRepo.claimNext(input); checked.resolve(); return claim; },
+        assertCurrent: claim => fixtureRepo.assertCurrent(claim),
+        load: claim => fixtureRepo.load(claim),
+        applyInputPlan: (claim, plan) => fixtureRepo.applyInputPlan(claim, plan),
+        modelReplaySafety: claim => fixtureRepo.modelReplaySafety(claim),
+        hasAcceptedModelBinding: claim => fixtureRepo.hasAcceptedModelBinding(claim),
+        previewServiceModel: (claim, resolve) => fixtureRepo.previewServiceModel(claim, resolve),
+        bindServiceModel: (claim, resolve) => fixtureRepo.bindServiceModel(claim, resolve),
+        reconcile: claim => fixtureRepo.reconcile(claim),
+        publish: input => fixtureRepo.publish(input),
+        fail: input => fixtureRepo.fail(input),
+        drainEffects: input => fixtureRepo.drainEffects(input),
+        stopEffects: waitMs => fixtureRepo.stopEffects(waitMs),
+      };
+      const worker = new MemoryReviewWorker({
+        repository, checkAvailable: async () => true, now: () => base,
+        resolveModelId: () => "openai:service-capacity", resolveInputBudget: async () => 1,
+        ...(kind === "human" ? { admitModel: async () => ({
+          modelId: "openai:personal-capacity", fundingKind: "human" as const,
+          assertCurrent: async () => {},
+          invokeModel: async () => { providerCalls += 1; return new AIMessage("Nothing to save."); },
+        }) } : { invokeModel: async () => { providerCalls += 1; return new AIMessage("Nothing to save."); } }),
+      }, { scanIntervalMs: 60_000, shutdownWaitMs: 10_000 });
+      worker.start();
+      await checked.promise;
+      await worker.stop();
+      const [held] = await db.select().from(memoryReviewTurns)
+        .where(eq(memoryReviewTurns.sessionId, fixtureSession.id));
+      if (!held?.retryAt) throw new Error("expected durable capacity revisit");
+      expect(held).toMatchObject({ failureCode: "input_too_large", acceptedModelBinding: null, failureCount: 1 });
+      expect(held.holdFingerprint).toStartWith("memory-input-v1:");
+      expect(providerCalls).toBe(0);
+      return { fixtureSession, fixtureThread, sourceId, fixtureRepo, repository, held,
+        providerCalls: () => providerCalls };
+    };
+
+    const service = await runInitialHold("service");
+    const unchangedAt = new Date(service.held.retryAt!.getTime() + 1);
+    expect(await service.fixtureRepo.claimNext({
+      now: unchangedAt, currentServiceModelId: "openai:service-capacity", currentServiceInputBudget: 1,
+    })).toBeNull();
+    const [unchanged] = await db.select().from(memoryReviewTurns)
+      .where(eq(memoryReviewTurns.id, service.held.id));
+    expect(unchanged).toMatchObject({
+      attemptId: service.held.attemptId, failureCode: "input_too_large",
+      holdFingerprint: service.held.holdFingerprint, failureCount: 1,
+    });
+    expect(unchanged?.updatedAt).toEqual(service.held.updatedAt);
+    const capacityAt = new Date(unchanged!.retryAt!.getTime() + 1);
+    expect(await service.fixtureRepo.claimNext({
+      now: capacityAt, currentServiceModelId: "openai:service-capacity", currentServiceInputBudget: 100_000,
+    })).toBeNull();
+    const [serviceWoken] = await db.select().from(memoryReviewTurns)
+      .where(eq(memoryReviewTurns.id, service.held.id));
+    expect(serviceWoken).toMatchObject({ attemptId: null, failureCode: null, holdFingerprint: null });
+    expect(service.providerCalls()).toBe(0);
+
+    let recoveredCalls = 0;
+    const servicePublished = Promise.withResolvers<void>();
+    const serviceRepository: MemoryReviewRepository = {
+      claimNext: input => service.fixtureRepo.claimNext(input),
+      assertCurrent: claim => service.fixtureRepo.assertCurrent(claim),
+      load: claim => service.fixtureRepo.load(claim),
+      applyInputPlan: (claim, plan) => service.fixtureRepo.applyInputPlan(claim, plan),
+      modelReplaySafety: claim => service.fixtureRepo.modelReplaySafety(claim),
+      hasAcceptedModelBinding: claim => service.fixtureRepo.hasAcceptedModelBinding(claim),
+      previewServiceModel: (claim, resolve) => service.fixtureRepo.previewServiceModel(claim, resolve),
+      bindServiceModel: (claim, resolve) => service.fixtureRepo.bindServiceModel(claim, resolve),
+      reconcile: claim => service.fixtureRepo.reconcile(claim),
+      publish: async input => { const result = await service.fixtureRepo.publish(input); servicePublished.resolve(); return result; },
+      fail: input => service.fixtureRepo.fail(input),
+      drainEffects: input => service.fixtureRepo.drainEffects(input),
+      stopEffects: waitMs => service.fixtureRepo.stopEffects(waitMs),
+    };
+    const recovered = new MemoryReviewWorker({
+      repository: serviceRepository, checkAvailable: async () => true,
+      now: () => new Date(capacityAt.getTime() + 1),
+      resolveModelId: () => "openai:service-capacity", resolveInputBudget: async () => 100_000,
+      invokeModel: async () => { recoveredCalls += 1; return new AIMessage("Nothing to save."); },
+      prepare: async (workerMessages, options) => {
+        await options.invokeModel!({ messages: workerMessages, tools: [], modelId: options.modelId! });
+        return { status: "prepared" as const, turns: 1, modelId: options.modelId!,
+          proposal: { envelope, speakerUserId: userId, operations: [], snapshots: [] } };
+      },
+    }, { scanIntervalMs: 60_000, shutdownWaitMs: 10_000 });
+    recovered.start();
+    try { await servicePublished.promise; } finally { await recovered.stop(); }
+    expect(recoveredCalls).toBe(1);
+    const [serviceCovered] = await db.select().from(memoryReviewTurns)
+      .where(eq(memoryReviewTurns.id, service.held.id));
+    expect(serviceCovered?.state).toBe("covered");
+
+    await db.delete(memoryReviewReceipts).where(eq(memoryReviewReceipts.workId, service.held.generationId));
+    await db.delete(memoryReviewTurns).where(eq(memoryReviewTurns.sessionId, service.fixtureSession.id));
+    await db.delete(sessionMessages).where(eq(sessionMessages.sessionId, service.fixtureSession.id));
+    await db.delete(sessions).where(eq(sessions.id, service.fixtureSession.id));
+
+    const human = await runInitialHold("human");
+    const serviceChangeAt = new Date(human.held.retryAt!.getTime() + 1);
+    let personalCalls = 0;
+    const personalChecked = Promise.withResolvers<void>();
+    const unchangedPersonal = new MemoryReviewWorker({
+      repository: {
+        ...human.repository,
+        claimNext: async input => { const claim = await human.fixtureRepo.claimNext(input); personalChecked.resolve(); return claim; },
+      },
+      checkAvailable: async () => true, now: () => serviceChangeAt,
+      resolveModelId: () => "venice:new-service",
+      resolveInputBudget: async modelId => modelId === "openai:personal-capacity" ? 1 : 100_000,
+      admitModel: async () => ({
+        modelId: "openai:personal-capacity", fundingKind: "human" as const,
+        assertCurrent: async () => {},
+        invokeModel: async () => { personalCalls += 1; return new AIMessage("Nothing to save."); },
+      }),
+    }, { scanIntervalMs: 60_000, shutdownWaitMs: 10_000 });
+    unchangedPersonal.start();
+    await personalChecked.promise;
+    await unchangedPersonal.stop();
+    const [stillPersonal] = await db.select().from(memoryReviewTurns)
+      .where(eq(memoryReviewTurns.id, human.held.id));
+    expect(stillPersonal).toMatchObject({
+      attemptId: human.held.attemptId, failureCode: "input_too_large",
+      holdFingerprint: human.held.holdFingerprint, failureCount: 1,
+    });
+    expect(stillPersonal?.updatedAt).toEqual(human.held.updatedAt);
+    expect(personalCalls).toBe(0);
+
+    const personalPublished = Promise.withResolvers<void>();
+    const changedPersonal = new MemoryReviewWorker({
+      repository: {
+        ...human.repository,
+        publish: async input => { const result = await human.fixtureRepo.publish(input); personalPublished.resolve(); return result; },
+      },
+      checkAvailable: async () => true,
+      now: () => new Date(stillPersonal!.retryAt!.getTime() + 1),
+      resolveModelId: () => "venice:new-service", resolveInputBudget: async () => 100_000,
+      admitModel: async () => ({
+        modelId: "openai:personal-capacity", fundingKind: "human" as const,
+        assertCurrent: async () => {},
+        invokeModel: async () => { personalCalls += 1; return new AIMessage("Nothing to save."); },
+      }),
+      prepare: async (workerMessages, options) => {
+        await options.invokeModel!({ messages: workerMessages, tools: [], modelId: options.modelId! });
+        return { status: "prepared" as const, turns: 1, modelId: options.modelId!,
+          proposal: { envelope, speakerUserId: userId, operations: [], snapshots: [] } };
+      },
+    }, { scanIntervalMs: 60_000, shutdownWaitMs: 10_000 });
+    changedPersonal.start();
+    try { await personalPublished.promise; } finally { await changedPersonal.stop(); }
+    expect(personalCalls).toBe(1);
+    const [humanCovered] = await db.select().from(memoryReviewTurns)
+      .where(eq(memoryReviewTurns.id, human.held.id));
+    expect(humanCovered?.state).toBe("covered");
+
+    await db.delete(memoryReviewReceipts).where(eq(memoryReviewReceipts.workId, human.held.generationId));
+    await db.delete(memoryReviewTurns).where(eq(memoryReviewTurns.sessionId, human.fixtureSession.id));
+    await db.delete(sessionMessages).where(eq(sessionMessages.sessionId, human.fixtureSession.id));
+    await db.delete(sessions).where(eq(sessions.id, human.fixtureSession.id));
+
+    const source = await runInitialHold("service");
+    const sourceChangedAt = new Date(source.held.retryAt!.getTime() + 1);
+    await db.update(sessionMessages).set({
+      content: "now small", editedAt: sourceChangedAt,
+      editRevision: sql`${sessionMessages.editRevision} + 1`,
+    }).where(eq(sessionMessages.id, source.sourceId));
+    expect(await source.fixtureRepo.claimNext({
+      now: new Date(sourceChangedAt.getTime() + 1),
+      currentServiceModelId: "openai:service-capacity", currentServiceInputBudget: 1,
+    })).toBeNull();
+    const [sourceWoken] = await db.select().from(memoryReviewTurns)
+      .where(eq(memoryReviewTurns.id, source.held.id));
+    expect(sourceWoken).toMatchObject({ attemptId: null, failureCode: null, holdFingerprint: null });
+    expect(source.providerCalls()).toBe(0);
+    await db.delete(memoryReviewReceipts).where(eq(memoryReviewReceipts.workId, source.held.generationId));
+    await db.delete(memoryReviewTurns).where(eq(memoryReviewTurns.sessionId, source.fixtureSession.id));
+    await db.delete(sessionMessages).where(eq(sessionMessages.sessionId, source.fixtureSession.id));
+    await db.delete(sessions).where(eq(sessions.id, source.fixtureSession.id));
+  });
+
   test("a proven pre-service refusal bypasses remaining backoff on config change", async () => {
     await admit(randomUUID());
     await admit(randomUUID());

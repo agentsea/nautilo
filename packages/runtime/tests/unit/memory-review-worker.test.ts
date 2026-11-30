@@ -447,17 +447,21 @@ describe("durable Memory review worker", () => {
     expect(events).toContain("publish");
   });
 
-  test("passes the effective service model into the ordinary repository scan", async () => {
+  test("passes the effective service model and budget into the ordinary repository scan", async () => {
     const { deps } = fixture();
     let scannedModel: string | undefined;
+    let scannedBudget: number | undefined;
     const claimNext = deps.repository.claimNext;
     deps.repository.claimNext = async (input) => {
       scannedModel = input.currentServiceModelId;
+      scannedBudget = input.currentServiceInputBudget;
       return claimNext(input);
     };
     deps.resolveModelId = () => " newly-configured-model ";
+    deps.resolveInputBudget = async () => 2_048;
     await run(deps);
     expect(scannedModel).toBe("newly-configured-model");
+    expect(scannedBudget).toBe(2_048);
   });
 
   test("trusted admission fences exposure, every invocation, and publication", async () => {

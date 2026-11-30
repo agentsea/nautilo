@@ -343,6 +343,8 @@ describe("Memory repository query contracts without a live database", () => {
     expect(sql).toContain("barrier.failure_code IS NOT NULL");
     expect(sql).toContain("t.failure_code IS NULL");
     expect(sql).toContain("t.failure_code='publication_uncertain' AND t.retry_at IS NULL");
+    expect(sql).toContain("t.failure_code='input_too_large' AND t.hold_fingerprint IS NOT NULL AND t.retry_at IS NULL");
+    expect(sql).toContain("held_recovery.work_id=t.generation_id AND held_recovery.spent_at IS NULL");
     expect(sql).toContain("recovery.source_revision_fingerprint IS NOT NULL");
     expect(sql).toContain("recovery.source_revision_fingerprint IS NULL");
     expect(sql).toContain("recovery.source_changed_at IS NULL");
