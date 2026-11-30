@@ -70,6 +70,8 @@ import {
 import {
   memoryAdminStatusSchema,
   memoryRetryResponseSchema,
+  memoryRecoveryRunSchema,
+  type MemoryRecoveryRun,
   type MemoryAdminStatus,
   connectedWebAccountCancelLoginResponseSchema,
   connectedWebAccountCancelReadResponseSchema,
@@ -3102,6 +3104,9 @@ class WorkspaceArtifactStreamError extends Error {
   }
 }
 
+/** The bounded read disagreed with the decoded length from artifact metadata. */
+export class WorkspaceArtifactLengthMismatchError extends WorkspaceArtifactStreamError {}
+
 function createAbortError(): DOMException {
   return new DOMException("The Artifact byte request was aborted.", "AbortError");
 }
@@ -4686,10 +4691,24 @@ export class NautiloApiClient {
         defaultErrorPrefix: "POST /api/admin/memory-retry",
       }),
     },
+    memoryRecovery: {
+      latest: async (): Promise<{ run: MemoryRecoveryRun | null }> => this.request({
+        path: "/api/admin/memory-recovery", schema: z.object({ run: memoryRecoveryRunSchema.nullable() }),
+        defaultErrorPrefix: "GET /api/admin/memory-recovery",
+      }),
+      run: async (requestId: string): Promise<MemoryRecoveryRun> => this.request({
+        method: "POST", path: "/api/admin/memory-recovery", body: { requestId, confirmBillableRerun: true },
+        schema: memoryRecoveryRunSchema, defaultErrorPrefix: "POST /api/admin/memory-recovery",
+      }),
+    },
     stenographerStatus: {
-      get: async (): Promise<StenographerAdminStatus> => {
+      get: async (options?: { includeRecovery?: boolean; includeRecoverySources?: boolean }): Promise<StenographerAdminStatus> => {
+        const includeRecoverySources = options?.includeRecovery === true
+          && options.includeRecoverySources === true;
         return this.request<StenographerAdminStatus>({
-          path: "/api/admin/stenographer-status",
+          path: `/api/admin/stenographer-status${options?.includeRecovery
+            ? `?recovery=1${includeRecoverySources ? "&sources=1" : ""}`
+            : ""}`,
           schema: stenographerAdminStatusSchema,
           defaultErrorPrefix: "GET /api/admin/stenographer-status",
         });
@@ -4705,9 +4724,9 @@ export class NautiloApiClient {
     // content-free durable Reflection/Sleep operational health.
     // Requires `read_server_settings`.
     reflectionStatus: {
-      get: async (): Promise<ReflectionAdminStatus> => {
+      get: async (options?: { includeRecovery?: boolean }): Promise<ReflectionAdminStatus> => {
         return this.request<ReflectionAdminStatus>({
-          path: "/api/admin/reflection-status",
+          path: `/api/admin/reflection-status${options?.includeRecovery ? "?recovery=1" : ""}`,
           schema: reflectionAdminStatusSchema,
           defaultErrorPrefix: "GET /api/admin/reflection-status",
         });
@@ -13419,7 +13438,7 @@ export class NautiloApiClient {
     }
   }
 
-  async getWorkspaceArtifact(id: string, opts?: { roomId?: string }): Promise<ArtifactDto | null> {
+  async getWorkspaceArtifact(id: string, opts?: { roomId?: string; signal?: AbortSignal }): Promise<ArtifactDto | null> {
     const enc = encodeURIComponent(id);
     const q =
       opts?.roomId !== undefined && opts.roomId.length > 0
@@ -13427,6 +13446,8 @@ export class NautiloApiClient {
         : "";
     const res = await this._fetch(`${this.baseUrl}/api/workspace/artifacts/${enc}${q}`, {
       headers: this.authHeaders(),
+      cache: "no-store",
+      ...(opts?.signal ? { signal: opts.signal } : {}),
     });
     if (res.status === 404) return null;
     if (!res.ok) {
@@ -13513,6 +13534,7 @@ export class NautiloApiClient {
       response = await this._fetch(this.getWorkspaceArtifactBytesUrl(id, opts), {
         headers: this.authHeaders(),
         redirect: "error",
+        cache: "no-store",
         ...(opts?.signal !== undefined ? { signal: opts.signal } : {}),
       });
     } catch (error) {
@@ -13549,7 +13571,7 @@ export class NautiloApiClient {
       declaredBytes !== undefined &&
       expectedBytes !== declaredBytes
     ) {
-      throw new WorkspaceArtifactStreamError(
+      throw new WorkspaceArtifactLengthMismatchError(
         "content_length",
         "Artifact response size does not match its authorized metadata.",
       );
@@ -13580,12 +13602,10 @@ export class NautiloApiClient {
         }
         if (knownLengthOutput !== undefined) {
           if (chunk.byteLength > knownLengthOutput.byteLength - received) {
-            throw new WorkspaceArtifactStreamError(
-              "truncated",
-              declaredBytes === undefined
-                ? "Artifact response exceeded its authorized size."
-                : "Artifact response exceeded its content length.",
-            );
+            if (declaredBytes === undefined) {
+              throw new WorkspaceArtifactLengthMismatchError("truncated", "Artifact response exceeded its authorized size.");
+            }
+            throw new WorkspaceArtifactStreamError("truncated", "Artifact response exceeded its content length.");
           }
           knownLengthOutput.set(chunk, received);
         } else {
@@ -13598,7 +13618,7 @@ export class NautiloApiClient {
         throw new WorkspaceArtifactStreamError("truncated", "Artifact response ended before its content length.");
       }
       if (expectedBytes !== undefined && received !== expectedBytes) {
-        throw new WorkspaceArtifactStreamError(
+        throw new WorkspaceArtifactLengthMismatchError(
           "truncated",
           "Artifact response size does not match its authorized metadata.",
         );
