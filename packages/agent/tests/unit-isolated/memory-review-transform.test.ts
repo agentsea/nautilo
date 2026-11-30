@@ -27,7 +27,7 @@ mock.module("../../src/providers/universal", () => ({
     } }),
   }),
 }));
-const { prepareMemoryReview } = await import("../../src/memory/background-reviewer");
+const { prepareMemoryReview, measureMemoryReviewInputTokens, selectMemoryReviewInputSegments } = await import("../../src/memory/background-reviewer");
 const { runExitFlush } = await import("../../src/memory/exit-flush");
 afterEach(() => setConfigOverrides({}));
 function setup() {
@@ -75,6 +75,71 @@ function openAINoChangeResponse(extraOutput: unknown[] = []) {
   }));
 }
 describe("Memory transform completion", () => {
+  test("partitions reviewer input at turn boundaries and identifies an indivisible oversized turn", () => {
+    const segments = [
+      [new HumanMessage("fits")],
+      [new HumanMessage("x".repeat(200))],
+      [new HumanMessage("also fits")],
+    ];
+    expect(selectMemoryReviewInputSegments(segments, 40, (messages) =>
+      messages.reduce((total, message) => total
+        + (typeof message.content === "string" ? message.content.length : 0), 0),
+    )).toEqual({ selected: [0], oversized: [1] });
+  });
+  test("keeps overlapping source coordinates in one indivisible input unit", () => {
+    const segments = [
+      [new HumanMessage("a".repeat(20))],
+      [new HumanMessage("b".repeat(20))],
+      [new HumanMessage("c")],
+    ];
+    expect(selectMemoryReviewInputSegments(
+      segments,
+      30,
+      (messages) => messages.reduce((total, message) => total
+        + (typeof message.content === "string" ? message.content.length : 0), 0),
+      [[41], [41], [42]],
+    )).toEqual({ selected: [], oversized: [0, 1] });
+  });
+  test("admits an exact rendered payload budget and makes zero calls one token over", async () => {
+    setup();
+    const messages = [new HumanMessage("Exact provider payload")];
+    const budget = measureMemoryReviewInputTokens(messages);
+    let calls = 0;
+    const admitted = await prepareMemoryReview(messages, {
+      workId: "equal-budget", modelId: "model", memoryAccessEnvelope: envelope,
+      inputBudget: budget,
+      invokeModel: async () => { calls++; return new AIMessage("Nothing to save."); },
+    });
+    expect(admitted.status).toBe("prepared");
+    expect(calls).toBe(1);
+    calls = 0;
+    const rejected = await prepareMemoryReview(messages, {
+      workId: "over-budget", modelId: "model", memoryAccessEnvelope: envelope,
+      inputBudget: budget - 1,
+      invokeModel: async () => { calls++; return new AIMessage("Nothing to save."); },
+    });
+    expect(rejected).toMatchObject({ status: "failed", reason: "input_too_large" });
+    expect(calls).toBe(0);
+  });
+  test("rechecks retrieved tool evidence before a second provider call", async () => {
+    setup();
+    const existing = memory("large-memory", "retrieved evidence ".repeat(2_000));
+    activePorts.read = async () => existing;
+    activePorts.search = async () => [{ ...existing, score: 1 }];
+    let calls = 0;
+    const result = await prepareMemoryReview([], {
+      workId: "retrieved-budget", modelId: "model", memoryAccessEnvelope: envelope,
+      inputBudget: measureMemoryReviewInputTokens([]) + 100,
+      invokeModel: async () => {
+        calls++;
+        return new AIMessage({ content: "", tool_calls: [{
+          name: "search_memory", args: { query: "fact" },
+        }] });
+      },
+    });
+    expect(result).toMatchObject({ status: "failed", reason: "input_too_large" });
+    expect(calls).toBe(1);
+  });
   test("reviews complete supplied assistant and tool evidence, with stable staged writes", async () => {
     setup();
     let firstPrompt = "";

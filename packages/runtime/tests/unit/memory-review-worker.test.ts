@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { AIMessage, HumanMessage } from "@langchain/core/messages";
-import { getUsageContext, type PreparedMemoryReview } from "@nautilo/agent";
+import { getUsageContext, measureMemoryReviewInputTokens, type PreparedMemoryReview } from "@nautilo/agent";
 import {
   MemoryReviewWorker,
   type MemoryReviewClaim,
@@ -254,6 +254,119 @@ describe("durable Memory review worker", () => {
     deps.onError = () => { throw new Error("diagnostics unavailable"); };
     await run(deps);
     expect(events).toContain("publish");
+    expect(failures).toEqual([]);
+  });
+
+  test("a hanging effect delivery opportunity does not consume review capacity", async () => {
+    const { deps, events } = fixture();
+    deps.repository.drainEffects = async () => {
+      events.push("effects-started");
+      await new Promise<void>(() => {});
+    };
+    await run(deps);
+    expect(events).toContain("claim");
+    expect(events).toContain("publish");
+  });
+
+  test("partitions ordinary input at a complete turn and holds only an indivisible oversized turn", async () => {
+    const { deps, events, failures } = fixture();
+    const short = [new HumanMessage("remember this")];
+    const oversized = [new HumanMessage("evidence ".repeat(4_000))];
+    const plannedClaim = { ...claim, turnIds: ["turn-1", "turn-2"], sourceIds: [1, 2] };
+    deps.repository.claimNext = async () => plannedClaim;
+    deps.repository.load = async () => ({
+      messages: [...short, ...oversized],
+      baseMessages: [],
+      reviewSegments: [
+        { turnId: "turn-1", sourceIds: [1], messages: short },
+        { turnId: "turn-2", sourceIds: [2], messages: oversized },
+      ],
+      memoryAccessEnvelope: envelope,
+    });
+    const plans: unknown[] = [];
+    deps.repository.applyInputPlan = async (active, plan) => {
+      plans.push(plan);
+      active.turnIds = [...plan.selectedTurnIds];
+      active.sourceIds = [1];
+    };
+    deps.resolveInputBudget = async () => measureMemoryReviewInputTokens(short);
+    deps.prepare = async (messages) => {
+      events.push("model");
+      expect(messages).toEqual(short);
+      return { status: "prepared", turns: 1, modelId: "model", proposal };
+    };
+
+    await run(deps);
+
+    expect(plans).toEqual([expect.objectContaining({
+      selectedTurnIds: ["turn-1"],
+      oversizedTurnIds: ["turn-2"],
+      modelId: "model",
+    })]);
+    expect(events).toContain("publish");
+    expect(failures).toEqual([]);
+  });
+
+  test("an indivisible oversized first turn makes zero model calls and no failure receipt", async () => {
+    const { deps, events, failures } = fixture();
+    const oversized = [new HumanMessage("evidence ".repeat(4_000))];
+    deps.repository.load = async () => ({
+      messages: oversized,
+      baseMessages: [],
+      reviewSegments: [{ turnId: "turn", sourceIds: [1], messages: oversized }],
+      memoryAccessEnvelope: envelope,
+    });
+    const plans: unknown[] = [];
+    deps.repository.applyInputPlan = async (active, plan) => {
+      plans.push(plan);
+      active.turnIds = [];
+      active.sourceIds = [];
+    };
+    deps.resolveInputBudget = async () => 1;
+
+    await run(deps);
+
+    expect(plans).toEqual([expect.objectContaining({
+      selectedTurnIds: [],
+      oversizedTurnIds: ["turn"],
+    })]);
+    expect(events).not.toContain("model");
+    expect(events).not.toContain("publish");
+    expect(failures).toEqual([]);
+  });
+
+  test("shared source coordinates prevent a squeezed split and make zero model calls", async () => {
+    const { deps, events, failures } = fixture();
+    const first = [new HumanMessage("first ".repeat(1_000))];
+    const second = [new HumanMessage("second ".repeat(1_000))];
+    const plannedClaim = { ...claim, turnIds: ["turn-1", "turn-2"], sourceIds: [41, 41] };
+    deps.repository.claimNext = async () => plannedClaim;
+    deps.repository.load = async () => ({
+      messages: [first[0]!, second[0]!],
+      baseMessages: [],
+      reviewSegments: [
+        { turnId: "turn-1", sourceIds: [41], messages: first },
+        { turnId: "turn-2", sourceIds: [41], messages: second },
+      ],
+      memoryAccessEnvelope: envelope,
+    });
+    const plans: Array<{ selectedTurnIds: string[]; oversizedTurnIds: string[] }> = [];
+    deps.repository.applyInputPlan = async (active, plan) => {
+      plans.push(plan);
+      active.turnIds = [];
+      active.sourceIds = [];
+    };
+    deps.resolveInputBudget = async () => Math.max(
+      measureMemoryReviewInputTokens(first), measureMemoryReviewInputTokens(second),
+    );
+
+    await run(deps);
+
+    expect(plans).toHaveLength(1);
+    expect(plans[0]?.selectedTurnIds).toEqual([]);
+    expect(plans[0]?.oversizedTurnIds).toEqual(["turn-1", "turn-2"]);
+    expect(events).not.toContain("model");
+    expect(events).not.toContain("publish");
     expect(failures).toEqual([]);
   });
 

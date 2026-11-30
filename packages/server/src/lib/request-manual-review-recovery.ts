@@ -324,6 +324,10 @@ export async function requestManualReviewRecovery(input: Readonly<{
         await tx.update(memoryReviewTurns).set({
           acceptedModelBinding: binding,
           retryAt: null,
+          // A capacity hold remains inert for a repeated same-model click.
+          // Reaching this branch proves a materially fresh model or source
+          // authorization, so the exact batch may be measured again.
+          holdFingerprint: null,
         }).where(and(
           sql`${memoryReviewTurns.id} = ANY(${sql.param(turnIds)}::uuid[])`,
           eq(memoryReviewTurns.attemptId, blockedAttemptId),

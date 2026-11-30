@@ -13,6 +13,7 @@ import {
   createServerMemoryReviewRuntime,
   MemoryReviewManualRecoveryUnavailableError,
 } from "../../src/lib/memory-review-runtime";
+import { requestManualReviewRecovery } from "../../src/lib/request-manual-review-recovery";
 
 let db: ReturnType<typeof createDirectDb>;
 
@@ -309,6 +310,114 @@ test("manual Memory review recovery durably deduplicates explicit service retrie
       fixtures.map(value => value.generationId),
     ));
     await db.delete(memoryReviewTurns).where(inArray(memoryReviewTurns.id, [...turnIds, ...interleaved.map(row => row.id)]));
+    await db.delete(sessionMessages).where(eq(sessionMessages.sessionId, session.id));
+    await db.delete(sessions).where(eq(sessions.id, session.id));
+    await db.delete(rooms).where(eq(rooms.id, room.id));
+    await db.delete(namespaces).where(eq(namespaces.id, namespace.id));
+    await db.delete(agents).where(eq(agents.id, agent.id));
+    await db.delete(users).where(eq(users.id, operator.id));
+  }
+});
+
+test("manual Memory capacity hold requires a materially fresh model before reauthorization", async () => {
+  const suffix = randomUUID();
+  const [operator] = await db.insert(users).values({
+    name: "Memory capacity recovery operator",
+    email: `manual-memory-capacity-${suffix}@integration.test`,
+    handle: `manual_capacity_${suffix.replaceAll("-", "").slice(0, 10)}`,
+  }).returning({ id: users.id });
+  const [namespace] = await db.insert(namespaces).values({
+    scope: "private", label: `manual-memory-capacity-${suffix}`,
+  }).returning({ id: namespaces.id });
+  if (!operator || !namespace) throw new Error("missing capacity recovery owner");
+  const [room] = await db.insert(rooms).values({
+    ownerId: operator.id, type: "private", label: "Memory capacity recovery fixture",
+    graphThreadId: `manual-memory-capacity:${suffix}`, namespaceId: namespace.id, humanActorIds: [],
+  }).returning({ id: rooms.id });
+  const [agent] = await db.insert(agents).values({
+    handle: `manual-memory-capacity-${suffix}`,
+  }).returning({ id: agents.id });
+  if (!room || !agent) throw new Error("missing capacity recovery identity");
+  const threadId = `manual-memory-capacity:${suffix}`;
+  const [session] = await db.insert(sessions).values({
+    threadId, ownerId: operator.id, agentId: agent.id, roomId: room.id,
+  }).returning({ id: sessions.id });
+  if (!session) throw new Error("missing capacity recovery session");
+
+  const workId = randomUUID();
+  const turnId = randomUUID();
+  const blockedAttemptId = randomUUID();
+  const failedAt = new Date(Date.now() - 10_000);
+  const firstCutoff = new Date(Date.now() + 1_000);
+  const secondCutoff = new Date(firstCutoff.getTime() + 1_000);
+  const oldModel = "openai:capacity-old";
+  const newModel = "openai:capacity-new";
+  const accepted: MemoryOperationBinding = {
+    version: 1, kind: "service", role: "memoryReview", modelId: oldModel,
+    inputCommitment: `hmac-sha256:${"C".repeat(43)}`,
+  };
+  try {
+    const [message] = await db.insert(sessionMessages).values({
+      sessionId: session.id, role: "user", content: "Capacity recovery source", createdAt: failedAt,
+    }).returning({ id: sessionMessages.id });
+    if (!message) throw new Error("missing capacity recovery source");
+    await db.insert(memoryReviewTurns).values({
+      id: turnId, generationId: workId, sessionId: session.id, agentId: agent.id,
+      roomId: room.id, ownerId: operator.id, actorId: `actor:${operator.id}`,
+      accessScope: "capacity", threadId, checkpointThreadId: threadId,
+      turnId: `capacity:${suffix}`, sourceIds: [message.id], firstMessageId: message.id,
+      hasHuman: 1, state: "completed", acceptedModelBinding: accepted,
+      attemptId: blockedAttemptId, failurePhase: "model", failureCode: "invalid_proposal",
+      completedAt: failedAt, lastAttemptAt: failedAt, createdAt: failedAt, updatedAt: failedAt,
+    });
+    await db.insert(memoryReviewReceipts).values({
+      id: blockedAttemptId, workId, actorId: `actor:${operator.id}`, ownerId: operator.id,
+      agentId: agent.id, modelId: oldModel, outcome: "failed", phase: "model",
+      code: "invalid_proposal", counts: { created: 0, replaced: 0, promoted: 0, demoted: 0 },
+      effects: [], durationMs: 0, createdAt: failedAt,
+    });
+    const request = (modelId: string, observedThrough: Date) => requestManualReviewRecovery({
+      db, now: observedThrough, observedThrough, authorizedBy: operator.id, modelId,
+      enabledByDefault: true, maintenanceAccepting: async () => true,
+    });
+    expect(await request(oldModel, firstCutoff)).toEqual({ queued: 1, held: 0 });
+    const [initialRecovery] = await db.select().from(memoryReviewModelRecoveries)
+      .where(eq(memoryReviewModelRecoveries.workId, workId));
+    if (!initialRecovery?.sourceRevisionFingerprint) throw new Error("missing initial recovery fingerprint");
+    const capacityFingerprint = "f".repeat(64);
+    await db.update(memoryReviewTurns).set({ holdFingerprint: capacityFingerprint })
+      .where(eq(memoryReviewTurns.id, turnId));
+
+    expect(await request(oldModel, secondCutoff)).toEqual({ queued: 0, held: 0 });
+    const [sameModel] = await db.select().from(memoryReviewTurns)
+      .where(eq(memoryReviewTurns.id, turnId));
+    expect(sameModel).toMatchObject({
+      attemptId: blockedAttemptId,
+      holdFingerprint: capacityFingerprint,
+    });
+    const [sameRecovery] = await db.select().from(memoryReviewModelRecoveries)
+      .where(eq(memoryReviewModelRecoveries.workId, workId));
+    expect(sameRecovery?.authorizedAt).toEqual(firstCutoff);
+    expect(sameRecovery?.sourceRevisionFingerprint).toBe(initialRecovery.sourceRevisionFingerprint);
+
+    expect(await request(newModel, secondCutoff)).toEqual({ queued: 1, held: 0 });
+    const [changedModel] = await db.select().from(memoryReviewTurns)
+      .where(eq(memoryReviewTurns.id, turnId));
+    expect(changedModel?.holdFingerprint).toBeNull();
+    expect(changedModel?.attemptId).toBe(blockedAttemptId);
+    expect(changedModel?.acceptedModelBinding).toMatchObject({
+      kind: "service", role: "memoryReview", modelId: newModel,
+    });
+    const [changedRecovery] = await db.select().from(memoryReviewModelRecoveries)
+      .where(eq(memoryReviewModelRecoveries.workId, workId));
+    expect(changedRecovery).toMatchObject({
+      blockedAttemptId, recoveryAttemptId: null, sourceChangedAt: null, spentAt: null,
+    });
+    expect(changedRecovery?.authorizedAt).toEqual(secondCutoff);
+    expect(changedRecovery?.sourceRevisionFingerprint).toBe(initialRecovery.sourceRevisionFingerprint);
+  } finally {
+    await db.delete(memoryReviewReceipts).where(eq(memoryReviewReceipts.workId, workId));
+    await db.delete(memoryReviewTurns).where(eq(memoryReviewTurns.id, turnId));
     await db.delete(sessionMessages).where(eq(sessionMessages.sessionId, session.id));
     await db.delete(sessions).where(eq(sessions.id, session.id));
     await db.delete(rooms).where(eq(rooms.id, room.id));

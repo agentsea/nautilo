@@ -34,6 +34,23 @@ describe("Memory durable coverage selection", () => {
     expect(selectMemoryReviewPrefix([abandoned, complete], 1)).toEqual([abandoned, complete]);
     expect(selectMemoryReviewPrefix([turn("1", "pending"), complete], 1)).toEqual([]);
   });
+  test("a deterministic input hold is a revisitable gap, not a permanent scope head", () => {
+    const held = {
+      ...turn("1", "completed"),
+      attemptId: "held-attempt",
+      failurePhase: "input",
+      failureCode: "source_changed",
+      retryAt: new Date("2099-01-01"),
+      leaseUntil: null,
+    };
+    const healthy = [turn("2", "completed"), turn("3", "completed")];
+    expect(selectMemoryReviewPrefix([held, ...healthy], 2, NOW)).toEqual(healthy);
+    expect(selectMemoryReviewPrefix([
+      held,
+      { ...healthy[0]!, sourceIds: [1, 2] },
+      healthy[1]!,
+    ], 2, NOW)).toEqual([]);
+  });
   test("covered history and assistant-only continuations do not inflate cadence", () => {
     const rows = [turn("1", "covered"), turn("2", "completed", 0), turn("3", "completed"), turn("4", "completed")];
     expect(selectMemoryReviewPrefix(rows, 2)).toEqual(rows.slice(1));
@@ -316,7 +333,9 @@ describe("Memory repository query contracts without a live database", () => {
     expect(sql).toContain("(p.first_message_id,p.id)<(t.first_message_id,t.id)");
     expect(sql).toContain("p.owner_id=t.owner_id");
     expect(sql).toContain("p.access_scope=t.access_scope");
-    expect(sql).toContain("p.failure_code IS NOT DISTINCT FROM 'provider_outcome_unknown'");
+    expect(sql).toContain("coalesce(p.failure_code=ANY");
+    expect(sql).toContain("jsonb_array_elements_text(p.source_ids)");
+    expect(sql).toContain("jsonb_array_elements_text(t.source_ids)");
     expect(sql).toContain("active.lease_until >");
     expect(sql).toContain("(c.first_message_id,c.id)>=(t.first_message_id,t.id)");
     expect(sql).toContain("c.attempt_id=t.attempt_id AND c.failure_code=t.failure_code");
@@ -327,6 +346,7 @@ describe("Memory repository query contracts without a live database", () => {
     expect(sql).toContain("recovery.source_revision_fingerprint IS NOT NULL");
     expect(sql).toContain("recovery.source_revision_fingerprint IS NULL");
     expect(sql).toContain("recovery.source_changed_at IS NULL");
+    expect(sql).toContain("t.hold_fingerprint IS NULL");
     // Raw postgres-js query parameters cannot contain unencoded Date objects.
     expect(params.some((value: unknown) => value instanceof Date)).toBe(false);
   });
@@ -341,7 +361,7 @@ describe("Memory repository query contracts without a live database", () => {
     expect(sql).toContain("accepted_model_binding->>'modelId'<>");
     expect(params).toContain("new-model");
     expect(params).toContainEqual([
-      "invalid_proposal", "iteration_exhausted", "provider_failed", "model_unavailable",
+      "invalid_proposal", "iteration_exhausted", "provider_failed", "model_unavailable", "input_too_large",
     ]);
   });
 
@@ -436,7 +456,8 @@ describe("Memory repository query contracts without a live database", () => {
 
     expect(updates).toEqual([
       { table: memoryReviewModelRecoveries, values: { recoveryAttemptId: null } },
-      { table: memoryReviewTurns, values: { attemptId: "blocked-attempt", leaseUntil: null } },
+      { table: memoryReviewTurns, values: { attemptId: "blocked-attempt", leaseUntil: null,
+        retryAt: new Date(NOW.getTime() + policy.retryMs) } },
     ]);
     expect(updates[1]!.values).not.toHaveProperty("updatedAt");
     current.acceptedModelBinding = {
@@ -448,7 +469,8 @@ describe("Memory repository query contracts without a live database", () => {
       retryable: false, now: NOW });
     expect(updates).toEqual([
       { table: memoryReviewModelRecoveries, values: { recoveryAttemptId: null } },
-      { table: memoryReviewTurns, values: { attemptId: "blocked-attempt", leaseUntil: null } },
+      { table: memoryReviewTurns, values: { attemptId: "blocked-attempt", leaseUntil: null,
+        retryAt: new Date(NOW.getTime() + policy.retryMs) } },
     ]);
     updates.length = 0;
     await repo.fail({ claim: recoveryClaim, phase: "model", reason: "source_changed",
@@ -556,11 +578,14 @@ test("retention preserves first/latest coverage and every unacknowledged effect"
   const db = {
     execute: async (query: SQL) => { queries.push(query); return []; },
     select: () => ({ from: () => ({ where: () => ({ orderBy: () => ({ limit: async () => [] }) }) }) }),
+    transaction: async <T>(run: (tx: { execute(query: SQL): Promise<unknown[]> }) => Promise<T>) => run({
+      execute: async (query: SQL) => { queries.push(query); return []; },
+    }),
   };
   const repo = new PostgresMemoryReviewRepository(policy, db as never);
   await repo.drainEffects({ now: NOW });
-  expect(queries).toHaveLength(2);
-  const retirement = queries.map((query) => dialect.sqlToQuery(query));
+  expect(queries).toHaveLength(3);
+  const retirement = queries.slice(0, 2).map((query) => dialect.sqlToQuery(query));
   expect(retirement[0]!.sql).toContain("c.first_rank>1 AND c.last_rank>1");
   for (const query of retirement) {
     expect(query.sql).toContain("r.delivered=jsonb_array_length(r.effects)");

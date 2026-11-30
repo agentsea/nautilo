@@ -1328,6 +1328,9 @@ export {
 // Memory learning loop
 export {
   prepareMemoryReview,
+  measureMemoryReviewInputTokens,
+  resolveMemoryReviewInputBudget,
+  selectMemoryReviewInputSegments,
   type MemoryReviewOptions,
   type MemoryReviewPreparation,
   type MemoryReviewModelInvocation,

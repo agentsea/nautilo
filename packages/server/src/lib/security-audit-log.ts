@@ -1031,7 +1031,12 @@ export function writeSecurityAuditEvent(
  * active/rotated journal as the reader, but never treat unreadable or malformed
  * history as proof of absence. No second audit store or deduplication ledger.
  */
-export function writeModerationAuditEventOnce(path: string, event: ModerationActionAuditEvent): void {
+function writeAuditEventOnce(
+  path: string,
+  event: SecurityAuditEvent,
+  matchesIdentity: (candidate: Record<string, unknown>) => boolean,
+  label: string,
+): void {
   const expected: unknown = JSON.parse(JSON.stringify(event));
   let matchedPath: string | null = null;
   for (const candidate of auditLogCandidatePaths(path)) {
@@ -1042,19 +1047,18 @@ export function writeModerationAuditEventOnce(path: string, event: ModerationAct
       if (line.trim().length === 0) continue;
       let parsed: unknown;
       try { parsed = JSON.parse(line); }
-      catch { throw new Error("Moderation audit history is malformed; receipt remains pending"); }
+      catch { throw new Error(`${label} audit history is malformed; receipt remains pending`); }
       if (typeof parsed !== "object" || parsed === null) {
-        throw new Error("Moderation audit history is malformed; receipt remains pending");
+        throw new Error(`${label} audit history is malformed; receipt remains pending`);
       }
-      if (!("kind" in parsed) || parsed.kind !== "moderation_action"
-        || !("correlationId" in parsed) || parsed.correlationId !== event.correlationId) continue;
-      if (!isDeepStrictEqual(parsed, expected)) throw new Error("Moderation audit operation conflict");
+      if (!matchesIdentity(parsed as Record<string, unknown>)) continue;
+      if (!isDeepStrictEqual(parsed, expected)) throw new Error(`${label} audit operation conflict`);
       matchedPath = candidate;
     }
     // An interrupted append must be repaired by the journal owner before a
     // new write; appending would join two records into an unreadable line.
     if (raw.length > 0 && !raw.endsWith("\n")) {
-      throw new Error("Moderation audit history has an incomplete append; receipt remains pending");
+      throw new Error(`${label} audit history has an incomplete append; receipt remains pending`);
     }
   }
   if (matchedPath !== null) {
@@ -1064,6 +1068,22 @@ export function writeModerationAuditEventOnce(path: string, event: ModerationAct
     return;
   }
   writeSecurityAuditEvent(path, event);
+}
+
+export function writeModerationAuditEventOnce(path: string, event: ModerationActionAuditEvent): void {
+  writeAuditEventOnce(path, event, (candidate) =>
+    candidate["kind"] === "moderation_action"
+      && candidate["correlationId"] === event.correlationId, "Moderation");
+}
+
+/** Ambiguous Memory effect redelivery confirms its stable operation before append. */
+export function writeMemoryAuditEventOnce(
+  path: string,
+  event: (MemoryEditAuditEvent | MemoryDeleteAuditEvent) & { readonly operationId: string },
+): void {
+  writeAuditEventOnce(path, event, (candidate) =>
+    (candidate["kind"] === "memory.edit" || candidate["kind"] === "memory.delete")
+      && candidate["operationId"] === event.operationId, "Memory");
 }
 
 export function readSecurityAuditLog(

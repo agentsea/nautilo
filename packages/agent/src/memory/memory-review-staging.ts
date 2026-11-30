@@ -41,7 +41,7 @@ export interface MemoryReviewStagingPorts {
   dedupIncludesArchive?: boolean;
 }
 export class MemoryReviewError extends Error {
-  constructor(readonly code: "invalid_proposal" | "memory_unavailable" | "source_changed" | "embedding_failed" | "iteration_exhausted" | "model_unavailable" | "provider_failed" | "storage_failed" | "cancelled") {
+  constructor(readonly code: "invalid_proposal" | "memory_unavailable" | "source_changed" | "input_too_large" | "embedding_failed" | "iteration_exhausted" | "model_unavailable" | "provider_failed" | "storage_failed" | "cancelled") {
     super(code);
     this.name = "MemoryReviewError";
   }

@@ -1,5 +1,5 @@
 import { fromRuntimeConfig } from "@nautilo/config";
-import { getProviderFromModelId } from "@nautilo/agent";
+import { getProviderFromModelId, resolveMemoryReviewInputBudget } from "@nautilo/agent";
 import type { CapabilityFundingSession } from "@nautilo/agent";
 import type { OrganizerEvidenceBudget } from "@nautilo/reflection";
 import type { DurableModelExposureDependency } from "@nautilo/reflection/durable";
@@ -165,6 +165,7 @@ export function createServerMemoryReviewRuntime(
     });
     worker = new MemoryReviewWorker({
       repository: store, checkAvailable: available,
+      resolveInputBudget: resolveMemoryReviewInputBudget,
       resolveModelId: () => { const current = model(); if (!current.available || !current.id) throw new Error("model_unavailable"); return current.id; },
       ...(admitModel === undefined ? {} : { admitModel }),
       openAccess: async (_identity, signal, claim) => {
