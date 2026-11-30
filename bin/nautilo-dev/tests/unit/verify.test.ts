@@ -16,6 +16,7 @@ import {
   buildLocalPostgresProbeSpecs,
   localPostgresProbeConnect,
   runLocalPostgresProbe,
+  type LocalPostgresProbeSpec,
 } from "../../src/lib/runtime-acceptance-pg-probe";
 import {
   authoritativeVerifyFailureIds,
@@ -69,7 +70,7 @@ function fakeTargets(onQuery: (user: string) => void = () => {}) {
       NAUTILO_CRYPTO_DB_PASSWORD: "pw-crypto",
     }),
     connect: (options) => ({
-      query: () => {
+      runProbe: () => {
         onQuery(options.user);
         return Promise.resolve([{ ok: 1 }]);
       },
@@ -133,7 +134,7 @@ describe("D427 dev:verify — buildAuthoritativeTargets", () => {
 
   test("app-role probes authenticate each role on the published port without a host shell or psql", async () => {
     const connections: Array<Record<string, unknown>> = [];
-    const queries: Array<{ text: string; params: readonly number[] }> = [];
+    const queries: LocalPostgresProbeSpec["query"][] = [];
     const t = buildAuthoritativeTargets({
       execEnv: () => ({
         NAUTILO_DB_PASSWORD: "pw-full",
@@ -143,8 +144,8 @@ describe("D427 dev:verify — buildAuthoritativeTargets", () => {
       connect: (options) => {
         connections.push({ ...options });
         return {
-          query: (text, params) => {
-            queries.push({ text, params });
+          runProbe: (kind) => {
+            queries.push(kind);
             return Promise.resolve([{ ok: 1 }]);
           },
           close: () => Promise.resolve(),
@@ -162,7 +163,7 @@ describe("D427 dev:verify — buildAuthoritativeTargets", () => {
       { host: "127.0.0.1", port, user: "nautilo_agent", password: "pw-agent", database: "nautilo" },
       { host: "127.0.0.1", port, user: "nautilo_crypto", password: "pw-crypto", database: "nautilo" },
     ]);
-    expect(queries.every((q) => q.text === "SELECT 1 AS ok" && q.params.length === 0)).toBe(true);
+    expect(queries).toEqual(["select-1", "select-1", "select-1"]);
   });
 
   test("probe specs cover all three runtime roles plus the parameterized agent wire probe", () => {
@@ -202,7 +203,7 @@ describe("D427 dev:verify — buildAuthoritativeTargets", () => {
       buildLocalPostgresProbeSpecs(15432).appRoles[0]!,
       { NAUTILO_DB_PASSWORD: "s3cret-pw" },
       () => ({
-        query: () => Promise.reject(new Error('password authentication failed for user "nautilo" (tried s3cret-pw)')),
+        runProbe: () => Promise.reject(new Error('password authentication failed for user "nautilo" (tried s3cret-pw)')),
         close: () => {
           closed += 1;
           return Promise.resolve();
@@ -220,7 +221,7 @@ describe("D427 dev:verify — buildAuthoritativeTargets", () => {
       buildLocalPostgresProbeSpecs(15432).direct,
       { NAUTILO_AGENT_DB_PASSWORD: "pw-agent" },
       () => ({
-        query: () => Promise.resolve([{ ok: 2 }]),
+        runProbe: () => Promise.resolve([{ ok: 2 }]),
         close: () => Promise.resolve(),
       }),
     );
@@ -249,6 +250,7 @@ describe("D427 dev:verify — buildAuthoritativeTargets", () => {
       Q: Buffer.concat([commandComplete, readyForQuery]), // simple Query
     };
     const sockets: Socket[] = [];
+    const parsedStatements: string[] = [];
     const server = createServer({ allowHalfOpen: true }, (socket) => {
       sockets.push(socket);
       let started = false;
@@ -263,7 +265,13 @@ describe("D427 dev:verify — buildAuthoritativeTargets", () => {
         }
         pending = Buffer.concat([pending, chunk]);
         while (pending.length >= 5 && pending.length >= 1 + pending.readInt32BE(1)) {
-          const reply = replies[String.fromCharCode(pending[0]!)];
+          const type = String.fromCharCode(pending[0]!);
+          if (type === "P") {
+            const statementStart = pending.indexOf(0, 5) + 1;
+            const statementEnd = pending.indexOf(0, statementStart);
+            parsedStatements.push(pending.toString("utf8", statementStart, statementEnd));
+          }
+          const reply = replies[type];
           if (reply) socket.write(reply);
           pending = pending.subarray(1 + pending.readInt32BE(1));
         }
@@ -279,6 +287,7 @@ describe("D427 dev:verify — buildAuthoritativeTargets", () => {
         localPostgresProbeConnect(0.2),
       );
       expect(result).toEqual({ code: 1, stderr: `unexpected probe result from 127.0.0.1:${port}` });
+      expect(parsedStatements.at(-1)).toBe("SELECT $1::int AS ok");
       expect(Date.now() - startedAt).toBeLessThan(4_000);
     } finally {
       for (const socket of sockets) socket.destroy();
@@ -315,12 +324,12 @@ describe("D427 dev:verify — buildAuthoritativeTargets", () => {
   });
 
   test("direct postgres probe targets the published postgres port with a bound parameter", async () => {
-    const seen: Array<{ user: string; port: number; text: string; params: readonly number[] }> = [];
+    const seen: Array<{ user: string; port: number; kind: LocalPostgresProbeSpec["query"] }> = [];
     const t = buildAuthoritativeTargets({
       execEnv: () => ({ NAUTILO_AGENT_DB_PASSWORD: "pw-agent" }),
       connect: (options) => ({
-        query: (text, params) => {
-          seen.push({ user: options.user, port: options.port, text, params });
+        runProbe: (kind) => {
+          seen.push({ user: options.user, port: options.port, kind });
           return Promise.resolve([{ ok: 1 }]);
         },
         close: () => Promise.resolve(),
@@ -331,8 +340,7 @@ describe("D427 dev:verify — buildAuthoritativeTargets", () => {
     expect(seen).toEqual([{
       user: "nautilo_agent",
       port: resolveInstance().db.postgresHostPort,
-      text: "SELECT $1::int AS ok",
-      params: [1],
+      kind: "parameterized",
     }]);
   });
 

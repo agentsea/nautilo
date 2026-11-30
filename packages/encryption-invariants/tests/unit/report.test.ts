@@ -482,4 +482,44 @@ describe("coverage report", () => {
     expect(report).toContain("| server_encrypted | 1 |");
     expect(report).toContain("| protected | 0 |");
   });
+
+  test("details server-readable data as excluded from the encryption guarantee", () => {
+    const serverReadable = {
+      id: "db.example.control-plane-request",
+      surface: "db",
+      locator: "example.control_plane_request",
+      classification: "server_readable",
+      owner: "packages/server",
+      readers: ["packages/server/src/example.ts"],
+      writers: ["packages/server/src/example.ts"],
+      migrationState: "not_applicable",
+      retention: "Retained for the bounded operation lifetime.",
+      testEvidence: ["packages/server/tests/example.test.ts"],
+      accessAuthority: "The authenticated operation owner authorizes server access.",
+      plaintextReason: "The server must route and authorize this control-plane operation.",
+      accessTestEvidence: ["packages/server/tests/example-access.test.ts"],
+      releaseImpact: "blocks_whole_product_claim",
+    } as const;
+    const report = formatCoverageReport({
+      ...input,
+      registry: {
+        ...input.registry,
+        entries: [...input.registry.entries, serverReadable],
+      },
+      observed: [...input.observed, {
+        id: serverReadable.id,
+        surface: serverReadable.surface,
+        locator: serverReadable.locator,
+      }],
+    });
+
+    expect(report).toContain("| server_readable | 1 |");
+    expect(report).toContain("## Server-readable data");
+    expect(report).toContain("explicitly excluded from the whole-product encryption guarantee");
+    expect(report).toContain(serverReadable.locator);
+    expect(report).toContain(serverReadable.accessAuthority);
+    expect(report).toContain(serverReadable.plaintextReason);
+    expect(report).toContain(serverReadable.releaseImpact);
+    expect(report).toContain(serverReadable.accessTestEvidence[0]);
+  });
 });

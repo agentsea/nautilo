@@ -18,7 +18,7 @@ describe("Drizzle schema inventory", () => {
     const tableLocators = inventory.objects
       .filter((object) => object.kind === "table")
       .map((object) => object.locator);
-    expect(tableLocators).toHaveLength(241);
+    expect(tableLocators).toHaveLength(244);
     const reviewedAddedTableLocators = [
       "public.chatgpt_registrations",
       "public.conversion_operations",
@@ -26,6 +26,8 @@ describe("Drizzle schema inventory", () => {
       "public.external_operator_sessions",
       "public.foreground_memory_crypto_publication_receipts",
       "public.group_moderation_scopes",
+      "public.memory_recovery_runs",
+      "public.memory_review_model_recoveries",
       "public.message_deletion_receipts",
       "public.moderation_actions",
       "public.moderation_restrictions",
@@ -36,6 +38,7 @@ describe("Drizzle schema inventory", () => {
       "public.protected_task_execution_segment_receipts",
       "public.protected_task_run_output_bindings",
       "public.protected_task_wake_continuation_receipts",
+      "public.room_journal_model_recoveries",
       "public.server_admission",
       "public.server_moderation_policy",
       "public.server_provider_policy",
@@ -50,7 +53,7 @@ describe("Drizzle schema inventory", () => {
       "public.task_run_result_crypto_revisions",
       "public.task_terminal_message_crypto_staging_receipts",
     ] as const;
-    expect(reviewedAddedTableLocators).toHaveLength(29);
+    expect(reviewedAddedTableLocators).toHaveLength(32);
     for (const locator of reviewedAddedTableLocators) {
       expect(tableLocators).toContain(locator);
     }
@@ -66,9 +69,9 @@ describe("Drizzle schema inventory", () => {
         isExisting: true,
       },
     ]);
-    expect(inventory.columns.filter((column) => column.kind === "table")).toHaveLength(3310);
+    expect(inventory.columns.filter((column) => column.kind === "table")).toHaveLength(3355);
     expect(inventory.columns.filter((column) => column.kind === "view")).toHaveLength(6);
-    expect(inventory.constraints).toHaveLength(936);
+    expect(inventory.constraints).toHaveLength(943);
 
     expect(inventory.columns).toContainEqual({
       id: "db.public.session_messages.content",

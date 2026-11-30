@@ -15,7 +15,8 @@ Gates:
   lint-unused      Run Knip
   typecheck        Run affected TypeScript checks via Turbo
   unit             Run affected unit tests via Turbo
-  encryption-indicators Run Wave 0 check, decision coverage, integration, and property indicators
+  encryption-indicators Run inventory, server access tests, decision coverage, integration, and properties
+  encryption-server-access Verify invite, enrollment, and moderation access rules
   encryption-assurance Run Wave 0 indicators followed by mutation assurance
   lint             Run lint-eslint, repository invariants, query inventory, and lint-unused
   all              Run lint, typecheck, unit
@@ -83,8 +84,16 @@ run_gate() {
       run_cmd unit-board bun test packages/first-party-apps/board/src
       run_cmd schema-board bun run --cwd packages/first-party-apps/board schema:check
       ;;
+    encryption-server-access)
+      run_cmd encryption-invite-share-access bun test packages/server/tests/unit-isolated/invite-share-route.test.ts
+      run_cmd encryption-enrollment-access bun test packages/server/tests/unit-isolated/enrollment-review-routes.test.ts
+      run_cmd encryption-public-join-access bun test packages/server/tests/unit-isolated/public-join-route.test.ts
+      run_cmd encryption-public-join-eligibility bun test packages/server/tests/unit-isolated/public-join-eligibility.test.ts
+      run_cmd encryption-moderation-access bun test packages/server/tests/unit-isolated/moderation-routes.test.ts
+      ;;
     encryption-indicators)
       run_cmd encryption-check bun run encryption:check
+      run_gate encryption-server-access
       run_cmd encryption-decision-coverage bun run --cwd packages/encryption-invariants test:coverage
       run_cmd encryption-integration bun run --cwd packages/encryption-invariants test:integration
       run_cmd encryption-property bun run --cwd packages/encryption-invariants test:property

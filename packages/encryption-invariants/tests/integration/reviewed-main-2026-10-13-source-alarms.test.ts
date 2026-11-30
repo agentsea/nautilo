@@ -12,6 +12,8 @@ import {
   REVIEWED_MAIN_2026_10_13_SOURCE_ALARMS,
   SUPERSEDED_MAIN_2026_10_13_SOURCE_ALARM_LOCATORS,
 } from "../../baseline/reviewed-main-2026-10-13-source-alarms";
+import { SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS } from
+  "../../baseline/reviewed-main-2026-11-30-source-alarms";
 import { SUPERSEDED_RELEASE_RECONCILIATION_SOURCE_ALARM_LOCATORS } from
   "../../baseline/reviewed-release-reconciliation-source-alarms";
 import { SUPERSEDED_CI_SOURCE_RECONCILIATION_LOCATORS } from
@@ -51,8 +53,11 @@ describe("current-main October 13 source alarm review", () => {
     const invocationPath = "packages/agent/src/utils/chat-model-invocation.ts";
     const invocationLines = (await readFile(resolve(repoRoot, invocationPath), "utf8")).split("\n");
     for (const [suffix, expression, closure] of [
-      ["7ef703451e44cded:13", '${personalFunding ? "Personal-funded model" : "Model"} ${currentModelId} failed (${classified.category}', "reviewed_exclusion"],
-      ["7ef703451e44cded:14", "Falling back from ${currentModelId} to ${nextModelId}", "declaration"],
+      ["7ef703451e44cded:12", "Attempting model: ${currentModelId}", "declaration"],
+      ["7ef703451e44cded:13", "Skipping personally unfunded model ${currentModelId}; trying ${nextModelId}", "declaration"],
+      ["7ef703451e44cded:14", "with the provider-reported affordable output allowance", "declaration"],
+      ["7ef703451e44cded:15", '${personalFunding ? "Personal-funded model" : "Model"} ${currentModelId} failed (${classified.category}', "reviewed_exclusion"],
+      ["7ef703451e44cded:16", "Falling back from ${currentModelId} to ${nextModelId}", "declaration"],
       ["0ae25e725db4e950:2", "providerError instanceof Error ? providerError.message : String(providerError)", "baseline_debt"],
       ["0ae25e725db4e950:3", "formatProviderError(providerError)", "baseline_debt"],
     ] as const) {
@@ -95,6 +100,7 @@ describe("current-main October 13 source alarm review", () => {
         live.has(locator)
         || SUPERSEDED_RELEASE_RECONCILIATION_SOURCE_ALARM_LOCATORS.has(locator)
         || SUPERSEDED_CI_SOURCE_RECONCILIATION_LOCATORS.has(locator)
+        || SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS.has(locator)
       ).toBe(true);
     }
   }, 120_000);

@@ -43,6 +43,11 @@ import {
 import { REVIEWED_MAIN_2026_09_09_PLATFORM_SOURCE_ALARMS } from
   "../../baseline/reviewed-main-2026-09-09-platform-source-alarms";
 import { CURRENT_SOURCE_ALARM_REVIEWS } from "../../src/node/source-alarm-review";
+import {
+  REVIEWED_MAIN_2026_11_30_SOURCE_ALARMS,
+  SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS,
+} from "../../baseline/reviewed-main-2026-11-30-source-alarms";
+import { reviewedWriterSessionDtoDeclarations } from "../../baseline/reviewed-writer-session-dto";
 import { REVIEWED_M318_DTO_DECLARATIONS, SUPERSEDED_M318_DTO_LOCATORS } from "../../baseline/reviewed-m318-dto";
 import { REVIEWED_CI_DTO_REPLACEMENTS } from "../../baseline/reviewed-ci-dto";
 import { REVIEWED_RELEASE_RECONCILIATION_DTO_DECLARATIONS } from
@@ -129,9 +134,12 @@ function currentSeptember12Replacement(locator: string) {
   } else {
     throw new Error(`Unreviewed September 17 successor for ${locator}`);
   }
-  return [...reviewedExternalMessageAttributionDtoReplacements(
+  const current = reviewedExternalMessageAttributionDtoReplacements(
     reviewedImageAssistanceDtoReplacements([{ ...september12, structuralSignatures }]),
-  )][0]!;
+  );
+  const reviewed = reviewedWriterSessionDtoDeclarations(current).find((entry) => entry.locator === locator);
+  if (!reviewed) throw new Error(`Missing current DTO declaration for ${locator}`);
+  return reviewed;
 }
 
 describe("reviewed main 2026-09-03 encryption inventory", () => {
@@ -285,8 +293,16 @@ describe("reviewed main 2026-09-03 encryption inventory", () => {
       review.locator.startsWith(movedWorkspaceArtifactPrefix)
     );
     expect(september12WorkspaceArtifactReviews).toHaveLength(1);
-    expect(currentWorkspaceArtifactReviews).toEqual(september12WorkspaceArtifactReviews);
+    expect(SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS.has(
+      september12WorkspaceArtifactReviews[0]!.locator,
+    )).toBe(true);
+    expect(currentWorkspaceArtifactReviews).toEqual([]);
     for (const review of REVIEWED_MAIN_2026_09_03_SOURCE_ALARMS) {
+      if (SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS.has(review.locator)) {
+        expect(CURRENT_SOURCE_ALARM_REVIEWS.filter((current) => current.locator === review.locator))
+          .toEqual(REVIEWED_MAIN_2026_11_30_SOURCE_ALARMS.filter((current) => current.locator === review.locator));
+        continue;
+      }
       if (SUPERSEDED_MAIN_2026_09_12_SOURCE_ALARM_LOCATORS.has(review.locator)) {
         expect(CURRENT_SOURCE_ALARM_REVIEWS.some((current) => current.locator === review.locator)).toBe(false);
         continue;

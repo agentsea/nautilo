@@ -389,6 +389,13 @@ function verifyRepositoryEvidence(
         }
       }
     }
+    if (entry.classification === "server_readable") {
+      for (const path of entry.accessTestEvidence) {
+        if (!isExistingRepositoryPath(inventory.repositoryRoot, path)) {
+          errors.push(`${entry.id}: missing access test evidence path ${path}`);
+        }
+      }
+    }
     if (entry.classification === "protected") {
       if (!isExistingRepositoryPath(
         inventory.repositoryRoot,

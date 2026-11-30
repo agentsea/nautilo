@@ -292,7 +292,7 @@ describe("GitHub Actions cost controls", () => {
     );
 
     expect(nightly.on).toEqual({
-      schedule: [{ cron: "0 1 * * *" }],
+      schedule: [{ cron: "30 23 * * 0", timezone: "Europe/Athens" }],
       workflow_dispatch: null,
     });
     expect(Object.keys(nightly.jobs).sort()).toEqual([

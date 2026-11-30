@@ -43,7 +43,7 @@ type Lefthook = {
 };
 
 describe("Encryption Wave 0 repository wiring", () => {
-  test("assurance is explicit, absent from developer gates, and runs nightly or manually", async () => {
+  test("assurance is explicit, absent from developer gates, and runs weekly or manually", async () => {
     const rootPackage = JSON.parse(await read("package.json")) as {
       scripts: Record<string, string>;
     };
@@ -81,7 +81,10 @@ describe("Encryption Wave 0 repository wiring", () => {
       /test-invariants\)\s+run_cmd test-invariants bun run test:invariants\s+;;/,
     );
     expect(gates).toMatch(
-      /encryption-indicators\)\s+run_cmd encryption-check bun run encryption:check\s+run_cmd encryption-decision-coverage bun run --cwd packages\/encryption-invariants test:coverage\s+run_cmd encryption-integration bun run --cwd packages\/encryption-invariants test:integration\s+run_cmd encryption-property bun run --cwd packages\/encryption-invariants test:property\s+;;\s+encryption-assurance\)\s+run_gate encryption-indicators\s+run_cmd encryption-mutation bun run --cwd packages\/encryption-invariants test:mutation\s+;;/,
+      /encryption-indicators\)\s+run_cmd encryption-check bun run encryption:check\s+run_gate encryption-server-access\s+run_cmd encryption-decision-coverage bun run --cwd packages\/encryption-invariants test:coverage\s+run_cmd encryption-integration bun run --cwd packages\/encryption-invariants test:integration\s+run_cmd encryption-property bun run --cwd packages\/encryption-invariants test:property\s+;;\s+encryption-assurance\)\s+run_gate encryption-indicators\s+run_cmd encryption-mutation bun run --cwd packages\/encryption-invariants test:mutation\s+;;/,
+    );
+    expect(gates).toMatch(
+      /encryption-server-access\)\s+run_cmd encryption-invite-share-access bun test packages\/server\/tests\/unit-isolated\/invite-share-route\.test\.ts\s+run_cmd encryption-enrollment-access bun test packages\/server\/tests\/unit-isolated\/enrollment-review-routes\.test\.ts\s+run_cmd encryption-public-join-access bun test packages\/server\/tests\/unit-isolated\/public-join-route\.test\.ts\s+run_cmd encryption-public-join-eligibility bun test packages\/server\/tests\/unit-isolated\/public-join-eligibility\.test\.ts\s+run_cmd encryption-moderation-access bun test packages\/server\/tests\/unit-isolated\/moderation-routes\.test\.ts\s+;;/,
     );
     expect(gates).toMatch(
       /all\)\s+run_gate lint\s+run_gate typecheck\s+run_gate unit\s+;;/,
@@ -121,7 +124,7 @@ describe("Encryption Wave 0 repository wiring", () => {
     expect(aggregateCheck).not.toContain("lattice-storage-integration");
 
     expect(assuranceWorkflow.on).toEqual({
-      schedule: [{ cron: "0 1 * * *" }],
+      schedule: [{ cron: "30 23 * * 0", timezone: "Europe/Athens" }],
       workflow_dispatch: null,
     });
     expect(Object.keys(assuranceWorkflow.jobs).sort()).toEqual([
@@ -183,12 +186,19 @@ describe("Encryption Wave 0 repository wiring", () => {
       name: "Test browser client vault",
       run: "bun run --cwd packages/lattice-bridge test:browser",
     });
-    expect(
-      assuranceWorkflow.jobs["lattice-storage-integration"]?.steps,
-    ).toContainEqual({
-      name: "Test disposable Postgres lattice storage",
-      run: "bun run --cwd packages/lattice-bridge test:integration",
+    const storageSteps = assuranceWorkflow.jobs["lattice-storage-integration"]?.steps ?? [];
+    const documentBuildIndex = storageSteps.findIndex(
+      (step) => step.run === "bunx turbo run build --filter=@nautilo/office-docs",
+    );
+    const storageTestIndex = storageSteps.findIndex(
+      (step) => step.run === "bun run --cwd packages/lattice-bridge test:integration --with-server-access",
+    );
+    expect(storageSteps[storageTestIndex]).toEqual({
+      name: "Test disposable Postgres lattice storage and server access rules",
+      run: "bun run --cwd packages/lattice-bridge test:integration --with-server-access",
     });
+    expect(documentBuildIndex).toBeGreaterThan(-1);
+    expect(storageTestIndex).toBeGreaterThan(documentBuildIndex);
     expect(
       assuranceWorkflow.jobs["lattice-storage-integration"]?.[
         "timeout-minutes"

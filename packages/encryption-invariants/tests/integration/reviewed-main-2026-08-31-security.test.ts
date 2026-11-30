@@ -16,6 +16,8 @@ import {
   REVIEWED_MAIN_2026_08_31_SOURCE_ALARMS,
   SUPERSEDED_MAIN_2026_08_31_SOURCE_ALARM_LOCATORS,
 } from "../../baseline/reviewed-main-2026-08-31-source-alarms";
+import { SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS } from
+  "../../baseline/reviewed-main-2026-11-30-source-alarms";
 import { SUPERSEDED_M301_DTO_LOCATORS } from "../../baseline/reviewed-m301-dto";
 import { SUPERSEDED_RELAY_BINDING_DTO_LOCATORS } from "../../baseline/reviewed-relay-binding-dto";
 import { CURRENT_SOURCE_ALARM_REVIEWS } from "../../src/node/source-alarm-review";
@@ -116,7 +118,11 @@ describe("reviewed main 2026-08-31 encryption inventory", () => {
       (review) => review.closure === "baseline_debt",
     )).toHaveLength(3);
     for (const review of REVIEWED_MAIN_2026_08_31_SOURCE_ALARMS) {
-      expect(CURRENT_SOURCE_ALARM_REVIEWS).toContainEqual(review);
+      if (SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS.has(review.locator)) {
+        expect(CURRENT_SOURCE_ALARM_REVIEWS).not.toContainEqual(review);
+      } else {
+        expect(CURRENT_SOURCE_ALARM_REVIEWS).toContainEqual(review);
+      }
     }
     for (const locator of RELEASE_EXTRACTION_REMOVED_SOURCE_ALARM_LOCATORS) {
       expect(REVIEWED_MAIN_2026_08_31_SOURCE_ALARMS.some((review) =>

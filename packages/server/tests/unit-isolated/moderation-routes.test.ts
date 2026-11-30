@@ -40,6 +40,27 @@ test("moderation routes require an authenticated delegated grant", async () => {
   } finally { await f.app.close(); }
 });
 
+test("moderation content routes deny missing and ungranted sessions before reading content", async () => {
+  const f = fixture(); try {
+    const requests = [
+      { method: "GET" as const, url: "/api/moderation/enrollment" },
+      { method: "GET" as const, url: `/api/moderation/person?userId=${randomUUID()}` },
+      { method: "POST" as const, url: "/api/moderation/actions", payload: { action: "ban", roomId: null } },
+    ];
+    f.setSession(null);
+    for (const request of requests) {
+      expect((await f.app.inject(request)).statusCode).toBe(401);
+    }
+    f.setSession(randomUUID());
+    f.setAllowed(false);
+    for (const request of requests) {
+      expect((await f.app.inject(request)).statusCode).toBe(403);
+    }
+    expect(f.services.reviews).not.toHaveBeenCalled();
+    expect(f.services.act).not.toHaveBeenCalled();
+  } finally { await f.app.close(); }
+});
+
 test("disabled controls and unsupported Room actions never reach mutation owner", async () => {
   const f = fixture(); try {
     f.setEnabled(false);

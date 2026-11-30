@@ -17,6 +17,8 @@ import {
   REVIEWED_CI_SOURCE_RECONCILIATION_ALARMS,
   SUPERSEDED_CI_SOURCE_RECONCILIATION_LOCATORS,
 } from "../../baseline/reviewed-ci-source-reconciliation";
+import { SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS } from
+  "../../baseline/reviewed-main-2026-11-30-source-alarms";
 
 const CURRENT_REFLECTION_METADATA_REASON =
   "This exact Reflection coordinate is limited by schema checks to opaque commitments, fixed outcomes, recovery versions, and closed waiting or failure codes; it cannot contain a prompt, Message body, generated reflection, credential, or private key.";
@@ -167,7 +169,9 @@ describe("reviewed 2026-08-15 encryption inventory", () => {
       "packages/compose-lifecycle/src/lifecycle.ts#backup_export:9edc15f28c86b2a1:1",
     ]);
     for (const review of REVIEWED_MAIN_2026_08_15_SOURCE_ALARMS) {
-      if (SUPERSEDED_CI_SOURCE_RECONCILIATION_LOCATORS.has(review.locator)) {
+      if (SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS.has(review.locator)) {
+        expect(CURRENT_SOURCE_ALARM_REVIEWS).not.toContainEqual(review);
+      } else if (SUPERSEDED_CI_SOURCE_RECONCILIATION_LOCATORS.has(review.locator)) {
         expect(CURRENT_SOURCE_ALARM_REVIEWS).not.toContainEqual(review);
         const replacement = REVIEWED_CI_SOURCE_RECONCILIATION_ALARMS.find(
           entry => entry.locator === review.locator,

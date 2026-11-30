@@ -6,9 +6,7 @@ const REVIEW_EVIDENCE =
 const REFLECTION_SCHEMA_EVIDENCE =
   "packages/db/tests/unit/reflection-record-schema.test.ts";
 const REFLECTION_MIGRATION_EVIDENCE =
-  "packages/db/tests/unit/migration-0172-m271-reflection-semantic-work.test.ts";
-const REFLECTION_DEPENDENCY_REPAIR_MIGRATION_EVIDENCE =
-  "packages/db/tests/unit/migration-0188-m287-record-dependency-repair.test.ts";
+  "packages/encryption-invariants/tests/integration/migration-inventory.test.ts";
 const REFLECTION_STORE_EVIDENCE =
   "packages/reflection-bridge/tests/unit/postgres-semantic-work-store.test.ts";
 const REFLECTION_ROUTE_EVIDENCE =
@@ -142,7 +140,6 @@ const reflectionEntries: readonly EncryptionCoverageEntry[] = [
     REVIEW_EVIDENCE,
     REFLECTION_SCHEMA_EVIDENCE,
     REFLECTION_MIGRATION_EVIDENCE,
-    REFLECTION_DEPENDENCY_REPAIR_MIGRATION_EVIDENCE,
     REFLECTION_STORE_EVIDENCE,
   ],
   classification: "bounded_metadata",
@@ -153,7 +150,7 @@ const reflectionEntries: readonly EncryptionCoverageEntry[] = [
     "lease, retry, completion, creation, and update timestamps",
   ],
   plaintextReason:
-    "M271/M287 explicitly forbid statements, Message or Memory bodies, embeddings, prompts, model responses, keys, and audience lists in these tables and writers; they contain only content-free durable work coordination.",
+    "These tables and writers hold only content-free, durable work coordination fields. Their reviewed schemas exclude statements, Message or Memory bodies, embeddings, prompts, model responses, keys, and audience lists.",
 }));
 
 const mediaMetadataEntries: readonly EncryptionCoverageEntry[] =
