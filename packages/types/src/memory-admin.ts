@@ -80,8 +80,15 @@ const memoryRecoveryLaneResultSchema = z.discriminatedUnion("state", [
 ]);
 export type MemoryRecoveryLaneResult = z.infer<typeof memoryRecoveryLaneResultSchema>;
 
+const admissionProgress = z.object({
+  queued: count, held: count, revisiting: z.boolean(),
+}).strict().optional();
+
 export const memoryRecoveryRunSchema = z.object({
   requestId: z.string().uuid(),
+  progress: z.object({
+    stenographer: admissionProgress, reflection: admissionProgress, memory: admissionProgress,
+  }).strict().optional(),
   observedThrough: timestamp,
   stenographer: memoryRecoveryLaneResultSchema.nullable(),
   reflection: memoryRecoveryLaneResultSchema.nullable(),

@@ -957,7 +957,7 @@ export class PostgresSemanticWorkStore
     authorizedBy: string;
     authorizedAt?: Date;
     modelId: string;
-    page?: Readonly<{ after: string | null; limit: number }>;
+    page?: Readonly<{ after: string | null; limit: number; onCandidate?(cursor: string): void }>;
     provenRefusedRecordRefs?: readonly string[];
     onlyProvenRefusals?: boolean;
   }>): Promise<Readonly<{
@@ -1042,6 +1042,7 @@ export class PostgresSemanticWorkStore
               .orderBy(asc(familyKey))
               .limit(input.page.limit)))
           .map(row => row.family_key);
+      for (const key of selectedFamilyKeys ?? []) input.page?.onCandidate?.(key);
       if (selectedFamilyKeys?.length === 0) {
         return { queued: 0, held: 0, scanned: 0 };
       }

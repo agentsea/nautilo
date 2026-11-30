@@ -79,17 +79,31 @@ test("Reflection recovery finds refused service work past an ambiguous attempt a
       .where(inArray(reflectionRecordSemanticWork.recordId, recordIds))
       .orderBy(reflectionRecordSemanticWork.recordId);
     const waiting = bindings.map(model => ({ model, nextAttemptAt: backoff, waitingReason: "provider" as const }));
-    await primary.recoverReflection(input);
-    expect(await readWork()).toEqual(waiting);
-    await Promise.all([
-      primary.recoverReflection(input),
-      recovery().recoverReflection({ ...input, limit: 2 }),
-    ]);
+    const acquired = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const blocker = db.transaction(async tx => {
+      await tx.select().from(reflectionRecordSemanticWork)
+        .where(eq(reflectionRecordSemanticWork.recordId, recordIds[0]!)).for("update");
+      acquired.resolve();
+      await release.promise;
+    });
+    await acquired.promise;
     const recovered = [
       waiting[0]!,
       { model: { ...bindings[1]!, modelId: newModel }, nextAttemptAt: now, waitingReason: null },
     ];
-    expect(await readWork()).toEqual(recovered);
+    try {
+      await primary.recoverReflection(input);
+      expect(await readWork()).toEqual(waiting);
+      await Promise.all([
+        primary.recoverReflection(input),
+        recovery().recoverReflection({ ...input, limit: 2 }),
+      ]);
+      expect(await readWork()).toEqual(recovered);
+    } finally {
+      release.resolve();
+      await blocker;
+    }
     await primary.recoverReflection({ ...input, now: failedAt });
     expect(await readWork()).toEqual(recovered);
 

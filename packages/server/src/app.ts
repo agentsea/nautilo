@@ -1953,6 +1953,7 @@ export async function createApp(options?: CreateAppOptions) {
     });
   };
   const automaticMemoryRecovery = createAutomaticMemoryRecovery({
+    onCandidateFailure: processor => app.log.warn({ processor }, "Automatic Memory recovery deferred a failed assessment"),
     db: getServerDirectDb,
     resolveJournalModel: resolveStenographerModel,
     resolveReflectionModel,

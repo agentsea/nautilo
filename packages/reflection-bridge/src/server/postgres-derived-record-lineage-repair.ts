@@ -45,7 +45,7 @@ export async function repairBlockedDerivedRecordLineage(input: Readonly<{
   now: Date;
   observedThrough: Date;
   authorizedBy: string;
-  page?: Readonly<{ after: string | null; limit: number }>;
+  page?: Readonly<{ after: string | null; limit: number; onCandidate?(cursor: string): void }>;
 }>): Promise<DerivedRecordLineageRepairResult> {
   assertVerifiedRecordProductPostgresHandle(input.handle);
   const now = input.now;
@@ -162,10 +162,7 @@ export async function repairBlockedDerivedRecordLineage(input: Readonly<{
       input.page?.after
         ? gt(cursorKey, input.page.after)
         : undefined,
-    )).orderBy(asc(cursorKey), asc(reflectionRecordSemanticWork.recordId)).for(
-      "update",
-      { of: reflectionRecordSemanticWork },
-    );
+    )).orderBy(asc(cursorKey), asc(reflectionRecordSemanticWork.recordId));
     const candidates = await executeTypedRecordProductQuery(
       tx,
       input.page === undefined
@@ -177,7 +174,14 @@ export async function repairBlockedDerivedRecordLineage(input: Readonly<{
         ? { requeued: 0 }
         : { requeued: 0, scanned: 0 };
     }
+    for (const candidate of candidates) input.page?.onCandidate?.(candidate.cursor);
     const candidateIds = candidates.map(candidate => candidate.record_id);
+    // Lock the discovered rows in canonical order. The UPDATE below rechecks
+    // the complete eligibility predicate after any concurrent write.
+    await executeTypedRecordProductQuery(tx, recordProductTypedDb
+      .select({ recordId: reflectionRecordSemanticWork.recordId }).from(reflectionRecordSemanticWork)
+      .where(inArray(reflectionRecordSemanticWork.recordId, candidateIds))
+      .orderBy(asc(reflectionRecordSemanticWork.recordId)).for("update"));
     const queued = await executeTypedRecordProductQuery(tx,
       recordProductTypedDb.update(reflectionRecordSemanticWork).set({
         recoverAfter: now,

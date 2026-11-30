@@ -228,7 +228,7 @@ test("a legacy receipt without model targets is held until an explicit new click
     recover: {
       stenographer: async () => completed, reflection: async () => completed,
       memory: async input => {
-        expect(input.page).toEqual({ after: null, limit: 1 });
+        expect(input.page).toMatchObject({ after: null, limit: 1 });
         return { ...completed, queued: 1 };
       },
     },
@@ -456,5 +456,102 @@ test("persisted service order lets a newer request finish while an older request
     await db.delete(memoryRecoveryRuns).where(inArray(memoryRecoveryRuns.id, [
       older.requestId, newer.requestId, markerId,
     ]));
+  }
+});
+
+test("a locked candidate yields to later candidates and is revisited under the original grant after restart", async () => {
+  const ids = Array.from({ length: 101 }, () => randomUUID()).sort();
+  const blocked = ids[50]!;
+  const completed = { state: "assessed", queued: 0, held: 0 } as const;
+  const input = { requestId: randomUUID(), authorizedBy: randomUUID(), now: new Date() };
+  const claimed = new Set<string>();
+  const service = () => createManualMemoryRecovery({
+    resolveTargets: async () => defaultTargets, db: () => db,
+    assertAvailable: async () => {}, pageAvailable: async () => true,
+    pageSize: 100, lockTimeoutMs: 10, pollMs: 1, onError: () => {},
+    recover: {
+      stenographer: async ({ db: tx, page, observedThrough, authorizedBy }) => {
+        expect(observedThrough.getTime()).toBe(input.now.getTime());
+        expect(authorizedBy).toBe(input.authorizedBy);
+        const selected = ids.filter(id => !page.after || id > page.after).slice(0, page.limit);
+        for (const id of selected) {
+          page.onCandidate(id);
+          await tx.select().from(memoryRecoveryRuns).where(eq(memoryRecoveryRuns.id, id)).for("update");
+          await tx.update(memoryRecoveryRuns).set({ memory: completed }).where(eq(memoryRecoveryRuns.id, id));
+        }
+        return { state: "assessed", queued: selected.length, held: 0,
+          ...(selected.length === page.limit && { nextCursor: selected.at(-1)! }) };
+      },
+      reflection: async () => completed, memory: async () => completed,
+    },
+  });
+  const ready = Promise.withResolvers<void>();
+  const unlock = Promise.withResolvers<void>();
+  let blocker: Promise<unknown> | undefined;
+  try {
+    await db.insert(memoryRecoveryRuns).values(ids.map(id => ({
+      id, authorizedBy: input.authorizedBy, observedThrough: input.now,
+    })));
+    blocker = db.transaction(async tx => {
+      await tx.select().from(memoryRecoveryRuns).where(eq(memoryRecoveryRuns.id, blocked)).for("update");
+      ready.resolve();
+      await unlock.promise;
+    });
+    await ready.promise;
+    await service().request(input);
+    for (let turn = 0; turn < ids.length + 7; turn++) {
+      if (!await service().processNextPage(input.requestId)) break;
+    }
+    const rows = await db.select().from(memoryRecoveryRuns).where(inArray(memoryRecoveryRuns.id, ids));
+    for (const row of rows) if (row.memory !== null) claimed.add(row.id);
+    expect([...claimed].sort()).toEqual(ids.filter(id => id !== blocked));
+    const [pending] = await db.select().from(memoryRecoveryRuns).where(eq(memoryRecoveryRuns.id, input.requestId));
+    expect(pending?.stenographer).toBeNull();
+    unlock.resolve();
+    await blocker;
+    for (let turn = 0; turn < 6; turn++) await service().processNextPage(input.requestId);
+    const [done] = await db.select().from(memoryRecoveryRuns).where(eq(memoryRecoveryRuns.id, input.requestId));
+    expect(done?.stenographer).toEqual({ state: "assessed", queued: ids.length, held: 0 });
+  } finally {
+    unlock.resolve();
+    await blocker;
+    await db.delete(memoryRecoveryRuns).where(inArray(memoryRecoveryRuns.id, [...ids, input.requestId]));
+  }
+});
+
+test("a deterministic assessment error rolls back only that item and preserves its hold", async () => {
+  const { requestId, authorizedBy, now } = { requestId: randomUUID(), authorizedBy: randomUUID(), now: new Date() };
+  const ids = Array.from({ length: 4 }, () => randomUUID()).sort();
+  const bad = ids[1]!;
+  const empty = { state: "assessed", queued: 0, held: 0 } as const;
+  const coordinator = createManualMemoryRecovery({
+    resolveTargets: async () => defaultTargets, db: () => db, assertAvailable: async () => {},
+    pageAvailable: async () => true, pageSize: 3, pollMs: 100, onError: () => {},
+    recover: {
+      reflection: async () => empty, memory: async () => empty,
+      stenographer: async ({ page, db: tx }) => {
+        const entries = ids.filter(id => page.after === null || id > page.after).slice(0, page.limit);
+        for (const id of entries) {
+          page.onCandidate(id);
+          await tx.update(memoryRecoveryRuns).set({ memory: empty }).where(eq(memoryRecoveryRuns.id, id));
+          if (id === bad) throw new Error("fixture item assessment failed");
+        }
+        return { ...empty, queued: entries.length,
+          ...(entries.length === page.limit && { nextCursor: entries.at(-1)! }) };
+      },
+    },
+  });
+  try {
+    await db.insert(memoryRecoveryRuns).values(ids.map(id => ({ id, authorizedBy, observedThrough: now })));
+    await coordinator.request({ requestId, authorizedBy, now });
+    for (let visit = 0; visit <= ids.length + 6; visit++) {
+      if (!await coordinator.processNextPage(requestId)) break;
+    }
+    const [request] = await db.select().from(memoryRecoveryRuns).where(eq(memoryRecoveryRuns.id, requestId));
+    expect(request?.stenographer).toEqual({ ...empty, queued: 3, held: 1 });
+    const markers = await db.select().from(memoryRecoveryRuns).where(inArray(memoryRecoveryRuns.id, ids));
+    expect(markers.filter(row => row.memory === null).map(row => row.id)).toEqual([bad]);
+  } finally {
+    await db.delete(memoryRecoveryRuns).where(inArray(memoryRecoveryRuns.id, [...ids, requestId]));
   }
 });
