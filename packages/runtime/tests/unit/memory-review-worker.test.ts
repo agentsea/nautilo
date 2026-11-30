@@ -273,8 +273,23 @@ describe("durable Memory review worker", () => {
     const short = [new HumanMessage("remember this")];
     const oversized = [new HumanMessage("evidence ".repeat(4_000))];
     const plannedClaim = { ...claim, turnIds: ["turn-1", "turn-2"], sourceIds: [1, 2] };
+    const dependencies = [1, 2].map((id) => ({
+      kind: "source" as const,
+      sourceKind: "message",
+      logicalSourceRef: `message:${id}`,
+      observedRevision: "1",
+      observedContentFingerprint: `fingerprint:${id}`,
+      terminalAuthorityLeafHandle: "namespace",
+    }));
     deps.repository.claimNext = async () => plannedClaim;
-    deps.repository.load = async () => ({
+    deps.repository.hasAcceptedModelBinding = async () => false;
+    deps.repository.load = async (active) => active.turnIds.length === 1 ? {
+      messages: short,
+      baseMessages: [],
+      reviewSegments: [{ turnId: "turn-1", sourceIds: [1], messages: short }],
+      memoryAccessEnvelope: envelope,
+      modelExposureDependencies: dependencies.slice(0, 1),
+    } : {
       messages: [...short, ...oversized],
       baseMessages: [],
       reviewSegments: [
@@ -282,7 +297,8 @@ describe("durable Memory review worker", () => {
         { turnId: "turn-2", sourceIds: [2], messages: oversized },
       ],
       memoryAccessEnvelope: envelope,
-    });
+      modelExposureDependencies: dependencies,
+    };
     const plans: unknown[] = [];
     deps.repository.applyInputPlan = async (active, plan) => {
       plans.push(plan);
@@ -290,9 +306,23 @@ describe("durable Memory review worker", () => {
       active.sourceIds = [1];
     };
     deps.resolveInputBudget = async () => measureMemoryReviewInputTokens(short);
-    deps.prepare = async (messages) => {
+    const admissions: Array<{ turnIds: string[]; dependencies: unknown; preview: true | undefined }> = [];
+    deps.admitModel = async (active, input, _assertCurrent, options) => {
+      admissions.push({
+        turnIds: [...active.turnIds],
+        dependencies: input.modelExposureDependencies,
+        preview: options?.preview,
+      });
+      return {
+        modelId: "model",
+        invokeModel: async () => new AIMessage("Nothing to save."),
+        assertCurrent: async () => {},
+      };
+    };
+    deps.prepare = async (messages, options) => {
       events.push("model");
       expect(messages).toEqual(short);
+      expect(options?.modelExposureDependencies).toEqual(dependencies.slice(0, 1));
       return { status: "prepared", turns: 1, modelId: "model", proposal };
     };
 
@@ -303,6 +333,11 @@ describe("durable Memory review worker", () => {
       oversizedTurnIds: ["turn-2"],
       modelId: "model",
     })]);
+    expect(admissions).toEqual([
+      { turnIds: ["turn-1", "turn-2"], dependencies, preview: true },
+      { turnIds: ["turn-1"], dependencies: dependencies.slice(0, 1), preview: true },
+      { turnIds: ["turn-1"], dependencies: dependencies.slice(0, 1), preview: undefined },
+    ]);
     expect(events).toContain("publish");
     expect(failures).toEqual([]);
   });
@@ -316,6 +351,7 @@ describe("durable Memory review worker", () => {
       reviewSegments: [{ turnId: "turn", sourceIds: [1], messages: oversized }],
       memoryAccessEnvelope: envelope,
     });
+    deps.repository.hasAcceptedModelBinding = async () => false;
     const plans: unknown[] = [];
     deps.repository.applyInputPlan = async (active, plan) => {
       plans.push(plan);
@@ -350,6 +386,7 @@ describe("durable Memory review worker", () => {
       ],
       memoryAccessEnvelope: envelope,
     });
+    deps.repository.hasAcceptedModelBinding = async () => false;
     const plans: Array<{ selectedTurnIds: string[]; oversizedTurnIds: string[] }> = [];
     deps.repository.applyInputPlan = async (active, plan) => {
       plans.push(plan);
@@ -378,6 +415,7 @@ describe("durable Memory review worker", () => {
       bound = [_claim.attemptId, resolveModelId()];
       return "frozen-model";
     };
+    deps.repository.previewServiceModel = async () => "frozen-model";
     deps.invokeModel = async () => {
       usageUserId = getUsageContext()?.userId;
       return new AIMessage("Nothing to save.");
@@ -398,6 +436,7 @@ describe("durable Memory review worker", () => {
     let resolved = false;
     deps.resolveModelId = () => { resolved = true; throw new Error("current default unavailable"); };
     deps.repository.bindServiceModel = async () => "previously-bound-model";
+    deps.repository.previewServiceModel = async () => "previously-bound-model";
     deps.prepare = async (_messages, options) => {
       events.push("model");
       expect(options.modelId).toBe("previously-bound-model");

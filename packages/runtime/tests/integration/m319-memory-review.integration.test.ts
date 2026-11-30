@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { AIMessage } from "@langchain/core/messages";
+import { AIMessage, HumanMessage } from "@langchain/core/messages";
 import { findResumedMemoryReviewAdmission } from "../../src/memory-review/admission";
 import { randomUUID } from "node:crypto";
 import {
@@ -14,12 +14,18 @@ import { bootstrapTestDbInstance } from "@nautilo/db/testing";
 import {
   appendTranscriptMessages, withSerializableAgentTrustContext, setMemoryAuditSink,
   installAuthoredMemorySemanticChangeSink, _resetAuthoredMemorySemanticChangeSinkForTests,
+  measureMemoryReviewInputTokens,
   type PreparedMemoryReview,
 } from "@nautilo/agent";
 import { deleteMessageHardInTx, editCanonicalTranscriptMessageInTx, initPolicyResolver, type NamespaceMemoryEnvelope } from "@nautilo/trust";
 import { PostgresMemoryReviewRepository } from "../../src/memory-review/repository";
-import { MemoryReviewWorker, type MemoryReviewClaim } from "../../src/memory-review/worker";
+import {
+  MemoryReviewWorker,
+  type MemoryReviewClaim,
+  type MemoryReviewRepository,
+} from "../../src/memory-review/worker";
 import { recoverMemoryReviewTurnsAtStartup } from "../../src/memory-review/startup-recovery";
+import { createPersonalMemoryReviewAdmitter } from "../../../server/src/lib/personal-memory-review-funding";
 import { createIntegrationStubPolicyResolver } from "./integration-stub-policy";
 import { createTestUser, createTestRoom, getDirectDb, closeDirectDb } from "./helpers";
 
@@ -33,6 +39,7 @@ let roomId = "";
 let namespaceId = "";
 let actorId = "";
 let sessionId = "";
+const additionalSessionIds: string[] = [];
 const threadId = `m319-integration:${randomUUID()}`;
 let envelope: NamespaceMemoryEnvelope;
 // Exercise recovery through the runtime product role even when a suite uses
@@ -69,7 +76,11 @@ afterAll(async () => {
     if (roomId) await db.delete(llmUsageEvents).where(eq(llmUsageEvents.roomId, roomId));
     await db.delete(memoryReviewReceipts).where(eq(memoryReviewReceipts.ownerId, userId));
     await db.delete(memoryReviewTurns).where(eq(memoryReviewTurns.ownerId, userId));
-    if (sessionId) { await db.delete(sessionMessages).where(eq(sessionMessages.sessionId, sessionId)); await db.delete(sessions).where(eq(sessions.id, sessionId)); }
+    const fixtureSessionIds = [sessionId, ...additionalSessionIds].filter(Boolean);
+    if (fixtureSessionIds.length) {
+      await db.delete(sessionMessages).where(inArray(sessionMessages.sessionId, fixtureSessionIds));
+      await db.delete(sessions).where(inArray(sessions.id, fixtureSessionIds));
+    }
     await db.delete(groupMembers).where(eq(groupMembers.userId, userId));
     if (roomId) { await db.delete(roomMembers).where(eq(roomMembers.roomId, roomId)); await db.delete(rooms).where(eq(rooms.id, roomId)); }
     await db.delete(actors).where(eq(actors.ownerId, userId));
@@ -80,15 +91,24 @@ afterAll(async () => {
   await closeDirectDb();
 });
 
-async function admit(turnId: string) {
+async function admitFor(
+  targetSessionId: string,
+  targetThreadId: string,
+  turnId: string,
+  content = "Synthetic Memory review evidence",
+) {
   return db.transaction(async (tx) => {
-    const [message] = await tx.insert(sessionMessages).values({ sessionId, role: "user", content: "Synthetic Memory review evidence", humanTurnId: turnId }).returning();
-    const admission = { sessionId, threadId, ownerId: userId, actorId, agentId, roomId, accessScope: "namespace", checkpointThreadId: threadId, turnId, existingSourceMessageIds: [message!.id] };
+    const [message] = await tx.insert(sessionMessages).values({ sessionId: targetSessionId, role: "user", content, humanTurnId: turnId }).returning();
+    const admission = { sessionId: targetSessionId, threadId: targetThreadId, ownerId: userId, actorId, agentId, roomId, accessScope: "namespace", checkpointThreadId: targetThreadId, turnId, existingSourceMessageIds: [message!.id] };
     await admitMemoryReviewSourceInTx(tx, admission);
     await admitMemoryReviewSourceInTx(tx, admission);
-    await markMemoryReviewTurnInTx(tx, { threadId, agentId, turnId, state: "completed" });
+    await markMemoryReviewTurnInTx(tx, { threadId: targetThreadId, agentId, turnId, state: "completed" });
     return message!.id;
   });
+}
+
+async function admit(turnId: string, content = "Synthetic Memory review evidence") {
+  return admitFor(sessionId, threadId, turnId, content);
 }
 
 describe("M319 durable Memory processing on PostgreSQL", () => {
@@ -166,6 +186,176 @@ describe("M319 durable Memory processing on PostgreSQL", () => {
     await repo.fail({ claim, phase: "publication", reason: "publication_uncertain", retryable: false, now: new Date() });
     expect(await repo.reconcile(claim)).toBe("published");
     expect(await repo.claimNext({ now: new Date() })).toBeNull();
+  });
+
+  test("a planned prefix reloads exact sources and payer evidence before one dispatch, then releases the suffix", async () => {
+    const prefixThreadId = `${threadId}:planned-prefix:${randomUUID()}`;
+    const [prefixSession] = await db.insert(sessions).values({
+      threadId: prefixThreadId,
+      ownerId: userId,
+      agentId,
+      roomId,
+    }).returning({ id: sessions.id });
+    if (!prefixSession) throw new Error("expected planned-prefix session");
+    additionalSessionIds.push(prefixSession.id);
+    const firstTurn = randomUUID();
+    const secondTurn = randomUUID();
+    const firstContent = "First retained review evidence";
+    // Equal-sized complete turns prove that the suffix is deferred because the
+    // combined request is too large, not because the suffix itself is invalid.
+    const secondContent = firstContent;
+    const firstSourceId = await admitFor(prefixSession.id, prefixThreadId, firstTurn, firstContent);
+    const secondSourceId = await admitFor(prefixSession.id, prefixThreadId, secondTurn, secondContent);
+    const modelId = "fixture:planned-prefix";
+    const providerMessages: string[][] = [];
+    const admissions: Array<{
+      turnIds: string[];
+      sourceRefs: string[];
+      preview: true | undefined;
+    }> = [];
+
+    const runOne = async (inputBudget: number) => {
+      const published = Promise.withResolvers<void>();
+      const repository: MemoryReviewRepository = {
+        claimNext: (input) => repo.claimNext(input),
+        assertCurrent: (active) => repo.assertCurrent(active),
+        load: (active) => repo.load(active),
+        applyInputPlan: (active, plan) => repo.applyInputPlan(active, plan),
+        modelReplaySafety: (active) => repo.modelReplaySafety(active),
+        hasAcceptedModelBinding: (active) => repo.hasAcceptedModelBinding(active),
+        previewModelOperation: (active, resolve) => repo.previewModelOperation(active, resolve),
+        previewServiceModel: (active, resolve) => repo.previewServiceModel(active, resolve),
+        bindModelOperation: (active, resolve) => repo.bindModelOperation(active, resolve),
+        bindServiceModel: (active, resolve) => repo.bindServiceModel(active, resolve),
+        reconcile: (active) => repo.reconcile(active),
+        publish: async (input) => {
+          const result = await repo.publish(input);
+          published.resolve();
+          return result;
+        },
+        fail: (input) => repo.fail(input),
+        drainEffects: (input) => repo.drainEffects(input),
+        stopEffects: (waitMs) => repo.stopEffects(waitMs),
+      };
+      const admitModel = createPersonalMemoryReviewAdmitter({
+        repository,
+        evidence: {
+          readRecord: async () => null,
+          readSource: async () => ({
+            status: "current" as const,
+            kind: "human" as const,
+            authorHumanId: userId,
+            audienceHumanIds: [userId, "shared-review-audience"],
+            includesPublicBoundary: false,
+          }),
+          readAudience: async () => ({
+            humanIds: [userId, "shared-review-audience"],
+            includesPublicBoundary: false,
+          }),
+        },
+        budget: { maxVisitedRecords: 64, maxTraversalWork: 1_024 },
+        commitmentKey: new Uint8Array(32).fill(29),
+        resolveServiceModel: () => modelId,
+        resolveExposureDependencies: async () => undefined,
+        invokeChat: async (messages, _tools, selectedModel, _human, _agent, _lane, config, options) => {
+          await options?.beforeProviderDispatch?.(config?.signal);
+          providerMessages.push(messages.map((message) => typeof message.content === "string"
+            ? message.content
+            : JSON.stringify(message.content)));
+          return { response: new AIMessage("Nothing to save."), modelUsed: selectedModel };
+        },
+      });
+      const worker = new MemoryReviewWorker({
+        repository,
+        checkAvailable: async () => true,
+        resolveInputBudget: async () => inputBudget,
+        admitModel: async (active, input, _assertCurrent, options) => {
+          admissions.push({
+            turnIds: [...active.turnIds],
+            sourceRefs: (input.modelExposureDependencies ?? [])
+              .filter((dependency) => dependency.kind === "source")
+              .map((dependency) => dependency.logicalSourceRef),
+            preview: options?.preview,
+          });
+          return admitModel(active, input, _assertCurrent, options);
+        },
+        prepare: async (messages, options) => {
+          await options.invokeModel?.({ messages, tools: [], modelId });
+          return {
+            status: "prepared" as const,
+            turns: 1,
+            modelId,
+            proposal: {
+              envelope,
+              speakerUserId: userId,
+              operations: [],
+              snapshots: [],
+              ...(options.modelExposureDependencies === undefined ? {} : {
+                modelExposureDependencies: options.modelExposureDependencies,
+              }),
+            },
+          };
+        },
+      }, { scanIntervalMs: 60_000, shutdownWaitMs: 10_000 });
+      worker.start();
+      try { await published.promise; } finally { await worker.stop(); }
+    };
+
+    const oneTurnBudget = measureMemoryReviewInputTokens(
+      [new HumanMessage(firstContent)],
+      { assistantName: "Nautilo", soulFile: "" },
+    );
+    await runOne(oneTurnBudget);
+
+    expect(providerMessages).toHaveLength(1);
+    expect(providerMessages[0]).toEqual([firstContent]);
+    expect(admissions).toHaveLength(3);
+    expect(admissions[0]).toMatchObject({ preview: true });
+    expect(admissions[0]?.turnIds).toHaveLength(2);
+    expect(admissions[0]?.sourceRefs).toContain(`message:${firstSourceId}`);
+    expect(admissions[0]?.sourceRefs).toContain(`message:${secondSourceId}`);
+    expect(admissions[1]?.turnIds).toEqual([expect.any(String)]);
+    expect(admissions[1]?.sourceRefs).toContain(`message:${firstSourceId}`);
+    expect(admissions[1]?.sourceRefs).not.toContain(`message:${secondSourceId}`);
+    expect(admissions[1]?.preview).toBe(true);
+    expect(admissions[2]?.preview).toBeUndefined();
+    const afterPrefix = await db.select({
+      turnId: memoryReviewTurns.turnId,
+      receiptId: memoryReviewTurns.receiptId,
+      attemptId: memoryReviewTurns.attemptId,
+      binding: memoryReviewTurns.acceptedModelBinding,
+    }).from(memoryReviewTurns).where(inArray(memoryReviewTurns.turnId, [firstTurn, secondTurn]));
+    expect(afterPrefix.find((turn) => turn.turnId === firstTurn)?.receiptId).not.toBeNull();
+    expect(afterPrefix.find((turn) => turn.turnId === firstTurn)?.binding).toMatchObject({
+      kind: "service",
+      modelId,
+    });
+    expect(afterPrefix.find((turn) => turn.turnId === secondTurn)).toMatchObject({
+      receiptId: null,
+      attemptId: null,
+      binding: null,
+    });
+
+    const thirdTurn = randomUUID();
+    const thirdContent = "Third review evidence makes the deferred suffix due";
+    await admitFor(prefixSession.id, prefixThreadId, thirdTurn, thirdContent);
+    await runOne(Number.MAX_SAFE_INTEGER);
+
+    expect(providerMessages).toHaveLength(2);
+    expect(providerMessages[1]).toEqual([firstContent, secondContent, thirdContent]);
+    const completed = await db.select({
+      turnId: memoryReviewTurns.turnId,
+      receiptId: memoryReviewTurns.receiptId,
+      binding: memoryReviewTurns.acceptedModelBinding,
+    }).from(memoryReviewTurns).where(inArray(memoryReviewTurns.turnId, [firstTurn, secondTurn, thirdTurn]));
+    expect(completed.every((turn) => turn.receiptId !== null)).toBe(true);
+    const firstBinding = completed.find((turn) => turn.turnId === firstTurn)?.binding;
+    const secondBinding = completed.find((turn) => turn.turnId === secondTurn)?.binding;
+    const thirdBinding = completed.find((turn) => turn.turnId === thirdTurn)?.binding;
+    expect(secondBinding).toEqual(thirdBinding);
+    expect(secondBinding).toMatchObject({ kind: "service", modelId });
+    expect((secondBinding as { inputCommitment?: string } | null)?.inputCommitment)
+      .not.toBe((firstBinding as { inputCommitment?: string } | null)?.inputCommitment);
   });
 
   test("an exact operator recovery reuses the work identity and publishes once after reading settled history", async () => {

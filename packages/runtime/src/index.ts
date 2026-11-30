@@ -780,7 +780,7 @@ export {
 
 export { MemoryReviewWorker, type MemoryReviewClaim, type MemoryReviewRepository,
   type MemoryReviewWorkerDeps, type MemoryReviewInput, type AdmittedMemoryReviewModel, type MemoryReviewPhase,
-  type MemoryReviewPublicationState } from "./memory-review/worker";
+  type MemoryReviewModelAdmissionOptions, type MemoryReviewPublicationState } from "./memory-review/worker";
 export {
   memoryReviewOrdinaryPolicyAvailable,
   memoryReviewSourceRevisionFingerprint,

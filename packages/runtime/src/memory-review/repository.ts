@@ -889,6 +889,60 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
     return first ?? null;
   }
 
+  async hasAcceptedModelBinding(claim: MemoryReviewClaim): Promise<boolean> {
+    const turns = await this.db.select({ binding: memoryReviewTurns.acceptedModelBinding }).from(memoryReviewTurns).where(and(
+      inArray(memoryReviewTurns.id, claim.turnIds), eq(memoryReviewTurns.attemptId, claim.attemptId),
+      isNull(memoryReviewTurns.receiptId), sql`${memoryReviewTurns.leaseUntil} > now()`,
+    ));
+    if (turns.length !== claim.turnIds.length) throw new Error("lease_lost");
+    return turns.some((turn) => turn.binding !== null);
+  }
+
+  async previewServiceModel(claim: MemoryReviewClaim, resolveModelId: () => string): Promise<string> {
+    const turns = await this.db.select({ binding: memoryReviewTurns.acceptedModelBinding }).from(memoryReviewTurns).where(and(
+      inArray(memoryReviewTurns.id, claim.turnIds), eq(memoryReviewTurns.attemptId, claim.attemptId),
+      isNull(memoryReviewTurns.receiptId), sql`${memoryReviewTurns.leaseUntil} > now()`,
+    ));
+    if (turns.length !== claim.turnIds.length) throw new Error("lease_lost");
+    const raw = turns.flatMap((turn) => turn.binding === null ? [] : [turn.binding]);
+    const legacy = raw.map(legacyServiceBinding).filter((binding) => binding !== null);
+    const parsed = raw.map(acceptedOperation).filter((binding) => binding !== null);
+    const modelIds = [...legacy.map((binding) => binding.modelId), ...parsed.map((binding) => binding.modelId)];
+    if (legacy.length + parsed.length !== raw.length || (legacy.length && parsed.length)
+      || parsed.some((binding) => binding.kind === "human") || new Set(modelIds).size > 1) {
+      throw new MemoryReviewError("source_changed");
+    }
+    const modelId = modelIds[0] ?? resolveModelId().trim();
+    if (!modelId) throw new MemoryReviewError("model_unavailable");
+    return modelId;
+  }
+
+  async previewModelOperation(claim: MemoryReviewClaim, resolve: (
+    legacyServiceModelId?: string,
+  ) => Promise<MemoryOperationBinding>): Promise<MemoryOperationBinding> {
+    const turns = await this.db.select({ binding: memoryReviewTurns.acceptedModelBinding }).from(memoryReviewTurns).where(and(
+      inArray(memoryReviewTurns.id, claim.turnIds), eq(memoryReviewTurns.attemptId, claim.attemptId),
+      isNull(memoryReviewTurns.receiptId), sql`${memoryReviewTurns.leaseUntil} > now()`,
+    ));
+    if (turns.length !== claim.turnIds.length) throw new Error("lease_lost");
+    const raw = turns.flatMap((turn) => turn.binding === null ? [] : [turn.binding]);
+    const legacy = raw.map(legacyServiceBinding).filter((binding) => binding !== null);
+    const parsed = raw.map(acceptedOperation).filter((binding) => binding !== null);
+    if (legacy.length + parsed.length !== raw.length || new Set(legacy.map((binding) => binding.modelId)).size > 1
+      || (legacy.length && parsed.length)) throw new MemoryReviewError("source_changed");
+    const first = parsed[0];
+    if (first && parsed.some((binding) => !sameBinding(first, binding))) {
+      throw new MemoryReviewError("source_changed");
+    }
+    if (first) return first;
+    const proposed = acceptedOperation(await resolve(legacy[0]?.modelId));
+    if (!proposed || proposed.role !== "memoryReview") throw new MemoryReviewError("source_changed");
+    return legacy.length
+      ? { version: 1, kind: "service", role: "memoryReview", modelId: legacy[0]!.modelId,
+          inputCommitment: proposed.inputCommitment }
+      : proposed;
+  }
+
   async bindModelOperation(claim: MemoryReviewClaim, resolve: (
     legacyServiceModelId?: string,
     previousServiceBinding?: Extract<MemoryOperationBinding, { kind: "service" }>,
@@ -1102,6 +1156,9 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
       }
       return selectedTurns;
     });
+    // The cached snapshot describes the pre-plan claim. No caller may reuse it
+    // after releasing a suffix; load() must establish the retained snapshot.
+    this.sources.delete(claim.attemptId);
     claim.turnIds = retained.map((turn) => turn.id);
     claim.sourceIds = retained.flatMap((turn) => turn.sourceIds).sort((left, right) => left - right);
   }

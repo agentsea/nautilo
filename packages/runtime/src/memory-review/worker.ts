@@ -63,6 +63,11 @@ export interface AdmittedMemoryReviewModel {
   resolveMemoryExposureDependencies?: NonNullable<MemoryReviewOptions["resolveMemoryExposureDependencies"]>;
 }
 
+export interface MemoryReviewModelAdmissionOptions {
+  /** Resolve and fence a model/payer without persisting a claim binding. */
+  preview?: true;
+}
+
 export type MemoryReviewPhase = "reconciliation" | "access" | "input" | "model" | "publication";
 export type MemoryReviewPublicationState = "published" | "not_published" | "unknown";
 
@@ -94,11 +99,19 @@ export interface MemoryReviewRepository {
   beginModelRecoveryDispatch?(claim: MemoryReviewClaim, signal?: AbortSignal): Promise<void>;
   /** Freezes the first service model accepted for every coalesced turn. */
   getAcceptedModelOperation?(claim: MemoryReviewClaim): Promise<MemoryOperationBinding | null>;
+  /** True for versioned and legacy bindings; used to avoid splitting established work. */
+  hasAcceptedModelBinding?(claim: MemoryReviewClaim): Promise<boolean>;
+  /** Resolve the current/fresh binding without persisting it. */
+  previewModelOperation?(claim: MemoryReviewClaim, resolve: (
+    legacyServiceModelId?: string,
+  ) => Promise<MemoryOperationBinding>): Promise<MemoryOperationBinding>;
   bindModelOperation?(claim: MemoryReviewClaim, resolve: (
     legacyServiceModelId?: string,
     previousServiceBinding?: Extract<MemoryOperationBinding, { kind: "service" }>,
   ) => Promise<MemoryOperationBinding>): Promise<MemoryOperationBinding>;
   bindServiceModel?(claim: MemoryReviewClaim, resolveModelId: () => string): Promise<string>;
+  /** Resolve an established or current service model without persisting a binding. */
+  previewServiceModel?(claim: MemoryReviewClaim, resolveModelId: () => string): Promise<string>;
   /** Unknown outcome must remain non-executable until its durable receipt resolves. */
   reconcile(claim: MemoryReviewClaim): Promise<MemoryReviewPublicationState>;
   publish(input: {
@@ -120,7 +133,12 @@ export interface MemoryReviewWorkerDeps {
   checkAvailable(): Promise<boolean>;
   resolveModelId?(): string;
   /** Trusted personal/service admission seam; implementations must retain their own live fences. */
-  admitModel?(claim: MemoryReviewClaim, input: MemoryReviewInput, assertCurrent: () => Promise<void>): Promise<AdmittedMemoryReviewModel | null>;
+  admitModel?(
+    claim: MemoryReviewClaim,
+    input: MemoryReviewInput,
+    assertCurrent: () => Promise<void>,
+    options?: MemoryReviewModelAdmissionOptions,
+  ): Promise<AdmittedMemoryReviewModel | null>;
   openAccess?(identity: BackgroundAttemptIdentity, signal: AbortSignal, claim: MemoryReviewClaim): Promise<BackgroundAccessSession>;
   prepare?: typeof prepareMemoryReview;
   resolveInputBudget?(modelId: string): Promise<number>;
@@ -216,13 +234,29 @@ export class MemoryReviewWorker {
             return "failed";
           }
           phase = "model";
-          const admittedByPort = this.deps.admitModel
-            ? await this.deps.admitModel(claim, input, () => context.assertCurrent())
-            : null;
-          const admitted: AdmittedMemoryReviewModel = admittedByPort
-            ?? await this.admitServiceModel(claim, () => context.assertCurrent());
-          const inputBudget = await this.deps.resolveInputBudget?.(admitted.modelId);
-          if (inputBudget !== undefined && input.reviewSegments && input.baseMessages
+          const previewOrdinary = claim.modelRecovery === undefined
+            && claim.automaticModelRecovery !== true;
+          const bindingWasAccepted = previewOrdinary
+            ? await this.deps.repository.hasAcceptedModelBinding?.(claim) ?? true
+            : true;
+          const previewModel = async (): Promise<AdmittedMemoryReviewModel> => {
+            const previewed = this.deps.admitModel
+              ? await this.deps.admitModel(claim, input, () => context.assertCurrent(), { preview: true })
+              : null;
+            if (previewed) return previewed;
+            const modelId = this.deps.repository.previewServiceModel
+              ? await this.deps.repository.previewServiceModel(claim, () => this.resolveServiceModelId())
+              : this.resolveServiceModelId();
+            return this.serviceModel(modelId, () => context.assertCurrent(), claim);
+          };
+          let planned = previewOrdinary
+            ? await previewModel()
+            : (this.deps.admitModel
+                ? await this.deps.admitModel(claim, input, () => context.assertCurrent())
+                : null)
+              ?? await this.admitServiceModel(claim, () => context.assertCurrent());
+          let inputBudget = await this.deps.resolveInputBudget?.(planned.modelId);
+          while (inputBudget !== undefined && input.reviewSegments && input.baseMessages
             && this.deps.repository.applyInputPlan) {
             const plan = selectMemoryReviewInputSegments(
               input.reviewSegments.map((segment) => segment.messages),
@@ -236,29 +270,41 @@ export class MemoryReviewWorker {
               ),
               input.reviewSegments.map((segment) => segment.sourceIds),
             );
-            if (plan.selected.length !== input.reviewSegments.length) {
-              const selected = claim.modelRecovery === undefined
-                ? plan.selected.map((index) => input.reviewSegments![index]!) : [];
-              const oversized = claim.modelRecovery === undefined
-                ? plan.oversized.map((index) => input.reviewSegments![index]!.turnId)
-                : [...claim.turnIds];
-              await this.deps.repository.applyInputPlan(claim, {
-                selectedTurnIds: selected.map((segment) => segment.turnId),
-                oversizedTurnIds: oversized,
-                modelId: admitted.modelId,
-                inputBudget,
-                now: this.now(),
-              });
-              if (selected.length === 0) return "unavailable";
-              input = { ...input,
-                messages: mergeMessagesPreservingInvariants(
-                  input.baseMessages,
-                  selected.flatMap((segment) => segment.messages),
-                ),
-                reviewSegments: selected,
-              };
+            if (plan.selected.length === input.reviewSegments.length) break;
+            if (previewOrdinary && bindingWasAccepted) throw new MemoryReviewError("source_changed");
+            const selected = claim.modelRecovery === undefined
+              ? plan.selected.map((index) => input.reviewSegments![index]!) : [];
+            const oversized = claim.modelRecovery === undefined
+              ? plan.oversized.map((index) => input.reviewSegments![index]!.turnId)
+              : [...claim.turnIds];
+            await this.deps.repository.applyInputPlan(claim, {
+              selectedTurnIds: selected.map((segment) => segment.turnId),
+              oversizedTurnIds: oversized,
+              modelId: planned.modelId,
+              inputBudget,
+              now: this.now(),
+            });
+            if (selected.length === 0) return "unavailable";
+            // The plan changes the durable claim. Reload its exact source
+            // snapshot and evidence instead of retaining messages, payer
+            // proof, or exposure dependencies from the released suffix.
+            input = await this.deps.repository.load(claim);
+            await context.assertCurrent();
+            if (!input.reviewSegments
+              || input.reviewSegments.length !== selected.length
+              || input.reviewSegments.some((segment, index) => segment.turnId !== selected[index]?.turnId)) {
+              throw new MemoryReviewError("source_changed");
             }
+            planned = await previewModel();
+            inputBudget = await this.deps.resolveInputBudget?.(planned.modelId);
           }
+          const admitted = previewOrdinary
+            ? (this.deps.admitModel
+                ? await this.deps.admitModel(claim, input, () => context.assertCurrent())
+                : null)
+              ?? await this.admitServiceModel(claim, () => context.assertCurrent())
+            : planned;
+          if (admitted.modelId !== planned.modelId) throw new MemoryReviewError("source_changed");
           let recoveryDispatch: Promise<void> | undefined;
           const beforeProviderDispatch = async () => {
             await context.assertCurrent();
@@ -356,6 +402,14 @@ export class MemoryReviewWorker {
     const modelId = this.deps.repository.bindServiceModel
       ? await this.deps.repository.bindServiceModel(claim, () => this.resolveServiceModelId())
       : this.resolveServiceModelId();
+    return this.serviceModel(modelId, assertCurrent, claim);
+  }
+
+  private serviceModel(
+    modelId: string,
+    assertCurrent: () => Promise<void>,
+    claim: MemoryReviewClaim,
+  ): AdmittedMemoryReviewModel {
     const invokeModel = this.createServiceInvoker(claim);
     return {
       modelId,

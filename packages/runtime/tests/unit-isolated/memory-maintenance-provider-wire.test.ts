@@ -221,7 +221,9 @@ describe("direct provider maintenance wires", () => {
           : lane.callType === "room_event_compaction" ? "The synthetic summary." : '{"operations":[]}';
         const endpoints: string[] = [];
         globalThis.fetch = (async (url, init) => {
-          const request = new Request(url, init);
+          const request = url instanceof Request
+            ? new Request(url, init)
+            : new Request(url.toString(), init);
           endpoints.push(new URL(request.url).hostname);
           const payload = await request.json() as { stream?: boolean; model: string };
           const choice = { index: 0, finish_reason: "stop" };

@@ -203,4 +203,52 @@ describe("personal Memory review funding adapter", () => {
     });
     expect((await admit(claim, { messages: [], memoryAccessEnvelope: envelope }, async () => {})).modelId).toBe("service-model");
   });
+
+  test("previews an ordinary payer/model without persisting its binding", async () => {
+    const proposed = {
+      version: 1 as const,
+      kind: "service" as const,
+      role: "memoryReview" as const,
+      modelId: "service-model",
+      inputCommitment: `hmac-sha256:${"r".repeat(43)}`,
+    };
+    const repo = repository();
+    let previews = 0;
+    let binds = 0;
+    repo.previewModelOperation = async (_claim, resolve) => {
+      previews += 1;
+      return resolve();
+    };
+    repo.bindModelOperation = async (_claim, resolve) => {
+      binds += 1;
+      return resolve();
+    };
+    const admit = createPersonalMemoryReviewAdmitter({
+      repository: repo, evidence: {} as never, budget: { maxVisitedRecords: 1, maxTraversalWork: 1 },
+      commitmentKey: new Uint8Array(32).fill(7), resolveServiceModel: () => "changed-service-model",
+      resolveExposureDependencies: async () => undefined,
+      openOperation: async (input) => {
+        const binding = await input.bind(async () => proposed);
+        return { binding, modelId: binding.modelId, humanUserId: null,
+          assertCurrent: async () => {}, assertExposure: async () => {} };
+      },
+    });
+
+    const input = {
+      messages: [new HumanMessage("retained exact evidence")],
+      memoryAccessEnvelope: envelope,
+      modelExposureDependencies: initial,
+    };
+    const preview = await admit(claim, input, async () => {}, { preview: true });
+
+    expect(preview.modelId).toBe(proposed.modelId);
+    expect({ previews, binds }).toEqual({ previews: 1, binds: 0 });
+    const admitted = await admit(claim, input, async () => {});
+    expect(admitted.modelId).toBe(proposed.modelId);
+    expect({ previews, binds }).toEqual({ previews: 1, binds: 1 });
+
+    delete repo.previewModelOperation;
+    expect(await failure(admit(claim, input, async () => {}, { preview: true })))
+      .toMatchObject({ message: "memory_review_binding_preview_unavailable" });
+  });
 });
