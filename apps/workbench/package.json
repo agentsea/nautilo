@@ -118,6 +118,7 @@
     "@types/three": "0.183.0",
     "@vitejs/plugin-react": "4.7.0",
     "happy-dom": "20.11.6",
+    "micromark-util-types": "2.0.2",
     "playwright": "1.59.1",
     "tailwindcss": "4.2.2",
     "typescript": "5.9.3",
