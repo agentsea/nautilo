@@ -43,7 +43,7 @@ type Lefthook = {
 };
 
 describe("Encryption Wave 0 repository wiring", () => {
-  test("assurance is explicit, absent from developer gates, and runs nightly or manually", async () => {
+  test("assurance is explicit, absent from developer gates, and runs weekly or manually", async () => {
     const rootPackage = JSON.parse(await read("package.json")) as {
       scripts: Record<string, string>;
     };
@@ -124,7 +124,7 @@ describe("Encryption Wave 0 repository wiring", () => {
     expect(aggregateCheck).not.toContain("lattice-storage-integration");
 
     expect(assuranceWorkflow.on).toEqual({
-      schedule: [{ cron: "0 1 * * *" }],
+      schedule: [{ cron: "30 23 * * 0", timezone: "Europe/Athens" }],
       workflow_dispatch: null,
     });
     expect(Object.keys(assuranceWorkflow.jobs).sort()).toEqual([

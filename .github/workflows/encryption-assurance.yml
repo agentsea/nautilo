@@ -1,13 +1,14 @@
-name: Nightly encryption assurance
+name: Weekly encryption assurance
 
 "on":
-  # GitHub schedules use UTC: 01:00 UTC is 02:00 CET / 03:00 CEST.
+  # Keep the Sunday 23:30 start fixed in Athens local time.
   schedule:
-    - cron: "0 1 * * *"
+    - cron: "30 23 * * 0"
+      timezone: "Europe/Athens"
   workflow_dispatch:
 
 concurrency:
-  group: nightly-encryption-assurance
+  group: weekly-encryption-assurance
   cancel-in-progress: false
 
 permissions:

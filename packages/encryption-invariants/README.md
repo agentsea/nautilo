@@ -33,8 +33,8 @@ references, and compares the generated report byte-for-byte.
 
 `encryption:indicators` runs `encryption:check`, the server access tests for
 invitations, enrollment, and moderation, decision coverage, real-boundary
-integration, and property tests. A separate GitHub workflow runs
-these indicators nightly, where failures remain visible without blocking
+integration, and property tests. A separate GitHub workflow runs these
+indicators Sundays at 23:30 Athens time. Failures remain visible without blocking
 ordinary development or PR merges. `encryption:assurance` adds mutation testing
 for an explicit complete local audit. Mutation assurance is scheduled only on
 the first day of each month and remains manually dispatchable. Neither command

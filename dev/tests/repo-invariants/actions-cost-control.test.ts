@@ -284,7 +284,7 @@ describe("GitHub Actions cost controls", () => {
     expect(desktopText).not.toContain("TURBO_SCM_BASE: HEAD^");
   });
 
-  test("nightly indicators and monthly mutation assurance are independently dispatchable", async () => {
+  test("indicators and on-demand mutation assurance are independently dispatchable", async () => {
     const nightly = await workflow("encryption-assurance.yml");
     const mutation = await workflow("lattice-mutation-assurance.yml");
     const mutationText = await source(
@@ -292,7 +292,7 @@ describe("GitHub Actions cost controls", () => {
     );
 
     expect(nightly.on).toEqual({
-      schedule: [{ cron: "0 1 * * *" }],
+      schedule: [{ cron: "30 23 * * 0", timezone: "Europe/Athens" }],
       workflow_dispatch: null,
     });
     expect(Object.keys(nightly.jobs).sort()).toEqual([
