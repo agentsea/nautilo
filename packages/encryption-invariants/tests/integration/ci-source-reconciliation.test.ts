@@ -6,6 +6,8 @@ import {
   REVIEWED_CI_SOURCE_RECONCILIATION_ALARMS,
   SUPERSEDED_CI_SOURCE_RECONCILIATION_LOCATORS,
 } from "../../baseline/reviewed-ci-source-reconciliation";
+import { SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS } from
+  "../../baseline/reviewed-main-2026-11-30-source-alarms";
 import {
   CURRENT_SOURCE_ALARM_REVIEWS,
   inspectSourceAlarmReviews,
@@ -82,19 +84,30 @@ describe("current source alarm reconciliation", () => {
       expect(observed.has(locator)).toBe(replacementLocators.has(locator));
     }
     for (const review of REVIEWED_CI_SOURCE_RECONCILIATION_ALARMS) {
-      expect(observed.has(review.locator)).toBe(true);
-      expect(CURRENT_SOURCE_ALARM_REVIEWS.filter((candidate) =>
-        candidate.locator === review.locator)).toEqual([review]);
+      if (SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS.has(review.locator)) {
+        expect(CURRENT_SOURCE_ALARM_REVIEWS).not.toContainEqual(review);
+        expect(CURRENT_SOURCE_ALARM_REVIEWS.filter((candidate) =>
+          candidate.locator === review.locator)).toHaveLength(
+            observed.has(review.locator) ? 1 : 0,
+          );
+      } else {
+        expect(observed.has(review.locator)).toBe(true);
+        expect(CURRENT_SOURCE_ALARM_REVIEWS.filter((candidate) =>
+          candidate.locator === review.locator)).toEqual([review]);
+      }
     }
 
+    const currentCiReviews = REVIEWED_CI_SOURCE_RECONCILIATION_ALARMS.filter(
+      (review) => !SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS.has(review.locator),
+    );
     const reconciledAlarms = scan.alarms.filter((alarm) =>
-      REVIEWED_CI_SOURCE_RECONCILIATION_ALARMS.some((review) =>
+      currentCiReviews.some((review) =>
         review.locator === alarm.locator
       )
     );
     expect(inspectSourceAlarmReviews(
       reconciledAlarms,
-      REVIEWED_CI_SOURCE_RECONCILIATION_ALARMS,
+      currentCiReviews,
     ).errors).toEqual([]);
   });
 

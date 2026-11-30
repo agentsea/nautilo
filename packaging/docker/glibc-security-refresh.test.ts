@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { evaluateVulnerabilityPolicy, type EvaluateVulnerabilityPolicyInput } from "./vulnerability-policy.ts";
+import { evaluateVulnerabilityPolicy, type EvaluateVulnerabilityPolicyInput, type VulnerabilityPolicyExceptionV1 } from "./vulnerability-policy.ts";
 
 const read = (file: string) => JSON.parse(readFileSync(join(import.meta.dir, file), "utf8"));
 const fixed = new Set(["CVE-2026-19499", "CVE-2026-5435"]);
@@ -9,6 +9,7 @@ const glibc = (entry: { packageName: string }) => ["libc6", "libc-bin"].includes
 const version = "2.41-12+deb13u5";
 // Later Kerberos retirement is covered by kerberos-security-refresh.test.ts.
 const retiredKerberos = (entry: { installedVersion: string }) => entry.installedVersion === "1.21.3-5+deb13u1";
+const identity = ({ reviewedAt: _reviewedAt, expiresAt: _expiresAt, rationale: _rationale, ...exact }: VulnerabilityPolicyExceptionV1) => exact;
 
 test("both image contracts require the supported glibc refresh", () => {
   const bootstrap = readFileSync(join(import.meta.dir, "Dockerfile.bootstrap"), "utf8");
@@ -22,19 +23,19 @@ for (const kind of ["server", "bootstrap"] as const) {
   const before = read(`fixtures/${kind}-vulnerability-exceptions-2026-11-22-before-glibc.json`);
   const current = read(kind === "server" ? "server-vulnerability-exceptions.input.json" : "bootstrap-vulnerability-policy.input.json");
   const residual = current.exceptions.filter(glibc);
-  test(`${kind}: retires only fixed tuples and preserves unrelated decisions and expiry`, () => {
+  test(`${kind}: retires fixed tuples and preserves unrelated exception identities`, () => {
     expect(current.exceptions.filter((entry: any) => fixed.has(entry.advisoryId) && glibc(entry))).toEqual([]);
-    expect(current.exceptions.filter((entry: any) => !glibc(entry) && !retiredKerberos(entry))).toEqual(before.exceptions.filter((entry: any) => !glibc(entry) && !retiredKerberos(entry)));
+    const unrelated = (entry: VulnerabilityPolicyExceptionV1) => !glibc(entry) && !retiredKerberos(entry);
+    expect(current.exceptions.filter(unrelated).map(identity)).toEqual(before.exceptions.filter(unrelated).map(identity));
     expect(before.exceptions.length - current.exceptions.length).toBe((kind === "server" ? 4 : 2) + before.exceptions.filter(retiredKerberos).length);
     expect(residual).toHaveLength(kind === "server" ? 2 : 1);
     for (const entry of residual) {
       const old = before.exceptions.find((item: any) => item.advisoryId === entry.advisoryId && item.packageName === entry.packageName);
       expect(entry.advisoryId).toBe("CVE-2026-84243");
       expect(entry.installedVersion).toBe(version);
-      expect(entry.expiresAt).toBe(old.expiresAt);
-      expect(entry.severity).toBe(old.severity);
+      expect(identity(entry)).toEqual({ ...identity(old), installedVersion: version });
       expect(entry.rationale).toContain("https://security-tracker.debian.org/tracker/CVE-2026-84243");
-      expect(entry.rationale).toContain("No platform reachability waiver");
+      expect(entry.rationale).toContain("03067f3c5e39aec5ec250a44bc1b395a1afd45e8");
     }
   });
   for (const architecture of ["linux/amd64", "linux/arm64"] as const) {

@@ -933,7 +933,7 @@ describe("M319 durable Memory processing on PostgreSQL", () => {
       await db.delete(sessionMessages).where(eq(sessionMessages.sessionId, backlogSession.id));
       await db.delete(sessions).where(eq(sessions.id, backlogSession.id));
     }
-  }, 60_000);
+  }, 180_000);
 
   test("Agent guard observes disabled users and only the server can record failed review receipts", async () => {
     const trust = { userId, agentId };

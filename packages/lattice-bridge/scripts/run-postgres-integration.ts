@@ -25,13 +25,18 @@ import { waitForFinalPostgres } from "./postgres-integration-readiness";
 
 const REPO_ROOT = resolve(import.meta.dir, "../../..");
 const INIT_SCRIPT = resolve(REPO_ROOT, "infra/postgres-init.sh");
+const MIGRATIONS_DIRECTORY = resolve(REPO_ROOT, "packages/db/src/migrations");
+const DISPOSABLE_INSTANCE_ID = "lattice-bridge-integration";
+const SERVER_ACCESS_FLAG = "--with-server-access";
 const CONTAINER_NAME =
   `nautilo-lattice-bridge-test-${process.pid}-${Date.now()}`;
 const POSTGRES_IMAGE =
   process.env["LATTICE_BRIDGE_TEST_POSTGRES_IMAGE"]
   ?? "pgvector/pgvector:pg17";
 const LATTICE_BACKUP_TABLES = CRYPTO_STORAGE_TABLE_NAMES;
-const requestedTestPaths = process.argv.slice(2);
+const testArguments = process.argv.slice(2);
+const withServerAccess = testArguments.includes(SERVER_ACCESS_FLAG);
+const requestedTestPaths = testArguments.filter((argument) => argument !== SERVER_ACCESS_FLAG);
 const resetToken = randomBytes(32).toString("hex");
 
 function ephemeralPassword(): string {
@@ -61,6 +66,23 @@ export function buildDisposablePostgresTestEnv(
   };
 }
 
+export function buildDisposableServerAccessTestEnv(
+  urls: DisposableResetUrls,
+  env: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  return {
+    ...buildDisposablePostgresTestEnv(urls, env),
+    NAUTILO_INSTANCE_ID: DISPOSABLE_INSTANCE_ID,
+    NAUTILO_DB_BOOTSTRAP: "container",
+    NAUTILO_MIGRATIONS_DIR: MIGRATIONS_DIRECTORY,
+    NAUTILO_TEST_REAL_LOGTO: "0",
+    DB_DIRECT_CONNECTION: urls.app,
+    DB_CONNECTION_STRING: urls.app,
+    DB_AGENT_DIRECT_CONNECTION: urls.agent,
+    DB_AGENT_CONNECTION_STRING: urls.agent,
+  };
+}
+
 export async function migrateDisposablePostgres(
   migrationUrl: string,
   migrate: (
@@ -71,7 +93,7 @@ export async function migrateDisposablePostgres(
   const client = postgres(migrationUrl, { max: 1, onnotice: () => {} });
   try {
     await migrate(drizzle(client), {
-      migrationsFolder: resolve(REPO_ROOT, "packages/db/src/migrations"),
+      migrationsFolder: MIGRATIONS_DIRECTORY,
     });
   } finally {
     await client.end();
@@ -193,7 +215,7 @@ export function provisionPrivilegedMigrationRoles(
 export function buildDisposableInstanceIdentitySql(): string {
   return `
 INSERT INTO public.nautilo_instance_identity (id, instance_id)
-VALUES ('self', 'lattice-bridge-integration')
+VALUES ('self', '${DISPOSABLE_INSTANCE_ID}')
 ON CONFLICT (id) DO NOTHING;
 `.trim();
 }
@@ -377,6 +399,15 @@ function verifyCryptoBackupRestore(
   resetDisposablePostgresDatabase(urls, env);
 }
 
+function runBunTests(env: NodeJS.ProcessEnv, testPaths: readonly string[]): number {
+  const result = spawnSync(
+    "bun",
+    ["test", "--timeout", "60000", "--max-concurrency", "1", ...testPaths],
+    { cwd: REPO_ROOT, env, stdio: "inherit" },
+  );
+  return result.status ?? 1;
+}
+
 async function main(): Promise<number> {
   const dockerEnv = {
     ...process.env,
@@ -486,26 +517,25 @@ async function main(): Promise<number> {
       [DISPOSABLE_RESET_TOKEN_ENV]: resetToken,
       [DISPOSABLE_RESET_PORT_ENV]: port,
     });
-    const result = spawnSync(
-      "bun",
-      [
-        "test",
-        "--timeout",
-        "60000",
-        "--max-concurrency",
-        "1",
-        ...(requestedTestPaths.length === 0
-          ? ["packages/lattice-bridge/tests/integration/"]
-          : requestedTestPaths),
-      ],
-      {
-        cwd: REPO_ROOT,
-        env: testEnv,
-        stdio: "inherit",
-      },
+    const storageStatus = runBunTests(
+      testEnv,
+      requestedTestPaths.length === 0 ? ["packages/lattice-bridge/tests/integration/"] : requestedTestPaths,
     );
-    if (result.status === 0) verifyCryptoBackupRestore(urls, testEnv);
-    return result.status ?? 1;
+    if (storageStatus !== 0) return storageStatus;
+    verifyCryptoBackupRestore(urls, testEnv);
+    if (!withServerAccess) return 0;
+
+    const accessEnv = buildDisposableServerAccessTestEnv(urls, testEnv);
+    const trustStatus = runBunTests(accessEnv, [
+      "packages/trust/tests/integration/enrollment-review.integration.test.ts",
+      "packages/trust/tests/integration/moderation.integration.test.ts",
+    ]);
+    if (trustStatus !== 0) return trustStatus;
+
+    // The server fixture installs process-wide identity stubs and seeds its
+    // own authorization graph from the pristine disposable template.
+    resetDisposablePostgresDatabase(urls, testEnv);
+    return runBunTests(accessEnv, ["packages/server/tests/integration/recoverable-invites.integration.test.ts"]);
   } catch (error) {
     try {
       const logs = run("docker", ["logs", CONTAINER_NAME]);

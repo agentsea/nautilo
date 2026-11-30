@@ -76,6 +76,11 @@ import {
 import { REVIEWED_TASK_RUNTIME_SIGNER_DTO_LOCATORS } from
   "../../baseline/reviewed-task-runtime-signer-dto";
 import { REVIEWED_CI_DTO_REPLACEMENTS } from "../../baseline/reviewed-ci-dto";
+import { REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS } from "../../baseline/reviewed-manual-memory-recovery";
+import {
+  REVIEWED_MAIN_2026_11_30_SOURCE_ALARMS,
+  SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS,
+} from "../../baseline/reviewed-main-2026-11-30-source-alarms";
 import { REVIEWED_RELEASE_RECONCILIATION_DTO_DECLARATIONS } from
   "../../baseline/reviewed-release-reconciliation-dto";
 import type { DtoDeclaration } from "../../src/node/dto-inventory";
@@ -287,6 +292,14 @@ describe("reviewed main 2026-08-29 encryption inventory", () => {
     ]);
 
     for (const declaration of REVIEWED_MAIN_2026_08_29_DTO_DECLARATIONS) {
+      const manualRecovery = REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS.find(
+        (current) => current.locator === declaration.locator,
+      );
+      if (manualRecovery) {
+        expect(DTO_BASELINE_DECLARATIONS.filter((entry) => entry.locator === declaration.locator))
+          .toEqual([manualRecovery]);
+        continue;
+      }
       if (SUPERSEDED_MAIN_2026_10_13_DTO_LOCATORS.has(declaration.locator)) {
         const current = DTO_BASELINE_DECLARATIONS.filter((candidate) =>
           candidate.locator === declaration.locator
@@ -403,6 +416,14 @@ describe("reviewed main 2026-08-29 encryption inventory", () => {
       )).toBe(true);
     }
     for (const locator of SUPERSEDED_MAIN_2026_08_29_DTO_LOCATORS) {
+      const manualRecovery = REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS.find(
+        (current) => current.locator === locator,
+      );
+      if (manualRecovery) {
+        expect(DTO_BASELINE_DECLARATIONS.filter((entry) => entry.locator === locator))
+          .toEqual([manualRecovery]);
+        continue;
+      }
       if (SUPERSEDED_MAIN_2026_10_13_DTO_LOCATORS.has(locator)) {
         expectCurrentDtoLeaves(locator, REVIEWED_MAIN_2026_10_13_DTO_REPLACEMENTS
           .filter((candidate) => candidate.locator === locator));
@@ -528,6 +549,11 @@ describe("reviewed main 2026-08-29 encryption inventory", () => {
     }
 
     for (const review of REVIEWED_MAIN_2026_08_29_SOURCE_ALARMS) {
+      if (SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS.has(review.locator)) {
+        expect(CURRENT_SOURCE_ALARM_REVIEWS.filter((current) => current.locator === review.locator))
+          .toEqual(REVIEWED_MAIN_2026_11_30_SOURCE_ALARMS.filter((current) => current.locator === review.locator));
+        continue;
+      }
       if (
         SUPERSEDED_M300_SOURCE_ALARM_LOCATORS.has(review.locator)
         || SUPERSEDED_MAIN_2026_09_03_SOURCE_ALARM_LOCATORS.has(review.locator)

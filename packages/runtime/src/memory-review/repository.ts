@@ -433,8 +433,9 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
       AND t.accepted_model_binding->>'modelId'<>${currentServiceModelId}
     )`;
     const candidates = await this.db.execute<{ id: string }>(sql`
-      SELECT t.id FROM memory_review_turns t
-      WHERE t.receipt_id IS NULL
+      WITH candidate_heads AS MATERIALIZED (
+        SELECT t.* FROM memory_review_turns t
+        WHERE t.receipt_id IS NULL
         AND (t.failure_code IS NULL
           OR (t.failure_code='publication_uncertain' AND t.retry_at IS NULL)
           OR ${recoveryPending}
@@ -455,7 +456,9 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
               AND p.state IN ('completed','interrupted') AND p.attempt_id IS NOT NULL
               AND p.retry_at IS NULL
               AND (p.lease_until IS NULL OR p.lease_until <= ${now.toISOString()})))
-        AND (${recoveryPending} OR ${recoveryNeedsHold} OR ${automaticModelRecovery}
+      )
+      SELECT t.id FROM candidate_heads t
+      WHERE (${recoveryPending} OR ${recoveryNeedsHold} OR ${automaticModelRecovery}
           OR (t.failure_code='publication_uncertain' AND t.retry_at IS NULL)
           OR (SELECT coalesce(sum(c.has_human),0) FROM memory_review_turns c
           WHERE c.session_id=t.session_id AND c.agent_id=t.agent_id AND c.owner_id=t.owner_id

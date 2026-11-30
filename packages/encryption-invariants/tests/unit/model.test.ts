@@ -146,6 +146,18 @@ describe("coverage model validation", () => {
       cleanupContract: "Nautilo retains no server-side copy.",
       migrationState: "not_applicable",
     })).toEqual({ ok: true });
+
+    expect(validateCoverageEntry({
+      ...commonEntry,
+      id: "db.control-plane.operation",
+      locator: "control_plane_operations.request",
+      classification: "server_readable",
+      accessAuthority: "The authenticated server operation owner may read this control-plane request.",
+      plaintextReason: "The server must route and authorize the current control-plane operation.",
+      accessTestEvidence: ["packages/server/tests/integration/control-plane-access.test.ts"],
+      releaseImpact: "blocks_whole_product_claim",
+      migrationState: "not_applicable",
+    })).toEqual({ ok: true });
   });
 
   test("rejects protected entries without implemented bridge and negative evidence", () => {

@@ -7,6 +7,7 @@ import { readMigrationFilesWithPrivilegeCompat } from "../../../db/src/utils/mig
 import {
   buildDisposableTemplateSql,
   buildDisposablePostgresTestEnv,
+  buildDisposableServerAccessTestEnv,
   buildDisposableInstanceIdentitySql,
   migrateDisposablePostgres,
   provisionDisposableInstanceIdentity,
@@ -61,6 +62,30 @@ describe("disposable Postgres migration role provisioning", () => {
       ...disposableUrls,
       crypto: disposableUrls.app,
     }, disposableAuthority)).toThrow("crypto database URL is outside");
+  });
+
+  test("binds access-authority suites to the marked fixture and stub identity provider", () => {
+    const outside = "postgres://nautilo:outside@qa.example.com:55433/nautilo";
+    const env = buildDisposableServerAccessTestEnv(disposableUrls, {
+      ...disposableAuthority,
+      NAUTILO_INSTANCE_ID: "outside",
+      NAUTILO_TEST_REAL_LOGTO: "1",
+      DB_DIRECT_CONNECTION: outside,
+      DB_CONNECTION_STRING: outside,
+      DB_AGENT_DIRECT_CONNECTION: outside,
+      DB_AGENT_CONNECTION_STRING: outside,
+    });
+
+    expect(env["NAUTILO_INSTANCE_ID"]).toBe("lattice-bridge-integration");
+    expect(buildDisposableInstanceIdentitySql()).toContain(`'${env["NAUTILO_INSTANCE_ID"]}'`);
+    expect(env["NAUTILO_DB_BOOTSTRAP"]).toBe("container");
+    expect(env["NAUTILO_MIGRATIONS_DIR"]).toBe(resolve(import.meta.dir, "../../../db/src/migrations"));
+    expect(env["NAUTILO_TEST_REAL_LOGTO"]).toBe("0");
+    expect(env["DB_DIRECT_CONNECTION"]).toBe(disposableUrls.app);
+    expect(env["DB_CONNECTION_STRING"]).toBe(disposableUrls.app);
+    expect(env["DB_AGENT_DIRECT_CONNECTION"]).toBe(disposableUrls.agent);
+    expect(env["DB_AGENT_CONNECTION_STRING"]).toBe(disposableUrls.agent);
+    expect(() => buildDisposableServerAccessTestEnv(disposableUrls, {})).toThrow("container authority is missing");
   });
 
   test("routes canonical privilege-compatible migrations through the Drizzle session", async () => {

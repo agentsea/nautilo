@@ -45,7 +45,7 @@ export interface LocalPostgresProbeSpec {
 }
 
 export interface LocalPostgresProbeClient {
-  query(text: string, params: readonly number[]): Promise<ReadonlyArray<Record<string, unknown>>>;
+  runProbe(kind: LocalPostgresProbeSpec["query"]): Promise<ReadonlyArray<Record<string, unknown>>>;
   close(): Promise<void>;
 }
 
@@ -56,14 +56,6 @@ export type LocalPostgresProbeConnect = (options: {
   password: string;
   database: string;
 }) => LocalPostgresProbeClient;
-
-const LOCAL_PROBE_QUERIES: Record<
-  LocalPostgresProbeSpec["query"],
-  { text: string; params: readonly number[] }
-> = {
-  "select-1": { text: "SELECT 1 AS ok", params: [] },
-  parameterized: { text: "SELECT $1::int AS ok", params: [1] },
-};
 
 export function buildLocalPostgresProbeSpecs(port: number): {
   appRoles: LocalPostgresProbeSpec[];
@@ -107,9 +99,12 @@ export const localPostgresProbeConnect = (
     onnotice: () => {},
     connection: { application_name: "nautilo-dev.runtime-acceptance" },
   });
+  const run = {
+    "select-1": () => sql`SELECT 1 AS ok`,
+    parameterized: () => sql`SELECT ${1}::int AS ok`,
+  };
   return {
-    query: async (text, params) =>
-      [...(await sql.unsafe(text, [...params], { prepare: true }))] as Array<Record<string, unknown>>,
+    runProbe: async (kind) => [...await run[kind]()],
     close: () => sql.end({ timeout: endTimeoutSeconds }),
   };
 };
@@ -129,7 +124,6 @@ export async function runLocalPostgresProbe(
   if (password === undefined || password === "") {
     return { code: 1, stderr: `${spec.passwordEnv} is not set` };
   }
-  const { text, params } = LOCAL_PROBE_QUERIES[spec.query];
   let client: LocalPostgresProbeClient | undefined;
   try {
     client = connect({
@@ -139,7 +133,7 @@ export async function runLocalPostgresProbe(
       password,
       database: spec.database,
     });
-    const rows = await client.query(text, params);
+    const rows = await client.runProbe(spec.query);
     const ok = rows[0]?.["ok"];
     if (rows.length !== 1 || Number(ok) !== 1) {
       return { code: 1, stderr: `unexpected probe result from ${spec.host}:${spec.port}` };

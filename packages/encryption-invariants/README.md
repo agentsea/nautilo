@@ -31,14 +31,18 @@ migration tail, inventories exact Drizzle insert/update/delete writers, audits
 structural HTTP/WS/SSE DTO and source declarations, rejects activation
 references, and compares the generated report byte-for-byte.
 
-`encryption:indicators` runs `encryption:check`, decision coverage,
-real-boundary integration, and property tests. A separate GitHub workflow runs
-these indicators nightly, where failures remain visible without blocking
+`encryption:indicators` runs `encryption:check`, the server access tests for
+invitations, enrollment, and moderation, decision coverage, real-boundary
+integration, and property tests. A separate GitHub workflow runs these
+indicators Sundays at 23:30 Athens time. Failures remain visible without blocking
 ordinary development or PR merges. `encryption:assurance` adds mutation testing
 for an explicit complete local audit. Mutation assurance also runs on demand
 through the separate GitHub Actions workflow. Neither command
 is part of commit hooks, pre-push, `ci-gates.sh all`, `ci:local`, or the
 pull-request aggregate.
+
+The same GitHub workflow runs the database-backed invite, enrollment, and
+moderation authority suites on disposable Postgres.
 
 `encryption:inventory` rewrites only
 `generated/encryption-coverage.md`. It does not update the baseline or accept a
@@ -73,14 +77,17 @@ surface must be reviewed and then handled explicitly:
 4. Register each open DTO leaf against either a concrete closed schema or its
    exact debt ID. A route-wide `unknown`, `json`, or wildcard declaration is
    rejected.
-5. Review every new or stale source alarm. The exact alarm locator snapshot is
+5. For server-readable admission or moderation data, record the exact
+   coordinates, current access authority, executable access tests, and impact
+   on the whole-product encryption guarantee.
+6. Review every new or stale source alarm. The exact alarm locator snapshot is
    committed so a hash cannot hide which call site changed. The initial exact
    alarm manifest records owned, release-blocking review debt separately from
    the semantic coverage registry: a mechanical `fetch`, file write, or log
    call is not automatically a distinct persisted-data surface. Later review
    replaces each alarm-debt closure with a semantic declaration or an exact
    reviewed exclusion; an unmapped alarm always fails the check.
-6. Run `encryption:inventory`, inspect the generated diff, then run
+7. Run `encryption:inventory`, inspect the generated diff, then run
    `encryption:check` and all five package assurance lanes.
 
 The generated report contains no timestamp or absolute checkout path. Baseline

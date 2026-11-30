@@ -3,7 +3,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import postgres from "postgres";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { eq } from "drizzle-orm";
-import { agentCryptoRuntimeStates, agents, cryptoObjects, namespaces, rooms, tasks, users } from "@nautilo/db";
+import { agentCryptoRuntimeStates, agents, cryptoObjects, namespaces, rooms, sessions, tasks, users } from "@nautilo/db";
 import { readDisposableCleanupUrls, withDisposableFixtureCleanup } from "../../scripts/disposable-postgres-cleanup";
 import { verifyDisposablePostgresAuthority } from "../../scripts/disposable-postgres-reset";
 
@@ -36,6 +36,8 @@ test("administrative fixture cleanup preserves restricted receipt ACLs and RLS",
   const [namespace] = await db.insert(namespaces).values({ scope: "room", label: "Cleanup regression" }).returning();
   const [room] = await db.insert(rooms).values({ ownerId: user!.id, namespaceId: namespace!.id,
     type: "private", label: "Cleanup regression", graphThreadId: `cleanup:${randomUUID()}` }).returning();
+  const [session] = await db.insert(sessions).values({ ownerId: user!.id, roomId: room!.id,
+    threadId: `cleanup:${randomUUID()}` }).returning();
   const objectId = `cleanup:${randomUUID()}`;
   await db.insert(cryptoObjects).values({ objectId, payloadHash: Buffer.alloc(32), payloadBytes: Buffer.from([1]) });
   const [agent] = await db.insert(agents).values({ handle: `cleanup-${randomUUID()}` }).returning();
@@ -50,8 +52,11 @@ test("administrative fixture cleanup preserves restricted receipt ACLs and RLS",
   expect(runtimeFailure).toBeInstanceOf(Error);
   const taskFailure = await db.delete(tasks).where(eq(tasks.id, task!.id)).catch((error: unknown) => error);
   expect(taskFailure).toBeInstanceOf(Error);
-  const originalFailure = await db.delete(rooms).where(eq(rooms.id, room!.id)).catch((error: unknown) => error);
-  expect(originalFailure).toBeInstanceOf(Error);
+  const roomFailure = await db.delete(rooms).where(eq(rooms.id, room!.id)).catch((error: unknown) => error);
+  expect(roomFailure).toBeInstanceOf(Error);
+  expect(roomFailure).toMatchObject({
+    cause: { code: "23503", constraint_name: "sessions_room_id_rooms_id_fk" },
+  });
   const cryptoFailure = await db.delete(cryptoObjects).where(eq(cryptoObjects.objectId, objectId)).catch((error: unknown) => error);
   expect(cryptoFailure).toBeInstanceOf(Error);
   await withDisposableFixtureCleanup(admin, async transaction => {
@@ -68,6 +73,7 @@ test("administrative fixture cleanup preserves restricted receipt ACLs and RLS",
     await cleanup.delete(tasks).where(eq(tasks.id, task!.id));
     await cleanup.delete(agentCryptoRuntimeStates).where(eq(agentCryptoRuntimeStates.agentId, agent!.id));
     await cleanup.delete(agents).where(eq(agents.id, agent!.id));
+    await cleanup.delete(sessions).where(eq(sessions.id, session!.id));
     await cleanup.delete(rooms).where(eq(rooms.id, room!.id));
     await cleanup.delete(namespaces).where(eq(namespaces.id, namespace!.id));
     await cleanup.delete(users).where(eq(users.id, user!.id));
@@ -75,6 +81,7 @@ test("administrative fixture cleanup preserves restricted receipt ACLs and RLS",
   });
   expect(await aclSnapshot()).toEqual(before);
   expect(await db.select().from(tasks).where(eq(tasks.id, task!.id))).toHaveLength(0);
+  expect(await db.select().from(sessions).where(eq(sessions.id, session!.id))).toHaveLength(0);
   expect(await db.select().from(rooms).where(eq(rooms.id, room!.id))).toHaveLength(0);
   expect(await db.select().from(cryptoObjects).where(eq(cryptoObjects.objectId, objectId))).toHaveLength(0);
 });

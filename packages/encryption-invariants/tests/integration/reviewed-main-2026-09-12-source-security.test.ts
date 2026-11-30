@@ -11,6 +11,8 @@ import {
 } from "../../baseline/reviewed-main-2026-09-12-source-alarms";
 import { SUPERSEDED_CI_SOURCE_RECONCILIATION_LOCATORS } from
   "../../baseline/reviewed-ci-source-reconciliation";
+import { SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS } from
+  "../../baseline/reviewed-main-2026-11-30-source-alarms";
 import {
   CURRENT_SOURCE_ALARM_REVIEWS,
   inspectSourceAlarmReviews,
@@ -129,6 +131,7 @@ describe("reviewed main 2026-09-12 source-alarm reconciliation", () => {
     const ownedLocators = new Set(REVIEWED_MAIN_2026_09_12_SOURCE_ALARMS
       .filter((review) =>
         !SUPERSEDED_CI_SOURCE_RECONCILIATION_LOCATORS.has(review.locator)
+        && !SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS.has(review.locator)
       )
       .map((review) => review.locator));
     const ownedAlarms = [...ownedLocators].map((locator) => {
@@ -153,6 +156,7 @@ describe("reviewed main 2026-09-12 source-alarm reconciliation", () => {
       ownedAlarms,
       REVIEWED_MAIN_2026_09_12_SOURCE_ALARMS.filter((review) =>
         !SUPERSEDED_CI_SOURCE_RECONCILIATION_LOCATORS.has(review.locator)
+        && !SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS.has(review.locator)
       ),
     ).errors).toEqual([]);
 

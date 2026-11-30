@@ -1,5 +1,6 @@
 import { REVIEWED_PAID_SERVICE_FUNDING_SOURCE_ALARMS, SUPERSEDED_PAID_SERVICE_FUNDING_SOURCE_ALARM_LOCATORS } from "../../baseline/reviewed-paid-service-funding-source-alarms";
 import { CHATGPT_PLAN_SOURCE_ALARMS } from "../../baseline/reviewed-chatgpt-plan-coverage";
+import { MINDSWAPPER_CREDENTIAL_SOURCE_ALARMS } from "../../baseline/reviewed-mindswapper-credential-boundaries";
 import { BOLTER_NATIVE_STORAGE_ALARMS } from "../../baseline/reviewed-bolter-native-storage";
 import { BOLTER_PLAINTEXT_SOURCE_ALARMS } from "../../baseline/reviewed-bolter-plaintext-carriers";
 import { reviewedExternalRoomSourceAlarms } from "../../baseline/reviewed-external-room-source-alarms";
@@ -34,6 +35,11 @@ import {
   REVIEWED_CI_SOURCE_RECONCILIATION_ALARMS,
   SUPERSEDED_CI_SOURCE_RECONCILIATION_LOCATORS,
 } from "../../baseline/reviewed-ci-source-reconciliation";
+import {
+  REVIEWED_MAIN_2026_11_30_SOURCE_ALARMS,
+  SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS,
+} from "../../baseline/reviewed-main-2026-11-30-source-alarms";
+import { REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS } from "../../baseline/reviewed-memory-recovery-source-alarms";
 import {
   REVIEWED_TRUSTED_DEVELOPMENT_ENVIRONMENT_SOURCE_ALARMS,
   SUPERSEDED_TRUSTED_DEVELOPMENT_ENVIRONMENT_SOURCE_ALARM_LOCATORS,
@@ -384,6 +390,7 @@ describe("source alarm review closure", () => {
       .concat(REVIEWED_M321_SOURCE_ALARMS)
       .concat(REVIEWED_TASK_RESEARCH_SOURCE_ALARMS)
       .concat(CHATGPT_PLAN_SOURCE_ALARMS)
+      .concat(MINDSWAPPER_CREDENTIAL_SOURCE_ALARMS)
       .filter((review) =>
         !SUPERSEDED_MAIN_2026_09_09_DOCUMENTMEDIA_SOURCE_LOCATORS.has(review.locator)
         && !SUPERSEDED_MAIN_2026_09_09_MESSAGEBACKFILL_SOURCE_LOCATORS.has(review.locator)
@@ -404,6 +411,7 @@ describe("source alarm review closure", () => {
       .concat(REVIEWED_TASK_FOUNDATION_SOURCE_ALARMS)
       .filter((review) => !SUPERSEDED_PAID_SERVICE_FUNDING_SOURCE_ALARM_LOCATORS.has(review.locator))
       .concat(REVIEWED_PAID_SERVICE_FUNDING_SOURCE_ALARMS)
+      .concat(REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS)
       .filter((review) => !SUPERSEDED_TRUSTED_DEVELOPMENT_ENVIRONMENT_SOURCE_ALARM_LOCATORS.has(review.locator))
       .concat(REVIEWED_TRUSTED_DEVELOPMENT_ENVIRONMENT_SOURCE_ALARMS)
       .filter((review) =>
@@ -421,7 +429,11 @@ describe("source alarm review closure", () => {
       .filter((review) =>
         !SUPERSEDED_CI_SOURCE_RECONCILIATION_LOCATORS.has(review.locator)
       )
-      .concat(REVIEWED_CI_SOURCE_RECONCILIATION_ALARMS));
+      .concat(REVIEWED_CI_SOURCE_RECONCILIATION_ALARMS)
+      .filter((review) =>
+        !SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS.has(review.locator)
+      )
+      .concat(REVIEWED_MAIN_2026_11_30_SOURCE_ALARMS));
   });
 
   test("maps every exact baseline alarm to owned, release-blocking closure", () => {

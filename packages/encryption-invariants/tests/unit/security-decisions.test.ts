@@ -46,6 +46,18 @@ const serverEncryptedEntry = {
   clearConditions: ["Cleared when the owning work completes."],
 } as const;
 
+const serverReadableEntry = {
+  ...common,
+  classification: "server_readable",
+  migrationState: "not_applicable",
+  accessAuthority: "The authenticated server operation owner may read this control-plane request.",
+  plaintextReason: "The server must route and authorize the current control-plane operation.",
+  accessTestEvidence: [
+    "packages/encryption-invariants/tests/unit/security-decisions.test.ts",
+  ],
+  releaseImpact: "blocks_whole_product_claim",
+} as const;
+
 const validDebt = {
   id: "debt.db.example.secret",
   surface: "db",
@@ -291,6 +303,47 @@ describe("coverage entry security decisions", () => {
   ])("rejects invalid server-encrypted field %s", (field, value, error) => {
     onlyError(validateCoverageEntry({
       ...serverEncryptedEntry,
+      [field]: value,
+    }), error);
+  });
+
+  test("accepts exact database and wire server-readable contracts", () => {
+    expect(validateCoverageEntry(serverReadableEntry)).toEqual({ ok: true });
+    expect(validateCoverageEntry({
+      ...serverReadableEntry,
+      id: "wire.example.payload",
+      surface: "wire",
+      locator: "http:request_response:GET /api/example",
+    })).toEqual({ ok: true });
+  });
+
+  test.each([
+    ["surface", "processor", "server-readable coverage is limited to database or wire boundaries"],
+    ["accessAuthority", "short", "accessAuthority must describe the server access boundary"],
+    ["plaintextReason", "short", "plaintextReason must describe why server readability is required"],
+    ["accessTestEvidence", [], "accessTestEvidence must contain at least one executable test path"],
+    ["accessTestEvidence", ["../access.test.ts"], "accessTestEvidence must contain at least one executable test path"],
+    ["releaseImpact", "blocks_enabled_scope", "server-readable coverage must block the whole-product encryption claim"],
+    ["migrationState", "verified", "server-readable coverage is not an encryption migration state"],
+    ["keyFamily", "namespace_ai", "server-readable coverage cannot assert encryption protection"],
+    ["bridgeRepository", "packages/bridge/server.ts", "server-readable coverage cannot assert encryption protection"],
+    ["negativeTestEvidence", ["packages/bridge/negative.test.ts"], "server-readable coverage cannot assert encryption protection"],
+    ["representationScope", "ordinary_only", "server-readable coverage cannot assert encryption protection"],
+    ["supportsEncryptedMode", false, "server-readable coverage cannot assert encryption protection"],
+    ["keyCustody", "server_instance_commitment_key", "server-readable coverage cannot assert encryption protection"],
+    ["keyDerivation", "A domain-separated server-key derivation.", "server-readable coverage cannot assert encryption protection"],
+    ["algorithm", "AES-256-GCM", "server-readable coverage cannot assert encryption protection"],
+    ["envelopeVersion", 1, "server-readable coverage cannot assert encryption protection"],
+    ["nonceBytes", 12, "server-readable coverage cannot assert encryption protection"],
+    ["authenticationTagBytes", 16, "server-readable coverage cannot assert encryption protection"],
+    ["additionalAuthenticatedData", "A stable domain-separated envelope context.", "server-readable coverage cannot assert encryption protection"],
+    ["maximumStoredBytes", 4096, "server-readable coverage cannot assert encryption protection"],
+    ["plaintextContents", "A bounded ordinary control-plane payload.", "server-readable coverage cannot assert encryption protection"],
+    ["lifecycle", "Opened for one operation and then cleared.", "server-readable coverage cannot assert encryption protection"],
+    ["clearConditions", ["Cleared when the operation completes."], "server-readable coverage cannot assert encryption protection"],
+  ])("rejects invalid server-readable field %s", (field, value, error) => {
+    onlyError(validateCoverageEntry({
+      ...serverReadableEntry,
       [field]: value,
     }), error);
   });

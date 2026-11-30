@@ -1,13 +1,14 @@
-name: Nightly encryption assurance
+name: Weekly encryption assurance
 
 "on":
-  # GitHub schedules use UTC: 01:00 UTC is 02:00 CET / 03:00 CEST.
+  # Keep the Sunday 23:30 start fixed in Athens local time.
   schedule:
-    - cron: "0 1 * * *"
+    - cron: "30 23 * * 0"
+      timezone: "Europe/Athens"
   workflow_dispatch:
 
 concurrency:
-  group: nightly-encryption-assurance
+  group: weekly-encryption-assurance
   cancel-in-progress: false
 
 permissions:
@@ -268,5 +269,8 @@ jobs:
           path: ~/.bun/install/cache
           key: ${{ runner.os }}-${{ runner.arch }}-bun-${{ env.BUN_VERSION }}-${{ hashFiles('**/bun.lock') }}
 
-      - name: Test disposable Postgres lattice storage
-        run: bun run --cwd packages/lattice-bridge test:integration
+      - name: Build the server fixture's document runtime
+        run: bunx turbo run build --filter=@nautilo/office-docs
+
+      - name: Test disposable Postgres lattice storage and server access rules
+        run: bun run --cwd packages/lattice-bridge test:integration --with-server-access
