@@ -441,6 +441,7 @@ function generateBootstrapToken(): string {
 export function ensureBootstrapToken(
   profile: ComposeDriverProfile,
   home: string,
+  instanceEnvPath?: string,
 ): string {
   const existing = readBootstrapToken(profile.name, { home });
   const token = existing !== null && existing.length > 0
@@ -451,8 +452,9 @@ export function ensureBootstrapToken(
   }
 
   const instanceRoot = localInstanceRootDir(home, profile.instance_id);
-  const envPath = join(instanceRoot, "instance.env");
+  const envPath = instanceEnvPath ?? join(instanceRoot, "instance.env");
   ensurePrivateDirectorySync(instanceRoot);
+  if (instanceEnvPath !== undefined) ensurePrivateDirectorySync(dirname(envPath));
   const existingEnv = existsSync(envPath);
   if (existingEnv) secureFilesystemPathSync(envPath);
   const body = existingEnv ? readFileSync(envPath, "utf8") : "";
