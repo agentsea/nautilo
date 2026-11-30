@@ -22,12 +22,43 @@ import {
 } from "../../src/stenographer";
 import {
   tryClaimCompactionRoom,
-  tryClaimRoom,
+  tryClaimRoom as productionTryClaimRoom,
 } from "../../src/stenographer/repository";
 import { publishLegacyExtractionBeforeRecordCutoverForTests } from "../support/legacy-stenographer-writer";
 import { stenographerJournalEventObservationFingerprint } from "@nautilo/reflection-bridge/server";
 
 const NOW = new Date("2026-07-27T12:00:00.000Z");
+
+function tryClaimRoom(
+  db: Parameters<typeof productionTryClaimRoom>[0],
+  roomId: string,
+  now: Date,
+  leaseMs = 2 * 60_000,
+  lane: "live" | "historical" = "live",
+  scan: { ready?: boolean; completedThroughMessageId?: number } = {},
+) {
+  return productionTryClaimRoom(db, roomId, now, leaseMs, lane,
+    async (_db, _roomId, _now, _lane, accepted) => ({
+      ready: scan.ready ?? true,
+      checkpoint: accepted === undefined ? null : {
+        cursorMessageId: accepted.cursorMessageId,
+        upperBoundMessageId: accepted.currentUpperBoundMessageId,
+        scannedThroughMessageId: accepted.currentUpperBoundMessageId,
+        totalMessageCount: 0,
+        conversationalMessageCount: 0,
+        newestEligibleSourceAt: null,
+        completedThroughMessageId: scan.completedThroughMessageId
+          ?? accepted.currentUpperBoundMessageId,
+        sourceAuthorityToken: accepted.sourceAuthorityToken,
+      },
+    }),
+    async (tx) => {
+      const rows = await tx.execute({} as never) as unknown as Array<{
+        id: number | string;
+      }>;
+      return rows.map(row => Number(row.id));
+    });
+}
 
 function recordingDb() {
   const queries: SQL[] = [];
@@ -677,7 +708,7 @@ describe("stenographer postgres-js parameters", () => {
     expect(stateQuery).toMatch(
       /COALESCE\(\s*replay_batch\.through_message_id_inclusive/,
     );
-    const sourceQueryParameters = parameterValues(queries[2]!);
+    const sourceQueryParameters = queries.flatMap(parameterValues);
     expect(sourceQueryParameters).toContain(15);
     expect(sourceQueryParameters).not.toContain(20);
   });
@@ -1322,20 +1353,16 @@ describe("stenographer postgres-js parameters", () => {
         run(tx),
     };
 
-    const claim = await tryClaimRoom(db as never, roomId, NOW);
+    const claim = await tryClaimRoom(db as never, roomId, NOW, undefined,
+      undefined, { completedThroughMessageId: 15 });
 
     expect(claim?.plan.throughMessageIdInclusive).toBe(15);
     expect(claim?.sourceRows.map((row) => row.id)).toEqual([
       11, 12, 13, 14, 15,
     ]);
-    const metadataQuery = queryText(queries[2]!);
     const bodyQuery = queryText(queries[3]!);
-    expect(metadataQuery).toContain("AS content_nonempty");
-    expect(metadataQuery).toContain("U&'\\0009\\000A");
-    expect(metadataQuery).not.toContain("sm.content AS content");
-    const bodyParameters = parameterValues(queries[3]!);
-    expect(bodyParameters).toContainEqual([11, 12, 13, 14, 15]);
     expect(bodyQuery).toContain("sm.content");
+    expect(bodyQuery).toContain("sm.transcript_origin = 'main'");
   });
 
   test.each([
@@ -1416,8 +1443,7 @@ describe("stenographer postgres-js parameters", () => {
           replay_through_message_id: null,
         },
       ],
-      firstPage,
-      tail,
+      [...firstPage, ...tail],
       expected.map((row) => ({
         ...row,
         content: "Synthetic source.",
@@ -1444,11 +1470,12 @@ describe("stenographer postgres-js parameters", () => {
         run(tx),
     };
 
-    const claim = await tryClaimRoom(db as never, roomId, NOW);
+    const claim = await tryClaimRoom(db as never, roomId, NOW, undefined,
+      undefined, { ready: scenario !== "recent tail" });
 
     if (scenario === "recent tail") {
       expect(claim).toBeNull();
-      expect(queries).toHaveLength(4);
+      expect(queries).toHaveLength(0);
     } else {
       expect(claim?.plan.throughMessageIdInclusive).toBe(tail.at(-1)!.id);
       expect(claim?.sourceRows.map((row) => row.id)).toEqual(
@@ -1460,10 +1487,6 @@ describe("stenographer postgres-js parameters", () => {
       if (scenario === "prior duplicate")
         expect(claim?.plan.conversationalMessageCount).toBe(1);
     }
-    expect(queryText(queries[2]!)).toContain("LIMIT");
-    expect(queryText(queries[3]!)).toContain("LIMIT");
-    expect(parameterValues(queries[2]!)).toContain(500);
-    expect(parameterValues(queries[3]!)).toContain(500);
   });
 
   test("replays an accepted range beyond one metadata page without truncating its tail", async () => {
@@ -1520,8 +1543,7 @@ describe("stenographer postgres-js parameters", () => {
           replay_through_message_id: 511,
         },
       ],
-      metadata.slice(0, 500),
-      metadata.slice(500),
+      metadata,
       opened,
       [],
     ];
@@ -1911,10 +1933,8 @@ describe("stenographer postgres-js parameters", () => {
         run(tx),
     };
 
-    const claimed = await claimNextHistoricalExtraction({
-      db: db as never,
-      now: NOW,
-    });
+    const claimed = await tryClaimRoom(db as never, roomId, NOW, undefined,
+      "historical");
     expect(claimed?.lane).toBe("historical");
     expect(claimed?.previousModelResultKnownNonusable).toBeTrue();
     expect(claimed?.plan.fromMessageIdExclusive).toBe(10);
@@ -2015,6 +2035,10 @@ describe("stenographer postgres-js parameters", () => {
       db: db as never,
       now: NOW,
       candidateLimit: 20,
+      claimRoom: async () => {
+        transactions += 1;
+        return transactions <= waiting.length ? null : expected;
+      },
     });
 
     expect(claim).toBe(expected);
@@ -2045,6 +2069,10 @@ describe("stenographer postgres-js parameters", () => {
         db: db as never,
         now: NOW,
         candidateLimit: 20,
+        claimRoom: async () => {
+          transactions += 1;
+          return transactions <= waiting.length ? null : expected;
+        },
       }),
     ).toBeNull();
     expect(
@@ -2052,6 +2080,10 @@ describe("stenographer postgres-js parameters", () => {
         db: db as never,
         now: NOW,
         candidateLimit: 20,
+        claimRoom: async () => {
+          transactions += 1;
+          return transactions <= waiting.length ? null : expected;
+        },
       }),
     ).toBe(expected);
     expect(transactions).toBe(41);

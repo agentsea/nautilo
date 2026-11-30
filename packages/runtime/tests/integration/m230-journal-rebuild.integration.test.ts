@@ -47,6 +47,7 @@ import {
 import { editHumanRoomMessage } from "@nautilo/trust";
 import { createProductionReflectionMemoryRuntime } from "../../src/reflection/production-reflection-memory";
 import {
+  advanceExtractionMetadataScan,
   claimJournalRebuildExtraction,
   claimNextExtraction,
   failExtraction,
@@ -350,6 +351,114 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
       await holder.$client.end();
       await cleanupFixture(healthy);
       await cleanupFixture(blocked);
+    }
+  });
+
+  test("resumes a complete window beyond one thousand rows without an extra paid boundary", async () => {
+    const fixture = await makeFixture("long-window");
+    try {
+      await initializeFixtureJournal(fixture);
+      for (let offset = 0; offset < 1_001; offset += 250) {
+        await db.insert(sessionMessages).values(
+          Array.from({ length: Math.min(250, 1_001 - offset) }, (_, index) => ({
+            sessionId: fixture.sessionId,
+            role: "tool",
+            content: `tool evidence ${offset + index}`,
+            createdAt: new Date(MESSAGE_TIME.getTime() + offset + index + 1),
+          })),
+        );
+      }
+      const tail = await db.insert(sessionMessages).values(
+        Array.from({ length: 4 }, (_, index) => ({
+          sessionId: fixture.sessionId,
+          role: "user",
+          content: `later human ${index}`,
+          fingerprint: `fp:v1:later:${randomUUID()}`,
+          createdAt: new Date(MESSAGE_TIME.getTime() + 2_000 + index),
+        })),
+      ).returning({ id: sessionMessages.id });
+
+      expect(await claimJournalRebuildExtraction(fixture.roomId, {
+        db, now: FIRST_EXTRACTION_TIME,
+      })).toBeNull();
+      const firstProgress = (await readState(fixture.roomId))?.extractionScanProgress;
+      expect(firstProgress).toMatchObject({ version: 1, live: {
+        conversationalMessageCount: 1, completedThroughMessageId: null,
+      }, historical: null });
+      expect(typeof firstProgress?.live?.scannedThroughMessageId).toBe("number");
+      expect(await claimJournalRebuildExtraction(fixture.roomId, {
+        db, now: FIRST_EXTRACTION_TIME,
+      })).toBeNull();
+      const claim = await claimJournalRebuildExtraction(fixture.roomId, {
+        db, now: FIRST_EXTRACTION_TIME,
+      });
+      expect(claim).toMatchObject({
+        plan: { trigger: "count", throughMessageIdInclusive: tail.at(-1)!.id,
+          conversationalMessageCount: 5 },
+      });
+      expect(claim?.sourceRows).toHaveLength(1_006);
+      expect(await db.select({ id: roomJournalBatches.id }).from(roomJournalBatches)
+        .where(eq(roomJournalBatches.roomId, fixture.roomId))).toHaveLength(1);
+    } finally {
+      await cleanupFixture(fixture);
+    }
+  });
+
+  test("keeps live and historical scan checkpoints isolated while visits interleave", async () => {
+    const fixture = await makeFixture("interleaved-lanes");
+    try {
+      await initializeFixtureJournal(fixture);
+      let historicalTarget = fixture.messageId;
+      for (let offset = 0; offset < 600; offset += 200) {
+        const inserted = await db.insert(sessionMessages).values(
+          Array.from({ length: 200 }, (_, index) => ({
+            sessionId: fixture.sessionId,
+            role: "tool",
+            content: `historical tool ${offset + index}`,
+            createdAt: new Date(MESSAGE_TIME.getTime() + offset + index + 1),
+          })),
+        ).returning({ id: sessionMessages.id });
+        historicalTarget = inserted.at(-1)!.id;
+      }
+      await db.update(roomJournalState).set({
+        lastProcessedMessageId: historicalTarget,
+        historicalBackfillStatus: "pending",
+        historicalBackfillCursorMessageId: 0,
+        historicalBackfillTargetMessageId: historicalTarget,
+      }).where(eq(roomJournalState.roomId, fixture.roomId));
+      for (let offset = 0; offset < 600; offset += 200) {
+        await db.insert(sessionMessages).values(
+          Array.from({ length: 200 }, (_, index) => ({
+            sessionId: fixture.sessionId,
+            role: "tool",
+            content: `live tool ${offset + index}`,
+            createdAt: new Date(MESSAGE_TIME.getTime() + 1_000 + offset + index),
+          })),
+        );
+      }
+      const afterSilence = new Date(FIRST_EXTRACTION_TIME.getTime() + 5_000);
+      expect((await advanceExtractionMetadataScan(
+        db, fixture.roomId, afterSilence, "historical",
+      )).ready).toBe(false);
+      expect((await advanceExtractionMetadataScan(
+        db, fixture.roomId, afterSilence, "live",
+      )).ready).toBe(false);
+      expect((await advanceExtractionMetadataScan(
+        db, fixture.roomId, afterSilence, "historical",
+      )).ready).toBe(true);
+      expect((await advanceExtractionMetadataScan(
+        db, fixture.roomId, afterSilence, "live",
+      )).ready).toBe(true);
+
+      const progress = (await readState(fixture.roomId))?.extractionScanProgress;
+      expect(progress).toMatchObject({
+        version: 1,
+        historical: { cursorMessageId: 0, completedThroughMessageId: historicalTarget },
+        live: { cursorMessageId: historicalTarget },
+      });
+      expect(typeof progress?.live?.completedThroughMessageId).toBe("number");
+    } finally {
+      await cleanupFixture(fixture);
     }
   });
 

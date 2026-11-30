@@ -62,6 +62,26 @@ export type StenographerCompactionAcceptedPlan =
       previousRollupId: string | null;
     }>;
 
+/** One lane's operational-only, restart-safe metadata scan. */
+export type StenographerExtractionLaneScanProgress = Readonly<{
+  cursorMessageId: number;
+  upperBoundMessageId: number;
+  scannedThroughMessageId: number;
+  totalMessageCount: number;
+  conversationalMessageCount: number;
+  newestEligibleSourceAt: string | null;
+  completedThroughMessageId: number | null;
+  /** Stable while every source capable of changing the accepted window is unchanged. */
+  sourceAuthorityToken: string;
+}>;
+
+/** Lane-isolated scan checkpoints; never contains source text. */
+export type StenographerExtractionScanProgress = Readonly<{
+  version: 1;
+  live: StenographerExtractionLaneScanProgress | null;
+  historical: StenographerExtractionLaneScanProgress | null;
+}>;
+
 function productPolicy(tableName: string) {
   return pgPolicy(`${tableName}_product_all`, {
     as: "permissive",
@@ -96,6 +116,8 @@ export const roomJournalState = pgTable(
     lastProcessedAt: timestamp("last_processed_at", { withTimezone: true }),
     leaseToken: uuid("lease_token"),
     leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
+    extractionScanProgress: jsonb("extraction_scan_progress")
+      .$type<StenographerExtractionScanProgress>(),
     compactionAcceptedModelBinding: jsonb("compaction_accepted_model_binding").$type<MemoryOperationBinding>(),
     compactionAcceptedPlan: jsonb("compaction_accepted_plan").$type<StenographerCompactionAcceptedPlan>(),
     compactionLeaseToken: uuid("compaction_lease_token"),

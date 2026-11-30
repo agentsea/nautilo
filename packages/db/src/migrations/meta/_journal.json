@@ -2843,6 +2843,13 @@
       "when": 1796056742315,
       "tag": "0405_opposite_wildside",
       "breakpoints": true
+    },
+    {
+      "idx": 406,
+      "version": "7",
+      "when": 1796061637171,
+      "tag": "0406_spooky_the_captain",
+      "breakpoints": true
     }
   ]
 }

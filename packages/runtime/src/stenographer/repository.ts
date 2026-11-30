@@ -35,16 +35,17 @@ import {
   sessions,
   sql,
   type DirectDatabase,
+  type StenographerExtractionLaneScanProgress,
+  type StenographerExtractionScanProgress,
   type StenographerCompactionAcceptedPlan,
 } from "@nautilo/db";
 import { parseMemoryOperationBinding } from "@nautilo/types";
 import {
-  planStenographerBatch,
   takeConversationalBoundary,
   type StenographerBatchPlan,
   type StenographerSourceRow,
 } from "./batch-planner";
-import { STENOGRAPHER_MESSAGE_TRIGGER } from "./constants";
+import { STENOGRAPHER_MESSAGE_TRIGGER, STENOGRAPHER_SILENCE_MS } from "./constants";
 import type {
   EffectiveRoomEvent,
   RoomEventKind,
@@ -231,6 +232,8 @@ interface StateRow {
   replay_batch_last_error_at: string | Date | null;
   replay_batch_last_error_model_id: string | null;
   replay_through_message_id: number | string | null;
+  extraction_scan_progress: unknown;
+  source_authority_token: string;
   historical_backfill_status: "pending" | "completed" | "not_needed";
   historical_backfill_cursor_message_id: number | string | null;
   historical_backfill_target_message_id: number | string | null;
@@ -268,7 +271,7 @@ interface SourceMetadataDbRow {
   edit_revision: number | string;
 }
 
-const SOURCE_METADATA_PAGE_SIZE = 500;
+const SOURCE_METADATA_SCAN_PAGE_SIZE = 500;
 const CANDIDATE_SCAN_PAGES_PER_VISIT = 2;
 const extractionCandidateOffsets = new WeakMap<object, number>();
 const historicalCandidateOffsets = new WeakMap<object, number>();
@@ -1023,13 +1026,274 @@ async function loadPriorContextRows(
   return rowsFromExecute<SourceDbRow>(result).map(claimedSourceRow);
 }
 
+interface ExtractionScanStateRow {
+  kind: string;
+  suspended_at: string | Date | null;
+  has_agent: boolean;
+  last_processed_message_id: number | string;
+  historical_backfill_status: "pending" | "completed" | "not_needed";
+  historical_backfill_cursor_message_id: number | string | null;
+  historical_backfill_target_message_id: number | string | null;
+  lease_token: string | null;
+  lease_expires_at: string | Date | null;
+  extraction_retry_after: string | Date | null;
+  rebuild_requested_at: string | Date | null;
+  rebuild_target_message_id: number | string | null;
+  upper_bound_message_id: number | string | null;
+  replay_batch_status: "completed" | "failed" | "running" | null;
+  extraction_scan_progress: unknown;
+  source_authority_token: string;
+}
+
+function extractionLaneScanProgress(
+  value: unknown,
+): value is StenographerExtractionLaneScanProgress | null {
+  if (value === null) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  return Number.isSafeInteger(row["cursorMessageId"])
+    && Number.isSafeInteger(row["upperBoundMessageId"])
+    && Number.isSafeInteger(row["scannedThroughMessageId"])
+    && Number.isSafeInteger(row["totalMessageCount"])
+    && Number.isSafeInteger(row["conversationalMessageCount"])
+    && Number(row["cursorMessageId"]) >= 0
+    && Number(row["upperBoundMessageId"]) >= Number(row["cursorMessageId"])
+    && Number(row["scannedThroughMessageId"]) >= Number(row["cursorMessageId"])
+    && Number(row["scannedThroughMessageId"]) <= Number(row["upperBoundMessageId"])
+    && Number(row["totalMessageCount"]) >= 0
+    && Number(row["conversationalMessageCount"]) >= 0
+    && typeof row["sourceAuthorityToken"] === "string"
+    && (row["newestEligibleSourceAt"] === null
+      || typeof row["newestEligibleSourceAt"] === "string"
+        && Number.isFinite(new Date(row["newestEligibleSourceAt"]).getTime()))
+    && (row["completedThroughMessageId"] === null
+      || Number.isSafeInteger(row["completedThroughMessageId"])
+        && Number(row["completedThroughMessageId"]) > Number(row["cursorMessageId"])
+        && Number(row["completedThroughMessageId"]) <= Number(row["upperBoundMessageId"]));
+}
+
+function extractionScanProgress(value: unknown): StenographerExtractionScanProgress | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  if (row["version"] !== 1
+    || !extractionLaneScanProgress(row["live"])
+    || !extractionLaneScanProgress(row["historical"])) return null;
+  return row as unknown as StenographerExtractionScanProgress;
+}
+
+function scanIsDue(progress: StenographerExtractionLaneScanProgress, now: Date): boolean {
+  return progress.completedThroughMessageId !== null
+    && (progress.conversationalMessageCount >= STENOGRAPHER_MESSAGE_TRIGGER
+      || progress.conversationalMessageCount === 0
+      || progress.newestEligibleSourceAt !== null
+        && now.getTime() - new Date(progress.newestEligibleSourceAt).getTime()
+          >= STENOGRAPHER_SILENCE_MS);
+}
+
+type ExtractionMetadataScanResult = Readonly<{
+  ready: boolean;
+  checkpoint: StenographerExtractionLaneScanProgress | null;
+}>;
+
+export async function advanceExtractionMetadataScan(
+  db: DirectDatabase,
+  roomId: string,
+  now: Date,
+  lane: ExtractionClaim["lane"],
+  _acceptedContext?: Readonly<{
+    cursorMessageId: number;
+    currentUpperBoundMessageId: number;
+    sourceAuthorityToken: string;
+  }>,
+): Promise<ExtractionMetadataScanResult> {
+  return db.transaction(async (tx) => {
+    const cursorExpression = lane === "live"
+      ? sql`rjs.last_processed_message_id`
+      : sql`rjs.historical_backfill_cursor_message_id`;
+    const pendingUpperBoundExpression = lane === "live"
+      ? sql`(SELECT MAX(sm.id) FROM sessions s
+          INNER JOIN session_messages sm ON sm.session_id = s.id
+          WHERE s.room_id = r.id AND sm.id > rjs.last_processed_message_id)`
+      : sql`rjs.historical_backfill_target_message_id`;
+    const [state] = rowsFromExecute<ExtractionScanStateRow>(await tx.execute(sql`
+      SELECT r.kind, rjs.suspended_at, rjs.last_processed_message_id,
+        rjs.historical_backfill_status, rjs.historical_backfill_cursor_message_id,
+        rjs.historical_backfill_target_message_id, rjs.lease_token,
+        rjs.lease_expires_at, rjs.extraction_retry_after,
+        rjs.rebuild_requested_at, rjs.rebuild_target_message_id,
+        rjs.extraction_scan_progress,
+        md5(
+          COALESCE((SELECT string_agg(
+            source_session.id::text || ':' || source_session.message_source_revision::text,
+            ',' ORDER BY source_session.id)
+            FROM sessions source_session WHERE source_session.room_id = r.id), '')
+          || '|' || COALESCE((SELECT string_agg(
+            rss.id::text || ':' || rss.kind || ':' || rss.started_at::text || ':' || rss.expires_at::text,
+            ',' ORDER BY rss.id)
+            FROM room_silence_state rss WHERE rss.room_id = r.id AND rss.kind = 'deaf'), '')
+        ) AS source_authority_token,
+        EXISTS (SELECT 1 FROM room_members rm INNER JOIN actors a ON a.id = rm.actor_id
+          WHERE rm.room_id = r.id AND a.kind = 'agent') AS has_agent,
+        COALESCE(replay_batch.through_message_id_inclusive, ${pendingUpperBoundExpression})
+          AS upper_bound_message_id,
+        replay_batch.status AS replay_batch_status
+      FROM room_journal_state rjs INNER JOIN rooms r ON r.id = rjs.room_id
+      LEFT JOIN LATERAL (
+        SELECT rjb.status, rjb.through_message_id_inclusive
+        FROM room_journal_batches rjb
+        WHERE rjb.room_id = r.id AND rjb.lane = ${lane}
+          AND rjb.from_message_id_exclusive = ${cursorExpression}
+          AND (rjb.status IN ('completed', 'failed') OR (rjb.status = 'running' AND (
+            rjs.lease_token IS NULL OR rjs.lease_expires_at IS NULL
+            OR rjs.lease_expires_at <= ${timestampParam(now)}::timestamptz)))
+        ORDER BY CASE WHEN rjb.status = 'completed' THEN 0 ELSE 1 END,
+          CASE WHEN rjb.status = 'completed' THEN rjb.through_message_id_inclusive END DESC,
+          CASE WHEN rjb.status <> 'completed' THEN rjb.through_message_id_inclusive END ASC,
+          rjb.created_at ASC, rjb.id ASC LIMIT 1
+      ) replay_batch ON TRUE
+      WHERE rjs.room_id = ${roomId}
+      FOR UPDATE OF rjs NOWAIT
+    `));
+    if (!state) return { ready: false, checkpoint: null };
+    if (state.kind === "task" || state.kind === "access"
+      || state.suspended_at !== null || !state.has_agent
+      || state.upper_bound_message_id === null
+      || state.extraction_retry_after !== null
+        && asDate(state.extraction_retry_after).getTime() > now.getTime()
+      || state.lease_token !== null && state.lease_expires_at !== null
+        && asDate(state.lease_expires_at).getTime() > now.getTime()) {
+      return { ready: false, checkpoint: null };
+    }
+    if (state.replay_batch_status === "completed") {
+      return { ready: true, checkpoint: null };
+    }
+    if (lane === "historical" && (state.historical_backfill_status !== "pending"
+      || state.historical_backfill_cursor_message_id === null
+      || state.historical_backfill_target_message_id === null)) {
+      return { ready: false, checkpoint: null };
+    }
+    const cursor = asNumber(lane === "live"
+      ? state.last_processed_message_id : state.historical_backfill_cursor_message_id!);
+    const pendingUpper = asNumber(state.upper_bound_message_id);
+    const currentUpper = lane === "live" && state.rebuild_requested_at !== null
+      && state.rebuild_target_message_id !== null
+      ? Math.min(pendingUpper, asNumber(state.rebuild_target_message_id)) : pendingUpper;
+    const fixedRange = state.replay_batch_status === "failed"
+      || state.replay_batch_status === "running";
+    const envelope = extractionScanProgress(state.extraction_scan_progress)
+      ?? { version: 1, live: null, historical: null };
+    const prior = envelope[lane];
+    let progress: StenographerExtractionLaneScanProgress = prior !== null
+      && prior.cursorMessageId === cursor
+      && prior.sourceAuthorityToken === state.source_authority_token
+      && (!fixedRange || prior.upperBoundMessageId === currentUpper)
+      ? prior
+      : { cursorMessageId: cursor, upperBoundMessageId: currentUpper,
+          scannedThroughMessageId: cursor, totalMessageCount: 0,
+          conversationalMessageCount: 0, newestEligibleSourceAt: null,
+          completedThroughMessageId: null,
+          sourceAuthorityToken: state.source_authority_token };
+    if (!fixedRange && progress.completedThroughMessageId === progress.upperBoundMessageId
+      && progress.conversationalMessageCount < STENOGRAPHER_MESSAGE_TRIGGER
+      && currentUpper > progress.upperBoundMessageId) {
+      progress = { ...progress, upperBoundMessageId: currentUpper,
+        completedThroughMessageId: null };
+    }
+    if (scanIsDue(progress, now)) return { ready: true, checkpoint: progress };
+    if (progress.completedThroughMessageId !== null) {
+      return { ready: false, checkpoint: progress };
+    }
+    const page = rowsFromExecute<SourceMetadataDbRow>(await tx.execute(sql`
+      SELECT sm.id, sm.created_at, sm.role,
+        COALESCE(char_length(btrim(sm.content,
+          U&'\\0009\\000A\\000B\\000C\\000D\\0020\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000\\FEFF')) > 0, false)
+          AS content_nonempty,
+        sm.fingerprint, sm.edit_revision, sm.transcript_origin,
+        sm.metadata->>'originatedBy' AS originated_by,
+        EXISTS (SELECT 1 FROM room_silence_state rss
+          WHERE rss.room_id = ${roomId} AND rss.kind = 'deaf'
+            AND sm.created_at >= rss.started_at AND sm.created_at <= rss.expires_at)
+          AS excluded_from_evidence
+      FROM sessions s INNER JOIN session_messages sm ON sm.session_id = s.id
+      WHERE s.room_id = ${roomId} AND sm.id > ${progress.scannedThroughMessageId}
+        AND sm.id <= ${progress.upperBoundMessageId}
+      ORDER BY sm.id ASC LIMIT ${SOURCE_METADATA_SCAN_PAGE_SIZE}
+    `));
+    const fingerprints = page.flatMap(row => row.role === "user" && row.fingerprint
+      ? [row.fingerprint] : []);
+    const priorFingerprints = new Set<string>();
+    if (fingerprints.length > 0) {
+      const matches = await tx.selectDistinct({ fingerprint: sessionMessages.fingerprint })
+        .from(sessions).innerJoin(sessionMessages, eq(sessionMessages.sessionId, sessions.id))
+        .where(and(eq(sessions.roomId, roomId),
+          lte(sessionMessages.id, progress.scannedThroughMessageId),
+          eq(sessionMessages.role, "user"),
+          inArray(sessionMessages.fingerprint, fingerprints)));
+      for (const match of matches) {
+        if (match.fingerprint !== null) priorFingerprints.add(match.fingerprint);
+      }
+    }
+    let count = progress.conversationalMessageCount;
+    let total = progress.totalMessageCount;
+    let completed: number | null = null;
+    let newest = progress.newestEligibleSourceAt === null
+      ? null : new Date(progress.newestEligibleSourceAt);
+    for (const row of page) {
+      const planned = planningSourceRow(row);
+      total += 1;
+      if (planned.eligibleSource !== false && planned.excludedFromEvidence !== true
+        && (newest === null || planned.createdAt > newest)) newest = planned.createdAt;
+      if (takeConversationalBoundary(planned, priorFingerprints)) count += 1;
+      if (!fixedRange && count >= STENOGRAPHER_MESSAGE_TRIGGER) {
+        completed = planned.id;
+        break;
+      }
+    }
+    const scannedThrough = completed ?? (page.length === 0
+      ? progress.upperBoundMessageId : asNumber(page.at(-1)!.id));
+    if (completed === null && (page.length < SOURCE_METADATA_SCAN_PAGE_SIZE
+      || scannedThrough >= progress.upperBoundMessageId)) {
+      completed = progress.upperBoundMessageId;
+    }
+    progress = { ...progress, scannedThroughMessageId: scannedThrough,
+      totalMessageCount: total, conversationalMessageCount: count,
+      newestEligibleSourceAt: newest?.toISOString() ?? null,
+      completedThroughMessageId: completed };
+    await tx.update(roomJournalState).set({
+      extractionScanProgress: { ...envelope, [lane]: progress },
+    }).where(eq(roomJournalState.roomId, roomId));
+    return { ready: scanIsDue(progress, now), checkpoint: progress };
+  }).catch((error: unknown) => {
+    if (isRetryableContention(error)) return { ready: false, checkpoint: null };
+    throw error;
+  });
+}
+
+async function loadCoveredExtractionMessageIds(
+  tx: JournalExecutor,
+  roomId: string,
+  cursor: number,
+  upperBound: number,
+): Promise<number[]> {
+  return (await tx.select({ id: sessionMessages.id })
+    .from(sessions)
+    .innerJoin(sessionMessages, eq(sessionMessages.sessionId, sessions.id))
+    .where(and(eq(sessions.roomId, roomId), gt(sessionMessages.id, cursor),
+      lte(sessionMessages.id, upperBound)))
+    .orderBy(asc(sessionMessages.id))).map(row => asNumber(row.id));
+}
+
 export async function tryClaimRoom(
   db: DirectDatabase,
   roomId: string,
   now: Date,
   leaseMs = 2 * 60_000,
   lane: ExtractionClaim["lane"] = "live",
+  scanMetadata: typeof advanceExtractionMetadataScan = advanceExtractionMetadataScan,
+  loadCoveredMessageIds: typeof loadCoveredExtractionMessageIds = loadCoveredExtractionMessageIds,
 ): Promise<ExtractionClaim | null> {
+  const scanResult = await scanMetadata(db, roomId, now, lane);
+  if (!scanResult.ready) return null;
   try {
     return await db.transaction(async (tx) => {
       await tx.execute(
@@ -1061,6 +1325,17 @@ export async function tryClaimRoom(
           rjs.lease_token,
           rjs.lease_expires_at,
           rjs.extraction_retry_after,
+          rjs.extraction_scan_progress,
+          md5(
+            COALESCE((SELECT string_agg(
+              source_session.id::text || ':' || source_session.message_source_revision::text,
+              ',' ORDER BY source_session.id)
+              FROM sessions source_session WHERE source_session.room_id = r.id), '')
+            || '|' || COALESCE((SELECT string_agg(
+              rss.id::text || ':' || rss.kind || ':' || rss.started_at::text || ':' || rss.expires_at::text,
+              ',' ORDER BY rss.id)
+              FROM room_silence_state rss WHERE rss.room_id = r.id AND rss.kind = 'deaf'), '')
+          ) AS source_authority_token,
           rjs.historical_backfill_status,
           rjs.historical_backfill_cursor_message_id,
           rjs.historical_backfill_target_message_id,
@@ -1281,185 +1556,109 @@ export async function tryClaimRoom(
     }
       if (state.upper_bound_message_id === null) return null;
 
-    const cursor = asNumber(
-      lane === "live"
+      const cursor = asNumber(lane === "live"
         ? state.last_processed_message_id
-        : state.historical_backfill_cursor_message_id!,
-    );
+        : state.historical_backfill_cursor_message_id!);
       const pendingUpperBound = asNumber(state.upper_bound_message_id);
-    const upperBound =
-      lane === "live" &&
-      state.rebuild_requested_at != null &&
-      state.rebuild_target_message_id != null
+      const currentUpperBound = lane === "live"
+        && state.rebuild_requested_at != null
+        && state.rebuild_target_message_id != null
         ? Math.min(pendingUpperBound, asNumber(state.rebuild_target_message_id))
         : pendingUpperBound;
-      const sourceMetadataRows: SourceMetadataDbRow[] = [];
-      const priorFingerprints = new Set<string>();
-      let metadataCursor = cursor;
-      const seenFingerprints = new Set<string>();
-      let conversationCount = 0;
-      const retryFixedRange =
-        state.replay_batch_status === "failed"
+      const retryFixedRange = state.replay_batch_status === "failed"
         || state.replay_batch_status === "running";
-      while (metadataCursor < upperBound) {
-        const page = rowsFromExecute<SourceMetadataDbRow>(
-          await tx.execute(sql`
-        SELECT
-          sm.id,
-          sm.created_at,
-          sm.role,
-          COALESCE(char_length(btrim(
-            sm.content,
-            U&'\\0009\\000A\\000B\\000C\\000D\\0020\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000\\FEFF'
-          )) > 0, false)
-            AS content_nonempty,
-          sm.fingerprint,
-          sm.edit_revision,
-          sm.transcript_origin,
-          sm.metadata->>'originatedBy' AS originated_by,
-          EXISTS (
-            SELECT 1
-            FROM room_silence_state rss
-            WHERE rss.room_id = ${roomId}
-              AND rss.kind = 'deaf'
-              AND sm.created_at >= rss.started_at
-              AND sm.created_at <= rss.expires_at
-          ) AS excluded_from_evidence
-        FROM sessions s
-        INNER JOIN session_messages sm ON sm.session_id = s.id
-        WHERE s.room_id = ${roomId}
-          AND sm.id > ${metadataCursor}
-          AND sm.id <= ${upperBound}
-        ORDER BY sm.id ASC
-        LIMIT ${SOURCE_METADATA_PAGE_SIZE}
-      `),
-        );
-        if (page.length === 0) break;
-        sourceMetadataRows.push(...page);
-        metadataCursor = asNumber(page.at(-1)!.id);
-        // Silence applies to the newest eligible source in the complete window.
-        // Count-triggered windows can close early, after checking duplicates
-        // against the authoritative prefix preceding this Room cursor.
-        const atEnd =
-          metadataCursor >= upperBound ||
-          page.length < SOURCE_METADATA_PAGE_SIZE;
-        const fingerprints = page.flatMap((row) =>
-          row.role === "user" && row.fingerprint ? [row.fingerprint] : [],
-        );
-        if (fingerprints.length > 0) {
-          const matches = await tx.selectDistinct({
-      fingerprint: sessionMessages.fingerprint,
-    })
-      .from(sessions)
-      .innerJoin(sessionMessages, eq(sessionMessages.sessionId, sessions.id))
-      .where(
-              and(
-                eq(sessions.roomId, roomId),
-                lte(sessionMessages.id, cursor),
-                eq(sessionMessages.role, "user"),
-                inArray(sessionMessages.fingerprint, fingerprints),
-              ),
-            );
-          for (const match of matches) {
-            if (match.fingerprint !== null) {
-              priorFingerprints.add(match.fingerprint);
-              seenFingerprints.add(match.fingerprint);
-            }
-          }
-        }
-        if (atEnd) break;
-        if (!retryFixedRange) {
-          for (const row of page) {
-            if (
-              takeConversationalBoundary(
-                planningSourceRow(row),
-                seenFingerprints,
-              )
-            )
-              conversationCount++;
-          }
-          if (conversationCount >= STENOGRAPHER_MESSAGE_TRIGGER) break;
-        }
+      let acceptedScan = scanResult;
+      if (acceptedScan.checkpoint === null) {
+        acceptedScan = await scanMetadata(db, roomId, now, lane, {
+          cursorMessageId: cursor,
+          currentUpperBoundMessageId: currentUpperBound,
+          sourceAuthorityToken: state.source_authority_token,
+        });
       }
-      const plan = planStenographerBatch({
-        cursorMessageId: cursor,
-        fixedUpperBoundMessageId: retryFixedRange ? upperBound : metadataCursor,
-        rows: sourceMetadataRows.map(planningSourceRow),
-        now,
-        fingerprintsAtOrBeforeCursor: priorFingerprints,
-        retryFixedRange,
-      });
-      if (!plan) return null;
-
-      const selectedSourceIds = plan.sourceRows.map((row) => row.id);
-      const sourceDbRows =
-        selectedSourceIds.length === 0
-          ? []
-          : rowsFromExecute<SourceDbRow>(
-              await tx.execute(sql`
-          SELECT
-            sm.id,
-            sm.created_at,
-            sm.role,
-            sm.content,
-            sm.fingerprint,
-            sm.edit_revision,
-            sm.transcript_origin,
-            sm.metadata->>'originatedBy' AS originated_by,
-            COALESCE(aa.display_name, ua.display_name) AS display_name,
-            COALESCE(ag.handle, u.handle) AS handle,
-            EXISTS (
-              SELECT 1
-              FROM room_silence_state rss
-              WHERE rss.room_id = ${roomId}
-                AND rss.kind = 'deaf'
-                AND sm.created_at >= rss.started_at
-                AND sm.created_at <= rss.expires_at
-            ) AS excluded_from_evidence
-          FROM sessions s
-          INNER JOIN session_messages sm ON sm.session_id = s.id
-          LEFT JOIN agents ag ON ag.id = s.agent_id
-          LEFT JOIN actors aa ON aa.agent_id = s.agent_id AND aa.kind = 'agent'
-          LEFT JOIN users u ON u.id = s.owner_id
-          LEFT JOIN actors ua ON ua.owner_id = s.owner_id AND ua.kind = 'user'
-          WHERE s.room_id = ${roomId}
-            AND sm.id = ANY(${sql.param(selectedSourceIds)}::int[])
-          ORDER BY sm.id ASC
-        `),
-            );
-      const metadataById = new Map(
-        sourceMetadataRows.map((row) => [asNumber(row.id), row]),
+      const scanEnvelope = extractionScanProgress(state.extraction_scan_progress);
+      const scan = acceptedScan.checkpoint;
+      if (scan === null || scan.cursorMessageId !== cursor
+        || scan.completedThroughMessageId === null
+        || scan.sourceAuthorityToken !== state.source_authority_token
+        || retryFixedRange && scan.upperBoundMessageId !== currentUpperBound
+        || !retryFixedRange
+          && scan.completedThroughMessageId === scan.upperBoundMessageId
+          && scan.conversationalMessageCount < STENOGRAPHER_MESSAGE_TRIGGER
+          && currentUpperBound > scan.upperBoundMessageId) return null;
+      const upperBound = scan.completedThroughMessageId;
+      const coveredMessageIds = await loadCoveredMessageIds(
+        tx, roomId, cursor, upperBound,
       );
-      const bodyById = new Map(
-        sourceDbRows.map((row) => [asNumber(row.id), row]),
-      );
-      if (
-        sourceDbRows.length !== selectedSourceIds.length ||
-        selectedSourceIds.some((id) => {
-          const row = bodyById.get(id);
-          const metadata = metadataById.get(id);
-          return (
-            row === undefined ||
-            metadata === undefined ||
-            row.content === null ||
-            asNumber(row.edit_revision ?? -1) !==
-              asNumber(metadata.edit_revision) ||
-            row.content.trim().length > 0 !== metadata.content_nonempty
-          );
-        })
-      ) {
+      const sourceDbRows = rowsFromExecute<SourceDbRow>(await tx.execute(sql`
+        SELECT sm.id, sm.created_at, sm.role, sm.content, sm.fingerprint,
+          sm.edit_revision, sm.transcript_origin,
+          sm.metadata->>'originatedBy' AS originated_by,
+          COALESCE(aa.display_name, ua.display_name) AS display_name,
+          COALESCE(ag.handle, u.handle) AS handle,
+          false AS excluded_from_evidence
+        FROM sessions s INNER JOIN session_messages sm ON sm.session_id = s.id
+        LEFT JOIN agents ag ON ag.id = s.agent_id
+        LEFT JOIN actors aa ON aa.agent_id = s.agent_id AND aa.kind = 'agent'
+        LEFT JOIN users u ON u.id = s.owner_id
+        LEFT JOIN actors ua ON ua.owner_id = s.owner_id AND ua.kind = 'user'
+        WHERE s.room_id = ${roomId} AND sm.id > ${cursor} AND sm.id <= ${upperBound}
+          AND sm.transcript_origin = 'main'
+          AND COALESCE(sm.metadata->>'originatedBy', '') <> 'task'
+          AND sm.role IN ('user', 'assistant', 'tool')
+          AND NOT EXISTS (SELECT 1 FROM room_silence_state rss
+            WHERE rss.room_id = ${roomId} AND rss.kind = 'deaf'
+              AND sm.created_at >= rss.started_at AND sm.created_at <= rss.expires_at)
+        ORDER BY sm.id ASC
+      `));
+      if (sourceDbRows.some(row => row.content === null)) {
         await holdUnavailableExtractionSource(tx, roomId, now);
         return null;
       }
       const sourceRows = sourceDbRows.map(claimedSourceRow);
-      const sourceById = new Map(sourceRows.map((row) => [row.id, row]));
+      const currentFingerprints = sourceRows.flatMap(row =>
+        row.role === "user" && row.fingerprint ? [row.fingerprint] : []);
+      const priorFingerprints = new Set<string>();
+      if (currentFingerprints.length > 0) {
+        const matches = await tx.selectDistinct({ fingerprint: sessionMessages.fingerprint })
+          .from(sessions).innerJoin(sessionMessages, eq(sessionMessages.sessionId, sessions.id))
+          .where(and(eq(sessions.roomId, roomId), lte(sessionMessages.id, cursor),
+            eq(sessionMessages.role, "user"),
+            inArray(sessionMessages.fingerprint, currentFingerprints)));
+        for (const match of matches) {
+          if (match.fingerprint !== null) priorFingerprints.add(match.fingerprint);
+        }
+      }
+      const seenFingerprints = new Set(priorFingerprints);
+      const conversationalById = new Map<number, boolean>();
+      for (const row of sourceRows) {
+        conversationalById.set(row.id, takeConversationalBoundary(row, seenFingerprints));
+      }
+      const conversationalMessageCount = [...conversationalById.values()]
+        .filter(Boolean).length;
+      const newestEligibleSourceAt = sourceRows.reduce<Date | null>(
+        (latest, row) => latest === null || row.createdAt > latest ? row.createdAt : latest,
+        null,
+      );
+      const trigger = retryFixedRange
+        ? sourceRows.length === 0 ? "skip_excluded"
+          : conversationalMessageCount >= STENOGRAPHER_MESSAGE_TRIGGER ? "count" : "silence"
+        : conversationalMessageCount >= STENOGRAPHER_MESSAGE_TRIGGER ? "count"
+          : conversationalMessageCount > 0 ? "silence" : "skip_excluded";
+      if (coveredMessageIds.length === 0 && !retryFixedRange) return null;
       const claimedPlan: StenographerBatchPlan = {
-        ...plan,
-        sourceRows: plan.sourceRows.map((row) => ({
-          ...sourceById.get(row.id)!,
-          conversationalBoundary: row.conversationalBoundary,
-        })),
+        fromMessageIdExclusive: cursor,
+        throughMessageIdInclusive: upperBound,
+        trigger,
+        sourceRows: sourceRows.map(row => ({
+          ...row,
+          conversationalBoundary: conversationalById.get(row.id) === true,
+        })).sort((left, right) => left.createdAt.getTime() - right.createdAt.getTime()
+          || left.id - right.id),
+        coveredMessageIds,
+        conversationalMessageCount,
+        newestEligibleSourceAt,
       };
+      const sourceById = new Map(sourceRows.map(row => [row.id, row]));
 
       // Resolve optional context before writing a batch or reserving a manual
       // attempt. A missing selected representation holds only this locked Room.
@@ -1595,6 +1794,8 @@ export async function tryClaimRoom(
       .set({
         leaseToken,
         leaseExpiresAt,
+        extractionScanProgress: scanEnvelope === null
+          ? null : { ...scanEnvelope, [lane]: null },
         updatedAt: now,
       })
       .where(eq(roomJournalState.roomId, roomId));
@@ -1611,7 +1812,7 @@ export async function tryClaimRoom(
         plan: claimedPlan,
         priorContextRows,
         sourceRows: claimedPlan.sourceRows
-          .map((row) => sourceById.get(row.id))
+          .map(row => sourceById.get(row.id))
           .filter((row): row is ClaimedSourceRow => row !== undefined),
         ...journal,
         namespaceId: state.namespace_id,
@@ -1830,17 +2031,19 @@ export async function claimNextExtraction(
     leaseMs?: number;
     candidateLimit?: number;
     db?: DirectDatabase;
+    claimRoom?: typeof tryClaimRoom;
   } = {},
 ): Promise<ExtractionClaim | null> {
   const db = opts.db ?? getSharedDirectDb();
   const now = opts.now ?? new Date();
   const leaseMs = opts.leaseMs ?? 2 * 60_000;
   const candidateLimit = Math.max(1, opts.candidateLimit ?? 20);
+  const claimRoom = opts.claimRoom ?? tryClaimRoom;
   let offset = extractionCandidateOffsets.get(db) ?? 0;
   for (let page = 0; page < CANDIDATE_SCAN_PAGES_PER_VISIT; page += 1) {
     const candidates = await candidateRoomIds(db, now, candidateLimit, offset);
     for (const [index, roomId] of candidates.entries()) {
-      const claim = await tryClaimRoom(db, roomId, now, leaseMs);
+      const claim = await claimRoom(db, roomId, now, leaseMs);
       if (claim) {
         const reachedEnd = candidates.length < candidateLimit && index === candidates.length - 1;
         extractionCandidateOffsets.set(db, reachedEnd ? 0 : offset + index + 1);
