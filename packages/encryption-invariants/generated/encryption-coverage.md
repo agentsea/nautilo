@@ -19,7 +19,7 @@ Baseline debt blocks applicable release claims.
 
 | Surface | Observed | Classified | Reviewed debt links | Baseline debt |
 |---|---:|---:|---:|---:|
-| db | 3813 | 3219 | 126 | 767 |
+| db | 3814 | 3220 | 126 | 767 |
 | file | 20 | 4 | 2 | 14 |
 | wire | 1485 | 430 | 322 | 733 |
 | cache | 7 | 0 | 0 | 7 |
@@ -43,22 +43,22 @@ Baseline debt blocks applicable release claims.
 | schema | Objects | 248 |
 | schema | Tables | 247 |
 | schema | Views | 1 |
-| schema | Columns | 3385 |
-| migrations | Files | 406 |
-| migrations | Snapshots | 377 |
-| migrations | Tail index | 405 |
-| migrations | Tree fingerprint | `2990be3bcf6fcddf1c28493ed2eb3962640d03865f9c72cdd8020823db1c8565` |
+| schema | Columns | 3386 |
+| migrations | Files | 407 |
+| migrations | Snapshots | 378 |
+| migrations | Tail index | 406 |
+| migrations | Tree fingerprint | `54bdd170dc5ae8a01948990258d10c76c673dda661f06ef1f20648e2f2cbae57` |
 | migrations | Current tables | 247 |
-| migrations | Current columns | 3379 |
+| migrations | Current columns | 3380 |
 | migrations | Historical created tables | 263 |
 | migrations | Historical dropped tables | 21 |
-| database writers | Total | 1766 |
+| database writers | Total | 1769 |
 | database writers | Inserts | 556 |
-| database writers | Updates | 991 |
+| database writers | Updates | 994 |
 | database writers | Deletes | 200 |
 | database writers | Unresolved SQL | 19 |
 | database writers | Raw SQL | 176 |
-| database writers | Fingerprint | `b59f8e6b8c4351a5e3dbf644d17eb69f6c48695b3390bc8efaff6d0ec107603d` |
+| database writers | Fingerprint | `4585f8737b137042c41ca398baa6232019223e0442c73dc8ff027fb74792bb0d` |
 | database writers | Audit errors | 0 |
 | DTO | Observations | 932 |
 | DTO | Declarations | 932 |
@@ -91,7 +91,7 @@ Baseline debt blocks applicable release claims.
 | protected | 275 |
 | server_encrypted | 2 |
 | server_readable | 13 |
-| bounded_metadata | 3245 |
+| bounded_metadata | 3246 |
 | public | 19 |
 | operator_secret | 55 |
 | device_local | 27 |
@@ -3007,6 +3007,7 @@ Baseline debt blocks applicable release claims.
 | `db.personal-memory-funding.journal-compaction-known-nonusable` | db | `public.room_journal_state.compaction_last_attempt_known_nonusable` | bounded_metadata | packages/runtime | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-personal-memory-funding-security.test.ts`<br>`packages/runtime/tests/unit/stenographer-repository-parameters.test.ts`<br>`packages/db/tests/unit/room-journal-funding-schema.test.ts` |
 | `db.main-2026-09-12.stenographer-authorization-wait.2` | db | `public.room_journal_state.extraction_authorization_wait_lane` | bounded_metadata | packages/lattice-bridge | not_applicable | `packages/db/tests/unit/room-journal-state.test.ts`<br>`packages/lattice-bridge/tests/unit/postgres-stenographer-authorization-wait.test.ts` |
 | `db.main-2026-09-12.stenographer-authorization-wait.3` | db | `public.room_journal_state.extraction_authorization_waiting_since` | bounded_metadata | packages/lattice-bridge | not_applicable | `packages/db/tests/unit/room-journal-state.test.ts`<br>`packages/lattice-bridge/tests/unit/postgres-stenographer-authorization-wait.test.ts` |
+| `db.manual-memory-recovery.journal-scan.1` | db | `public.room_journal_state.extraction_scan_progress` | bounded_metadata | packages/runtime | not_applicable | `packages/runtime/tests/unit/stenographer-repository-parameters.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.public.room-journal-state.rebuild-generation` | db | `public.room_journal_state.rebuild_generation` | bounded_metadata | packages/runtime | not_applicable | `packages/encryption-invariants/tests/integration/wave-4-security-decisions.test.ts` |
 | `db.public.room-journal-state.rebuild-requested-at` | db | `public.room_journal_state.rebuild_requested_at` | bounded_metadata | packages/runtime | not_applicable | `packages/encryption-invariants/tests/integration/wave-4-security-decisions.test.ts` |
 | `db.public.room-journal-state.rebuild-target-message-id` | db | `public.room_journal_state.rebuild_target_message_id` | bounded_metadata | packages/runtime | not_applicable | `packages/encryption-invariants/tests/integration/wave-4-security-decisions.test.ts` |

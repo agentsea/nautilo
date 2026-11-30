@@ -20,10 +20,90 @@ async function source(path: string): Promise<string> {
 }
 
 describe("manual Memory recovery encryption review", () => {
+  test("the Room scan checkpoint carries only closed scheduling coordinates", async () => {
+    const schema = await source("packages/db/src/schema/room-journal.ts");
+    const envelopeFields = /export type StenographerExtractionScanProgress = Readonly<\{([^}]+)\}>/u.exec(schema)?.[1];
+    expect(envelopeFields?.trim().split("\n").map(line =>
+      line.trim().split(":")[0]
+    )).toEqual(["version", "live", "historical"]);
+    const laneFields = /export type StenographerExtractionLaneScanProgress = Readonly<\{([^}]+)\}>/u.exec(schema)?.[1];
+    expect(laneFields?.trim().split("\n").filter(line =>
+      !line.trim().startsWith("/**")
+    ).map(line => line.trim().split(":")[0])).toEqual([
+      "cursorMessageId", "upperBoundMessageId", "scannedThroughMessageId",
+      "totalMessageCount", "conversationalMessageCount", "newestEligibleSourceAt",
+      "completedThroughMessageId", "sourceAuthorityToken",
+    ]);
+    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE.find(entry =>
+      entry.locator === "public.room_journal_state.extraction_scan_progress")?.classification).toBe("bounded_metadata");
+
+    const repository = await source("packages/runtime/src/stenographer/repository.ts");
+    const metadataScan = repository.slice(
+      repository.indexOf("export async function advanceExtractionMetadataScan"),
+      repository.indexOf("export async function tryClaimRoom"),
+    );
+    expect(metadataScan).toContain(
+      "extractionScanProgress: { ...envelope, [lane]: progress }",
+    );
+    const claim = repository.slice(
+      repository.indexOf("export async function tryClaimRoom"),
+      repository.indexOf("export async function", repository.indexOf(
+        "export async function tryClaimRoom",
+      ) + 1),
+    );
+    expect(claim).toContain(
+      "extractionScanProgress: scanEnvelope === null",
+    );
+    for (const write of [metadataScan, claim]) {
+      expect(write).not.toMatch(/\.set\(\{[^}]*\b(?:content|fingerprint|metadata)\s*:/su);
+    }
+  });
+
+  test("keeps capacity holds content-free and closed to recheck coordinates", async () => {
+    const repository = await source("packages/runtime/src/memory-review/repository.ts");
+    const holdFields = /type MemoryReviewInputHold = Readonly<\{([^}]+)\}>/u.exec(repository)?.[1];
+    expect(holdFields?.trim().split("\n").map(line =>
+      line.trim().split(":")[0]
+    )).toEqual([
+      "version", "modelId", "inputBudget", "serviceFunded",
+      "sourceRevisionFingerprint",
+    ]);
+    const holdCodec = repository.slice(
+      repository.indexOf("function memoryReviewInputHoldFingerprint"),
+      repository.indexOf("export type MemoryReviewSourceTurn"),
+    );
+    expect(holdCodec).toContain('value?.startsWith("memory-input-v1:")');
+    expect(holdCodec).toContain('/^[0-9a-f]{64}$/.test(parsed.sourceRevisionFingerprint)');
+    for (const forbidden of [
+      "content", "prompt", "output", "credentialId", "credentialValue", "payerHumanId",
+    ]) expect(holdCodec).not.toContain(forbidden);
+
+    const capacityRecheck = repository.slice(
+      repository.indexOf("let capacityRecheck:"),
+      repository.indexOf("if (!recovering && !legacyRecoveryNeedsHold\n        && head.failureCode === \"source_changed\""),
+    );
+    expect(capacityRecheck).toContain("snapshot.fingerprint !== held.sourceRevisionFingerprint");
+    expect(capacityRecheck).toContain("held.modelId !== currentServiceModelId");
+    expect(capacityRecheck).toContain("held.inputBudget !== currentServiceInputBudget");
+    expect(capacityRecheck).toContain("retryAt: new Date(now.getTime() + this.policy.retryMs)");
+    expect(capacityRecheck).not.toContain("tx.insert(memoryReviewReceipts)");
+
+    const failedRecheck = repository.slice(
+      repository.indexOf("if (input.claim.capacityRecheck === true"),
+      repository.indexOf("await tx.insert(memoryReviewReceipts)",
+        repository.indexOf("if (input.claim.capacityRecheck === true")),
+    );
+    for (const field of [
+      "attemptId", "leaseUntil", "retryAt", "failurePhase", "failureCode",
+      "holdFingerprint",
+    ]) expect(failedRecheck).toContain(`${field}:`);
+    expect(failedRecheck).not.toContain("content");
+  });
+
   test("classifies only the exact new operational metadata surfaces", () => {
-    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(92);
-    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(92);
-    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(94);
+    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(93);
+    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(93);
+    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(95);
 
     for (const entry of REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE) {
       expect(validateCoverageEntry(entry)).toEqual({ ok: true });

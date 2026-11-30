@@ -24,10 +24,10 @@ export const SOURCE_ALARM_BASELINE = {
 // migration inventory pins those exact generated SQL and snapshot bytes and
 // proves the earlier schema/snapshot tree remains byte-identical without a DB.
 export const MIGRATION_TREE_BASELINE = {
-  "migrations": 406,
-  "snapshots": 377,
-  "tip": 405,
-  "sha256": "2990be3bcf6fcddf1c28493ed2eb3962640d03865f9c72cdd8020823db1c8565"
+  "migrations": 407,
+  "snapshots": 378,
+  "tip": 406,
+  "sha256": "54bdd170dc5ae8a01948990258d10c76c673dda661f06ef1f20648e2f2cbae57"
 } as const;
 
 /**
@@ -98,13 +98,14 @@ export const MIGRATION_TREE_BASELINE = {
 // fixture runner refuses non-test-looking databases, and its product-like
 // source values are fixed synthetic evidence. Three new warnings are fixed
 // literals without caught exceptions, identifiers, content, or provider data.
+// Journal scan continuation and two Memory capacity rechecks update only scheduling metadata.
 export const DATABASE_WRITER_BASELINE = {
-  "count": 1766,
+  "count": 1769,
   "insert": 556,
-  "update": 991,
+  "update": 994,
   "delete": 200,
   "unresolved": 19,
-  "sha256": "b59f8e6b8c4351a5e3dbf644d17eb69f6c48695b3390bc8efaff6d0ec107603d"
+  "sha256": "4585f8737b137042c41ca398baa6232019223e0442c73dc8ff027fb74792bb0d"
 } as const;
 
 /**

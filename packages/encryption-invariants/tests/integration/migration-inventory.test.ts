@@ -334,7 +334,7 @@ describe("migration inventory", () => {
       schema: "public",
       name: "session_messages",
     });
-    expect(inventory.currentColumns).toHaveLength(3379);
+    expect(inventory.currentColumns).toHaveLength(3380);
     expect(inventory.currentConstraints).toHaveLength(951);
     expect(inventory.currentConstraints).toContainEqual({
       locator: "public.actors#foreign_key:actors_owner_id_users_id_fk",
@@ -552,6 +552,7 @@ describe("migration inventory", () => {
       { path: "0403_brainy_puppet_master.sql", sha256: "85bd41418f7a63dfd9a6868e7bd281057940ccbfa076da8e177ce2c7a86368da" },
       { path: "0404_volatile_zarek.sql", sha256: "2f1ad58822fa6f074847fcfb4bae82e94a696aba0129d81913b76591b9fca5c9" },
       { path: "0405_opposite_wildside.sql", sha256: "c5ddecc3fccad46b2c116121685ceff17177920a3c73b1608384b781db988dff" },
+      { path: "0406_spooky_the_captain.sql", sha256: "5c557fcd02130d87c7f5083dc9242d72055f8aaf9f58774688c935b2b77fb21e" },
     ]);
 
     const comparison = compareSchemaAndMigrationInventory(

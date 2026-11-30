@@ -38,7 +38,7 @@ describe("actual repository coverage inventory", () => {
     const inventory = actualInventory;
     expect(inventory.observations.length).toBeGreaterThan(1_000);
     expect(inventory.schema.objects.filter((item) => item.kind === "table")).toHaveLength(247);
-    expect(inventory.schema.columns).toHaveLength(3_385);
+    expect(inventory.schema.columns).toHaveLength(3_386);
     expect(inventory.observations.filter((item) =>
       item.surface === "db" && item.locator === "public.session_messages"
     ).map(({ id, surface, locator }) => ({ id, surface, locator }))).toEqual([{

@@ -72,7 +72,7 @@ describe("Drizzle schema inventory", () => {
         isExisting: true,
       },
     ]);
-    expect(inventory.columns.filter((column) => column.kind === "table")).toHaveLength(3379);
+    expect(inventory.columns.filter((column) => column.kind === "table")).toHaveLength(3380);
     expect(inventory.columns.filter((column) => column.kind === "view")).toHaveLength(6);
     expect(inventory.constraints).toHaveLength(951);
 

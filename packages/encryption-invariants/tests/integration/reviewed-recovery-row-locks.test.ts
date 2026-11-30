@@ -48,7 +48,11 @@ describe("recovery contention row-lock inventory", () => {
       .map((match) => match[1]!)
       .filter((statement) => statement.includes("FOR UPDATE")
         && statement.includes("NOWAIT"));
-    expect(rowLocks).toHaveLength(6);
+    expect(rowLocks).toHaveLength(7);
+    expect(rowLocks.some((statement) =>
+      statement.includes("rjs.extraction_scan_progress")
+      && statement.includes("FOR UPDATE OF rjs NOWAIT")
+    )).toBe(true);
     for (const statement of rowLocks) {
       expect(statement.trimStart().startsWith("SELECT")).toBe(true);
       const withoutLockClause = statement.replace(/FOR UPDATE(?: OF rjs)? NOWAIT/gu, "");
