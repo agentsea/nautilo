@@ -70,6 +70,7 @@ import {
 import { useEffect, useRef, type ReactElement } from "react";
 import { useWorkbenchPortalContainer } from "../components/workbench-portals";
 import "@mdxeditor/editor/style.css";
+import { markdownComparisons } from "./markdown-comparisons";
 
 // codeBlockPlugin alone registers import/export for fenced code, but MDXEditor
 // refuses to import mdast `code` nodes unless a CodeBlock editor descriptor
@@ -375,12 +376,14 @@ export function MarkdownEditor({ value, onChange, diffMarkdown }: MarkdownEditor
       markdown={value}
       overlayContainer={overlayContainer}
       iconComponentFor={iconComponentFor}
-      onChange={(markdown) => {
+      onChange={(markdown, initialNormalize) => {
+        if (initialNormalize) return;
         lastAppliedValueRef.current = markdown;
         onChange(markdown);
       }}
       className="nautilo-mdx-editor"
       plugins={[
+        markdownComparisons,
         headingsPlugin(),
         listsPlugin(),
         quotePlugin(),

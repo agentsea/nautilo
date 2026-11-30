@@ -7,6 +7,9 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Open Markdown containing numeric comparisons such as `<1%` in the rich-text
+  editor. Opening a document preserves its saved source until an edit is made.
+
 - Fix local Compose installation and retries that failed before owner setup
   with a private filesystem error.
 
