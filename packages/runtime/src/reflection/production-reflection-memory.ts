@@ -1026,6 +1026,8 @@ export async function createProductionReflectionMemoryRuntime(
       authorityReconciliation,
       embedding,
       searchProjections,
+      historicalRepairRetryAt: () =>
+        Date.now() + REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.scanIntervalMilliseconds,
       ...(input.selection.selectedRepresentation === "ordinary"
         ? { missingTerminalDependencies: semanticWork }
         : {}),

@@ -2,6 +2,11 @@ import { describe, expect, test } from "bun:test";
 import type { DurableRecordEnvelope } from "@nautilo/reflection/durable";
 
 import { DurableRecordSemanticReadiness } from "../../src/server";
+import {
+  createSyntheticAuthorityCommitments,
+  InMemoryAuthorityProjectionStore,
+  InMemoryRecordAccessAudiencePort,
+} from "../../src/testing";
 
 const record: DurableRecordEnvelope = {
   recordRef: "record:one",
@@ -35,7 +40,87 @@ const vector = Object.freeze(
   Array.from({ length: 1_536 }, (_, index) => index === 0 ? 1 : 0),
 );
 
+class HistoricalLifecycleAuthorityStore
+extends InMemoryAuthorityProjectionStore {
+  constructor(
+    historicalRecordRef: string,
+    historicalLifecycle: "superseded" | "resolved",
+  );
+  constructor(
+    historicalLifecycles: ReadonlyMap<string, "superseded" | "resolved">,
+  );
+  constructor(
+    historicalRecordOrLifecycles:
+      | string
+      | ReadonlyMap<string, "superseded" | "resolved">,
+    historicalLifecycle?: "superseded" | "resolved",
+  ) {
+    super();
+    this.historicalLifecycles = typeof historicalRecordOrLifecycles === "string"
+      ? new Map([[historicalRecordOrLifecycles, historicalLifecycle!]])
+      : historicalRecordOrLifecycles;
+  }
+
+  private readonly historicalLifecycles:
+    ReadonlyMap<string, "superseded" | "resolved">;
+
+  override async readCurrent(recordRef: string) {
+    const current = await super.readCurrent(recordRef);
+    const lifecycle = this.historicalLifecycles.get(recordRef);
+    return current === null || lifecycle === undefined
+      ? current
+      : { ...current, recordLifecycle: lifecycle };
+  }
+}
+
 describe("durable semantic readiness", () => {
+  test("does not bypass a held or deferred dirty reconciliation when no lease is claimable", async () => {
+    let sourceResolutions = 0;
+    const readiness = new DurableRecordSemanticReadiness({
+      commitments: { roomAnchor: () => ROOM_COMMITMENT },
+      repository: {} as never,
+      bindings: {} as never,
+      eligibility: {} as never,
+      authorityProjections: {
+        readCurrent() {
+          return Promise.resolve({
+            recordRef: record.recordRef,
+            recordLifecycle: "current",
+            recordDisposition: "available",
+            projectionGeneration: 1,
+            sourceChangeGeneration: 1,
+            processingState: "dirty",
+            alternatives: [],
+            terminalAuthorityLeafHandles: ["namespace:one"],
+            representationGeneration: 1,
+            protectedAuthorityCurrent: false,
+          });
+        },
+        claimDueReconciliations() {
+          return Promise.resolve([]);
+        },
+      } as never,
+      authorityReconciliation: {
+        selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
+        sourceAuthority: {
+          resolve() {
+            sourceResolutions += 1;
+            return Promise.reject(new Error("dirty work ownership was bypassed"));
+          },
+        },
+      } as never,
+      historicalRepairRetryAt: () => 1234,
+      embedding: {} as never,
+      searchProjections: {} as never,
+    });
+
+    expect(await readiness.ensureAuthority(claim)).toEqual({
+      status: "waiting",
+      retryAt: 1234,
+    });
+    expect(sourceResolutions).toBe(0);
+  });
+
   test("generic protected Records without public closure remain unavailable without opening a body", async () => {
     const readiness = new DurableRecordSemanticReadiness({
       commitments: { roomAnchor: () => ROOM_COMMITMENT },
@@ -614,6 +699,544 @@ describe("durable semantic readiness", () => {
         "namespace:successor",
       ],
     });
+  });
+
+  for (const lifecycle of ["superseded", "resolved"] as const) {
+    test(`reconstructs exact ${lifecycle} exposure access from its original attributable sources`, async () => {
+      const predecessor: DurableRecordEnvelope = {
+        ...record,
+        recordRef: `record:${lifecycle}:predecessor`,
+        lifecycle,
+        processingGeneration: 4,
+        semantic: {
+          ...record.semantic,
+          observedContentFingerprint: `sha256:${lifecycle}:predecessor`,
+          sourceDependencies: [{
+            sourceKind: "memory",
+            logicalSourceRef: `memory:${lifecycle}:source`,
+            observedRevision: "3",
+            observedContentFingerprint: `sha256:${lifecycle}:source`,
+            terminalAuthorityLeafHandle: "namespace:one",
+            authorityBearing: true,
+          }],
+        },
+      };
+      const successor: DurableRecordEnvelope = {
+        ...record,
+        semantic: {
+          ...record.semantic,
+          modelExposureDependencies: [{
+            kind: "record",
+            recordRef: predecessor.recordRef,
+            observedProcessingGeneration: 3,
+            terminalAuthorityLeafHandles: ["namespace:one"],
+          }],
+        },
+      };
+      const projections = new HistoricalLifecycleAuthorityStore(
+        predecessor.recordRef,
+        lifecycle,
+      );
+      if (lifecycle === "resolved") {
+        projections.seedProjection({
+          recordRef: predecessor.recordRef,
+          recordLifecycle: lifecycle,
+          recordDisposition: "available",
+          projectionGeneration: 1,
+          sourceChangeGeneration: 1,
+          processingState: "dirty",
+          alternatives: [],
+          terminalAuthorityLeafHandles: ["namespace:one"],
+          representationGeneration: 1,
+        });
+      }
+      const accessAudiences = new InMemoryRecordAccessAudiencePort();
+      const resolvedLeaves: string[] = [];
+      const sourceAuthority = {
+        async resolve(handle: string) {
+          resolvedLeaves.push(handle);
+          return {
+            status: "available" as const,
+            leaf: {
+              terminalAuthorityLeafHandle: handle,
+              alternatives: [{
+                humanRefs: ["human:one"],
+                includesPublicBoundary: false,
+              }],
+            },
+          };
+        },
+      };
+      const readiness = new DurableRecordSemanticReadiness({
+        commitments: { roomAnchor: () => ROOM_COMMITMENT },
+        repository: {
+          async read(input: { recordRef: string }) {
+            return {
+              status: "available" as const,
+              record: input.recordRef === predecessor.recordRef
+                ? predecessor
+                : successor,
+            };
+          },
+          async readSuccessors(input: { recordRef: string }) {
+            return {
+              status: "available" as const,
+              page: {
+                items: input.recordRef === predecessor.recordRef
+                  ? [{
+                      predecessorRecordRef: predecessor.recordRef,
+                      successorRecordRef: successor.recordRef,
+                      relation: lifecycle === "superseded"
+                        ? "supersedes" as const
+                        : "resolves" as const,
+                    }]
+                  : [],
+              },
+            };
+          },
+        } as never,
+        bindings: {
+          async resolveWork(recordRef: string) {
+            return {
+              readBindingRef: `read:${recordRef}`,
+              invocationAudience: {
+                humanRefs: ["human:one"],
+                includesPublicBoundary: false,
+              },
+            };
+          },
+        } as never,
+        eligibility: {
+          async check({ recordRef }: { recordRef: string }) {
+            const current = await projections.readCurrent(recordRef);
+            return current?.processingState === "current"
+              && current.alternatives.length === 1
+              ? { status: "eligible" as const }
+              : { status: "unavailable" as const, reason: "not_eligible" as const };
+          },
+        } as never,
+        embedding: {} as never,
+        searchProjections: {} as never,
+        authorityProjections: projections,
+        authorityReconciliation: {
+          selection: {
+            selectedRepresentation: "ordinary",
+            migrationGeneration: 1,
+          },
+          sourceAuthority,
+          accessAudiences,
+          projections,
+          commitments: createSyntheticAuthorityCommitments(),
+        },
+        historicalRepairRetryAt: () => 1_234,
+      });
+
+      expect(await readiness.ensureAuthority(claim)).toEqual({
+        status: "waiting",
+        retryAt: 1_234,
+      });
+      expect(await readiness.ensureAuthority(claim)).toEqual({ status: "ready" });
+      expect(await projections.readCurrent(predecessor.recordRef)).toMatchObject({
+        recordLifecycle: lifecycle,
+        processingState: "current",
+        terminalAuthorityLeafHandles: ["namespace:one"],
+        alternatives: [expect.objectContaining({
+          accessNamespaceId: "access-namespace-1",
+        })],
+      });
+      expect(resolvedLeaves).toEqual(["namespace:one", "namespace:one"]);
+    });
+  }
+
+  for (const sharedFirst of [true, false]) {
+    test(`pre-indexes late shared exposure coordinates before ${
+      sharedFirst ? "structural-first" : "exposure-first"
+    } historical validation`, async () => {
+      for (const mode of ["mismatch", "retired"] as const) {
+        const predecessorRef = `record:${mode}:historical-parent`;
+        const sharedRef = `record:${mode}:shared`;
+        const siblingRef = `record:${mode}:sibling`;
+        const shared: DurableRecordEnvelope = {
+          ...record,
+          recordRef: sharedRef,
+          lifecycle: mode === "retired" ? "superseded" : "current",
+          processingGeneration: mode === "retired" ? 4 : 3,
+          semantic: {
+            ...record.semantic,
+            observedContentFingerprint: `sha256:${mode}:shared`,
+            sourceDependencies: [{
+              sourceKind: "memory",
+              logicalSourceRef: `memory:${mode}:shared`,
+              observedRevision: "1",
+              observedContentFingerprint: `sha256:${mode}:shared-source`,
+              terminalAuthorityLeafHandle: "namespace:one",
+              authorityBearing: true,
+            }],
+          },
+        };
+        const sibling: DurableRecordEnvelope = {
+          ...record,
+          recordRef: siblingRef,
+          processingGeneration: 1,
+          semantic: {
+            ...record.semantic,
+            observedContentFingerprint: `sha256:${mode}:sibling`,
+            modelExposureDependencies: [{
+              kind: "record",
+              recordRef: sharedRef,
+              observedProcessingGeneration: mode === "retired" ? 3 : 4,
+              terminalAuthorityLeafHandles: ["namespace:one"],
+            }],
+          },
+        };
+        const predecessor: DurableRecordEnvelope = {
+          ...record,
+          recordRef: predecessorRef,
+          lifecycle: "superseded",
+          processingGeneration: 2,
+          semantic: {
+            ...record.semantic,
+            observedContentFingerprint: `sha256:${mode}:historical-parent`,
+            childRecordRefs: sharedFirst
+              ? [sharedRef, siblingRef]
+              : [siblingRef, sharedRef],
+          },
+        };
+        const root: DurableRecordEnvelope = {
+          ...record,
+          semantic: {
+            ...record.semantic,
+            modelExposureDependencies: [{
+              kind: "record",
+              recordRef: predecessorRef,
+              observedProcessingGeneration: 1,
+              terminalAuthorityLeafHandles: ["namespace:one"],
+            }],
+          },
+        };
+        const records = new Map([root, predecessor, shared, sibling].map(
+          (value) => [value.recordRef, value],
+        ));
+        const projections = new HistoricalLifecycleAuthorityStore(new Map([
+          [predecessorRef, "superseded"],
+          ...(mode === "retired"
+            ? [[sharedRef, "superseded"] as const]
+            : []),
+        ]));
+        const accessAudiences = new InMemoryRecordAccessAudiencePort();
+        const readiness = new DurableRecordSemanticReadiness({
+          commitments: { roomAnchor: () => ROOM_COMMITMENT },
+          repository: {
+            async read({ recordRef }: { recordRef: string }) {
+              const value = records.get(recordRef);
+              return value === undefined
+                ? { status: "unavailable" as const }
+                : { status: "available" as const, record: value };
+            },
+            async readSuccessors({ recordRef }: { recordRef: string }) {
+              return {
+                status: "available" as const,
+                page: { items: recordRef === predecessorRef
+                  ? [{
+                      predecessorRecordRef: predecessorRef,
+                      successorRecordRef: root.recordRef,
+                      relation: "supersedes" as const,
+                    }]
+                  : recordRef === sharedRef && mode === "retired"
+                  ? [{
+                      predecessorRecordRef: sharedRef,
+                      successorRecordRef: `record:${mode}:shared-successor`,
+                      relation: "supersedes" as const,
+                    }]
+                  : [] },
+              };
+            },
+          } as never,
+          bindings: {
+            resolveWork(recordRef: string) {
+              return Promise.resolve({
+                readBindingRef: `read:${recordRef}`,
+                invocationAudience: {
+                  humanRefs: ["human:one"],
+                  includesPublicBoundary: false,
+                },
+              });
+            },
+          } as never,
+          eligibility: {
+            async check({ recordRef }: { recordRef: string }) {
+              const current = await projections.readCurrent(recordRef);
+              return current?.processingState === "current"
+                ? { status: "eligible" as const }
+                : { status: "unavailable" as const, reason: "not_eligible" as const };
+            },
+          } as never,
+          authorityProjections: projections,
+          authorityReconciliation: {
+            selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
+            sourceAuthority: {
+              resolve(handle: string) {
+                return Promise.resolve({
+                  status: "available" as const,
+                  leaf: {
+                    terminalAuthorityLeafHandle: handle,
+                    alternatives: [{
+                      humanRefs: ["human:one"],
+                      includesPublicBoundary: false,
+                    }],
+                  },
+                });
+              },
+            },
+            accessAudiences,
+            projections,
+            commitments: createSyntheticAuthorityCommitments(),
+          },
+          historicalRepairRetryAt: () => 1_234,
+          embedding: {} as never,
+          searchProjections: {} as never,
+        });
+
+        const first = await readiness.ensureAuthority(claim);
+        if (mode === "mismatch") {
+          expect(first).toEqual({
+            status: "unavailable",
+            failureCode: "authority_unavailable",
+          });
+          expect(await projections.readCurrent(predecessorRef)).toBeNull();
+        } else {
+          expect(first).toEqual({ status: "waiting", retryAt: 1_234 });
+          expect(await readiness.ensureAuthority(claim)).toEqual({ status: "ready" });
+        }
+      }
+    });
+  }
+
+  test("stages wide historical projections across bounded retry progress", async () => {
+    const predecessorRefs = ["record:wide:one", "record:wide:two"] as const;
+    const leaves = ["namespace:wide:one", "namespace:wide:two"] as const;
+    const predecessors = predecessorRefs.map((recordRef, index) => ({
+      ...record,
+      recordRef,
+      lifecycle: "superseded" as const,
+      processingGeneration: 2,
+      semantic: {
+        ...record.semantic,
+        observedContentFingerprint: `sha256:${recordRef}`,
+        sourceDependencies: [{
+          sourceKind: "memory",
+          logicalSourceRef: `memory:${recordRef}`,
+          observedRevision: "1",
+          observedContentFingerprint: `sha256:memory:${recordRef}`,
+          terminalAuthorityLeafHandle: leaves[index]!,
+          authorityBearing: true,
+        }],
+        terminalAuthorityLeafHandles: [leaves[index]!],
+      },
+    }));
+    const root: DurableRecordEnvelope = {
+      ...record,
+      semantic: {
+        ...record.semantic,
+        modelExposureDependencies: predecessors.map((predecessor, index) => ({
+          kind: "record" as const,
+          recordRef: predecessor.recordRef,
+          observedProcessingGeneration: 1,
+          terminalAuthorityLeafHandles: [leaves[index]!],
+        })),
+        terminalAuthorityLeafHandles: [...leaves],
+      },
+    };
+    const records = new Map([root, ...predecessors].map((value) => [
+      value.recordRef,
+      value,
+    ]));
+    const projections = new HistoricalLifecycleAuthorityStore(new Map(
+      predecessorRefs.map((recordRef) => [recordRef, "superseded" as const]),
+    ));
+    let materializations = 0;
+    const accessAudiences = new class
+    extends InMemoryRecordAccessAudiencePort {
+      override resolveOrCreateExact(humanRefs: readonly string[]) {
+        materializations += 1;
+        return super.resolveOrCreateExact(humanRefs);
+      }
+    }();
+    const alternatives = Array.from({ length: 200 }, (_, index) => ({
+      humanRefs: [`human:${index}`],
+      includesPublicBoundary: false,
+    }));
+    const readiness = new DurableRecordSemanticReadiness({
+      commitments: { roomAnchor: () => ROOM_COMMITMENT },
+      repository: {
+        async read({ recordRef }: { recordRef: string }) {
+          const value = records.get(recordRef);
+          return value === undefined
+            ? { status: "unavailable" as const }
+            : { status: "available" as const, record: value };
+        },
+        async readSuccessors({ recordRef }: { recordRef: string }) {
+          return {
+            status: "available" as const,
+            page: { items: predecessorRefs.includes(recordRef as never)
+              ? [{
+                  predecessorRecordRef: recordRef,
+                  successorRecordRef: root.recordRef,
+                  relation: "supersedes" as const,
+                }]
+              : [] },
+          };
+        },
+      } as never,
+      bindings: {
+        resolveWork(recordRef: string) {
+          return Promise.resolve({
+            readBindingRef: `read:${recordRef}`,
+            invocationAudience: {
+              humanRefs: ["human:0"],
+              includesPublicBoundary: false,
+            },
+          });
+        },
+      } as never,
+      eligibility: {
+        async check({ recordRef }: { recordRef: string }) {
+          const current = await projections.readCurrent(recordRef);
+          return current?.processingState === "current"
+            ? { status: "eligible" as const }
+            : { status: "unavailable" as const, reason: "not_eligible" as const };
+        },
+      } as never,
+      authorityProjections: projections,
+      authorityReconciliation: {
+        selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
+        sourceAuthority: {
+          resolve(handle: string) {
+            return Promise.resolve(leaves.includes(handle as never)
+              ? {
+                  status: "available" as const,
+                  leaf: {
+                    terminalAuthorityLeafHandle: handle,
+                    alternatives,
+                  },
+                }
+              : { status: "unavailable" as const });
+          },
+        },
+        accessAudiences,
+        projections,
+        commitments: createSyntheticAuthorityCommitments(),
+      },
+      historicalRepairRetryAt: () => 1_234,
+      embedding: {} as never,
+      searchProjections: {} as never,
+    });
+
+    const outcomes: string[] = [];
+    const materializationsPerInvocation: number[] = [];
+    for (let attempt = 0; attempt < 256; attempt += 1) {
+      materializations = 0;
+      const outcome = (await readiness.ensureAuthority(claim)).status;
+      outcomes.push(outcome);
+      materializationsPerInvocation.push(materializations);
+      if (outcome === "ready") break;
+    }
+    expect(outcomes.slice(0, 2)).toEqual(["waiting", "waiting"]);
+    expect(outcomes.at(-1)).toBe("ready");
+    expect(materializationsPerInvocation.filter((count) => count > 0))
+      .toEqual([200, 200, 200]);
+    expect(materializationsPerInvocation.every((count) => count <= 256)).toBe(true);
+    for (const recordRef of [...predecessorRefs, root.recordRef]) {
+      expect(await projections.readCurrent(recordRef)).toMatchObject({
+        processingState: "current",
+        projectionGeneration: 2,
+      });
+    }
+  });
+
+  test("fails closed instead of inventing historical access from revoked or unattributable leaves", async () => {
+    for (const mode of ["revoked", "unattributable"] as const) {
+      const predecessor: DurableRecordEnvelope = {
+        ...record,
+        recordRef: `record:${mode}:predecessor`,
+        lifecycle: "superseded",
+        processingGeneration: 4,
+        semantic: {
+          ...record.semantic,
+          sourceDependencies: mode === "unattributable" ? [] : [{
+            sourceKind: "memory",
+            logicalSourceRef: `memory:${mode}:source`,
+            observedRevision: "3",
+            observedContentFingerprint: `sha256:${mode}:source`,
+            terminalAuthorityLeafHandle: "namespace:one",
+            authorityBearing: true,
+          }],
+        },
+      };
+      const successor: DurableRecordEnvelope = {
+        ...record,
+        semantic: {
+          ...record.semantic,
+          modelExposureDependencies: [{
+            kind: "record",
+            recordRef: predecessor.recordRef,
+            observedProcessingGeneration: 3,
+            terminalAuthorityLeafHandles: ["namespace:one"],
+          }],
+        },
+      };
+      const projections = new HistoricalLifecycleAuthorityStore(
+        predecessor.recordRef,
+        "superseded",
+      );
+      const accessAudiences = new InMemoryRecordAccessAudiencePort();
+      let resolvedLeaves = 0;
+      const readiness = new DurableRecordSemanticReadiness({
+        commitments: { roomAnchor: () => ROOM_COMMITMENT },
+        repository: {
+          async read(input: { recordRef: string }) {
+            return { status: "available" as const, record:
+              input.recordRef === predecessor.recordRef ? predecessor : successor };
+          },
+          async readSuccessors() {
+            return { status: "available" as const, page: { items: [{
+              predecessorRecordRef: predecessor.recordRef,
+              successorRecordRef: successor.recordRef,
+              relation: "supersedes" as const,
+            }] } };
+          },
+        } as never,
+        bindings: {
+          async resolveWork(recordRef: string) {
+            return { readBindingRef: `read:${recordRef}`,
+              invocationAudience: { humanRefs: ["human:one"], includesPublicBoundary: false } };
+          },
+        } as never,
+        eligibility: { async check() { return { status: "eligible" as const }; } } as never,
+        embedding: {} as never,
+        searchProjections: {} as never,
+        authorityProjections: projections,
+        authorityReconciliation: {
+          selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
+          sourceAuthority: {
+            async resolve() {
+              resolvedLeaves += 1;
+              return { status: "unavailable" as const };
+            },
+          },
+          accessAudiences,
+          projections,
+          commitments: createSyntheticAuthorityCommitments(),
+        },
+      });
+
+      expect(await readiness.ensureAuthority(claim)).toEqual({
+        status: "unavailable",
+        failureCode: "authority_unavailable",
+      });
+      expect(resolvedLeaves).toBe(mode === "revoked" ? 1 : 0);
+      expect(await projections.readCurrent(successor.recordRef)).toBeNull();
+    }
   });
 
   test("fails closed when a retired exposure lacks current authority proof", async () => {
