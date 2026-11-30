@@ -19,6 +19,11 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 - Update the server's pinned headless Chrome runtime to stable 158.0.8127.88
   on both Linux architectures, preserving complete browser payloads and licenses.
 
+- Memory recovery continues in other Rooms and on independent turns when one
+  source is missing or a Room is busy. Reflection can resume large access checks
+  after a restart. Server Admin shows the last recovery request alongside current
+  progress and outstanding holds for each processor.
+
 - Recover background Journal, Reflection, and Memory review work automatically
   when it is safe to retry. In Server Admin → Memory, **Recover all memory** lets
   an operator authorize fresh provider calls for stuck work across all Rooms and
