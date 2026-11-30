@@ -11,6 +11,7 @@ import {
 } from "@nautilo/reflection";
 import {
   PostgresSemanticWorkStore,
+  PostgresCrossRoomOrganizerStore,
   createHmacAuthorityProjectionCheckpointPort,
   createHmacRecordSemanticCommitmentPort,
   verifyRecordProductPostgresHandle,
@@ -1012,13 +1013,103 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
           credentialRevision: 3,
         },
       };
+      const ownerId = randomUUID();
+      const humanActorId = randomUUID();
+      const sourceNamespaceId = randomUUID();
+      const sourceRoomId = randomUUID();
+      const sourceMemoryId = randomUUID();
+      await executor.query(
+        `INSERT INTO users (id, name, email, handle)
+         VALUES ($1, $2, $3, $4)`,
+        [
+          ownerId,
+          "Reflection checkpoint payer",
+          `${ownerId}@integration.test`,
+          `reflection_${ownerId.replaceAll("-", "").slice(0, 16)}`,
+        ],
+      );
+      await executor.query(
+        `INSERT INTO actors (id, owner_id, display_name, kind)
+         VALUES ($1, $2, $3, 'user')`,
+        [humanActorId, ownerId, "Reflection checkpoint payer"],
+      );
+      await executor.query(
+        `INSERT INTO namespaces (id, scope, label)
+         VALUES ($1, 'private', $2)`,
+        [sourceNamespaceId, `reflection-checkpoint-${sourceMemoryId}`],
+      );
+      await executor.query(
+        `INSERT INTO rooms (
+           id, owner_id, type, label, graph_thread_id, namespace_id,
+           human_actor_ids, kind, created_by
+         ) VALUES ($1, $2, 'shared', $3, $4, $5, $6::uuid[], 'access', $7)`,
+        [
+          sourceRoomId,
+          ownerId,
+          "Reflection checkpoint access",
+          `reflection-checkpoint:${sourceRoomId}`,
+          sourceNamespaceId,
+          [humanActorId],
+          humanActorId,
+        ],
+      );
+      const sourceEmbedding = `[${Array.from({ length: 1_536 }, () => 0).join(",")}]`;
+      await executor.query(
+        `INSERT INTO memories (
+           id, tier, type, content, content_revision, embedding,
+           embedding_revision, embedding_provider, embedding_model,
+           embedding_dimensions, embedding_contract_version, created_at, updated_at
+         ) VALUES (
+           $1, 1, 'general', $2, 1, $3::vector(1536),
+           1, 'openai', $4, 1536, 1, $5, $5
+         )`,
+        [
+          sourceMemoryId,
+          "Checkpointed source removed before replay",
+          sourceEmbedding,
+          "reflection-checkpoint-integration",
+          now,
+        ],
+      );
+      await executor.query(
+        `INSERT INTO memory_namespaces (memory_id, namespace_id)
+         VALUES ($1, $2)`,
+        [sourceMemoryId, sourceNamespaceId],
+      );
+      const sourceFence = new PostgresCrossRoomOrganizerStore(handle);
+      const sourceCandidate = {
+        kind: "memory" as const,
+        memoryRef: sourceMemoryId,
+        logicalSourceRef: `memory:${sourceMemoryId}` as const,
+        score: 1,
+        contentRevision: 1,
+        embeddingRevision: 1,
+        embeddingProvenance: {
+          provider: "openai",
+          canonicalModel: "reflection-checkpoint-integration",
+          dimensions: 1_536 as const,
+          contractVersion: 1 as const,
+        },
+        updatedAtCoordinate: "1970-01-06T13:00:00.000000Z",
+        audience: {
+          humanRefs: [humanActorId],
+          includesPublicBoundary: false,
+        },
+        authorityNamespaceRefs: [sourceNamespaceId],
+        readNamespaceRef: sourceNamespaceId,
+        readBindingRef: `journal:namespace:${sourceNamespaceId}:ordinary:v1`,
+      };
+      expect(await sourceFence.fence({
+        selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
+        candidates: [sourceCandidate],
+      }, executor)).toEqual({ status: "current" });
       const source = {
         kind: "source" as const,
-        sourceKind: "message",
-        logicalSourceRef: `${prefix}:shared-source`,
+        sourceKind: "memory",
+        logicalSourceRef: sourceCandidate.logicalSourceRef,
         observedRevision: "1",
-        observedContentFingerprint: "sha256:shared-source",
-        terminalAuthorityLeafHandle: `${prefix}:namespace`,
+        observedContentFingerprint: "sha256:checkpoint-source",
+        terminalAuthorityLeafHandle: sourceNamespaceId,
       };
       const insertDue = async (suffixes: readonly string[]) => {
         const refs = suffixes.map(suffix => `${prefix}:${suffix}`);
@@ -1208,6 +1299,13 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       })).toEqual([
         binding,
       ]);
+      const recordsBeforeReplay = await executor.query<{ record_count: number }>(
+        `SELECT count(*)::integer AS record_count FROM reflection_records`,
+      );
+      await executor.query(
+        `DELETE FROM memory_namespaces WHERE memory_id = $1 AND namespace_id = $2`,
+        [sourceMemoryId, sourceNamespaceId],
+      );
 
       now = new Date(now.getTime() + 700_000);
       const restartedAt = new Date();
@@ -1237,6 +1335,7 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       let resumedModelCalls = 0;
       let checkpointReads = 0;
       let checkpointsOpened = 0;
+      let exactSourceFenceChecks = 0;
       let publicationAttempts = 0;
       const restartedSemantic: DurableSleepSemanticPort = {
         ...SEMANTIC,
@@ -1259,6 +1358,14 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
         },
         applyProposal: async ({ modelExposureDependencies }) => {
           expect(modelExposureDependencies).toEqual([source]);
+          exactSourceFenceChecks += 1;
+          expect(await sourceFence.fence({
+            selection: {
+              selectedRepresentation: "ordinary",
+              migrationGeneration: 1,
+            },
+            candidates: [sourceCandidate],
+          }, executor)).toEqual({ status: "stale" });
           publicationAttempts += 1;
           return {
             status: "unavailable",
@@ -1284,8 +1391,12 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       expect(resumedModelCalls).toBe(0);
       expect(checkpointReads).toBe(1);
       expect(checkpointsOpened).toBe(1);
+      expect(exactSourceFenceChecks).toBe(1);
       expect(publicationAttempts).toBe(1);
       expect(restartedResult).toMatchObject({ completed: 0, deferred: 1, usage: { modelCalls: 0 } });
+      expect(await executor.query<{ record_count: number }>(
+        `SELECT count(*)::integer AS record_count FROM reflection_records`,
+      )).toEqual(recordsBeforeReplay);
     });
   }, 15_000);
 
