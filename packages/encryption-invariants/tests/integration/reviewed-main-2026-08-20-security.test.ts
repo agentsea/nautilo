@@ -32,6 +32,8 @@ import { SUPERSEDED_PAID_SERVICE_FUNDING_DTO_LOCATORS } from
 import { SUPERSEDED_MAIN_2026_08_31_SOURCE_ALARM_LOCATORS } from "../../baseline/reviewed-main-2026-08-31-source-alarms";
 import { SUPERSEDED_M300_SOURCE_ALARM_LOCATORS } from "../../baseline/reviewed-m300-source-alarms";
 import { SUPERSEDED_CI_SOURCE_RECONCILIATION_LOCATORS } from "../../baseline/reviewed-ci-source-reconciliation";
+import { SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS } from
+  "../../baseline/reviewed-main-2026-11-30-source-alarms";
 import { SUPERSEDED_M300_DTO_LOCATORS } from "../../baseline/reviewed-m300-dto";
 import { SUPERSEDED_M301_DTO_LOCATORS } from "../../baseline/reviewed-m301-dto";
 import { SUPERSEDED_RELAY_BINDING_DTO_LOCATORS } from "../../baseline/reviewed-relay-binding-dto";
@@ -239,6 +241,7 @@ describe("reviewed main 2026-08-20 encryption inventory", () => {
         || SUPERSEDED_M300_SOURCE_ALARM_LOCATORS.has(review.locator)
         || SUPERSEDED_MAIN_2026_08_31_SOURCE_ALARM_LOCATORS.has(review.locator)
         || SUPERSEDED_CI_SOURCE_RECONCILIATION_LOCATORS.has(review.locator)
+        || SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS.has(review.locator)
       ) {
         if (SUPERSEDED_CI_SOURCE_RECONCILIATION_LOCATORS.has(review.locator)) {
           const path = review.locator.split("#")[0]!;

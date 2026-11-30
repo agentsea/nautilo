@@ -13,6 +13,8 @@ import {
   SUPERSEDED_CI_SOURCE_RECONCILIATION_LOCATORS,
 } from
   "../../baseline/reviewed-ci-source-reconciliation";
+import { SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS } from
+  "../../baseline/reviewed-main-2026-11-30-source-alarms";
 import {
   CURRENT_SOURCE_ALARM_REVIEWS,
   inspectSourceAlarmReviews,
@@ -42,7 +44,11 @@ describe("current-main 2026-09-17 source alarm review", () => {
     )).size).toBe(50);
 
     for (const review of REVIEWED_MAIN_2026_09_17_SOURCE_ALARMS) {
-      if (SUPERSEDED_CI_SOURCE_RECONCILIATION_LOCATORS.has(review.locator)) {
+      if (SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS.has(review.locator)) {
+        expect(CURRENT_SOURCE_ALARM_REVIEWS).not.toContainEqual(review);
+        expect(scan.alarms.some((alarm) => alarm.locator === review.locator))
+          .toBe(false);
+      } else if (SUPERSEDED_CI_SOURCE_RECONCILIATION_LOCATORS.has(review.locator)) {
         const path = review.locator.split("#")[0]!;
         const samePathReplacement = CURRENT_SOURCE_ALARM_REVIEWS.some((candidate) =>
           candidate.locator.startsWith(`${path}#`)

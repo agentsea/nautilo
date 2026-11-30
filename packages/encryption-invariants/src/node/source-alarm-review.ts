@@ -39,6 +39,10 @@ import {
   SUPERSEDED_CI_SOURCE_RECONCILIATION_LOCATORS,
 } from "../../baseline/reviewed-ci-source-reconciliation";
 import {
+  REVIEWED_MAIN_2026_11_30_SOURCE_ALARMS,
+  SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS,
+} from "../../baseline/reviewed-main-2026-11-30-source-alarms";
+import {
   REVIEWED_TRUSTED_DEVELOPMENT_ENVIRONMENT_SOURCE_ALARMS,
   SUPERSEDED_TRUSTED_DEVELOPMENT_ENVIRONMENT_SOURCE_ALARM_LOCATORS,
 } from "../../baseline/reviewed-trusted-development-environment-source-alarms";
@@ -409,7 +413,11 @@ export const CURRENT_SOURCE_ALARM_REVIEWS: readonly SourceAlarmReview[] = review
   .filter((review) =>
     !SUPERSEDED_CI_SOURCE_RECONCILIATION_LOCATORS.has(review.locator)
   )
-  .concat(REVIEWED_CI_SOURCE_RECONCILIATION_ALARMS);
+  .concat(REVIEWED_CI_SOURCE_RECONCILIATION_ALARMS)
+  .filter((review) =>
+    !SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS.has(review.locator)
+  )
+  .concat(REVIEWED_MAIN_2026_11_30_SOURCE_ALARMS);
 
 const LOCATOR_PATTERN =
   /^(?<path>[^#]+)#(?<kind>[a-z_]+):(?<signature>[0-9a-f]{16}):(?<occurrence>[1-9][0-9]*)$/u;

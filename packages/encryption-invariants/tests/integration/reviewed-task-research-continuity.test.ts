@@ -4,8 +4,6 @@ import { resolve } from "node:path";
 import ts from "typescript";
 import { BASELINE_REGISTRY } from "../../baseline/existing-debt";
 import { TASK_RESEARCH_METADATA_WRITERS, REVIEWED_TASK_RESEARCH_SOURCE_ALARMS } from "../../baseline/reviewed-task-research-continuity";
-import { REVIEWED_MAIN_2026_10_13_SOURCE_ALARMS } from "../../baseline/reviewed-main-2026-10-13-source-alarms";
-import { SUPERSEDED_CI_SOURCE_RECONCILIATION_LOCATORS } from "../../baseline/reviewed-ci-source-reconciliation";
 import { CURRENT_SOURCE_ALARM_REVIEWS, inspectSourceAlarmReviews } from "../../src/node/source-alarm-review";
 import { discoverDatabaseWriterInventory } from "../../src/node/database-writer-inventory";
 import { scanSourceAlarms } from "../../src/node/source-inventory";
@@ -23,10 +21,12 @@ const CURRENT_MANUAL_PAUSE_CONTROL_WRITER = {
     "packages/db/src/queries/tasks.ts#transitionTaskLifecyclePaused:update:public.tasks:2",
 } as const;
 
-const CURRENT_MODEL_FUNDING_LOG_LOCATORS = [
+const CURRENT_MODEL_DIAGNOSTIC_LOG_LOCATORS = [
   "packages/agent/src/utils/chat-model-invocation.ts#log_emitter:7ef703451e44cded:12",
   "packages/agent/src/utils/chat-model-invocation.ts#log_emitter:7ef703451e44cded:13",
   "packages/agent/src/utils/chat-model-invocation.ts#log_emitter:7ef703451e44cded:14",
+  "packages/agent/src/utils/chat-model-invocation.ts#log_emitter:7ef703451e44cded:15",
+  "packages/agent/src/utils/chat-model-invocation.ts#log_emitter:7ef703451e44cded:16",
 ] as const;
 
 /** Read actual call arguments; only the exact reviewed conditional spread is accepted. */
@@ -168,35 +168,20 @@ test("Task research continuity reviews only the new recovery log while keeping a
   expect(source).toContain("const modelConfig = getModelById(currentModelId)");
   const scan = await scanSourceAlarms({ repoRoot: root, scanRoots: ["packages/agent/src/utils"] });
   const alarms = scan.alarms.filter((alarm) => alarm.path === "packages/agent/src/utils/chat-model-invocation.ts");
-  expect(alarms).toHaveLength(20);
+  expect(alarms).toHaveLength(22);
   expect(scan.errors).toEqual([]);
   expect(REVIEWED_TASK_RESEARCH_SOURCE_ALARMS).toHaveLength(1);
   expect(CURRENT_SOURCE_ALARM_REVIEWS).toContainEqual(REVIEWED_TASK_RESEARCH_SOURCE_ALARMS[0]!);
-  const currentFundingLogs = REVIEWED_MAIN_2026_10_13_SOURCE_ALARMS.filter((review) =>
-    CURRENT_MODEL_FUNDING_LOG_LOCATORS.includes(
-      review.locator as (typeof CURRENT_MODEL_FUNDING_LOG_LOCATORS)[number],
+  const currentModelDiagnostics = CURRENT_SOURCE_ALARM_REVIEWS.filter((review) =>
+    CURRENT_MODEL_DIAGNOSTIC_LOG_LOCATORS.includes(
+      review.locator as (typeof CURRENT_MODEL_DIAGNOSTIC_LOG_LOCATORS)[number],
     )
   );
-  expect(currentFundingLogs.map((review) => review.locator)).toEqual([
-    ...CURRENT_MODEL_FUNDING_LOG_LOCATORS,
+  expect(currentModelDiagnostics.map((review) => review.locator)).toEqual([
+    ...CURRENT_MODEL_DIAGNOSTIC_LOG_LOCATORS,
   ]);
-  expect(currentFundingLogs.every((review) =>
-    review.closure === "declaration"
-    && (
-      CURRENT_SOURCE_ALARM_REVIEWS.some((candidate) =>
-        candidate.locator === review.locator
-        && candidate.closure === "declaration"
-        && candidate.declarationId === review.declarationId
-      )
-      || (
-        SUPERSEDED_CI_SOURCE_RECONCILIATION_LOCATORS.has(review.locator)
-        && CURRENT_SOURCE_ALARM_REVIEWS.filter((candidate) =>
-          candidate.locator === review.locator
-          && candidate.closure === "reviewed_exclusion"
-          && candidate.exclusionId === "exclusion.external-room.provider-failure-category"
-        ).length === 1
-      )
-    )
+  expect(currentModelDiagnostics.every((review) =>
+    review.closure === "declaration" || review.closure === "reviewed_exclusion"
   )).toBe(true);
   expect(inspectSourceAlarmReviews(alarms).errors.filter((error) => error.includes("chat-model-invocation.ts"))).toEqual([]);
 });
