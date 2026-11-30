@@ -39,9 +39,11 @@ import {
 import { parseMemoryOperationBinding } from "@nautilo/types";
 import {
   planStenographerBatch,
+  takeConversationalBoundary,
   type StenographerBatchPlan,
   type StenographerSourceRow,
 } from "./batch-planner";
+import { STENOGRAPHER_MESSAGE_TRIGGER } from "./constants";
 import type {
   EffectiveRoomEvent,
   RoomEventKind,
@@ -253,6 +255,24 @@ interface SourceDbRow {
   edit_revision?: number | string;
 }
 
+interface SourceMetadataDbRow {
+  id: number | string;
+  created_at: string | Date;
+  role: string;
+  content_nonempty: boolean;
+  fingerprint: string | null;
+  transcript_origin: string;
+  originated_by: string | null;
+  excluded_from_evidence: boolean;
+  edit_revision: number | string;
+}
+
+const SOURCE_METADATA_PAGE_SIZE = 500;
+const CANDIDATE_SCAN_PAGES_PER_VISIT = 2;
+const extractionCandidateOffsets = new WeakMap<object, number>();
+const historicalCandidateOffsets = new WeakMap<object, number>();
+const compactionCandidateOffsets = new WeakMap<object, number>();
+
 class StenographerSourceRepresentationUnavailableError extends Error {}
 
 interface EventRow {
@@ -264,6 +284,10 @@ interface EventRow {
   status: "active" | "superseded" | "resolved";
   supersedes_event_id: string | null;
   resolves_event_id: string | null;
+}
+
+interface EventMetadataRow extends Omit<EventRow, "statement"> {
+  statement_code_points: number | string | null;
 }
 
 function rowsFromExecute<T>(result: unknown): T[] {
@@ -296,8 +320,10 @@ function asDate(value: string | Date): Date {
 }
 
 function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
-  return left.length === right.length
-    && left.every((byte, index) => byte === right[index]);
+  return (
+    left.length === right.length
+    && left.every((byte, index) => byte === right[index])
+  );
 }
 
 function canonicalModelExposureDependencies(
@@ -357,7 +383,9 @@ function rollupPayloadExposureDependencies(
 
 function eventStatement(row: EventRow): string {
   if (typeof row.statement !== "string") {
-    throw new Error("selected Journal event representation is unavailable");
+    throw new StenographerSourceRepresentationUnavailableError(
+      "selected Journal event representation is unavailable",
+    );
   }
   return row.statement;
 }
@@ -402,10 +430,47 @@ function claimedSourceRow(row: SourceDbRow): ClaimedSourceRow {
   };
 }
 
+function planningSourceRow(row: SourceMetadataDbRow): StenographerSourceRow {
+  return {
+    id: asNumber(row.id),
+    createdAt: asDate(row.created_at),
+    role: sourceRole(row.role),
+    // Planning needs only the conversational/nonempty bit. The exact body is
+    // opened after the bounded window has been selected.
+    text: row.content_nonempty ? "x" : "",
+    fingerprint: row.fingerprint,
+    eligibleSource:
+      row.transcript_origin === "main" &&
+      row.originated_by !== "task" &&
+      (row.role === "user" || row.role === "assistant" || row.role === "tool"),
+    excludedFromEvidence: row.excluded_from_evidence,
+  };
+}
+
+async function holdUnavailableExtractionSource(
+  db: JournalExecutor,
+  roomId: string,
+  now: Date,
+): Promise<void> {
+  await db
+    .update(roomJournalState)
+    .set({
+      extractionFailureCount: sql`${roomJournalState.extractionFailureCount} + 1`,
+      extractionRetryAfter: new Date(now.getTime() + retryDelayMs(1)),
+      lastExtractionErrorCode: "input_authority_unavailable",
+      lastExtractionErrorAt: now,
+      leaseToken: null,
+      leaseExpiresAt: null,
+      updatedAt: now,
+    })
+    .where(eq(roomJournalState.roomId, roomId));
+}
+
 export async function candidateRoomIds(
   db: DirectDatabase,
   now: Date,
   limit = 20,
+  offset = 0,
 ): Promise<string[]> {
   const manualRecovery = db.select({ one: sql`1` })
     .from(roomJournalModelRecoveries)
@@ -429,17 +494,6 @@ export async function candidateRoomIds(
       isNotNull(roomJournalModelRecoveries.spentAt),
       lte(roomJournalModelRecoveries.spentAt, roomJournalBatches.lastErrorAt),
     ));
-  const failedRetry = db.select({ one: sql`1` })
-    .from(roomJournalBatches)
-    .where(and(
-      eq(roomJournalBatches.roomId, roomJournalState.roomId),
-      eq(roomJournalBatches.lane, "live"),
-      eq(
-        roomJournalBatches.fromMessageIdExclusive,
-        roomJournalState.lastProcessedMessageId,
-      ),
-      eq(roomJournalBatches.status, "failed"),
-    ));
   const blockedFailedAttempt = db.select({ one: sql`1` })
     .from(roomJournalBatches)
     .where(and(
@@ -459,13 +513,9 @@ export async function candidateRoomIds(
       ),
       notExists(manualRecovery),
     ));
-  const agentMember = db.select({ one: sql`1` })
-    .from(roomMembers)
+  const agentMember = db.select({ one: sql`1` }).from(roomMembers)
     .innerJoin(actors, eq(actors.id, roomMembers.actorId))
-    .where(and(
-      eq(roomMembers.roomId, rooms.id),
-      eq(actors.kind, "agent"),
-    ));
+    .where(and(eq(roomMembers.roomId, rooms.id), eq(actors.kind, "agent")));
   const pendingMessage = db.select({ one: sql`1` })
     .from(sessions)
     .innerJoin(sessionMessages, eq(sessionMessages.sessionId, sessions.id))
@@ -486,24 +536,25 @@ export async function candidateRoomIds(
   const result = await db.select({ room_id: roomJournalState.roomId })
     .from(roomJournalState)
     .innerJoin(rooms, eq(rooms.id, roomJournalState.roomId))
-    .where(and(
-      notInArray(rooms.kind, ["task", "access"]),
-      isNull(roomJournalState.rebuildRequestedAt),
-      isNull(roomJournalState.suspendedAt),
-      notExists(blockedFailedAttempt),
+    .where(
+      and(
+        notInArray(rooms.kind, ["task", "access"]),
+        isNull(roomJournalState.rebuildRequestedAt),
+        isNull(roomJournalState.suspendedAt),
+        notExists(blockedFailedAttempt),
       or(
         isNull(roomJournalState.extractionRetryAfter),
         lte(roomJournalState.extractionRetryAfter, now),
-        notExists(failedRetry),
       ),
       or(
         isNull(roomJournalState.leaseToken),
         isNull(roomJournalState.leaseExpiresAt),
         lte(roomJournalState.leaseExpiresAt, now),
       ),
-      exists(agentMember),
-      or(exists(pendingMessage), exists(replayBatch)),
-    ))
+        exists(agentMember),
+        or(exists(pendingMessage), exists(replayBatch)),
+      ),
+    )
     .orderBy(
       sql`COALESCE(
         ${roomJournalState.extractionRetryAfter},
@@ -511,7 +562,8 @@ export async function candidateRoomIds(
       )`,
       roomJournalState.roomId,
     )
-    .limit(limit);
+    .limit(limit)
+    .offset(offset);
   return result.map((row) => row.room_id);
 }
 
@@ -587,6 +639,7 @@ export async function historicalCandidateRoomIds(
   db: DirectDatabase,
   now: Date,
   limit = 20,
+  offset = 0,
 ): Promise<string[]> {
   const manualRecovery = db.select({ one: sql`1` })
     .from(roomJournalModelRecoveries)
@@ -610,13 +663,9 @@ export async function historicalCandidateRoomIds(
       isNotNull(roomJournalModelRecoveries.spentAt),
       lte(roomJournalModelRecoveries.spentAt, roomJournalBatches.lastErrorAt),
     ));
-  const agentMember = db.select({ one: sql`1` })
-    .from(roomMembers)
+  const agentMember = db.select({ one: sql`1` }).from(roomMembers)
     .innerJoin(actors, eq(actors.id, roomMembers.actorId))
-    .where(and(
-      eq(roomMembers.roomId, rooms.id),
-      eq(actors.kind, "agent"),
-    ));
+    .where(and(eq(roomMembers.roomId, rooms.id), eq(actors.kind, "agent")));
   const blockedFailedAttempt = db.select({ one: sql`1` })
     .from(roomJournalBatches)
     .where(and(
@@ -663,18 +712,16 @@ export async function historicalCandidateRoomIds(
       exists(agentMember),
     ))
     .orderBy(asc(roomJournalState.updatedAt), asc(roomJournalState.roomId))
-    .limit(limit);
+    .limit(limit)
+    .offset(offset);
   return result.map((row) => row.room_id);
 }
 
-async function loadPromptJournal(
+async function loadLatestRollup(
   tx: JournalExecutor,
   roomId: string,
   namespaceId: string,
-): Promise<{
-  latestRollup: RoomEventRollupView | null;
-  visibleEvents: EffectiveRoomEvent[];
-}> {
+): Promise<RoomEventRollupView | null> {
   const rollupRows = await tx
     .select({
       id: roomEventRollups.id,
@@ -695,7 +742,49 @@ async function loadPromptJournal(
   if (rollup?.content === null) {
     throw new Error("Room Journal ordinary rollup is unavailable");
   }
-  const through = rollup ? rollup.throughEventSequence : 0;
+  if (!rollup) return null;
+  const through = rollup.throughEventSequence;
+  return {
+    id: rollup.id,
+    throughEventSequence: through,
+    content: rollup.content,
+    sourceEventCount: rollup.sourceEventCount,
+    compactorVersion: rollup.compactorVersion,
+    ...(rollup.modelExposureDependencies === null
+      ? {}
+      : { modelExposureDependencies: rollup.modelExposureDependencies }),
+    modelExposureDependency: {
+      kind: "source",
+      sourceKind: "journal_rollup",
+      logicalSourceRef: `journal-rollup:${rollup.id}`,
+      observedRevision: `through:${through}:version:${rollup.compactorVersion}`,
+      observedContentFingerprint:
+        stenographerJournalRollupObservationFingerprint({
+          rollupId: rollup.id,
+          throughEventSequence: through,
+          content: rollup.content,
+          compactorVersion: rollup.compactorVersion,
+          ...(rollup.modelExposureDependencies === null
+            ? {}
+            : {
+                modelExposureDependencies: rollup.modelExposureDependencies,
+              }),
+        }),
+      terminalAuthorityLeafHandle: namespaceId,
+    },
+  };
+}
+
+async function loadPromptJournal(
+  tx: JournalExecutor,
+  roomId: string,
+  namespaceId: string,
+): Promise<{
+  latestRollup: RoomEventRollupView | null;
+  visibleEvents: EffectiveRoomEvent[];
+}> {
+  const latestRollup = await loadLatestRollup(tx, roomId, namespaceId);
+  const through = latestRollup?.throughEventSequence ?? 0;
   const eventRows = await tx.select({
     id: roomEvents.id,
     room_id: roomEvents.roomId,
@@ -761,42 +850,7 @@ async function loadPromptJournal(
     ))
     .orderBy(asc(roomEvents.sequence));
   return {
-    latestRollup: rollup
-      ? {
-          id: rollup.id,
-          throughEventSequence: through,
-          content: rollup.content,
-          sourceEventCount: rollup.sourceEventCount,
-          compactorVersion: rollup.compactorVersion,
-          ...(rollup.modelExposureDependencies === null
-            ? {}
-            : {
-                modelExposureDependencies:
-                  rollup.modelExposureDependencies,
-              }),
-          modelExposureDependency: {
-            kind: "source",
-            sourceKind: "journal_rollup",
-            logicalSourceRef: `journal-rollup:${rollup.id}`,
-            observedRevision:
-              `through:${through}:version:${rollup.compactorVersion}`,
-            observedContentFingerprint:
-              stenographerJournalRollupObservationFingerprint({
-                rollupId: rollup.id,
-                throughEventSequence: through,
-                content: rollup.content,
-                compactorVersion: rollup.compactorVersion,
-                ...(rollup.modelExposureDependencies === null
-                  ? {}
-                  : {
-                      modelExposureDependencies:
-                        rollup.modelExposureDependencies,
-                    }),
-              }),
-            terminalAuthorityLeafHandle: namespaceId,
-          },
-        }
-      : null,
+    latestRollup,
     visibleEvents: eventRows.map((row) => ({
       id: row.id,
       roomId: row.room_id,
@@ -977,33 +1031,23 @@ export async function tryClaimRoom(
 ): Promise<ExtractionClaim | null> {
   try {
     return await db.transaction(async (tx) => {
-    await tx.execute(sql`SELECT id FROM rooms WHERE id = ${roomId} FOR UPDATE`);
+      await tx.execute(
+        sql`SELECT id FROM rooms WHERE id = ${roomId} FOR UPDATE`,
+      );
     const cursorExpression =
       lane === "live"
         ? sql`rjs.last_processed_message_id`
         : sql`rjs.historical_backfill_cursor_message_id`;
-    const pendingUpperBoundExpression =
-      lane === "live"
-        ? sql`(
+      const pendingUpperBoundExpression =
+        lane === "live"
+          ? sql`(
             SELECT MAX(sm.id)
             FROM sessions s
             INNER JOIN session_messages sm ON sm.session_id = s.id
             WHERE s.room_id = r.id
               AND sm.id > rjs.last_processed_message_id
           )`
-        : sql`(
-            SELECT MAX(bounded.id)
-            FROM (
-              SELECT sm.id
-              FROM sessions s
-              INNER JOIN session_messages sm ON sm.session_id = s.id
-              WHERE s.room_id = r.id
-                AND sm.id > rjs.historical_backfill_cursor_message_id
-                AND sm.id <= rjs.historical_backfill_target_message_id
-              ORDER BY sm.id ASC
-              LIMIT 500
-            ) bounded
-          )`;
+          : sql`rjs.historical_backfill_target_message_id`;
     const stateRows = rowsFromExecute<StateRow>(
       await tx.execute(sql`
         SELECT
@@ -1090,9 +1134,10 @@ export async function tryClaimRoom(
         FOR UPDATE OF rjs
       `),
     );
-    const state = stateRows[0];
-    if (!state || state.kind === "task" || state.kind === "access") return null;
-    if (!state.has_agent || state.suspended_at !== null) return null;
+      const state = stateRows[0];
+      if (!state || state.kind === "task" || state.kind === "access")
+        return null;
+      if (!state.has_agent || state.suspended_at !== null) return null;
     const replayAttempt = state.replay_batch_attempt_count === null
       || state.replay_batch_attempt_count === undefined
       ? null
@@ -1120,10 +1165,10 @@ export async function tryClaimRoom(
             .limit(1)
             .for("update", { of: roomJournalModelRecoveries })
         : [];
-    // Funding spends a manual grant only immediately before the model wire.
-    // Until then, the expired product lease remains the durable proof that a
-    // running batch owns this exact unspent grant. Reclaim only that lease;
-    // ordinary uncertain attempts still fall through to replay-safety below.
+      // Funding spends a manual grant only immediately before the model wire.
+      // Until then, the expired product lease remains the durable proof that a
+      // running batch owns this exact unspent grant. Reclaim only that lease;
+      // ordinary uncertain attempts still fall through to replay-safety below.
     const reclaimingUnspentRecovery =
       state.replay_batch_status === "running"
       && state.replay_batch_id !== null
@@ -1222,8 +1267,7 @@ export async function tryClaimRoom(
     }
     if (
       state.extraction_retry_after !== null &&
-      asDate(state.extraction_retry_after).getTime() > now.getTime() &&
-      (lane === "historical" || state.replay_batch_status === "failed")
+      asDate(state.extraction_retry_after).getTime() > now.getTime()
     ) {
       return null;
     }
@@ -1234,33 +1278,44 @@ export async function tryClaimRoom(
     ) {
       return null;
     }
-    if (state.upper_bound_message_id === null) return null;
+      if (state.upper_bound_message_id === null) return null;
 
     const cursor = asNumber(
       lane === "live"
         ? state.last_processed_message_id
         : state.historical_backfill_cursor_message_id!,
     );
-    const pendingUpperBound = asNumber(state.upper_bound_message_id);
+      const pendingUpperBound = asNumber(state.upper_bound_message_id);
     const upperBound =
       lane === "live" &&
       state.rebuild_requested_at != null &&
       state.rebuild_target_message_id != null
         ? Math.min(pendingUpperBound, asNumber(state.rebuild_target_message_id))
         : pendingUpperBound;
-    const sourceDbRows = rowsFromExecute<SourceDbRow>(
-      await tx.execute(sql`
+      const sourceMetadataRows: SourceMetadataDbRow[] = [];
+      const priorFingerprints = new Set<string>();
+      let metadataCursor = cursor;
+      const seenFingerprints = new Set<string>();
+      let conversationCount = 0;
+      const retryFixedRange =
+        state.replay_batch_status === "failed"
+        || state.replay_batch_status === "running";
+      while (metadataCursor < upperBound) {
+        const page = rowsFromExecute<SourceMetadataDbRow>(
+          await tx.execute(sql`
         SELECT
           sm.id,
           sm.created_at,
           sm.role,
-          sm.content,
+          COALESCE(char_length(btrim(
+            sm.content,
+            U&'\\0009\\000A\\000B\\000C\\000D\\0020\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000\\FEFF'
+          )) > 0, false)
+            AS content_nonempty,
           sm.fingerprint,
           sm.edit_revision,
           sm.transcript_origin,
           sm.metadata->>'originatedBy' AS originated_by,
-          COALESCE(aa.display_name, ua.display_name) AS display_name,
-          COALESCE(ag.handle, u.handle) AS handle,
           EXISTS (
             SELECT 1
             FROM room_silence_state rss
@@ -1271,60 +1326,172 @@ export async function tryClaimRoom(
           ) AS excluded_from_evidence
         FROM sessions s
         INNER JOIN session_messages sm ON sm.session_id = s.id
-        LEFT JOIN agents ag ON ag.id = s.agent_id
-        LEFT JOIN actors aa ON aa.agent_id = s.agent_id AND aa.kind = 'agent'
-        LEFT JOIN users u ON u.id = s.owner_id
-        LEFT JOIN actors ua ON ua.owner_id = s.owner_id AND ua.kind = 'user'
         WHERE s.room_id = ${roomId}
-          AND sm.id > ${cursor}
+          AND sm.id > ${metadataCursor}
           AND sm.id <= ${upperBound}
         ORDER BY sm.id ASC
+        LIMIT ${SOURCE_METADATA_PAGE_SIZE}
       `),
-    );
-    const priorFingerprintRows = await tx.selectDistinct({
+        );
+        if (page.length === 0) break;
+        sourceMetadataRows.push(...page);
+        metadataCursor = asNumber(page.at(-1)!.id);
+        // Silence applies to the newest eligible source in the complete window.
+        // Count-triggered windows can close early, after checking duplicates
+        // against the authoritative prefix preceding this Room cursor.
+        const atEnd =
+          metadataCursor >= upperBound ||
+          page.length < SOURCE_METADATA_PAGE_SIZE;
+        const fingerprints = page.flatMap((row) =>
+          row.role === "user" && row.fingerprint ? [row.fingerprint] : [],
+        );
+        if (fingerprints.length > 0) {
+          const matches = await tx.selectDistinct({
       fingerprint: sessionMessages.fingerprint,
     })
       .from(sessions)
       .innerJoin(sessionMessages, eq(sessionMessages.sessionId, sessions.id))
-      .where(and(
-        eq(sessions.roomId, roomId),
-        lte(sessionMessages.id, cursor),
-        eq(sessionMessages.role, "user"),
-        isNotNull(sessionMessages.fingerprint),
-      ));
-    const priorFingerprints = new Set(
-      priorFingerprintRows
-        .map((row) => row.fingerprint)
-        .filter((fingerprint): fingerprint is string => fingerprint !== null),
-    );
-    const sourceRows = sourceDbRows.map(claimedSourceRow);
-    const plan = planStenographerBatch({
-      cursorMessageId: cursor,
-      fixedUpperBoundMessageId: upperBound,
-      rows: sourceRows,
-      now,
-      fingerprintsAtOrBeforeCursor: priorFingerprints,
-      retryFixedRange:
-        state.replay_batch_status === "failed"
-        || state.replay_batch_status === "running",
-    });
-    if (!plan) return null;
+      .where(
+              and(
+                eq(sessions.roomId, roomId),
+                lte(sessionMessages.id, cursor),
+                eq(sessionMessages.role, "user"),
+                inArray(sessionMessages.fingerprint, fingerprints),
+              ),
+            );
+          for (const match of matches) {
+            if (match.fingerprint !== null) {
+              priorFingerprints.add(match.fingerprint);
+              seenFingerprints.add(match.fingerprint);
+            }
+          }
+        }
+        if (atEnd) break;
+        if (!retryFixedRange) {
+          for (const row of page) {
+            if (
+              takeConversationalBoundary(
+                planningSourceRow(row),
+                seenFingerprints,
+              )
+            )
+              conversationCount++;
+          }
+          if (conversationCount >= STENOGRAPHER_MESSAGE_TRIGGER) break;
+        }
+      }
+      const plan = planStenographerBatch({
+        cursorMessageId: cursor,
+        fixedUpperBoundMessageId: retryFixedRange ? upperBound : metadataCursor,
+        rows: sourceMetadataRows.map(planningSourceRow),
+        now,
+        fingerprintsAtOrBeforeCursor: priorFingerprints,
+        retryFixedRange,
+      });
+      if (!plan) return null;
 
-    const leaseToken = randomUUID();
-    const leaseExpiresAt = new Date(now.getTime() + leaseMs);
-    const batchRows = await tx.insert(roomJournalBatches)
+      const selectedSourceIds = plan.sourceRows.map((row) => row.id);
+      const sourceDbRows =
+        selectedSourceIds.length === 0
+          ? []
+          : rowsFromExecute<SourceDbRow>(
+              await tx.execute(sql`
+          SELECT
+            sm.id,
+            sm.created_at,
+            sm.role,
+            sm.content,
+            sm.fingerprint,
+            sm.edit_revision,
+            sm.transcript_origin,
+            sm.metadata->>'originatedBy' AS originated_by,
+            COALESCE(aa.display_name, ua.display_name) AS display_name,
+            COALESCE(ag.handle, u.handle) AS handle,
+            EXISTS (
+              SELECT 1
+              FROM room_silence_state rss
+              WHERE rss.room_id = ${roomId}
+                AND rss.kind = 'deaf'
+                AND sm.created_at >= rss.started_at
+                AND sm.created_at <= rss.expires_at
+            ) AS excluded_from_evidence
+          FROM sessions s
+          INNER JOIN session_messages sm ON sm.session_id = s.id
+          LEFT JOIN agents ag ON ag.id = s.agent_id
+          LEFT JOIN actors aa ON aa.agent_id = s.agent_id AND aa.kind = 'agent'
+          LEFT JOIN users u ON u.id = s.owner_id
+          LEFT JOIN actors ua ON ua.owner_id = s.owner_id AND ua.kind = 'user'
+          WHERE s.room_id = ${roomId}
+            AND sm.id = ANY(${sql.param(selectedSourceIds)}::int[])
+          ORDER BY sm.id ASC
+        `),
+            );
+      const metadataById = new Map(
+        sourceMetadataRows.map((row) => [asNumber(row.id), row]),
+      );
+      const bodyById = new Map(
+        sourceDbRows.map((row) => [asNumber(row.id), row]),
+      );
+      if (
+        sourceDbRows.length !== selectedSourceIds.length ||
+        selectedSourceIds.some((id) => {
+          const row = bodyById.get(id);
+          const metadata = metadataById.get(id);
+          return (
+            row === undefined ||
+            metadata === undefined ||
+            row.content === null ||
+            asNumber(row.edit_revision ?? -1) !==
+              asNumber(metadata.edit_revision) ||
+            row.content.trim().length > 0 !== metadata.content_nonempty
+          );
+        })
+      ) {
+        await holdUnavailableExtractionSource(tx, roomId, now);
+        return null;
+      }
+      const sourceRows = sourceDbRows.map(claimedSourceRow);
+      const sourceById = new Map(sourceRows.map((row) => [row.id, row]));
+      const claimedPlan: StenographerBatchPlan = {
+        ...plan,
+        sourceRows: plan.sourceRows.map((row) => ({
+          ...sourceById.get(row.id)!,
+          conversationalBoundary: row.conversationalBoundary,
+        })),
+      };
+
+      // Resolve optional context before writing a batch or reserving a manual
+      // attempt. A missing selected representation holds only this locked Room.
+      let journal: Awaited<ReturnType<typeof loadPromptJournal>>;
+      let priorContextRows: ClaimedSourceRow[];
+      try {
+        journal = await loadPromptJournal(tx, roomId, state.namespace_id);
+        priorContextRows = await loadPriorContextRows(tx, {
+          roomId,
+          floorMessageIdExclusive: asNumber(state.prior_context_floor_message_id),
+          cursorMessageIdInclusive: cursor,
+          conversationalLimit: Math.max(0, Math.min(50, asNumber(state.stenographer_prior_conversation_limit))),
+        });
+      } catch (error) {
+        if (!(error instanceof StenographerSourceRepresentationUnavailableError)) throw error;
+        await holdUnavailableExtractionSource(tx, roomId, now);
+        return null;
+      }
+      const leaseToken = randomUUID();
+      const leaseExpiresAt = new Date(now.getTime() + leaseMs);
+      const batchRows = await tx.insert(roomJournalBatches)
       .values({
-        roomId,
-        fromMessageIdExclusive: plan.fromMessageIdExclusive,
-        throughMessageIdInclusive: plan.throughMessageIdInclusive,
-        extractorVersion: "m219-v1",
-        lane,
-        status: "running",
-        attemptCount: 1,
-        startedAt: now,
-        createdAt: now,
-      })
-      .onConflictDoUpdate({
+          roomId,
+          fromMessageIdExclusive: claimedPlan.fromMessageIdExclusive,
+          throughMessageIdInclusive: claimedPlan.throughMessageIdInclusive,
+          extractorVersion: "m219-v1",
+          lane,
+          status: "running",
+          attemptCount: 1,
+          startedAt: now,
+          createdAt: now,
+        })
+        .onConflictDoUpdate({
         target: [
           roomJournalBatches.roomId,
           roomJournalBatches.fromMessageIdExclusive,
@@ -1340,12 +1507,12 @@ export async function tryClaimRoom(
           completedAt: null,
         },
       })
-      .returning({
+        .returning({
         id: roomJournalBatches.id,
         attempt_count: roomJournalBatches.attemptCount,
       });
-    const batch = batchRows[0];
-    if (!batch) throw new Error("journal batch upsert returned no row");
+      const batch = batchRows[0];
+      if (!batch) throw new Error("journal batch upsert returned no row");
     if (manualRecovery !== undefined) {
       const [current] = await tx.select({
         binding: roomJournalBatches.acceptedModelBinding,
@@ -1430,37 +1597,23 @@ export async function tryClaimRoom(
         updatedAt: now,
       })
       .where(eq(roomJournalState.roomId, roomId));
-    const journal = await loadPromptJournal(tx, roomId, state.namespace_id);
-    const priorContextRows = await loadPriorContextRows(tx, {
-      roomId,
-      floorMessageIdExclusive: asNumber(state.prior_context_floor_message_id),
-      cursorMessageIdInclusive: cursor,
-      conversationalLimit: Math.max(
-        0,
-        Math.min(
-          50,
-          asNumber(state.stenographer_prior_conversation_limit),
-        ),
-      ),
-    });
-    const sourceById = new Map(sourceRows.map((row) => [row.id, row]));
-    return {
-      batchId: batch.id,
-      roomId,
-      ownerId: state.owner_id,
-      leaseToken,
-      attemptCount: asNumber(batch.attempt_count),
+      return {
+        batchId: batch.id,
+        roomId,
+        ownerId: state.owner_id,
+        leaseToken,
+        attemptCount: asNumber(batch.attempt_count),
       ...(previousModelResultKnownNonusable
         ? { previousModelResultKnownNonusable: true as const }
         : {}),
-      lane,
-      plan,
-      priorContextRows,
-      sourceRows: plan.sourceRows
-        .map((row) => sourceById.get(row.id))
-        .filter((row): row is ClaimedSourceRow => row !== undefined),
-      ...journal,
-      namespaceId: state.namespace_id,
+        lane,
+        plan: claimedPlan,
+        priorContextRows,
+        sourceRows: claimedPlan.sourceRows
+          .map((row) => sourceById.get(row.id))
+          .filter((row): row is ClaimedSourceRow => row !== undefined),
+        ...journal,
+        namespaceId: state.namespace_id,
       rebuildGeneration:
         state.rebuild_requested_at == null
           ? null
@@ -1468,7 +1621,7 @@ export async function tryClaimRoom(
       ...(manualRecovery === undefined
         ? {}
         : { manualModelRecoveryId: manualRecovery.id, manualRecoveryModelId: manualRecovery.targetModelId }),
-    };
+      };
     });
   } catch (error) {
     if (error instanceof StenographerSourceRepresentationUnavailableError) {
@@ -1677,15 +1830,25 @@ export async function claimNextExtraction(
   const db = opts.db ?? getSharedDirectDb();
   const now = opts.now ?? new Date();
   const leaseMs = opts.leaseMs ?? 2 * 60_000;
-  const candidates = await candidateRoomIds(
-    db,
-    now,
-    Math.max(1, opts.candidateLimit ?? 20),
-  );
-  for (const roomId of candidates) {
-    const claim = await tryClaimRoom(db, roomId, now, leaseMs);
-    if (claim) return claim;
+  const candidateLimit = Math.max(1, opts.candidateLimit ?? 20);
+  let offset = extractionCandidateOffsets.get(db) ?? 0;
+  for (let page = 0; page < CANDIDATE_SCAN_PAGES_PER_VISIT; page += 1) {
+    const candidates = await candidateRoomIds(db, now, candidateLimit, offset);
+    for (const [index, roomId] of candidates.entries()) {
+      const claim = await tryClaimRoom(db, roomId, now, leaseMs);
+      if (claim) {
+        const reachedEnd = candidates.length < candidateLimit && index === candidates.length - 1;
+        extractionCandidateOffsets.set(db, reachedEnd ? 0 : offset + index + 1);
+        return claim;
+      }
+    }
+    offset += candidates.length;
+    if (candidates.length < candidateLimit) {
+      offset = 0;
+      break;
+    }
   }
+  extractionCandidateOffsets.set(db, offset);
   return null;
 }
 
@@ -1701,23 +1864,135 @@ export async function claimNextHistoricalExtraction(
   const now = opts.now ?? new Date();
   await initializeHistoricalBackfills({ db, now });
   const leaseMs = opts.leaseMs ?? 2 * 60_000;
-  const candidates = await historicalCandidateRoomIds(
-    db,
-    now,
-    Math.max(1, opts.candidateLimit ?? 20),
-  );
-  for (const roomId of candidates) {
-    const claim = await tryClaimRoom(db, roomId, now, leaseMs, "historical");
-    if (claim) return claim;
+  const candidateLimit = Math.max(1, opts.candidateLimit ?? 20);
+  let offset = historicalCandidateOffsets.get(db) ?? 0;
+  for (let page = 0; page < CANDIDATE_SCAN_PAGES_PER_VISIT; page += 1) {
+    const candidates = await historicalCandidateRoomIds(
+      db,
+      now,
+      candidateLimit,
+      offset,
+    );
+    for (const [index, roomId] of candidates.entries()) {
+      const claim = await tryClaimRoom(db, roomId, now, leaseMs, "historical");
+      if (claim) {
+        const reachedEnd = candidates.length < candidateLimit && index === candidates.length - 1;
+        historicalCandidateOffsets.set(db, reachedEnd ? 0 : offset + index + 1);
+        return claim;
+      }
+    }
+    offset += candidates.length;
+    if (candidates.length < candidateLimit) {
+      offset = 0;
+      break;
+    }
   }
+  historicalCandidateOffsets.set(db, offset);
   return null;
 }
 
-async function loadAllRoomEvents(
+function planningEvent(row: EventMetadataRow): EffectiveRoomEvent {
+  return {
+    id: row.id,
+    roomId: row.room_id,
+    sequence: asNumber(row.sequence),
+    kind: row.kind,
+    statement: "x".repeat(
+      row.statement_code_points === null
+        ? 0
+        : asNumber(row.statement_code_points),
+    ),
+    status: row.status,
+    supersedesEventId: row.supersedes_event_id,
+    resolvesEventId: row.resolves_event_id,
+  };
+}
+
+async function loadCompactionEventMetadata(
+  tx: JournalExecutor,
+  roomId: string,
+  afterSequence: number,
+): Promise<EffectiveRoomEvent[]> {
+  const selection = () =>
+    tx
+      .select({
+        id: roomEvents.id,
+        room_id: roomEvents.roomId,
+        sequence: roomEvents.sequence,
+        kind: roomEvents.kind,
+        statement_code_points: sql<number | null>`char_length(CASE
+      WHEN ${roomEvents.projectionKind} = 'legacy' THEN ${roomEvents.statement}
+      ELSE convert_from(
+        ${reflectionRecordPayloadRepresentations.plaintextPayloadBytes},
+        'UTF8'
+      )::jsonb->>'statement'
+    END)`,
+        status: roomEvents.status,
+        supersedes_event_id: roomEvents.supersedesEventId,
+        resolves_event_id: roomEvents.resolvesEventId,
+      })
+      .from(roomEvents)
+      .leftJoin(
+      reflectionRecordPayloadRepresentationHeads,
+      and(
+        eq(roomEvents.projectionKind, "native"),
+        eq(
+          reflectionRecordPayloadRepresentationHeads.recordId,
+          roomEvents.recordId,
+        ),
+        eq(
+          reflectionRecordPayloadRepresentationHeads.representation,
+          "ordinary",
+        ),
+      ),
+      )
+      .leftJoin(
+      reflectionRecordPayloadRepresentations,
+      and(
+        eq(
+          reflectionRecordPayloadRepresentations.recordId,
+          reflectionRecordPayloadRepresentationHeads.recordId,
+        ),
+        eq(
+          reflectionRecordPayloadRepresentations.representation,
+          reflectionRecordPayloadRepresentationHeads.representation,
+        ),
+        eq(
+          reflectionRecordPayloadRepresentations.representationGeneration,
+          reflectionRecordPayloadRepresentationHeads.currentRepresentationGeneration,
+        ),
+      ),
+      )
+      .where(
+        and(
+          eq(roomEvents.roomId, roomId),
+          eq(roomEvents.status, "active"),
+          gt(roomEvents.sequence, afterSequence),
+        ),
+      );
+  const oldest = await selection()
+    .orderBy(asc(roomEvents.sequence))
+    .limit(EVENT_COMPACTION_INPUT_MAX_CHARS + 1);
+  const newest = await selection()
+    .orderBy(desc(roomEvents.sequence))
+    .limit(EVENT_COMPACTION_PROTECTED_TAIL);
+  const byId = new Map<string, EventMetadataRow>();
+  for (const row of [...oldest, ...newest] as EventMetadataRow[]) {
+    byId.set(row.id, row);
+  }
+  return [...byId.values()]
+    .sort((left, right) => asNumber(left.sequence) - asNumber(right.sequence))
+    .map(planningEvent);
+}
+
+async function loadRoomEventsByIds(
   tx: JournalExecutor,
   roomId: string,
   namespaceId: string,
+  eventIds: readonly string[],
+  afterSequence = 0,
 ): Promise<EffectiveRoomEvent[]> {
+  if (eventIds.length === 0) return [];
   const rows = await tx.select({
     id: roomEvents.id,
     room_id: roomEvents.roomId,
@@ -1776,8 +2051,21 @@ async function loadAllRoomEvents(
         ),
       ),
     )
-    .where(eq(roomEvents.roomId, roomId))
-    .orderBy(asc(roomEvents.sequence));
+    .where(
+      and(
+        eq(roomEvents.roomId, roomId),
+        eq(roomEvents.status, "active"),
+        gt(roomEvents.sequence, afterSequence),
+        inArray(roomEvents.id, [...eventIds]),
+      ),
+    )
+    .orderBy(asc(roomEvents.sequence))
+    .limit(eventIds.length);
+  if (rows.length !== eventIds.length) {
+    throw new StenographerSourceRepresentationUnavailableError(
+      "selected Journal event representation is unavailable",
+    );
+  }
   return rows.map((row) => ({
     id: row.id,
     roomId: row.room_id,
@@ -1821,6 +2109,43 @@ async function loadAllRoomEvents(
   }));
 }
 
+async function planCurrentCompaction(
+  tx: JournalExecutor,
+  roomId: string,
+  namespaceId: string,
+  latestRollup: RoomEventRollupView | null,
+  forceDue = false,
+): Promise<ReturnType<typeof planJournalCompaction<EffectiveRoomEvent>>> {
+  const afterSequence = latestRollup?.throughEventSequence ?? 0;
+  const metadataEvents = await loadCompactionEventMetadata(
+    tx,
+    roomId,
+    afterSequence,
+  );
+  const metadataPlan = planJournalCompaction({
+    events: metadataEvents,
+    rollups: latestRollup ? [latestRollup] : [],
+    forceDue,
+  });
+  if (!metadataPlan.ok || !metadataPlan.plan) return metadataPlan;
+  const ids = [
+    ...metadataPlan.plan.selectedEvents.map((event) => event.id),
+    ...metadataPlan.plan.protectedTail.map((event) => event.id),
+  ];
+  const exactEvents = await loadRoomEventsByIds(
+    tx,
+    roomId,
+    namespaceId,
+    ids,
+    afterSequence,
+  );
+  return planJournalCompaction({
+    events: exactEvents,
+    rollups: latestRollup ? [latestRollup] : [],
+    forceDue,
+  });
+}
+
 /**
  * Reconstruct the exact current ordinary compaction identity without claiming
  * a lease or mutating durable acceptance. Legacy rows created before funding
@@ -1851,18 +2176,29 @@ export async function resolveCurrentOrdinaryCompactionCoordinates(
   }
   try {
     await lockOrdinaryCompactionRepresentationHeads(tx, roomId);
-    const journal = await loadPromptJournal(tx, roomId, state.namespaceId);
-    const events = await loadAllRoomEvents(tx, roomId, state.namespaceId);
-    const planned = planJournalCompaction({
-      events,
-      rollups: journal.latestRollup ? [journal.latestRollup] : [],
-    });
+    const latestRollup = await loadLatestRollup(tx, roomId, state.namespaceId);
+    const planned = await planCurrentCompaction(
+      tx,
+      roomId,
+      state.namespaceId,
+      latestRollup,
+    );
     if (!planned.ok || !planned.plan) return null;
     const rebuildGeneration = state.rebuildGeneration;
-    const workId = ordinaryCompactionOperationId(roomId, rebuildGeneration, journal.latestRollup?.id ?? null, planned.plan);
+    const workId = ordinaryCompactionOperationId(
+      roomId,
+      rebuildGeneration,
+      latestRollup?.id ?? null,
+      planned.plan,
+    );
     return {
-      rebuildGeneration, workId, inputDigest: compactionInputDigest(workId, journal.latestRollup, planned.plan),
-      dependencies: compactionModelExposureDependencies({ plan: planned.plan, previousRollup: journal.latestRollup }),
+      rebuildGeneration,
+      workId,
+      inputDigest: compactionInputDigest(workId, latestRollup, planned.plan),
+      dependencies: compactionModelExposureDependencies({
+        plan: planned.plan,
+        previousRollup: latestRollup,
+      }),
     };
   } catch (error) {
     if (error instanceof StenographerSourceRepresentationUnavailableError) {
@@ -1909,33 +2245,39 @@ export async function resolveAcceptedOrdinaryCompactionCoordinates(
   if (accepted === null) return null;
   try {
     await lockOrdinaryCompactionRepresentationHeads(tx, roomId);
-    const journal = await loadPromptJournal(tx, roomId, state.namespaceId);
-    const events = await loadAllRoomEvents(tx, roomId, state.namespaceId);
+    const latestRollup = await loadLatestRollup(tx, roomId, state.namespaceId);
+    const eventIds = [
+      ...accepted.selectedEventIds,
+      ...accepted.protectedTailEventIds,
+    ];
+    const events = await loadRoomEventsByIds(
+      tx,
+      roomId,
+      state.namespaceId,
+      eventIds,
+      latestRollup?.throughEventSequence ?? 0,
+    );
     const planned = currentAcceptedOrdinaryCompactionPlan({
       acceptedPlan: accepted,
       rebuildGeneration: state.rebuildGeneration,
-      latestRollup: journal.latestRollup,
+      latestRollup,
       allEvents: events,
     });
     if (!planned?.ok || !planned.plan) return null;
     const workId = ordinaryCompactionOperationId(
       roomId,
       state.rebuildGeneration,
-      journal.latestRollup?.id ?? null,
+      latestRollup?.id ?? null,
       planned.plan,
     );
     if (workId !== accepted.operationId) return null;
     return {
       workId,
       rebuildGeneration: state.rebuildGeneration,
-      inputDigest: compactionInputDigest(
-        workId,
-        journal.latestRollup,
-        planned.plan,
-      ),
+      inputDigest: compactionInputDigest(workId, latestRollup, planned.plan),
       dependencies: compactionModelExposureDependencies({
         plan: planned.plan,
-        previousRollup: journal.latestRollup,
+        previousRollup: latestRollup,
       }),
     };
   } catch (error) {
@@ -1951,8 +2293,9 @@ export async function isCurrentOrdinaryCompactionAcceptedPlan(
   tx: JournalExecutor,
   roomId: string,
 ): Promise<boolean> {
-  return await resolveAcceptedOrdinaryCompactionCoordinates(tx, roomId)
-    !== null;
+  return (
+    (await resolveAcceptedOrdinaryCompactionCoordinates(tx, roomId)) !== null
+  );
 }
 
 // Bind a replacement to the exact ordinary input, including changes inside
@@ -2117,8 +2460,11 @@ export async function tryClaimCompactionRoom(
   now: Date,
   leaseMs = 2 * 60_000,
 ): Promise<CompactionClaim | null> {
-  return db.transaction(async (tx) => {
-    await tx.execute(sql`SELECT id FROM rooms WHERE id = ${roomId} FOR UPDATE`);
+  try {
+    return await db.transaction(async (tx) => {
+      await tx.execute(
+        sql`SELECT id FROM rooms WHERE id = ${roomId} FOR UPDATE`,
+      );
     const stateRows = rowsFromExecute<{
       owner_id: string;
       namespace_id: string;
@@ -2172,8 +2518,8 @@ export async function tryClaimCompactionRoom(
         FOR UPDATE OF rjs
       `),
     );
-    const state = stateRows[0];
-    if (!state || state.compaction_due_at === null) return null;
+      const state = stateRows[0];
+      if (!state || state.compaction_due_at === null) return null;
     if (state.last_compaction_error_code === "provider_outcome_unknown"
       && (state.last_compaction_error_attempt === null
         || state.last_compaction_error_attempt === undefined)) return null;
@@ -2205,13 +2551,12 @@ export async function tryClaimCompactionRoom(
     ) {
       return null;
     }
-    const journal = await loadPromptJournal(tx, roomId, state.namespace_id);
-    const allEvents = await loadAllRoomEvents(
+      const latestRollup = await loadLatestRollup(
       tx,
       roomId,
       state.namespace_id,
-    );
-    const rebuildGeneration = asNumber(state.rebuild_generation);
+      );
+      const rebuildGeneration = asNumber(state.rebuild_generation);
     if (
       state.compaction_accepted_plan !== null
       && (
@@ -2224,24 +2569,64 @@ export async function tryClaimCompactionRoom(
     const acceptedPlan = acceptedOrdinaryCompactionPlan(
       state.compaction_accepted_plan,
     );
-    const currentAcceptedPlan = acceptedPlan === null ? null
-      : currentAcceptedOrdinaryCompactionPlan({
-          acceptedPlan,
-          rebuildGeneration,
-          latestRollup: journal.latestRollup,
-          allEvents,
-        });
-    const planned = currentAcceptedPlan ?? planJournalCompaction({
-          events: allEvents,
-          rollups: journal.latestRollup ? [journal.latestRollup] : [],
-        });
-    if (state.last_compaction_error_code === "provider_outcome_unknown"
-      && state.last_compaction_error_attempt != null && state.last_compaction_error_at !== null) {
-      const current = planned.ok ? planned.plan : null;
-      const workId = current && ordinaryCompactionOperationId(roomId, rebuildGeneration, journal.latestRollup?.id ?? null, current);
-      const digest = current && workId ? compactionInputDigest(workId, journal.latestRollup, current)
-        : createHash("sha256").update(JSON.stringify([roomId, rebuildGeneration, "no_compactable_input"])).digest("hex");
-      const grants = roomJournalModelRecoveries;
+      const acceptedEvents =
+        acceptedPlan === null
+          ? null
+          : await loadRoomEventsByIds(
+              tx,
+              roomId,
+              state.namespace_id,
+              [
+                ...acceptedPlan.selectedEventIds,
+                ...acceptedPlan.protectedTailEventIds,
+              ],
+              latestRollup?.throughEventSequence ?? 0,
+            );
+      const currentAcceptedPlan =
+        acceptedPlan === null
+          ? null
+          : currentAcceptedOrdinaryCompactionPlan({
+              acceptedPlan,
+              rebuildGeneration,
+              latestRollup,
+              allEvents: acceptedEvents!,
+            });
+      if (acceptedPlan !== null && currentAcceptedPlan === null) return null;
+      const planned =
+        currentAcceptedPlan ??
+        (await planCurrentCompaction(
+          tx,
+          roomId,
+          state.namespace_id,
+          latestRollup,
+          true,
+        ));
+      if (
+        state.last_compaction_error_code === "provider_outcome_unknown"
+      && state.last_compaction_error_attempt != null && state.last_compaction_error_at !== null
+      ) {
+        const current = planned.ok ? planned.plan : null;
+        const workId =
+          current &&
+          ordinaryCompactionOperationId(
+            roomId,
+            rebuildGeneration,
+            latestRollup?.id ?? null,
+            current,
+          );
+        const digest =
+          current && workId
+            ? compactionInputDigest(workId, latestRollup, current)
+            : createHash("sha256")
+                .update(
+                  JSON.stringify([
+                    roomId,
+                    rebuildGeneration,
+                    "no_compactable_input",
+                  ]),
+                )
+                .digest("hex");
+        const grants = roomJournalModelRecoveries;
       const [changed] = await tx.update(roomJournalModelRecoveries).set({ sourceChangedAt: now, replacementInputDigest: digest }).where(and(
         eq(grants.roomId, roomId), eq(grants.workKind, "compaction"),
         eq(grants.rebuildGeneration, rebuildGeneration),
@@ -2263,8 +2648,7 @@ export async function tryClaimCompactionRoom(
         }).where(eq(roomJournalState.roomId, roomId));
         return null;
       }
-    }
-    if (acceptedPlan !== null && currentAcceptedPlan === null) return null;
+      }
     if (!planned.ok) {
       const failureCount = asNumber(state.compaction_failure_count) + 1;
       await tx
@@ -2292,26 +2676,29 @@ export async function tryClaimCompactionRoom(
         .where(eq(roomJournalState.roomId, roomId));
       return null;
     }
-    const modelOperationId = acceptedPlan?.operationId
-      ?? ordinaryCompactionOperationId(
-        roomId,
-        rebuildGeneration,
-        journal.latestRollup?.id ?? null,
-        planned.plan,
-      );
-    const claimPlan = acceptedPlan ?? Object.freeze({
-      version: 1 as const,
-      owner: "ordinary" as const,
-      operationId: modelOperationId,
-      rebuildGeneration,
-      previousRollupId: journal.latestRollup?.id ?? null,
+      const modelOperationId =
+        acceptedPlan?.operationId ??
+        ordinaryCompactionOperationId(
+          roomId,
+          rebuildGeneration,
+          latestRollup?.id ?? null,
+          planned.plan,
+        );
+      const claimPlan =
+        acceptedPlan ??
+        Object.freeze({
+          version: 1 as const,
+          owner: "ordinary" as const,
+          operationId: modelOperationId,
+          rebuildGeneration,
+          previousRollupId: latestRollup?.id ?? null,
       selectedEventIds: Object.freeze(
         planned.plan.selectedEvents.map((event) => event.id),
       ),
       protectedTailEventIds: Object.freeze(
         planned.plan.protectedTail.map((event) => event.id),
       ),
-    });
+        });
     const lastCompactionErrorAttempt = state.last_compaction_error_attempt === null
       || state.last_compaction_error_attempt === undefined
       ? null
@@ -2381,8 +2768,7 @@ export async function tryClaimCompactionRoom(
               ),
         )).limit(1)
           .for("update", { of: roomJournalModelRecoveries });
-    if (claimingFreshRecovery
-      && manualRecovery === undefined) return null;
+      if (claimingFreshRecovery && manualRecovery === undefined) return null;
     if (legacyMissingCompactionBinding && manualRecovery === undefined) {
       return null;
     }
@@ -2402,17 +2788,19 @@ export async function tryClaimCompactionRoom(
           occurredAtOrAfter: manualRecovery.authorizedAt,
         }, tx)
       : null;
-    if (freshReplaySafety?.decision === "block_unknown") {
-      if (!await retireFreshCompactionGrant(
+      if (freshReplaySafety?.decision === "block_unknown") {
+        if (
+          !(await retireFreshCompactionGrant(
         tx,
         roomId,
         manualRecovery!.id,
         now,
-      )) {
+      ))
+        ) {
         throw new Error("Fresh compaction recovery authorization changed");
       }
-      return null;
-    }
+        return null;
+      }
     if (replaySafety.decision === "block_unknown" && manualRecovery === undefined) {
       await tx.update(roomJournalState).set({
         compactionLeaseToken: null, compactionLeaseExpiresAt: null,
@@ -2421,7 +2809,7 @@ export async function tryClaimCompactionRoom(
       }).where(eq(roomJournalState.roomId, roomId));
       return null;
     }
-    const leaseToken = randomUUID();
+      const leaseToken = randomUUID();
     if (manualRecovery !== undefined) {
       let binding: ReturnType<typeof parseMemoryOperationBinding> | null = null;
       if (state.compaction_accepted_model_binding !== null) {
@@ -2477,26 +2865,59 @@ export async function tryClaimCompactionRoom(
         updatedAt: now,
       })
       .where(eq(roomJournalState.roomId, roomId));
-    return {
-      roomId,
-      ownerId: state.owner_id,
-      leaseToken,
-      attemptCount: asNumber(state.compaction_failure_count) + 1,
-      modelOperationId,
-      acceptedPlan: claimPlan,
-      plan: planned.plan,
-      namespaceId: state.namespace_id,
-      previousRollup: journal.latestRollup,
+      return {
+        roomId,
+        ownerId: state.owner_id,
+        leaseToken,
+        attemptCount: asNumber(state.compaction_failure_count) + 1,
+        modelOperationId,
+        acceptedPlan: claimPlan,
+        plan: planned.plan,
+        namespaceId: state.namespace_id,
+        previousRollup: latestRollup,
       ...(manualRecovery === undefined
         ? {}
         : { manualModelRecoveryId: manualRecovery.id, manualRecoveryModelId: manualRecovery.targetModelId }),
-      ...(manualRecovery?.freshServiceInputs ? { requiresCurrentServicePayer: true as const } : {}),
-    };
-  });
+        ...(manualRecovery?.freshServiceInputs
+          ? { requiresCurrentServicePayer: true as const }
+          : {}),
+      };
+    });
+  } catch (error) {
+    if (!(error instanceof StenographerSourceRepresentationUnavailableError)) {
+      throw error;
+    }
+    await db
+      .update(roomJournalState)
+      .set({
+        compactionFailureCount: sql`${roomJournalState.compactionFailureCount} + 1`,
+        compactionRetryAfter: new Date(now.getTime() + retryDelayMs(1)),
+        lastCompactionErrorCode: "input_authority_unavailable",
+        lastCompactionErrorAt: now,
+        compactionLeaseToken: null,
+        compactionLeaseExpiresAt: null,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(roomJournalState.roomId, roomId),
+          isNotNull(roomJournalState.compactionDueAt),
+        or(
+          isNull(roomJournalState.compactionLeaseToken),
+          isNull(roomJournalState.compactionLeaseExpiresAt),
+          lte(roomJournalState.compactionLeaseExpiresAt, now),
+        ),
+        ),
+      );
+    return null;
+  }
 }
 
 export async function compactionCandidateRooms(
-  db: DirectDatabase, now: Date, limit = 20,
+  db: DirectDatabase,
+  now: Date,
+  limit = 20,
+  offset = 0,
 ): Promise<{ roomId: string }[]> {
   const agentMember = db.select({ one: sql`1` }).from(roomMembers)
     .innerJoin(actors, eq(actors.id, roomMembers.actorId))
@@ -2584,7 +3005,8 @@ export async function compactionCandidateRooms(
       asc(roomJournalState.compactionDueAt),
       asc(roomJournalState.roomId),
     )
-    .limit(limit);
+    .limit(limit)
+    .offset(offset);
 }
 
 export async function claimNextCompaction(
@@ -2597,16 +3019,35 @@ export async function claimNextCompaction(
 ): Promise<CompactionClaim | null> {
   const db = opts.db ?? getSharedDirectDb();
   const now = opts.now ?? new Date();
-  const candidates = await compactionCandidateRooms(db, now, Math.max(1, opts.candidateLimit ?? 20));
-  for (const row of candidates) {
+  const candidateLimit = Math.max(1, opts.candidateLimit ?? 20);
+  let offset = compactionCandidateOffsets.get(db) ?? 0;
+  for (let page = 0; page < CANDIDATE_SCAN_PAGES_PER_VISIT; page += 1) {
+    const candidates = await compactionCandidateRooms(
+      db,
+      now,
+      candidateLimit,
+      offset,
+    );
+    for (const [index, row] of candidates.entries()) {
     const claim = await tryClaimCompactionRoom(
       db,
       row.roomId,
       now,
       opts.leaseMs ?? 2 * 60_000,
     );
-    if (claim) return claim;
+      if (claim) {
+        const reachedEnd = candidates.length < candidateLimit && index === candidates.length - 1;
+        compactionCandidateOffsets.set(db, reachedEnd ? 0 : offset + index + 1);
+        return claim;
+      }
+    }
+    offset += candidates.length;
+    if (candidates.length < candidateLimit) {
+      offset = 0;
+      break;
+    }
   }
+  compactionCandidateOffsets.set(db, offset);
   return null;
 }
 
@@ -2672,15 +3113,20 @@ export async function publishCompaction(input: {
     const selected = input.claim.plan.selectedEvents;
     if (selected.length === 0) return false;
     if (input.modelExposureDependencies !== undefined) {
-      const currentJournal = await loadPromptJournal(
+      const currentRollup = await loadLatestRollup(
         tx,
         input.claim.roomId,
         state.namespaceId,
       );
-      const currentEvents = await loadAllRoomEvents(
+      const currentEvents = await loadRoomEventsByIds(
         tx,
         input.claim.roomId,
         state.namespaceId,
+        [
+          ...acceptedPlan.selectedEventIds,
+          ...acceptedPlan.protectedTailEventIds,
+        ],
+        currentRollup?.throughEventSequence ?? 0,
       );
       const currentBySequence = new Map(
         currentEvents.map((event) => [event.sequence, event]),
@@ -2689,9 +3135,9 @@ export async function publishCompaction(input: {
       const dependencies: Array<DurableModelExposureDependency | undefined> = [
         ...(exposure.previousRollupThroughEventSequence === null
           ? []
-          : currentJournal.latestRollup?.throughEventSequence
-              === exposure.previousRollupThroughEventSequence
-            ? [currentJournal.latestRollup.modelExposureDependency]
+          : currentRollup?.throughEventSequence ===
+              exposure.previousRollupThroughEventSequence
+            ? [currentRollup.modelExposureDependency]
             : [undefined]),
         ...exposure.selectedEventSequences.map((sequence) =>
           currentBySequence.get(sequence)?.modelExposureDependency
@@ -2707,15 +3153,18 @@ export async function publishCompaction(input: {
           dependencies as DurableModelExposureDependency[],
         ) !== canonicalModelExposureDependencies(
           input.modelExposureDependencies,
-        )
-        || selected.some((expected) => {
+        ) ||
+        selected.some((expected) => {
           const current = currentBySequence.get(expected.sequence);
-          return current === undefined
+          return (
+            current === undefined
             || current.id !== expected.id
             || current.statement !== expected.statement
-            || current.status !== expected.status;
+            || current.status !== expected.status
+          );
         })
-      ) return false;
+      )
+        return false;
     }
     const selectedRows = input.modelExposureDependencies !== undefined
       ? []
@@ -2962,10 +3411,23 @@ export async function failCompaction(input: {
     if (!rows[0]) return;
     const current = rows[0];
     const failureCount = asNumber(current.compaction_failure_count) + 1;
-    if (input.errorCode === "input_authority_unavailable" && input.claim.requiresCurrentServicePayer
-      && input.claim.manualModelRecoveryId
-      && await retireFreshCompactionGrant(tx, input.claim.roomId, input.claim.manualModelRecoveryId, now)) return;
-    const parkedToken = await parkUnspentJournalGrant(tx, input.claim, "compaction", input.claim.modelOperationId);
+    if (
+      input.errorCode === "input_authority_unavailable" && input.claim.requiresCurrentServicePayer
+      && input.claim.manualModelRecoveryId &&
+      (await retireFreshCompactionGrant(
+        tx,
+        input.claim.roomId,
+        input.claim.manualModelRecoveryId,
+        now,
+      ))
+    )
+      return;
+    const parkedToken = await parkUnspentJournalGrant(
+      tx,
+      input.claim,
+      "compaction",
+      input.claim.modelOperationId,
+    );
     if (parkedToken !== null) {
       // Preserve the failure coordinates that authorize this exact compaction.
       // No new provider attempt happened. The first worker after backoff can
