@@ -35,8 +35,8 @@ references, and compares the generated report byte-for-byte.
 real-boundary integration, and property tests. A separate GitHub workflow runs
 these indicators nightly, where failures remain visible without blocking
 ordinary development or PR merges. `encryption:assurance` adds mutation testing
-for an explicit complete local audit. Mutation assurance is scheduled only on
-the first day of each month and remains manually dispatchable. Neither command
+for an explicit complete local audit. Mutation assurance also runs on demand
+through the separate GitHub Actions workflow. Neither command
 is part of commit hooks, pre-push, `ci-gates.sh all`, `ci:local`, or the
 pull-request aggregate.
 

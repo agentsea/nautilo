@@ -130,7 +130,6 @@ describe("Encryption Wave 0 repository wiring", () => {
       "lattice-storage-integration",
     ]);
     expect(mutationWorkflow.on).toEqual({
-      schedule: [{ cron: "0 3 1 * *" }],
       workflow_dispatch: null,
     });
     expect(Object.keys(mutationWorkflow.jobs).sort()).toEqual([
