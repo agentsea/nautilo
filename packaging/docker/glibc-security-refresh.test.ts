@@ -9,6 +9,9 @@ const glibc = (entry: { packageName: string }) => ["libc6", "libc-bin"].includes
 const version = "2.41-12+deb13u5";
 // Later Kerberos retirement is covered by kerberos-security-refresh.test.ts.
 const retiredKerberos = (entry: { installedVersion: string }) => entry.installedVersion === "1.21.3-5+deb13u1";
+const retiredLibxml = (entry: VulnerabilityPolicyExceptionV1) => entry.advisoryId === "CVE-2026-86139"
+  && entry.packageName === "libxml2" && entry.installedVersion === "2.12.7+dfsg+really2.9.14-2.1+deb13u3"
+  && entry.severity === "high";
 const identity = ({ reviewedAt: _reviewedAt, expiresAt: _expiresAt, rationale: _rationale, ...exact }: VulnerabilityPolicyExceptionV1) => exact;
 
 test("both image contracts require the supported glibc refresh", () => {
@@ -25,9 +28,11 @@ for (const kind of ["server", "bootstrap"] as const) {
   const residual = current.exceptions.filter(glibc);
   test(`${kind}: retires fixed tuples and preserves unrelated exception identities`, () => {
     expect(current.exceptions.filter((entry: any) => fixed.has(entry.advisoryId) && glibc(entry))).toEqual([]);
-    const unrelated = (entry: VulnerabilityPolicyExceptionV1) => !glibc(entry) && !retiredKerberos(entry);
+    const unrelated = (entry: VulnerabilityPolicyExceptionV1) => !glibc(entry) && !retiredKerberos(entry) && !retiredLibxml(entry);
     expect(current.exceptions.filter(unrelated).map(identity)).toEqual(before.exceptions.filter(unrelated).map(identity));
-    expect(before.exceptions.length - current.exceptions.length).toBe((kind === "server" ? 4 : 2) + before.exceptions.filter(retiredKerberos).length);
+    expect(current.exceptions.filter(retiredLibxml)).toEqual([]);
+    expect(before.exceptions.length - current.exceptions.length).toBe((kind === "server" ? 4 : 2)
+      + before.exceptions.filter(retiredKerberos).length + before.exceptions.filter(retiredLibxml).length);
     expect(residual).toHaveLength(kind === "server" ? 2 : 1);
     for (const entry of residual) {
       const old = before.exceptions.find((item: any) => item.advisoryId === entry.advisoryId && item.packageName === entry.packageName);
