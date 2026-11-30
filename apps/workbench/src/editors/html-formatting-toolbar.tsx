@@ -1,3 +1,4 @@
+import type { HtmlDeletableBlockKind } from "./html-text-model";
 import type { HtmlPageLinkTarget } from "./html-page-links";
 import { useEffect, useId, useRef, type KeyboardEvent } from "react";
 import { Bold, Italic, Link as LinkIcon, Redo2, Superscript, Trash2, Underline, Undo2, type LucideIcon } from "lucide-react";
@@ -22,8 +23,8 @@ type HtmlFormattingToolbarProps = {
   canRedo: boolean;
   onUndo: () => void;
   onRedo: () => void;
-  canDeleteParagraph: boolean;
-  onDeleteParagraph: () => void;
+  deletableKind: HtmlDeletableBlockKind | null;
+  onDeleteBlock: () => void;
   selection: HtmlFormattingSelection;
   onToggle: (mark: HtmlFormattingMark) => void;
   onOpenLink: () => void;
@@ -52,6 +53,7 @@ export function HtmlFormattingToolbar(props: HtmlFormattingToolbarProps) {
   const urlInput = useRef<HTMLInputElement>(null);
   const errorId = useId();
   const open = linkDialog !== null;
+  const deleteLabel = `Delete ${props.deletableKind ?? "paragraph or heading"}`;
   useEffect(() => {
     if (open) { urlInput.current?.focus(); urlInput.current?.select(); }
   }, [open]);
@@ -89,9 +91,9 @@ export function HtmlFormattingToolbar(props: HtmlFormattingToolbarProps) {
         disabled={!selection.available || open} className={iconButtonClass}
         onMouseDown={event => event.preventDefault()} onClick={props.onOpenLink}><LinkIcon aria-hidden="true" size={15} /></button>
       <span aria-hidden="true" className="mx-1 h-5 border-l border-border" />
-      <button type="button" aria-label="Delete paragraph" title="Delete paragraph (Backspace or Delete when empty)"
-        disabled={!props.canDeleteParagraph || open} className={iconButtonClass}
-        onMouseDown={event => event.preventDefault()} onClick={props.onDeleteParagraph}><Trash2 aria-hidden="true" size={15} /></button>
+      <button type="button" aria-label={deleteLabel} title={props.deletableKind === "paragraph" ? "Delete paragraph (Backspace or Delete when empty)" : deleteLabel}
+        disabled={!props.deletableKind || open} className={iconButtonClass}
+        onMouseDown={event => event.preventDefault()} onClick={props.onDeleteBlock}><Trash2 aria-hidden="true" size={15} /></button>
     </div>
     {linkDialog ? <form role="dialog" aria-label={linkDialog.editingExisting ? "Edit link" : "Insert link"}
       className="flex flex-wrap items-end gap-2 border-t border-border px-3 py-3"
