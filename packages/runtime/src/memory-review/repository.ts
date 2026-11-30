@@ -109,13 +109,18 @@ function isIndependentMemoryReviewGap(
 
 function claimableScopeSuffix(turns: readonly Turn[], head: Turn, now: Date): Turn[] {
   const index = turns.findIndex((turn) => turn.id === head.id);
-  const headSources = new Set(head.sourceIds);
   const independentGapAttempts = independentMemoryReviewGapAttempts(turns, now);
-  if (index < 0 || turns.slice(0, index).some((turn) => !isIndependentMemoryReviewGap(turn, now, independentGapAttempts)
-    || turn.sourceIds.some((sourceId) => headSources.has(sourceId)))) {
+  const prior = turns.slice(0, index);
+  if (index < 0 || prior.some((turn) => !isIndependentMemoryReviewGap(turn, now, independentGapAttempts))) {
     return [];
   }
-  return turns.slice(index);
+  const heldSourceIds = new Set(prior.flatMap((turn) => turn.sourceIds));
+  const suffix = turns.slice(index);
+  const dependency = suffix.findIndex((turn) =>
+    turn.sourceIds.some((sourceId) => heldSourceIds.has(sourceId)));
+  // A disjoint head may advance, but no later member can hide a dependency on
+  // an omitted hold. Everything after that first causal barrier remains queued.
+  return dependency < 0 ? suffix : suffix.slice(0, dependency);
 }
 
 type MemoryReviewModelRecoveryRequest = Readonly<{

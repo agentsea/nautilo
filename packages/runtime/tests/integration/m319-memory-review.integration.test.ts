@@ -1030,6 +1030,116 @@ describe("M319 durable Memory processing on PostgreSQL", () => {
     }
   });
 
+  test("a held predecessor cannot hide a dependent later turn behind a disjoint eligible head", async () => {
+    const fixtureThread = `${threadId}:hidden-held-dependency:${randomUUID()}`;
+    const [fixtureSession] = await db.insert(sessions).values({
+      threadId: fixtureThread, ownerId: userId, agentId, roomId,
+    }).returning({ id: sessions.id });
+    if (!fixtureSession) throw new Error("expected hidden-dependency fixture session");
+    additionalSessionIds.push(fixtureSession.id);
+    const heldAttemptId = randomUUID();
+    const heldWorkId = randomUUID();
+    const cleanWorkId = randomUUID();
+    const dependentWorkId = randomUUID();
+    try {
+      const messages = await db.insert(sessionMessages).values(["held", "clean-a", "clean-b", "dependent"]
+        .map((content) => ({ sessionId: fixtureSession.id, role: "user" as const, content })))
+        .returning({ id: sessionMessages.id });
+      const rows = await db.insert(memoryReviewTurns).values([
+        {
+          generationId: heldWorkId, sessionId: fixtureSession.id, agentId, roomId,
+          ownerId: userId, actorId, accessScope: "namespace", threadId: fixtureThread,
+          checkpointThreadId: fixtureThread, turnId: randomUUID(), sourceIds: [messages[0]!.id],
+          firstMessageId: messages[0]!.id, hasHuman: 1, state: "completed" as const,
+          attemptId: heldAttemptId, failurePhase: "model", failureCode: "provider_outcome_unknown",
+        },
+        {
+          generationId: cleanWorkId, sessionId: fixtureSession.id, agentId, roomId,
+          ownerId: userId, actorId, accessScope: "namespace", threadId: fixtureThread,
+          checkpointThreadId: fixtureThread, turnId: randomUUID(), sourceIds: [messages[1]!.id],
+          firstMessageId: messages[1]!.id, hasHuman: 1, state: "completed" as const,
+        },
+        {
+          generationId: randomUUID(), sessionId: fixtureSession.id, agentId, roomId,
+          ownerId: userId, actorId, accessScope: "namespace", threadId: fixtureThread,
+          checkpointThreadId: fixtureThread, turnId: randomUUID(), sourceIds: [messages[2]!.id],
+          firstMessageId: messages[2]!.id, hasHuman: 1, state: "completed" as const,
+        },
+        {
+          generationId: dependentWorkId, sessionId: fixtureSession.id, agentId, roomId,
+          ownerId: userId, actorId, accessScope: "namespace", threadId: fixtureThread,
+          checkpointThreadId: fixtureThread, turnId: randomUUID(),
+          sourceIds: [messages[0]!.id, messages[3]!.id], firstMessageId: messages[3]!.id,
+          hasHuman: 1, state: "completed" as const,
+        },
+      ]).returning({ id: memoryReviewTurns.id });
+      await db.insert(memoryReviewReceipts).values({
+        id: heldAttemptId, workId: heldWorkId, actorId, ownerId: userId, agentId,
+        modelId: "surplus:held", outcome: "failed", phase: "model", code: "provider_outcome_unknown",
+        counts: { created: 0, replaced: 0, promoted: 0, demoted: 0 }, effects: [], durationMs: 0,
+      });
+
+      const fixtureRepo = new PostgresMemoryReviewRepository({ ...policy, threshold: () => 2 }, getSharedDirectDb());
+      let providerCalls = 0;
+      const published = Promise.withResolvers<void>();
+      const repository: MemoryReviewRepository = {
+        claimNext: input => fixtureRepo.claimNext(input),
+        assertCurrent: claim => fixtureRepo.assertCurrent(claim),
+        load: claim => fixtureRepo.load(claim),
+        modelReplaySafety: claim => fixtureRepo.modelReplaySafety(claim),
+        previewServiceModel: (claim, resolve) => fixtureRepo.previewServiceModel(claim, resolve),
+        bindServiceModel: (claim, resolve) => fixtureRepo.bindServiceModel(claim, resolve),
+        reconcile: claim => fixtureRepo.reconcile(claim),
+        publish: async input => { const result = await fixtureRepo.publish(input); published.resolve(); return result; },
+        fail: input => fixtureRepo.fail(input),
+        drainEffects: input => fixtureRepo.drainEffects(input),
+        stopEffects: waitMs => fixtureRepo.stopEffects(waitMs),
+      };
+      const worker = new MemoryReviewWorker({
+        repository, checkAvailable: async () => true, resolveModelId: () => "openai:hidden-dependency",
+        invokeModel: async () => { providerCalls += 1; return new AIMessage("Nothing to save."); },
+        prepare: async (workerMessages, options) => {
+          await options.invokeModel!({ messages: workerMessages, tools: [], modelId: options.modelId! });
+          return { status: "prepared" as const, turns: 2, modelId: options.modelId!,
+            proposal: { envelope, speakerUserId: userId, operations: [], snapshots: [] } };
+        },
+      }, { scanIntervalMs: 60_000, shutdownWaitMs: 10_000 });
+      worker.start();
+      try { await published.promise; } finally { await worker.stop(); }
+
+      expect(providerCalls).toBe(1);
+      const covered = await db.select().from(memoryReviewTurns)
+        .where(inArray(memoryReviewTurns.id, rows.map((row) => row.id)));
+      const byId = new Map(covered.map((turn) => [turn.id, turn]));
+      expect(rows.slice(1, 3).every((turn) => byId.get(turn.id)?.state === "covered")).toBe(true);
+      expect(byId.get(rows[0]!.id)).toMatchObject({ failureCode: "provider_outcome_unknown", receiptId: null });
+      expect(byId.get(rows[3]!.id)).toMatchObject({ state: "completed", receiptId: null });
+
+      const checked = Promise.withResolvers<void>();
+      const secondRepository: MemoryReviewRepository = {
+        ...repository,
+        claimNext: async input => { const claim = await fixtureRepo.claimNext(input); checked.resolve(); return claim; },
+      };
+      const second = new MemoryReviewWorker({
+        repository: secondRepository, checkAvailable: async () => true,
+        resolveModelId: () => "openai:hidden-dependency",
+        invokeModel: async () => { providerCalls += 1; return new AIMessage("Nothing to save."); },
+      }, { scanIntervalMs: 60_000, shutdownWaitMs: 10_000 });
+      second.start();
+      await checked.promise;
+      await second.stop();
+      expect(providerCalls).toBe(1);
+      expect(await db.select().from(memoryReviewReceipts)
+        .where(eq(memoryReviewReceipts.workId, dependentWorkId))).toHaveLength(0);
+    } finally {
+      await db.delete(memoryReviewReceipts).where(inArray(memoryReviewReceipts.workId,
+        [heldWorkId, cleanWorkId, dependentWorkId]));
+      await db.delete(memoryReviewTurns).where(eq(memoryReviewTurns.sessionId, fixtureSession.id));
+      await db.delete(sessionMessages).where(eq(sessionMessages.sessionId, fixtureSession.id));
+      await db.delete(sessions).where(eq(sessions.id, fixtureSession.id));
+    }
+  });
+
   test("a proven pre-service refusal bypasses remaining backoff on config change", async () => {
     await admit(randomUUID());
     await admit(randomUUID());
