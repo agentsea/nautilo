@@ -82,6 +82,21 @@ describe("MemoryRecoveryCard", () => {
     expect(view.getByRole("link", { name: "View Stenographer details" }).getAttribute("href")).toBe("/admin#stenographer");
   });
 
+  test("shows independent publications and the request while a diagnostic read is still pending", async () => {
+    const slow = Promise.withResolvers<ReflectionAdminStatus>();
+    getReflection.mockImplementationOnce(() => slow.promise);
+    latest.mockResolvedValueOnce({ run: receipt });
+    const view = show();
+    try {
+      await act(async () => {});
+      expect(view.getByText("Tracked Memory review work is caught up.")).toBeTruthy();
+      expect(view.getByRole("status").textContent).toContain("8 queued");
+      expect(view.getByText("Reading current status…")).toBeTruthy();
+    } finally {
+      await act(async () => slow.resolve(reflectionFixture()));
+    }
+  });
+
   test("keeps available processors visible when one status read fails", async () => {
     getReflection.mockRejectedValueOnce(new Error("unavailable"));
     const view = show();
@@ -230,6 +245,7 @@ describe("MemoryRecoveryCard", () => {
     expect(getStenographer).toHaveBeenLastCalledWith({
       includeRecovery: true,
       includeRecoverySources: true,
+      signal: expect.any(AbortSignal),
     });
     expect(getReflection).toHaveBeenCalledTimes(2);
   });
