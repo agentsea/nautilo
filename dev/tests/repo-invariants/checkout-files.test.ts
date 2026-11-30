@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkoutFiles } from "./checkout-files";
+import { withoutGitLocalEnvironment } from "./git-local-environment";
 
 async function withTemporaryDirectory(run: (root: string) => Promise<void>): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "checkout-files-"));
@@ -17,7 +18,8 @@ async function withTemporaryDirectory(run: (root: string) => Promise<void>): Pro
 describe("checkout file inventory", () => {
   test("lists tracked and new files but not ignored content or nested worktrees", async () => {
     await withTemporaryDirectory(async (root) => {
-      execFileSync("git", ["init", "-q"], { cwd: root });
+      const gitEnv = withoutGitLocalEnvironment();
+      execFileSync("git", ["init", "-q"], { cwd: root, env: gitEnv });
       await writeFile(join(root, ".gitignore"), ".claude/\nnode_modules/\n");
       for (const directory of [
         "packages/a/src",
@@ -39,6 +41,7 @@ describe("checkout file inventory", () => {
       }
       execFileSync("git", ["add", "packages/a/src/tracked.ts", "packages/a/src/deleted.ts"], {
         cwd: root,
+        env: gitEnv,
       });
       await unlink(join(root, "packages/a/src/deleted.ts"));
 
@@ -58,6 +61,27 @@ describe("checkout file inventory", () => {
   test("fails instead of returning an empty inventory outside a Git checkout", async () => {
     await withTemporaryDirectory(async (root) => {
       expect(() => checkoutFiles(root)).toThrow("git ls-files failed");
+    });
+  });
+
+  test("an inherited hook directory cannot make another directory a checkout", async () => {
+    await withTemporaryDirectory(async (root) => {
+      const hookCheckout = join(root, "hook-checkout");
+      const target = join(root, "target");
+      await mkdir(hookCheckout);
+      await mkdir(target);
+      execFileSync("git", ["init", "-q"], {
+        cwd: hookCheckout,
+        env: withoutGitLocalEnvironment(),
+      });
+      const originalGitDir = process.env["GIT_DIR"];
+      process.env["GIT_DIR"] = join(hookCheckout, ".git");
+      try {
+        expect(() => checkoutFiles(target)).toThrow("git ls-files failed");
+      } finally {
+        if (originalGitDir === undefined) delete process.env["GIT_DIR"];
+        else process.env["GIT_DIR"] = originalGitDir;
+      }
     });
   });
 });

@@ -117,6 +117,17 @@ export type AuthorizedPlaintextCoverageEntry = CoverageCommon & {
   readonly releaseImpact: "blocks_whole_product_claim";
 };
 
+/** Existing data intentionally readable by the server under explicit product authority. */
+export type ServerReadableCoverageEntry = CoverageCommon & {
+  readonly classification: "server_readable";
+  readonly surface: "db" | "wire";
+  readonly migrationState: "not_applicable";
+  readonly accessAuthority: string;
+  readonly plaintextReason: string;
+  readonly accessTestEvidence: readonly string[];
+  readonly releaseImpact: "blocks_whole_product_claim";
+};
+
 export type EncryptionCoverageEntry =
   | ProtectedCoverageEntry
   | BoundedMetadataCoverageEntry
@@ -124,7 +135,8 @@ export type EncryptionCoverageEntry =
   | OperatorSecretCoverageEntry
   | DeviceLocalCoverageEntry
   | ServerEncryptedDatabaseCoverageEntry
-  | AuthorizedPlaintextCoverageEntry;
+  | AuthorizedPlaintextCoverageEntry
+  | ServerReadableCoverageEntry;
 
 export type EncryptionClassification = EncryptionCoverageEntry["classification"];
 
@@ -193,6 +205,8 @@ type CandidateObject = Record<string, unknown> & {
   modeGate?: unknown;
   recipientAuthority?: unknown;
   noRetentionTestEvidence?: unknown;
+  accessAuthority?: unknown;
+  accessTestEvidence?: unknown;
   reason?: unknown;
   remediationState?: unknown;
   releaseImpact?: unknown;
@@ -407,6 +421,46 @@ export function validateCoverageEntry(input: unknown): ValidationResult {
       }
       if (input.migrationState !== "not_applicable") {
         errors.push("authorized plaintext is not an encryption migration state");
+      }
+      break;
+    case "server_readable":
+      if (input.surface !== "db" && input.surface !== "wire") {
+        errors.push("server-readable coverage is limited to database or wire boundaries");
+      }
+      if (!isDescriptive(input.accessAuthority)) {
+        errors.push("accessAuthority must describe the server access boundary");
+      }
+      if (!isDescriptive(input.plaintextReason)) {
+        errors.push("plaintextReason must describe why server readability is required");
+      }
+      if (!isTestPathArray(input.accessTestEvidence)) {
+        errors.push("accessTestEvidence must contain at least one executable test path");
+      }
+      if (input.releaseImpact !== "blocks_whole_product_claim") {
+        errors.push("server-readable coverage must block the whole-product encryption claim");
+      }
+      if (input.migrationState !== "not_applicable") {
+        errors.push("server-readable coverage is not an encryption migration state");
+      }
+      if (
+        input.keyFamily !== undefined
+        || input.bridgeRepository !== undefined
+        || input.negativeTestEvidence !== undefined
+        || input.representationScope !== undefined
+        || input.supportsEncryptedMode !== undefined
+        || input.keyCustody !== undefined
+        || input.keyDerivation !== undefined
+        || input.algorithm !== undefined
+        || input.envelopeVersion !== undefined
+        || input.nonceBytes !== undefined
+        || input.authenticationTagBytes !== undefined
+        || input.additionalAuthenticatedData !== undefined
+        || input.maximumStoredBytes !== undefined
+        || input.plaintextContents !== undefined
+        || input.lifecycle !== undefined
+        || input.clearConditions !== undefined
+      ) {
+        errors.push("server-readable coverage cannot assert encryption protection");
       }
       break;
     default:

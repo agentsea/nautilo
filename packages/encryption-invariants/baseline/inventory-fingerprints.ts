@@ -1,9 +1,10 @@
 // Exact reviewed source-call snapshot after public source changes through
-// November 30. Unresolved credential transport and OfficeCLI scratch payloads
-// remain explicit release-blocking alarm debt in the review manifest.
+// November 30. The full daemon environment, unresolved credential transport,
+// and OfficeCLI scratch payloads remain explicit release-blocking alarm debt
+// in the review manifest.
 export const SOURCE_ALARM_BASELINE = {
-  "count": 3368,
-  "sha256": "4292f57229a999a559b6a24e997a19e0931af1912192ebe466ca6256a2a4a156"
+  "count": 3367,
+  "sha256": "7082465d4182595bf58475471cb3c823f4ca1cf040f5ab067004dc1fefbcb3d6"
 } as const;
 
 // The complete immutable migration tree includes the reviewed protected-Task

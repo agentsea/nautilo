@@ -104,6 +104,7 @@ export type CoverageSourceAlarmDebt = {
 const CLASSIFICATIONS: readonly EncryptionClassification[] = [
   "protected",
   "server_encrypted",
+  "server_readable",
   "bounded_metadata",
   "public",
   "operator_secret",
@@ -293,6 +294,17 @@ export function formatCoverageReport(input: CoverageReportInput): string {
       lines.push(
         `| \`${escapeCell(entry.id)}\` | ${entry.surface} | \`${escapeCell(entry.locator)}\` | ${entry.classification} | ${escapeCell(entry.owner)} | ${entry.migrationState} | ${entry.testEvidence.map((item) => `\`${escapeCell(item)}\``).join("<br>")} |`,
       );
+    }
+  }
+
+  const serverReadableEntries = entries.filter(entry => entry.classification === "server_readable");
+  if (serverReadableEntries.length > 0) {
+    lines.push("", "## Server-readable data", "",
+      "The server can read the data at these exact boundaries under the stated access rules. These entries are explicitly excluded from the whole-product encryption guarantee and block that claim.", "",
+      "| Locator | Access authority | Plaintext reason | Release impact | Access-test evidence |",
+      "|---|---|---|---|---|");
+    for (const entry of serverReadableEntries) {
+      lines.push(`| \`${escapeCell(entry.locator)}\` | ${escapeCell(entry.accessAuthority)} | ${escapeCell(entry.plaintextReason)} | ${entry.releaseImpact} | ${entry.accessTestEvidence.map(path => `\`${escapeCell(path)}\``).join("<br>")} |`);
     }
   }
 

@@ -10,6 +10,7 @@ import { REVIEWED_PROTECTED_TASK_EXTERNAL_REQUEST_COVERAGE } from "./reviewed-pr
 import { REVIEWED_MEMORY_REVIEW_RECOVERY_COVERAGE } from "./reviewed-memory-review-recovery";
 import { REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE } from "./reviewed-manual-memory-recovery";
 import { REVIEWED_WRITER_SESSION_COVERAGE } from "./reviewed-writer-session-coverage";
+import { REVIEWED_ADMISSION_MODERATION_COVERAGE } from "./reviewed-admission-moderation-coverage";
 import {
   RETIRED_RELEASE_RECONCILIATION_FROZEN_DEBT,
   REVIEWED_RELEASE_RECONCILIATION_COVERAGE,
@@ -1998,6 +1999,7 @@ export const BASELINE_REGISTRY: CoverageRegistry = {
     ...REVIEWED_CI_DATABASE_COVERAGE,
     ...REVIEWED_CI_WIRE_COVERAGE_ENTRIES,
     ...REVIEWED_WRITER_SESSION_COVERAGE,
+    ...REVIEWED_ADMISSION_MODERATION_COVERAGE,
   ].filter((entry) =>
     !RETIRED_MAIN_2026_08_20_DATABASE_WRITER_LOCATORS.has(entry.locator)
     && !RETIRED_MAIN_2026_08_21_RAW_DATABASE_WRITER_LOCATORS.has(entry.locator)

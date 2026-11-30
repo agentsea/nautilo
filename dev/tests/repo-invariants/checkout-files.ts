@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { withoutGitLocalEnvironment } from "./git-local-environment";
 
 /**
  * Repository-relative paths of the files that belong to this checkout: tracked
@@ -11,7 +12,7 @@ import { join } from "node:path";
 export function checkoutFiles(root: string, pathspecs: readonly string[] = []): string[] {
   const result = Bun.spawnSync(
     ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...pathspecs],
-    { cwd: root, stdout: "pipe", stderr: "pipe" },
+    { cwd: root, env: withoutGitLocalEnvironment(), stdout: "pipe", stderr: "pipe" },
   );
   if (!result.success) {
     throw new Error(`git ls-files failed in ${root}: ${result.stderr.toString().trim()}`);
