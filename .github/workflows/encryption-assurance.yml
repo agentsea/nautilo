@@ -268,5 +268,8 @@ jobs:
           path: ~/.bun/install/cache
           key: ${{ runner.os }}-${{ runner.arch }}-bun-${{ env.BUN_VERSION }}-${{ hashFiles('**/bun.lock') }}
 
+      - name: Build the server fixture's document runtime
+        run: bunx turbo run build --filter=@nautilo/office-docs
+
       - name: Test disposable Postgres lattice storage and server access rules
         run: bun run --cwd packages/lattice-bridge test:integration --with-server-access

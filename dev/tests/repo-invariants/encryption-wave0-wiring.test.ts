@@ -187,12 +187,19 @@ describe("Encryption Wave 0 repository wiring", () => {
       name: "Test browser client vault",
       run: "bun run --cwd packages/lattice-bridge test:browser",
     });
-    expect(
-      assuranceWorkflow.jobs["lattice-storage-integration"]?.steps,
-    ).toContainEqual({
+    const storageSteps = assuranceWorkflow.jobs["lattice-storage-integration"]?.steps ?? [];
+    const documentBuildIndex = storageSteps.findIndex(
+      (step) => step.run === "bunx turbo run build --filter=@nautilo/office-docs",
+    );
+    const storageTestIndex = storageSteps.findIndex(
+      (step) => step.run === "bun run --cwd packages/lattice-bridge test:integration --with-server-access",
+    );
+    expect(storageSteps[storageTestIndex]).toEqual({
       name: "Test disposable Postgres lattice storage and server access rules",
       run: "bun run --cwd packages/lattice-bridge test:integration --with-server-access",
     });
+    expect(documentBuildIndex).toBeGreaterThan(-1);
+    expect(storageTestIndex).toBeGreaterThan(documentBuildIndex);
     expect(
       assuranceWorkflow.jobs["lattice-storage-integration"]?.[
         "timeout-minutes"
