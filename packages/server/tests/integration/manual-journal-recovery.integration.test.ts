@@ -695,7 +695,7 @@ describe("manual Journal recovery on PostgreSQL", () => {
         at: firstWireAt,
         fundingKind: attempt.fundingKind,
         payerHumanId: f.userId,
-        settledActual: attempt.settledActual,
+        ...(attempt.settledActual === undefined ? {} : { settledActual: attempt.settledActual }),
       });
       await failExtraction({
         claim: first,
