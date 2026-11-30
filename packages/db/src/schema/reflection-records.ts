@@ -1284,7 +1284,7 @@ export const reflectionRecordColdProofCells = pgTable(
     rootRecordId: text("root_record_id").notNull()
       .references(() => reflectionRecordSemanticWork.recordId, { onDelete: "cascade" }),
     generation: integer("generation").notNull(),
-    kind: text("kind", { enum: ["state", "frame", "visit", "observation", "path", "coordinate", "leaf", "source", "chunk"] }).notNull(),
+    kind: text("kind", { enum: ["state", "frame", "visit", "observation", "path", "coordinate", "leaf", "source", "chunk", "readset"] }).notNull(),
     cellKey: text("cell_key").notNull(),
     sealedValue: bytea("sealed_value").notNull(),
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),

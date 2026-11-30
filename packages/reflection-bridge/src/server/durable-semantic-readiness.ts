@@ -32,6 +32,9 @@ import type {
 } from "./durable-semantic-composition";
 import type { RecordSearchCommitmentPort } from "./record-search-composition";
 
+import { advanceColdAuthorityProof, type ColdProofStore } from "./cold-authority-proof";
+export { PostgresColdAuthorityProof } from "./postgres-cold-authority-proof";
+
 const AUTHORITY_WORK_MAXIMUM = 256;
 
 export interface MissingTerminalStructuralDependencyRepairPort {
@@ -76,6 +79,7 @@ function projectionMatches(
 export class DurableRecordSemanticReadiness
 implements DurableSemanticReadinessPort {
   constructor(private readonly ports: Readonly<{
+    coldProof?: ColdProofStore;
     repository: RecordRepositoryPort;
     bindings: SameRoomSemanticBindingPort;
     eligibility: ProjectedAuthorityEligibility;
@@ -90,7 +94,7 @@ implements DurableSemanticReadinessPort {
 
   async ensureAuthority(
     claim: DurableSleepClaim,
-    _signal?: AbortSignal,
+    signal?: AbortSignal,
   ): Promise<DurableSleepReadinessResult> {
     const existing = await this.ports.authorityProjections.readCurrent(
       claim.recordRef,
@@ -169,6 +173,25 @@ implements DurableSemanticReadinessPort {
     // Generic encrypted Record dependencies are not public metadata. The native
     // Stenographer bootstrap is performed by its source-owned metadata adapter.
     if (existing === null && this.ports.authorityReconciliation.selection.selectedRepresentation === "protected") {
+      return unavailable("authority_unavailable");
+    }
+    if (existing === null && this.ports.coldProof) {
+      const repairs: Parameters<MissingTerminalStructuralDependencyRepairPort["repairMissingTerminalStructuralDependency"]>[0][] = [];
+      const result = await this.ports.coldProof.run(claim, cells => advanceColdAuthorityProof(
+        claim.recordRef, cells, {
+          materialize: humans => this.ports.authorityReconciliation.accessAudiences.resolveOrCreateExact(humans),
+          repairSunset: (parent, child) => {
+            repairs.push({parentRecordRef: parent.recordRef, parentProcessingGeneration: parent.generation,
+              childRecordRef: child.recordRef, childProcessingGeneration: child.generation});
+            return Promise.resolve();
+          },
+        }, AUTHORITY_WORK_MAXIMUM, signal,
+      ));
+      for (const repair of repairs) await this.ports.missingTerminalDependencies?.repairMissingTerminalStructuralDependency(repair);
+      if (result === "installed") return { status: "ready" };
+      if (result !== "unavailable" && this.ports.historicalRepairRetryAt) {
+        return { status: "waiting", retryAt: this.ports.historicalRepairRetryAt() };
+      }
       return unavailable("authority_unavailable");
     }
     if (existing === null) {

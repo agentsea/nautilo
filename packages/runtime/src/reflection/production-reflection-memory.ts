@@ -54,6 +54,7 @@ import {
   DualModeRecordRepository,
   DualModeSyntheticRecordEvidence,
   DurableRecordSemanticReadiness,
+  PostgresColdAuthorityProof,
   ExactGroundedDependencyLossResolver,
   ExactCrossRoomPublicationPlanner,
   ExactRecordSourceEvidenceReader,
@@ -90,6 +91,7 @@ import {
   type RoomLocalMemoryCandidatePort,
 } from "@nautilo/reflection-bridge/server";
 
+import { createHmacProfileSoulFingerprint } from "../executors/foreground-authored-context";
 import { BackgroundAttemptUnavailableError } from "../background-processing/attempt";
 import { createReflectionOrganizationAttemptOpener } from "./organization-attempt";
 import type { MaintenanceGate } from "../maintenance-controller";
@@ -507,11 +509,12 @@ export async function createProductionReflectionMemoryRuntime(
       if (reserved.reserved) workerHolder.current?.wakeup(1);
     },
   };
+  const sourceFingerprints = createHmacOrdinarySourceFingerprintPort(input.commitmentKey);
   const sources = new SelectedRoomLocalSourceAdapter({
     selection: input.selection,
     bindings: bindings.evidence,
     ordinary: createDirectDatabaseOrdinaryRoomSourceQueries(input.db),
-    fingerprints: createHmacOrdinarySourceFingerprintPort(input.commitmentKey),
+    fingerprints: sourceFingerprints,
     authorityBlocks: authorityProjections,
     ...(input.protectedMemoryCandidates === undefined
       ? {}
@@ -1026,6 +1029,16 @@ export async function createProductionReflectionMemoryRuntime(
       }
     },
   };
+  const coldProof = new PostgresColdAuthorityProof({
+    handle,
+    selection: input.selection,
+    key: input.commitmentKey,
+    commitments: authorityReconciliation.commitments,
+    sourceFingerprints: {
+      memory: row => sourceFingerprints.memory(row),
+      profileSoul: createHmacProfileSoulFingerprint(input.commitmentKey),
+    },
+  });
   const semantic = new SameRoomDurableSemanticComposition({
     organizerCheckpoints,
     resolveOrganizerBatchFamily: async ({ claim, modelExposureDependencies }) => {
@@ -1072,6 +1085,7 @@ export async function createProductionReflectionMemoryRuntime(
     }),
     repository,
     readiness: new DurableRecordSemanticReadiness({
+      coldProof,
       commitments: searchCommitments,
       repository,
       bindings: bindings.semantic,
@@ -1195,6 +1209,7 @@ export async function createProductionReflectionMemoryRuntime(
     budget: REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.budget,
     bootstrap: {
       async bootstrapPage(pageInput, signal) {
+        await coldProof.sweepExpired(pageInput.limit);
         await dataOperations.maintain?.({ limit: pageInput.limit });
         const bootstrapInput = {
           limit: pageInput.limit,

@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import postgres from "postgres";
+import { assertColdAuthorityProof } from "./cold-authority-proof.integration";
 import { invocationAudienceIsEligible } from "@nautilo/reflection/authority";
 import type { DurableRecordEnvelope } from "@nautilo/reflection/durable";
 import { RECORD_SEARCH_POLICY_V1 } from "@nautilo/reflection/search";
@@ -2967,6 +2968,7 @@ try {
     [recordId],
   );
   assert(remainingProjection.length === 0, "purge left an orphaned search projection");
+  await assertColdAuthorityProof({ handle, repository });
   await settleSyntheticIntegrationReceipts(handle);
   await settleSyntheticSemanticWork(handle);
   await retireSyntheticIntegrationRecords(handle);
