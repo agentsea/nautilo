@@ -41,6 +41,9 @@ the first day of each month and remains manually dispatchable. Neither command
 is part of commit hooks, pre-push, `ci-gates.sh all`, `ci:local`, or the
 pull-request aggregate.
 
+The same GitHub workflow runs the database-backed invite, enrollment, and
+moderation authority suites on disposable Postgres.
+
 `encryption:inventory` rewrites only
 `generated/encryption-coverage.md`. It does not update the baseline or accept a
 new observation.

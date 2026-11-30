@@ -268,5 +268,5 @@ jobs:
           path: ~/.bun/install/cache
           key: ${{ runner.os }}-${{ runner.arch }}-bun-${{ env.BUN_VERSION }}-${{ hashFiles('**/bun.lock') }}
 
-      - name: Test disposable Postgres lattice storage
-        run: bun run --cwd packages/lattice-bridge test:integration
+      - name: Test disposable Postgres lattice storage and server access rules
+        run: bun run --cwd packages/lattice-bridge test:integration --with-server-access

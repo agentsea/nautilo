@@ -150,7 +150,7 @@ const reflectionEntries: readonly EncryptionCoverageEntry[] = [
     "lease, retry, completion, creation, and update timestamps",
   ],
   plaintextReason:
-    "These tables and writers hold durable work coordination fields only. Their reviewed schemas exclude statements, Message or Memory bodies, embeddings, prompts, model responses, keys, and audience lists.",
+    "These tables and writers hold only content-free, durable work coordination fields. Their reviewed schemas exclude statements, Message or Memory bodies, embeddings, prompts, model responses, keys, and audience lists.",
 }));
 
 const mediaMetadataEntries: readonly EncryptionCoverageEntry[] =
