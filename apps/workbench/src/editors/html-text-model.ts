@@ -17,8 +17,9 @@ export type HtmlTextRun = {
   /** Sanitized original wrappers, outermost first, relative to the region. */
   inlinePath?: HtmlTextInline[];
 };
+export type HtmlDeletableBlockKind = "paragraph" | "heading";
 export type HtmlTextRegion = { id: string; tagName: string; label: string; text: string; runs: HtmlTextRun[];
-  paragraph?: { startOffset: number; endOffset: number; wholeRegion: boolean } };
+  deletableBlock?: { kind: HtmlDeletableBlockKind; startOffset: number; endOffset: number; wholeRegion: boolean } };
 export type HtmlTextModel = { source: string; regions: HtmlTextRegion[]; previewHtml: string; blockedReason?: string };
 export type HtmlTextEditResult = { ok: true; source: string; changedRunIds: string[] } | { ok: false; reason: string };
 
@@ -208,13 +209,15 @@ export function buildHtmlTextModel(source: string, options: { previewCsp?: strin
   for (const region of regions) {
     const target = targets.get(region.id)!;
     let owner: HtmlNode | null = target;
-    while (owner && !(element(owner) && owner.tagName === "p")) owner = "parentNode" in owner ? owner.parentNode : null;
-    if (owner && element(owner) && owner.sourceCodeLocation?.startTag) {
-      const { startOffset, endOffset } = owner.sourceCodeLocation;
-      // Parser-owned element bounds also cover HTML's valid omitted </p> tag.
-      if (endOffset >= owner.sourceCodeLocation.startTag.endOffset) {
-        region.paragraph = { startOffset, endOffset, wholeRegion: target === owner };
-      }
+    while (owner && !(element(owner) && BLOCK_TAGS.has(owner.tagName))) owner = "parentNode" in owner ? owner.parentNode : null;
+    if (!owner || !element(owner)) continue;
+    const location = owner.sourceCodeLocation;
+    if (!location?.startTag || location.endOffset < location.startTag.endOffset) continue;
+    // Paragraphs allow an omitted end tag. A heading needs its closing tag
+    // so parser recovery cannot make deletion absorb the rest of the article.
+    const kind = owner.tagName === "p" ? "paragraph" : /^h[1-6]$/.test(owner.tagName) && location.endTag ? "heading" : null;
+    if (kind) {
+      region.deletableBlock = { kind, startOffset: location.startOffset, endOffset: location.endOffset, wholeRegion: target === owner };
     }
   }
   regions.sort((a, b) => a.runs[0].startOffset - b.runs[0].startOffset);
@@ -399,12 +402,12 @@ export function applyHtmlRegionText(model: HtmlTextModel, currentSource: string,
   return applyHtmlRegionTexts(model, currentSource, [{ regionId, text: newText }]);
 }
 
-/** Explicit paragraph removal includes its markup, leaving surrounding source untouched. */
-export function deleteHtmlParagraph(model: HtmlTextModel, currentSource: string, regionId: string): HtmlTextEditResult {
-  if (model.source !== currentSource) return { ok: false, reason: "The HTML changed. Select the paragraph again before deleting it." };
+/** Explicit text block removal includes its markup, leaving surrounding source untouched. */
+export function deleteHtmlTextBlock(model: HtmlTextModel, currentSource: string, regionId: string): HtmlTextEditResult {
+  if (model.source !== currentSource) return { ok: false, reason: "The HTML changed. Select the text block again before deleting it." };
   if (model.blockedReason) return { ok: false, reason: model.blockedReason };
-  const paragraph = model.regions.find(region => region.id === regionId)?.paragraph;
-  if (!paragraph) return { ok: false, reason: "Select a paragraph to delete. Other page elements can be changed in Source." };
-  return { ok: true, source: currentSource.slice(0, paragraph.startOffset) + currentSource.slice(paragraph.endOffset),
-    changedRunIds: model.regions.filter(region => region.paragraph?.startOffset === paragraph.startOffset).flatMap(region => region.runs.map(run => run.id)) };
+  const block = model.regions.find(region => region.id === regionId)?.deletableBlock;
+  if (!block) return { ok: false, reason: "Select a paragraph or heading to delete. Other page elements can be changed in Source." };
+  return { ok: true, source: currentSource.slice(0, block.startOffset) + currentSource.slice(block.endOffset),
+    changedRunIds: model.regions.filter(region => region.deletableBlock?.startOffset === block.startOffset).flatMap(region => region.runs.map(run => run.id)) };
 }
