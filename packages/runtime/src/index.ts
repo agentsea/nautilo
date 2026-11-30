@@ -791,7 +791,11 @@ export {
   type MemoryReviewSourceRevision,
 } from "./memory-review/repository";
 export { memoryReviewAdmission, finishMemoryReviewTurn } from "./memory-review/admission";
-export { recoverMemoryReviewTurnsAtStartup, readOrdinaryMemoryReviewCheckpoint } from "./memory-review/startup-recovery";
+export {
+  MemoryReviewCheckpointReconciler,
+  recoverMemoryReviewTurnsAtStartup,
+  readOrdinaryMemoryReviewCheckpoint,
+} from "./memory-review/startup-recovery";
 
 export { canResumeSecurityResearchContextFailure } from "./tasks/security-report-recovery";
 
