@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -1554,7 +1555,7 @@ describe("ComposeDriver", () => {
     expect(callOrder.slice(0, firstServerUpIdx)).toContain("ensureBootstrapToken");
   });
 
-  test("deploy: adopts bootstrap authority into the explicitly resolved operator root", async () => {
+  test("deploy: provisions the token in the explicitly resolved canonical config after Logto bootstrap", async () => {
     const operatorRoot = mktmp("compose-explicit-operator-root-");
     const legacyEnv = join(operatorRoot, "instance.env");
     const canonicalEnv = join(operatorRoot, "runtime-config", "instance.env");
@@ -1571,11 +1572,18 @@ describe("ComposeDriver", () => {
         LOGTO_M2M_APP_SECRET: "m2m-secret",
         LOGTO_WORKBENCH_APP_ID: "wb",
       }),
-      ensureBootstrapToken: () => {
-        // Match the control-plane authority writer: its atomic rename replaces
-        // the compatibility symlink with a completed regular file.
+      runBootstrap: async () => {
+        // Simulate a bootstrap writer replacing the compatibility symlink.
         rmSync(legacyEnv, { force: true });
-        writeFileSync(legacyEnv, `NAUTILO_BOOTSTRAP_TOKEN=${token}\n`, { mode: 0o600 });
+        writeFileSync(legacyEnv, "LOGTO_M2M_APP_ID=m2m-id\n", { mode: 0o600 });
+        return undefined;
+      },
+      ensureBootstrapToken: (_profile, _home, instanceEnvPath) => {
+        expect(instanceEnvPath).toBe(canonicalEnv);
+        expect(lstatSync(legacyEnv).isSymbolicLink()).toBe(true);
+        const settings = readFileSync(canonicalEnv, "utf8");
+        expect(settings).toBe("LOGTO_M2M_APP_ID=m2m-id\n");
+        writeFileSync(canonicalEnv, `${settings}NAUTILO_BOOTSTRAP_TOKEN=${token}\n`);
         return token;
       },
     }));
@@ -4092,26 +4100,30 @@ describe("ComposeDriver", () => {
     expect(driver).toBeInstanceOf(ComposeDriver);
   });
 
-  test("createComposeDriver passes its explicit operator home to bootstrap custody", () => {
+  test("createComposeDriver forwards the canonical config path and explicit operator home", () => {
     const templateDir = mktmp("compose-explicit-home-factory-");
     const operatorHome = mktmp("compose-explicit-home-");
+    const canonicalEnv = join(operatorHome, ".nautilo", "runtime-config", "instance.env");
     writeFileSync(join(templateDir, "docker-compose.yml"), "# factory test\n");
     let observedHome: string | undefined;
+    let observedEnvPath: string | undefined;
     const driver = createComposeDriver({
       templateDir,
       operatorHome,
-      ensureBootstrapToken: (_profile, callbackHome) => {
+      ensureBootstrapToken: (_profile, callbackHome, instanceEnvPath) => {
         observedHome = callbackHome;
+        observedEnvPath = instanceEnvPath;
         return "factory-token";
       },
     });
     const internal = driver as unknown as {
-      deps: { ensureBootstrapToken?: (profile: ComposeDriverProfile, callbackHome: string) => string };
+      deps: Pick<ComposeDriverDeps, "ensureBootstrapToken">;
     };
 
-    internal.deps.ensureBootstrapToken?.(baseProfile, join(home, "wrong-home"));
+    internal.deps.ensureBootstrapToken?.(baseProfile, join(home, "wrong-home"), canonicalEnv);
 
     expect(observedHome).toBe(operatorHome);
+    expect(observedEnvPath).toBe(canonicalEnv);
   });
 
   test("deploy: happy path does not include deploy.workbench-overlay.yml", async () => {
