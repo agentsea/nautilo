@@ -5,7 +5,7 @@ import {
   REDO_COMMAND, UNDO_COMMAND, SKIP_DOM_SELECTION_TAG, SKIP_SCROLL_INTO_VIEW_TAG, type EditorState, type LexicalEditor,
 } from "@mdxeditor/lexical";
 import { registerPlainText } from "@mdxeditor/lexical-plain-text";
-import { applyHtmlRegionTexts, buildHtmlTextModel, deleteHtmlParagraph, type HtmlTextModel, type HtmlTextRegion } from "./html-text-model";
+import { applyHtmlRegionTexts, buildHtmlTextModel, deleteHtmlTextBlock, type HtmlDeletableBlockKind, type HtmlTextModel, type HtmlTextRegion } from "./html-text-model";
 import { insertHtmlTextBreak } from "./html-text-breaks";
 import { htmlPageLinkTargets, prepareHtmlPageLinkTarget } from "./html-page-links";
 import { HtmlTextDocumentHistory, type HtmlTextHistoryView } from "./html-text-history";
@@ -51,8 +51,8 @@ export function HtmlTextEditor({ value, onChange, onSave, history: sharedHistory
   const liveSession = useRef(session);
   const initializeFrameRef = useRef<() => void>(() => {});
   const [formatSelection, setFormatSelection] = useState<HtmlFormattingSelection>(emptyHtmlFormattingSelection);
-  const [canDeleteParagraph, setCanDeleteParagraph] = useState(false);
-  const deleteParagraphRef = useRef<() => void>(() => {});
+  const [deletableKind, setDeletableKind] = useState<HtmlDeletableBlockKind | null>(null);
+  const deleteBlockRef = useRef<() => void>(() => {});
   const [linkDialog, setLinkDialog] = useState<HtmlLinkDialogState | null>(null);
   const linkDialogRef = useRef(linkDialog);
   linkDialogRef.current = linkDialog;
@@ -83,7 +83,7 @@ export function HtmlTextEditor({ value, onChange, onSave, history: sharedHistory
     activeEditor.current = null;
     renderedSource.current = source;
     setActiveLabel(null); setError(null); setLinkDialog(null); setLinkError(null);
-    setFormatSelection(emptyHtmlFormattingSelection); setCanDeleteParagraph(false); pendingMarks.current = null;
+    setFormatSelection(emptyHtmlFormattingSelection); setDeletableKind(null); pendingMarks.current = null;
     const next = { model: createModel(source), identity: {}, generation: liveSession.current.generation + 1 };
     liveSession.current = next;
     setSession(next);
@@ -169,8 +169,8 @@ export function HtmlTextEditor({ value, onChange, onSave, history: sharedHistory
     const refreshFormatting = () => {
       if (linkDialogRef.current) return;
       const target = captureTarget();
-      if (!target) { pendingMarks.current = null; setFormatSelection(emptyHtmlFormattingSelection); setCanDeleteParagraph(false); return; }
-      setCanDeleteParagraph(!!target.region.paragraph);
+      if (!target) { pendingMarks.current = null; setFormatSelection(emptyHtmlFormattingSelection); setDeletableKind(null); return; }
+      setDeletableKind(target.region.deletableBlock?.kind ?? null);
       const pending = pendingMarks.current;
       if (!composition && pending && (pending.regionIndex !== target.regionIndex || pending.offset !== target.offsets.anchor || target.offsets.anchor !== target.offsets.focus)) pendingMarks.current = null;
       const selection = target.description.selection;
@@ -225,18 +225,18 @@ export function HtmlTextEditor({ value, onChange, onSave, history: sharedHistory
       }
       installModel(next, { regionIndex: target.regionIndex, ...offsets, scrollX: before.scrollX, scrollY: before.scrollY }, before, group);
     };
-    const removeParagraph = (target: Target, preferPrevious: boolean) => {
+    const removeBlock = (target: Target, preferPrevious: boolean) => {
       try {
         const { fresh, region } = freshRegion(emittedSource.current, target);
-        const result = deleteHtmlParagraph(fresh, emittedSource.current, region.id);
+        const result = deleteHtmlTextBlock(fresh, emittedSource.current, region.id);
         if (!result.ok) throw new Error(result.reason);
         const next = { model: createModel(result.source), identity: {}, generation: currentSession.generation };
-        const beforeCount = fresh.regions.filter(candidate => candidate.runs[0].startOffset < region.paragraph!.startOffset).length;
+        const beforeCount = fresh.regions.filter(candidate => candidate.runs[0].startOffset < region.deletableBlock!.startOffset).length;
         const regionIndex = preferPrevious && beforeCount > 0 ? beforeCount - 1 : Math.min(beforeCount, next.model.regions.length - 1);
         const neighbour = next.model.regions[regionIndex];
         const offset = regionIndex < beforeCount && neighbour ? neighbour.text.length : 0;
         installModel(next, neighbour ? { regionIndex, anchor: offset, focus: offset, scrollX: target.view.scrollX, scrollY: target.view.scrollY } : null, target.view);
-      } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not delete this paragraph."); }
+      } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not delete this text block."); }
     };
     const insertBreak = (soft: boolean) => {
       const target = captureTarget(true);
@@ -252,7 +252,7 @@ export function HtmlTextEditor({ value, onChange, onSave, history: sharedHistory
           scrollX: target.view.scrollX, scrollY: target.view.scrollY }, target.view);
       } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not insert a break."); }
     };
-    deleteParagraphRef.current = () => { const target = captureTarget(); if (target && !linkDialogRef.current) removeParagraph(target, false); };
+    deleteBlockRef.current = () => { const target = captureTarget(); if (target && !linkDialogRef.current) removeBlock(target, false); };
     const restoreTarget = (target: Target) => {
       target.editor.update(() => { $setSelection($htmlTextSelectionAtOffsets(target.offsets.anchor, target.offsets.focus)); }, { discrete: true, tag: RESTORE_TAG });
       target.element.focus({ preventScroll: true }); frameWindow.scrollTo(target.view.scrollX, target.view.scrollY);
@@ -555,8 +555,8 @@ export function HtmlTextEditor({ value, onChange, onSave, history: sharedHistory
       }
       if ((event.key === "Backspace" || event.key === "Delete") && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
         const target = captureTarget();
-        if (target?.region.paragraph?.wholeRegion && !target.editor.getEditorState().read(() => $getRoot().getTextContent()) && !linkDialogRef.current) {
-          event.preventDefault(); event.stopPropagation(); removeParagraph(target, event.key === "Backspace"); return;
+        if (target?.region.deletableBlock?.kind === "paragraph" && target.region.deletableBlock.wholeRegion && !target.editor.getEditorState().read(() => $getRoot().getTextContent()) && !linkDialogRef.current) {
+          event.preventDefault(); event.stopPropagation(); removeBlock(target, event.key === "Backspace"); return;
         }
       }
       captureBeforeInput();
@@ -628,7 +628,7 @@ export function HtmlTextEditor({ value, onChange, onSave, history: sharedHistory
       </div>
       <HtmlFormattingToolbar selection={formatSelection} onToggle={mark => formatting.current.toggle(mark)}
         canUndo={historyStatus.canUndo} canRedo={historyStatus.canRedo} onUndo={() => history.undo()} onRedo={() => history.redo()}
-        canDeleteParagraph={canDeleteParagraph} onDeleteParagraph={() => deleteParagraphRef.current()}
+        deletableKind={deletableKind} onDeleteBlock={() => deleteBlockRef.current()}
         onOpenLink={() => formatting.current.openLink()} linkDialog={linkDialog}
         onLinkUrlChange={url => { setLinkDialog(current => current ? { ...current, url, pageTarget: undefined } : null); setLinkError(null); }}
         onLinkPageTargetChange={offset => { setLinkDialog(current => current ? { ...current, pageTarget: offset,

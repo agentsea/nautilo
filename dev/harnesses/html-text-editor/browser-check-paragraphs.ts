@@ -86,7 +86,7 @@ try {
   await button("Source").click(); await button("Undo").click(); await waitSource(empty); await caret("plain", 0);
 
   await ready("cell").click();
-  await page.waitForFunction(() => document.querySelector<HTMLButtonElement>('button[aria-label="Delete paragraph"]')?.disabled === true);
+  await page.waitForFunction(() => document.querySelector<HTMLButtonElement>('button[aria-label="Delete paragraph or heading"]')?.disabled === true);
   await clear("cell"); await page.keyboard.press("Backspace"); assert.equal(await frame.locator('#cell').count(), 1);
 
   // A split paragraph can be removed explicitly; an empty island must not delete its nonempty sibling.
@@ -97,6 +97,16 @@ try {
   assert.equal(await frame.locator('#split').count(), 1); assert.equal(await frame.locator('#split').textContent(), 'Second');
   await button("Undo").click(); await waitSource(split);
   await button("Delete paragraph").click(); await waitSource('<p id="after">After</p>');
+
+  stage = "heading trash button";
+  const headline = '<h2 id="headline" style="text-transform:uppercase"><em>Section</em> title</h2>';
+  const article = '<article>' + headline + '<p id="body">Paragraph with a <sup>citation</sup>.</p></article>';
+  await load(article); await ready("headline").click();
+  await button("Delete heading").click(); await waitSource(article.replace(headline, ""));
+  await caret("body", 0);
+  await button("Undo").click(); await waitSource(article);
+  await button("Redo").click(); await waitSource(article.replace(headline, ""));
+  await reopen(); await ready("body").waitFor(); assert.equal(await frame.locator("#headline").count(), 0);
 
   const only = '<p id="only">The last paragraph</p><!--preserve-->';
   await load(only); await ready("only").click(); await button("Delete paragraph").click(); await waitSource('<!--preserve-->');

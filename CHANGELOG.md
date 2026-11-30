@@ -7,6 +7,8 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Delete a heading with the HTML text editor’s trash button and restore it with Undo.
+
 - Open Markdown containing numeric comparisons such as `<1%` in the rich-text
   editor. Opening a document preserves its saved source until an edit is made.
 
