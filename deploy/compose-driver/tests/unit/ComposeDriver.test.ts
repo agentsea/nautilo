@@ -1576,6 +1576,7 @@ describe("ComposeDriver", () => {
         // Simulate a bootstrap writer replacing the compatibility symlink.
         rmSync(legacyEnv, { force: true });
         writeFileSync(legacyEnv, "LOGTO_M2M_APP_ID=m2m-id\n", { mode: 0o600 });
+        return undefined;
       },
       ensureBootstrapToken: (_profile, _home, instanceEnvPath) => {
         expect(instanceEnvPath).toBe(canonicalEnv);
