@@ -1,6 +1,7 @@
 import { CHATGPT_PLAN_DTO_DECLARATIONS } from "./reviewed-chatgpt-plan-coverage";
 import { reviewedMemoryReviewDtoReplacements } from "./reviewed-memory-review-recovery";
 import { reviewedManualRecoveryDtoReplacements } from "./reviewed-manual-memory-recovery";
+import { reviewedWriterSessionDtoDeclarations } from "./reviewed-writer-session-dto";
 import { reviewedMindSwapperCredentialDtoReplacements } from "./reviewed-mindswapper-credential-boundaries";
 import { BOLTER_HTTP_PREDECESSOR_DECLARATIONS } from "./reviewed-bolter-http";
 import { reviewedBolterRelayDtoReplacements } from "./reviewed-bolter-relay-dto";
@@ -6266,12 +6267,18 @@ const PRE_MESSAGE_MODEL_INPUT_EXPOSURE_DTO_DECLARATIONS:
   );
 
 export const DTO_BASELINE_DECLARATIONS: readonly DtoDeclaration[] =
-  reviewedManualRecoveryDtoReplacements(reviewedMemoryReviewDtoReplacements(reviewedMindSwapperCredentialDtoReplacements(
-    reviewedCiDtoReplacements(
-      reviewedTaskDefinitionAuthorizationDtoReplacements(
-        reviewedMessageModelInputExposureDtoReplacements(
-          PRE_MESSAGE_MODEL_INPUT_EXPOSURE_DTO_DECLARATIONS,
+  reviewedWriterSessionDtoDeclarations(
+    reviewedManualRecoveryDtoReplacements(
+      reviewedMemoryReviewDtoReplacements(
+        reviewedMindSwapperCredentialDtoReplacements(
+          reviewedCiDtoReplacements(
+            reviewedTaskDefinitionAuthorizationDtoReplacements(
+              reviewedMessageModelInputExposureDtoReplacements(
+                PRE_MESSAGE_MODEL_INPUT_EXPOSURE_DTO_DECLARATIONS,
+              ),
+            ),
+          ),
         ),
       ),
     ),
-  )));
+  );
