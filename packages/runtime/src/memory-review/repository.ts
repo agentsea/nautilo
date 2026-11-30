@@ -193,7 +193,7 @@ export function memoryReviewSourceRevisionFingerprint(
     .digest("hex");
 }
 
-export function memoryReviewSourceHoldFingerprint(
+function memoryReviewSourceHoldFingerprint(
   turnId: string,
   expectedSourceIds: readonly number[],
   rows: readonly MemoryReviewSourceRevision[],
