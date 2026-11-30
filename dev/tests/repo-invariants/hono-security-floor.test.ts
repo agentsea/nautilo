@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkoutFiles } from "./checkout-files";
+import { withoutGitLocalEnvironment } from "./git-local-environment";
 
 const repositoryRoot = join(import.meta.dir, "../../..");
 const auditedVersions = {
@@ -38,7 +39,8 @@ describe("Hono security floors", () => {
   test("lockfile discovery covers new files and skips ignored nested checkouts", async () => {
     const root = await mkdtemp(join(tmpdir(), "hono-lockfiles-"));
     try {
-      execFileSync("git", ["init", "-q"], { cwd: root });
+      const gitEnv = withoutGitLocalEnvironment();
+      execFileSync("git", ["init", "-q"], { cwd: root, env: gitEnv });
       await writeFile(join(root, ".gitignore"), ".claude/\nnode_modules/\n");
       await mkdir(join(root, "tools/new-root"), { recursive: true });
       await mkdir(join(root, ".claude/worktrees/other/tools"), { recursive: true });
@@ -52,7 +54,7 @@ describe("Hono security floors", () => {
       ]) {
         await writeFile(join(root, path), "");
       }
-      execFileSync("git", ["add", "bun.lock"], { cwd: root });
+      execFileSync("git", ["add", "bun.lock"], { cwd: root, env: gitEnv });
 
       expect(findLockfiles(root)).toEqual(["bun.lock", "tools/new-root/bun.lock"]);
     } finally {
