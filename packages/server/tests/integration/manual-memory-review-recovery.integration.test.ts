@@ -98,6 +98,8 @@ test("manual Memory review recovery durably deduplicates explicit service retrie
     { scope: "newer", binding: binding("N"), code: "invalid_proposal", phase: "model", at: newerFailureAt },
     { scope: "edited-after-click", binding: binding("E"), code: "invalid_proposal", phase: "model", at: failedAt },
     { scope: "deleted-after-click", binding: binding("X"), code: "invalid_proposal", phase: "model", at: failedAt },
+    { scope: "multi-gap", binding: binding("G"), code: "provider_outcome_unknown", phase: "model", at: failedAt },
+    { scope: "multi-gap", binding: binding("J"), code: "provider_outcome_unknown", phase: "model", at: failedAt },
   ].map((value, index) => ({
     ...value,
     id: randomUUID(),
@@ -106,6 +108,7 @@ test("manual Memory review recovery durably deduplicates explicit service retrie
     firstMessageId: index + 1,
   }));
   const fragmented = fixtures.find(value => value.scope === "fragmented")!;
+  const multiGaps = fixtures.filter(value => value.scope === "multi-gap");
   // The failed attempt appears on both sides of another turn in this scope.
   const interleaved = [randomUUID(), fragmented.attemptId].map((attemptId, i) => ({
     ...fragmented, id: randomUUID(), generationId: randomUUID(), attemptId, firstMessageId: fixtures.length + i + 1,
@@ -154,6 +157,7 @@ test("manual Memory review recovery durably deduplicates explicit service retrie
       failureCode: value.code,
       completedAt: value.at,
       lastAttemptAt: value.at,
+      leaseUntil: value.id === multiGaps[1]?.id ? new Date(now.getTime() + 60_000) : null,
       createdAt: failedAt,
       updatedAt: value.at,
     })));
@@ -201,12 +205,15 @@ test("manual Memory review recovery durably deduplicates explicit service retrie
       targetMode: "shadow_encryption",
       targetShadowBehavior: "fallback",
     });
+    expect(await request(observedThrough)).toEqual({ queued: 2, held: 9 });
+    await db.update(memoryReviewTurns).set({ leaseUntil: null })
+      .where(eq(memoryReviewTurns.id, multiGaps[1]!.id));
     let after: string | null = null;
     const counts = { queued: 0, held: 0 };
     let pages = 0;
     do {
-      const result = await request(observedThrough, { after, limit: 2 });
-      expect(result.queued + result.held).toBeLessThanOrEqual(2);
+      const result = await request(observedThrough, { after, limit: 1 });
+      expect(result.queued + result.held).toBeLessThanOrEqual(1);
       counts.queued += result.queued;
       counts.held += result.held;
       pages++;
@@ -249,7 +256,9 @@ test("manual Memory review recovery durably deduplicates explicit service retrie
 
     const recoveries = await db.select().from(memoryReviewModelRecoveries)
       .where(inArray(memoryReviewModelRecoveries.workId, fixtures.map(value => value.generationId)));
-    expect(recoveries).toHaveLength(3);
+    expect(recoveries).toHaveLength(5);
+    expect(multiGaps.every(gap => recoveries.filter(value => value.workId === gap.generationId).length === 1))
+      .toBe(true);
     const held = new Set<string>(fixtures.filter(value => value.scope === "publication"
       || value.scope === "personal" || value.scope === "unbound" || value.scope === "fragmented")
       .map(value => value.generationId));

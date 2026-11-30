@@ -31,7 +31,7 @@ test("Postgres resolves variadic status projection parameters and returns the pu
 });
 
 
-test("failed work with a cleared lease remains safely retryable without touching other work", async () => {
+test("failed and gap-separated work report and retry only independently eligible batches", async () => {
   await db.transaction(async (tx) => {
     // Exact production column types, with session-local tables so retry cannot
     // touch existing work on a populated QA instance. Commit drops both tables.
@@ -48,12 +48,14 @@ test("failed work with a cleared lease remains safely retryable without touching
       retryAt: new Date(now.getTime() - 1),
     });
     const input = {
-      now, since: now, until: now, enabled: false, threshold: 10,
-      model: { id: null, provider: null, source: "conductor" as const, available: false },
+      now, since: now, until: now, enabled: true, threshold: 10,
+      model: { id: "fixture:model", provider: "fixture", source: "conductor" as const, available: true },
       encryption: { mode: "ordinary" as const, available: true },
     };
     const failed = await queryMemoryReviewStatus(tx, input);
     expect(failed.current.processing).toBe(0);
+    expect(failed.current.due).toBe(1);
+    expect(failed.health).toBe("delayed");
     expect(failed.current.safelyRetryable).toBe(1);
     expect(await retryFailedMemoryReviews(tx, now)).toEqual({ requested: 1 });
     expect(await retryFailedMemoryReviews(tx, now)).toEqual({ requested: 0 });
@@ -64,5 +66,115 @@ test("failed work with a cleared lease remains safely retryable without touching
     await tx.update(memoryReviewTurns).set({ failureCode: "publication_uncertain", leaseUntil: null }).where(eq(memoryReviewTurns.id, id));
     expect((await queryMemoryReviewStatus(tx, input)).current.safelyRetryable).toBe(0);
     expect(await retryFailedMemoryReviews(tx, now)).toEqual({ requested: 0 });
+    await tx.delete(memoryReviewTurns);
+    const sessionId = crypto.randomUUID();
+    const agentId = crypto.randomUUID();
+    const roomId = crypto.randomUUID();
+    const ownerId = crypto.randomUUID();
+    const actorId = crypto.randomUUID();
+    const unknownAttemptId = crypto.randomUUID();
+    const scope = {
+      sessionId, agentId, roomId, ownerId, actorId,
+      accessScope: "namespace",
+      threadId: "isolated-gap-regression",
+      checkpointThreadId: "isolated-gap-regression",
+      completedAt: now,
+      state: "completed" as const,
+      hasHuman: 1,
+    };
+    await tx.insert(memoryReviewTurns).values([
+      ...Array.from({ length: 10 }, (_, index) => ({
+        ...scope,
+        turnId: `unknown-${index}`,
+        sourceIds: [index + 1],
+        firstMessageId: index + 1,
+        attemptId: unknownAttemptId,
+        failureCode: "provider_outcome_unknown",
+        failurePhase: "model",
+      })),
+      ...Array.from({ length: 10 }, (_, index) => ({
+        ...scope,
+        turnId: `later-${index}`,
+        sourceIds: [index + 11],
+        firstMessageId: index + 11,
+      })),
+      {
+        ...scope,
+        turnId: "later-safe-retry",
+        sourceIds: [21],
+        firstMessageId: 21,
+        attemptId: crypto.randomUUID(),
+        failureCode: "iteration_exhausted",
+        failurePhase: "model",
+      },
+    ]);
+    const dueInput = {
+      now, since: now, until: now, enabled: true, threshold: 10,
+      model: { id: "fixture:model", provider: "fixture", source: "conductor" as const, available: true },
+      encryption: { mode: "ordinary" as const, available: true },
+    };
+    const due = await queryMemoryReviewStatus(tx, dueInput);
+    expect(due.current.due).toBe(1);
+    expect(due.current.blocked).toBe(0);
+    expect(due.current.safelyRetryable).toBe(1);
+    expect(due.health).toBe("delayed");
+    await tx.update(memoryReviewTurns).set({ leaseUntil: new Date(now.getTime() + 60_000) })
+      .where(eq(memoryReviewTurns.turnId, "later-safe-retry"));
+    const processing = await queryMemoryReviewStatus(tx, dueInput);
+    expect(processing.current.processing).toBe(1);
+    expect(processing.current.due).toBe(0);
+    expect(processing.current.safelyRetryable).toBe(0);
+    await tx.update(memoryReviewTurns).set({ leaseUntil: null })
+      .where(eq(memoryReviewTurns.turnId, "later-safe-retry"));
+    expect(await retryFailedMemoryReviews(tx, now)).toEqual({ requested: 1 });
+    const unknown = await tx.select({ failureCode: memoryReviewTurns.failureCode })
+      .from(memoryReviewTurns).where(eq(memoryReviewTurns.turnId, "unknown-0"));
+    expect(unknown).toEqual([{ failureCode: "provider_outcome_unknown" }]);
+
+    await tx.delete(memoryReviewTurns);
+    const barrierScope = {
+      sessionId: crypto.randomUUID(), agentId: crypto.randomUUID(), roomId: crypto.randomUUID(),
+      ownerId: crypto.randomUUID(), actorId: crypto.randomUUID(), accessScope: "namespace",
+      threadId: "isolated-status-barrier", checkpointThreadId: "isolated-status-barrier",
+      completedAt: now, state: "completed" as const, hasHuman: 1,
+    };
+    const invalidAttemptId = crypto.randomUUID();
+    await tx.insert(memoryReviewTurns).values([
+      ...Array.from({ length: 5 }, (_, index) => ({
+        ...barrierScope, turnId: `before-barrier-${index}`,
+        sourceIds: [index + 1], firstMessageId: index + 1,
+      })),
+      {
+        ...barrierScope, turnId: "failed-barrier", sourceIds: [6], firstMessageId: 6,
+        attemptId: invalidAttemptId, failureCode: "invalid_proposal", failurePhase: "model",
+      },
+      ...Array.from({ length: 6 }, (_, index) => ({
+        ...barrierScope, turnId: `after-barrier-${index}`,
+        sourceIds: [index + 7], firstMessageId: index + 7,
+      })),
+    ]);
+    const invalidBarrier = await queryMemoryReviewStatus(tx, dueInput);
+    expect(invalidBarrier.current.due).toBe(0);
+    expect(invalidBarrier.current.blocked).toBe(1);
+    await tx.update(memoryReviewTurns).set({
+      state: "awaiting", completedAt: null, failureCode: null, failurePhase: null,
+    }).where(eq(memoryReviewTurns.turnId, "failed-barrier"));
+    const pendingBarrier = await queryMemoryReviewStatus(tx, dueInput);
+    expect(pendingBarrier.current.due).toBe(0);
+    expect(pendingBarrier.current.blocked).toBe(1);
+    await tx.update(memoryReviewTurns).set({
+      state: "completed", completedAt: now,
+      failureCode: "provider_outcome_unknown", failurePhase: "model",
+    }).where(eq(memoryReviewTurns.turnId, "failed-barrier"));
+    const shortIndependentSegment = await queryMemoryReviewStatus(tx, dueInput);
+    expect(shortIndependentSegment.current.due).toBe(0);
+    expect(shortIndependentSegment.current.blocked).toBe(1);
+    await tx.insert(memoryReviewTurns).values(Array.from({ length: 4 }, (_, index) => ({
+      ...barrierScope, turnId: `after-gap-due-${index}`,
+      sourceIds: [index + 13], firstMessageId: index + 13,
+    })));
+    const dueAfterGap = await queryMemoryReviewStatus(tx, dueInput);
+    expect(dueAfterGap.current.due).toBe(1);
+    expect(dueAfterGap.current.blocked).toBe(0);
   });
 });

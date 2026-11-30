@@ -46,19 +46,46 @@ export function memoryReviewOrdinaryPolicyAvailable(policy: Readonly<{
   }).disposition === "ordinary";
 }
 
-/** Completed prefix only: a paused lower fork prevents later coverage. */
+/**
+ * Completed prefix only. A paused lower fork still prevents later coverage,
+ * but a settled unknown provider outcome is a durable gap rather than a
+ * permanent scope barrier. Callers pass the first independently claimable row
+ * after any such gaps.
+ */
 export function selectMemoryReviewPrefix(turns: readonly Turn[], threshold: number): Turn[] {
   const selected: Turn[] = [];
   let completedHumans = 0;
+  let failedAttempt: { attemptId: string; code: string } | null = null;
   for (const turn of turns) {
     if (turn.state === "pending" || turn.state === "awaiting") break;
     if (turn.state === "covered") continue;
-    if (selected.length > 0 && turn.failureCode === "provider_outcome_unknown") break;
+    if (typeof turn.failureCode === "string") {
+      if (selected.length === 0 && typeof turn.attemptId === "string") {
+        failedAttempt = { attemptId: turn.attemptId, code: turn.failureCode };
+      } else if (failedAttempt === null || turn.attemptId !== failedAttempt.attemptId
+        || turn.failureCode !== failedAttempt.code) break;
+    } else if (failedAttempt !== null) break;
     selected.push(turn);
     if (turn.state === "completed") completedHumans += turn.hasHuman;
     if (completedHumans >= threshold) return selected;
   }
   return [];
+}
+
+function isIndependentMemoryReviewGap(turn: Turn, now: Date): boolean {
+  return turn.failureCode === "provider_outcome_unknown"
+    && (turn.state === "completed" || turn.state === "interrupted")
+    && typeof turn.attemptId === "string"
+    && turn.retryAt === null
+    && (turn.leaseUntil === null || turn.leaseUntil <= now);
+}
+
+function claimableScopeSuffix(turns: readonly Turn[], head: Turn, now: Date): Turn[] {
+  const index = turns.findIndex((turn) => turn.id === head.id);
+  if (index < 0 || turns.slice(0, index).some((turn) => !isIndependentMemoryReviewGap(turn, now))) {
+    return [];
+  }
+  return turns.slice(index);
 }
 
 type MemoryReviewModelRecoveryRequest = Readonly<{
@@ -326,9 +353,12 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
       // under the shared fence before taking recovery or turn locks.
       const encryption = await acquireEncryptionConsumptionFence(tx);
       if (!memoryReviewOrdinaryPolicyAvailable(encryption)) return "blocked";
-      const [head] = await tx.select().from(memoryReviewTurns).where(and(
+      const [observedHead] = await tx.select().from(memoryReviewTurns).where(and(
         eq(memoryReviewTurns.id, input.headTurnId), eq(memoryReviewTurns.generationId, input.workId),
-      )).for("update");
+      ));
+      if (!observedHead) return "blocked";
+      const scopeTurns = await this.lockScope(tx, observedHead);
+      const head = scopeTurns.find((turn) => turn.id === observedHead.id);
       if (!head || head.receiptId || head.state === "covered") return "blocked";
       const [previousRequest] = await tx.select().from(memoryReviewModelRecoveries)
         .where(eq(memoryReviewModelRecoveries.workId, input.workId)).for("update");
@@ -340,7 +370,7 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
           : previousRequest.recoveryAttemptId !== head.attemptId)
         || (head.leaseUntil && head.leaseUntil > input.now))) return "already_requested";
       if (!head.attemptId || head.failureCode !== "provider_outcome_unknown") return "blocked";
-      const turns = await this.lockScope(tx, head);
+      const turns = claimableScopeSuffix(scopeTurns, head, input.now);
       const prefix = recoveryPrefix(turns, head.attemptId, input.now);
       if (prefix[0]?.id !== head.id
         || (previousRequest && !matchesRecoveryTurns(prefix, previousRequest.turnIds))) return "blocked";
@@ -403,8 +433,9 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
       AND t.accepted_model_binding->>'modelId'<>${currentServiceModelId}
     )`;
     const candidates = await this.db.execute<{ id: string }>(sql`
-      SELECT t.id FROM memory_review_turns t
-      WHERE t.receipt_id IS NULL
+      WITH candidate_heads AS MATERIALIZED (
+        SELECT t.* FROM memory_review_turns t
+        WHERE t.receipt_id IS NULL
         AND (t.failure_code IS NULL
           OR (t.failure_code='publication_uncertain' AND t.retry_at IS NULL)
           OR ${recoveryPending}
@@ -412,24 +443,51 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
           OR ${automaticModelRecovery}
           OR (t.retry_at IS NOT NULL AND t.retry_at <= ${now.toISOString()}))
         AND (t.lease_until IS NULL OR t.lease_until <= ${now.toISOString()})
+        AND NOT EXISTS (SELECT 1 FROM memory_review_turns active
+          WHERE active.session_id=t.session_id AND active.agent_id=t.agent_id
+            AND active.owner_id=t.owner_id AND active.access_scope=t.access_scope
+            AND active.receipt_id IS NULL AND active.attempt_id IS NOT NULL
+            AND active.lease_until > ${now.toISOString()})
         AND NOT EXISTS (SELECT 1 FROM memory_review_turns p
           WHERE p.session_id=t.session_id AND p.agent_id=t.agent_id AND p.owner_id=t.owner_id
             AND p.access_scope=t.access_scope AND p.receipt_id IS NULL
-            AND (p.first_message_id,p.id)<(t.first_message_id,t.id))
-        AND (${recoveryPending} OR ${recoveryNeedsHold} OR ${automaticModelRecovery}
+            AND (p.first_message_id,p.id)<(t.first_message_id,t.id)
+            AND NOT (p.failure_code IS NOT DISTINCT FROM 'provider_outcome_unknown'
+              AND p.state IN ('completed','interrupted') AND p.attempt_id IS NOT NULL
+              AND p.retry_at IS NULL
+              AND (p.lease_until IS NULL OR p.lease_until <= ${now.toISOString()})))
+      )
+      SELECT t.id FROM candidate_heads t
+      WHERE (${recoveryPending} OR ${recoveryNeedsHold} OR ${automaticModelRecovery}
+          OR (t.failure_code='publication_uncertain' AND t.retry_at IS NULL)
           OR (SELECT coalesce(sum(c.has_human),0) FROM memory_review_turns c
           WHERE c.session_id=t.session_id AND c.agent_id=t.agent_id AND c.owner_id=t.owner_id
             AND c.access_scope=t.access_scope AND c.receipt_id IS NULL AND c.state='completed'
+            AND ((t.failure_code IS NULL AND c.failure_code IS NULL) OR (
+              t.retry_at IS NOT NULL AND t.retry_at <= ${now.toISOString()}
+              AND c.attempt_id=t.attempt_id AND c.failure_code=t.failure_code))
+            AND (c.first_message_id,c.id)>=(t.first_message_id,t.id)
             AND NOT EXISTS (SELECT 1 FROM memory_review_turns barrier
               WHERE barrier.session_id=t.session_id AND barrier.agent_id=t.agent_id AND barrier.owner_id=t.owner_id
-                AND barrier.access_scope=t.access_scope AND barrier.state IN ('pending','awaiting')
-                AND barrier.first_message_id<c.first_message_id)) >= ${this.policy.threshold()})
-      ORDER BY t.updated_at, t.first_message_id, t.id LIMIT 1`);
+                AND barrier.access_scope=t.access_scope AND barrier.receipt_id IS NULL
+                AND (barrier.first_message_id,barrier.id)>=(t.first_message_id,t.id)
+                AND (barrier.first_message_id,barrier.id)<(c.first_message_id,c.id)
+                AND (barrier.state IN ('pending','awaiting') OR (
+                  barrier.failure_code IS NOT NULL AND NOT (
+                    t.retry_at IS NOT NULL AND t.retry_at <= ${now.toISOString()}
+                    AND barrier.attempt_id=t.attempt_id AND barrier.failure_code=t.failure_code)))))
+            >= ${this.policy.threshold()})
+      ORDER BY (${recoveryPending} OR ${recoveryNeedsHold}) DESC,
+        t.updated_at, t.first_message_id, t.id LIMIT 1`);
     const id = candidates[0]?.id;
     if (!id) return null;
     return this.db.transaction(async (tx) => {
-      const [head] = await tx.select().from(memoryReviewTurns).where(eq(memoryReviewTurns.id, id)).for("update", { skipLocked: true });
-      if (!head || head.receiptId || (head.leaseUntil && head.leaseUntil > now)) return null;
+      const [observedHead] = await tx.select().from(memoryReviewTurns).where(eq(memoryReviewTurns.id, id));
+      if (!observedHead) return null;
+      const scopeTurns = await this.lockScope(tx, observedHead);
+      const head = scopeTurns.find((turn) => turn.id === observedHead.id);
+      if (!head || head.receiptId
+        || scopeTurns.some((turn) => turn.leaseUntil !== null && turn.leaseUntil > now)) return null;
       const [recovery] = await tx.select().from(memoryReviewModelRecoveries)
         .where(eq(memoryReviewModelRecoveries.workId, head.generationId)).for("update");
       const recovering = recovery?.spentAt === null && recovery.recoveryAttemptId === null
@@ -447,7 +505,7 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
       const normallyDue = !head.failureCode
         || (head.retryAt ? head.retryAt <= now : head.failureCode === "publication_uncertain");
       if (!recovering && !legacyRecoveryNeedsHold && !automaticRecoveryCandidate && !normallyDue) return null;
-      const turns = await this.lockScope(tx, head);
+      const turns = claimableScopeSuffix(scopeTurns, head, now);
       if (turns[0]?.id !== head.id) return null;
       if (legacyRecoveryNeedsHold && recovery) {
         await this.holdChangedRecovery(tx, recovery, now);
@@ -519,10 +577,13 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
       if (!memoryReviewOrdinaryPolicyAvailable(policy)) {
         throw new MemoryReviewError("memory_unavailable");
       }
-      const [head] = await tx.select().from(memoryReviewTurns).where(and(
+      const [observedHead] = await tx.select().from(memoryReviewTurns).where(and(
         eq(memoryReviewTurns.id, claim.turnIds[0]!),
         eq(memoryReviewTurns.generationId, claim.workId),
-      )).for("update");
+      ));
+      if (!observedHead) return "authorization_changed";
+      const scopeTurns = await this.lockScope(tx, observedHead);
+      const head = scopeTurns.find((turn) => turn.id === observedHead.id);
       const [recovery] = await tx.select().from(memoryReviewModelRecoveries).where(and(
         eq(memoryReviewModelRecoveries.workId, claim.workId),
         eq(memoryReviewModelRecoveries.headTurnId, claim.turnIds[0]!),

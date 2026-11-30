@@ -6,7 +6,9 @@ import { RECORD_SEARCH_POLICY_V1 } from "@nautilo/reflection/search";
 
 import {
   createHmacRecordRequestCommitmentPort,
+  createHmacAuthorityProjectionCheckpointPort,
   DualModeRecordRepository,
+  DurableRecordSemanticReadiness,
   PostgresAuthorityProjectionStore,
   PostgresAuthorityFilteredRecordSearchStore,
   PostgresCrossRoomOrganizerStore,
@@ -15,6 +17,7 @@ import {
   PostgresRecordSearchProjectionStore,
   PostgresSameRoomOrganizerStore,
   PostgresSemanticWorkStore,
+  ProjectedAuthorityEligibility,
   createHmacRecordSearchCommitmentPort,
   createHmacRecordSemanticCommitmentPort,
   readOrdinaryStenographerJournalEventsWithHandle,
@@ -22,6 +25,7 @@ import {
   type RecordProductPostgresConnection,
   type RecordProductPostgresExecutor,
   type RecordProductPostgresScalar,
+  type RecordRepositoryPort,
 } from "../src/server/index";
 
 const connectionString = process.env["NAUTILO_REFLECTION_BRIDGE_TEST_DATABASE_URL"];
@@ -230,6 +234,298 @@ async function assertSearchProjectionSecurity(
   assert(row["agent_select"] === false, "agent role can scan search projections");
   assert(row["crypto_select"] === false, "crypto role can scan search projections");
   assert(row["public_select"] === false, "PUBLIC can scan search projections");
+}
+
+async function assertHistoricalAuthorityRecovery(input: Readonly<{
+  handle: Awaited<ReturnType<typeof verifyRecordProductPostgresHandle>>;
+  repository: RecordRepositoryPort;
+  accessNamespaceId: string;
+  accessRoomId: string;
+  humanActorId: string;
+}>): Promise<void> {
+  const authority = new PostgresAuthorityProjectionStore(input.handle);
+  const accessAudiences = {
+    resolveOrCreateExact(humanRefs: readonly string[]) {
+      assert(
+        JSON.stringify(humanRefs) === JSON.stringify([input.humanActorId]),
+        "historical repair tried to materialize a different audience",
+      );
+      return Promise.resolve({
+        accessNamespaceId: input.accessNamespaceId,
+        accessRoomId: input.accessRoomId,
+        humanRefs: [input.humanActorId],
+      });
+    },
+    readExactSet(accessNamespaceIds: readonly string[]) {
+      return Promise.resolve(JSON.stringify(accessNamespaceIds)
+          === JSON.stringify([input.accessNamespaceId])
+        ? {
+            status: "available" as const,
+            audiences: [[input.humanActorId]],
+          }
+        : { status: "unavailable" as const });
+    },
+  };
+  const eligibility = new ProjectedAuthorityEligibility({
+    projections: authority,
+    accessAudiences,
+  });
+
+  const publishLifecyclePair = async (caseName: string, options: Readonly<{
+    relation: "supersedes" | "resolves";
+    attributable: boolean;
+  }>) => {
+    const predecessorRef = `integration:historical:${caseName}:predecessor:${randomUUID()}`;
+    const descendantRef = `integration:historical:${caseName}:descendant:${randomUUID()}`;
+    const terminalLeafHandle = `integration:historical:leaf:${randomUUID()}`;
+    const sourceDependency = {
+      sourceKind: "fixture",
+      logicalSourceRef: `integration:historical:source:${randomUUID()}`,
+      observedRevision: "1",
+      observedContentFingerprint: `sha256:${randomUUID()}`,
+      terminalAuthorityLeafHandle: terminalLeafHandle,
+      authorityBearing: true,
+    } as const;
+    const predecessor: DurableRecordEnvelope = {
+      recordRef: predecessorRef,
+      semantic: {
+        observedContentFingerprint: `fixture:${predecessorRef}`,
+        posture: "derived",
+        statement: `Historical authority ${caseName} predecessor.`,
+        sourceDependencies: options.attributable ? [sourceDependency] : [],
+        anchors: [],
+        childRecordRefs: [],
+        producer: { producerRef: "integration", policyVersion: "historical-authority-v1" },
+        terminalAuthorityLeafHandles: [terminalLeafHandle],
+      },
+      lifecycle: "current",
+      structuralHeight: 0,
+      processingGeneration: 1,
+    };
+    const descendant: DurableRecordEnvelope = {
+      recordRef: descendantRef,
+      semantic: {
+        observedContentFingerprint: `fixture:${descendantRef}`,
+        posture: "derived",
+        statement: `Historical authority ${caseName} descendant.`,
+        sourceDependencies: [sourceDependency],
+        modelExposureDependencies: [{
+          kind: "record",
+          recordRef: predecessorRef,
+          observedProcessingGeneration: 1,
+          terminalAuthorityLeafHandles: [terminalLeafHandle],
+        }],
+        anchors: [],
+        childRecordRefs: [],
+        producer: { producerRef: "integration", policyVersion: "historical-authority-v1" },
+        terminalAuthorityLeafHandles: [terminalLeafHandle],
+      },
+      lifecycle: "current",
+      structuralHeight: 0,
+      processingGeneration: 1,
+    };
+    const binding = `binding:integration:historical:${caseName}`;
+    const predecessorPublication = await input.repository.publish({
+      record: predecessor,
+      idempotencyKey: `publication:${predecessorRef}`,
+      publicationBindingRef: binding,
+    });
+    assert(
+      predecessorPublication.status === "published",
+      `${caseName}: predecessor publication failed`,
+    );
+    const descendantPublication = await input.repository.publish({
+      record: descendant,
+      predecessor: { recordRef: predecessorRef, relation: options.relation },
+      idempotencyKey: `publication:${descendantRef}`,
+      publicationBindingRef: binding,
+    });
+    assert(
+      descendantPublication.status === "published",
+      `${caseName}: descendant publication failed`,
+    );
+    const [openedPredecessor, openedDescendant] = await Promise.all([
+      input.repository.read({ recordRef: predecessorRef, readBindingRef: binding }),
+      input.repository.read({ recordRef: descendantRef, readBindingRef: binding }),
+    ]);
+    assert(
+      openedPredecessor.status === "available"
+        && openedPredecessor.record.lifecycle
+          === (options.relation === "supersedes" ? "superseded" : "resolved")
+        && openedPredecessor.record.processingGeneration === 2
+        && openedDescendant.status === "available"
+        && openedDescendant.record.lifecycle === "current"
+        && openedDescendant.record.processingGeneration === 1,
+      `${caseName}: canonical lifecycle coordinates are wrong`,
+    );
+    return {
+      binding,
+      predecessorRef,
+      descendantRef,
+      terminalLeafHandle,
+      historicalLifecycle: options.relation === "supersedes"
+        ? "superseded" as const
+        : "resolved" as const,
+    };
+  };
+
+  const readinessFor = (
+    fixture: Awaited<ReturnType<typeof publishLifecyclePair>>,
+  ) => new DurableRecordSemanticReadiness({
+    commitments: { roomAnchor: () => `h1.${"a".repeat(43)}` },
+    repository: input.repository,
+    bindings: {
+      resolveWork(recordRef: string) {
+        return Promise.resolve(recordRef === fixture.predecessorRef
+            || recordRef === fixture.descendantRef
+          ? {
+              readBindingRef: fixture.binding,
+              invocationAudience: {
+                humanRefs: [input.humanActorId],
+                includesPublicBoundary: false,
+              },
+            }
+          : null);
+      },
+      resolve() {
+        return Promise.reject(
+          new Error("historical authority integration did not request semantic binding"),
+        );
+      },
+    },
+    eligibility,
+    authorityProjections: authority,
+    authorityReconciliation: {
+      selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
+      sourceAuthority: {
+        resolve(handle: string) {
+          return Promise.resolve(handle === fixture.terminalLeafHandle
+            ? {
+                status: "available" as const,
+                leaf: {
+                  terminalAuthorityLeafHandle: handle,
+                  alternatives: [{
+                    humanRefs: [input.humanActorId],
+                    includesPublicBoundary: false,
+                  }],
+                },
+              }
+            : { status: "unavailable" as const });
+        },
+      },
+      accessAudiences,
+      projections: authority,
+      commitments: createHmacAuthorityProjectionCheckpointPort(randomBytes(32)),
+    },
+    historicalRepairRetryAt: () => Date.now() + 1,
+    embedding: {} as never,
+    searchProjections: {} as never,
+  });
+  const claimFor = (recordRef: string) => ({
+    logicalObjectRef: recordRef,
+    generation: 1,
+    recordRef,
+    changeReason: "created" as const,
+    stage: "authority_projection" as const,
+    leaseToken: `lease:${recordRef}`,
+  });
+
+  for (const relation of ["supersedes", "resolves"] as const) {
+    const fixture = await publishLifecyclePair(relation, {
+      relation,
+      attributable: true,
+    });
+    const readiness = readinessFor(fixture);
+    assert(
+      await authority.readCurrent(fixture.predecessorRef) === null
+        && await authority.readCurrent(fixture.descendantRef) === null,
+      `${relation}: fixture unexpectedly began with access evidence`,
+    );
+    const firstReadiness = await readiness.ensureAuthority(
+      claimFor(fixture.descendantRef),
+    );
+    assert(
+      firstReadiness.status === "waiting"
+        && (await readiness.ensureAuthority(claimFor(fixture.descendantRef))).status
+          === "ready",
+      `${relation}: historical repair did not unlock the current descendant`,
+    );
+    const historical = await authority.readCurrent(fixture.predecessorRef);
+    const descendant = await authority.readCurrent(fixture.descendantRef);
+    const historicalReceipt = await authority.readProtectedReconciliation({
+      recordRef: fixture.predecessorRef,
+      sourceChangeGeneration: 1,
+    });
+    const descendantReceipt = await authority.readProtectedReconciliation({
+      recordRef: fixture.descendantRef,
+      sourceChangeGeneration: 1,
+    });
+    assert(
+      historical?.recordLifecycle === fixture.historicalLifecycle
+        && historical.processingState === "current"
+        && historical.projectionGeneration === 2
+        && JSON.stringify(historical.terminalAuthorityLeafHandles)
+          === JSON.stringify([fixture.terminalLeafHandle])
+        && descendant?.recordLifecycle === "current"
+        && descendant.processingState === "current"
+        && descendant.projectionGeneration === 2
+        && historicalReceipt?.state === "complete"
+        && historicalReceipt.expectedProjectionGeneration === 1
+        && descendantReceipt?.state === "complete"
+        && descendantReceipt.expectedProjectionGeneration === 1,
+      `${relation}: production authority storage lost lifecycle or projection state`,
+    );
+    assert(
+      (await readiness.ensureAuthority(claimFor(fixture.descendantRef))).status
+        === "ready"
+        && (await authority.readCurrent(fixture.predecessorRef))
+          ?.projectionGeneration === 2
+        && (await authority.readCurrent(fixture.descendantRef))
+          ?.projectionGeneration === 2,
+      `${relation}: historical projection replay advanced durable state`,
+    );
+  }
+
+  const revoked = await publishLifecyclePair("revoked", {
+    relation: "supersedes",
+    attributable: true,
+  });
+  assert(await authority.block({
+    blockRef: `integration:historical:block:${randomUUID()}`,
+    recordRef: revoked.predecessorRef,
+    disposition: "purged",
+  }) === "applied", "revoked: historical Record block failed");
+  assert(
+    (await readinessFor(revoked).ensureAuthority(
+      claimFor(revoked.descendantRef),
+    )).status === "unavailable",
+    "revoked: current descendant bypassed historical revocation",
+  );
+  assert(
+    await authority.readCurrent(revoked.predecessorRef) === null
+      && await authority.readCurrent(revoked.descendantRef) === null
+      && await authority.isImmediatelyBlocked({
+        recordRef: revoked.predecessorRef,
+        terminalAuthorityLeafHandles: [revoked.terminalLeafHandle],
+      }) === "purged",
+    "revoked: failed repair materialized usable descendant authority",
+  );
+
+  const missing = await publishLifecyclePair("missing-proof", {
+    relation: "resolves",
+    attributable: false,
+  });
+  assert(
+    (await readinessFor(missing).ensureAuthority(
+      claimFor(missing.descendantRef),
+    )).status === "unavailable",
+    "missing-proof: unattributable historical leaves were accepted",
+  );
+  assert(
+    await authority.readCurrent(missing.predecessorRef) === null
+      && await authority.readCurrent(missing.descendantRef) === null,
+    "missing-proof: failed reconstruction wrote authority evidence",
+  );
 }
 
 async function assertSemanticWorkSecurity(
@@ -1153,7 +1449,7 @@ try {
   const freshDueFixture = await publishForestFixture({ name: "fresh-due" });
   const expiredLeaseToken = randomUUID();
   const expiredDueSince = new Date(semanticNow.getTime() - 1_000);
-  const freshDueSince = new Date(semanticNow.getTime() - 2_000);
+  const freshDueSince = new Date(semanticNow);
   await handle.transaction(async (transaction) => {
     await transaction.query(
       `INSERT INTO reflection_record_semantic_work (
@@ -1239,8 +1535,10 @@ try {
     await transaction.query(
       `INSERT INTO reflection_record_semantic_work (
          record_id, generation, completed_generation, change_reason, stage,
-         state, attempt_count, due_since, completed_at, created_at, updated_at
-       ) VALUES ($1, 1, 1, 'created', 'organization', 'complete', 0, $2, $2, $2, $2)`,
+         state, attempt_count, due_since, completed_at, completion_outcome,
+         created_at, updated_at
+       ) VALUES ($1, 1, 1, 'created', 'organization', 'complete', 0, $2, $2,
+                 'completed', $2, $2)`,
       [promotionRecordId, semanticNow],
     );
     await transaction.query(
@@ -1486,6 +1784,13 @@ try {
       ],
     );
   }, { isolationLevel: "serializable" });
+  await assertHistoricalAuthorityRecovery({
+    handle,
+    repository,
+    accessNamespaceId,
+    accessRoomId,
+    humanActorId,
+  });
   assert(await authority.applyProjectionCas({
     recordRef: recordId,
     expectedProjectionGeneration: 1,

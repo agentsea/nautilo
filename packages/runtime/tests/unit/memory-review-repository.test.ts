@@ -164,7 +164,7 @@ describe("Memory repository query contracts without a live database", () => {
           ? { where: async () => [{ mode: "plaintext_only", shadowBehavior: "fallback", revision: 1 }] }
           : { where: () => {
               const rows = table === memoryReviewTurns
-                ? (++memoryTurnSelect === 3 ? [] : [currentTurn])
+                ? (++memoryTurnSelect === 4 ? [] : [currentTurn])
                 : table === sessionMessages
                   ? [{ id: 1, sessionId: "session", editRevision: 0, cryptoObjectId: null,
                       createdAt: NOW, editedAt: null }]
@@ -173,6 +173,10 @@ describe("Memory repository query contracts without a live database", () => {
                 for: async () => rows,
                 orderBy: () => builder,
                 limit: () => builder,
+                then: <TResult1 = typeof rows, TResult2 = never>(
+                  onfulfilled?: ((value: typeof rows) => TResult1 | PromiseLike<TResult1>) | null,
+                  onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+                ) => Promise.resolve(rows).then(onfulfilled, onrejected),
               };
               return builder;
             } },
@@ -312,6 +316,12 @@ describe("Memory repository query contracts without a live database", () => {
     expect(sql).toContain("(p.first_message_id,p.id)<(t.first_message_id,t.id)");
     expect(sql).toContain("p.owner_id=t.owner_id");
     expect(sql).toContain("p.access_scope=t.access_scope");
+    expect(sql).toContain("p.failure_code IS NOT DISTINCT FROM 'provider_outcome_unknown'");
+    expect(sql).toContain("active.lease_until >");
+    expect(sql).toContain("(c.first_message_id,c.id)>=(t.first_message_id,t.id)");
+    expect(sql).toContain("c.attempt_id=t.attempt_id AND c.failure_code=t.failure_code");
+    expect(sql).toContain("barrier.attempt_id=t.attempt_id AND barrier.failure_code=t.failure_code");
+    expect(sql).toContain("barrier.failure_code IS NOT NULL");
     expect(sql).toContain("t.failure_code IS NULL");
     expect(sql).toContain("t.failure_code='publication_uncertain' AND t.retry_at IS NULL");
     expect(sql).toContain("recovery.source_revision_fingerprint IS NOT NULL");

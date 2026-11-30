@@ -23,21 +23,37 @@ export function buildMemoryReviewStatusQuery(input: MemoryReviewStatusInput) {
   const since = input.since.toISOString();
   const until = input.until.toISOString();
   return sql`
-    WITH ranges AS (
+    WITH segmented AS (
       SELECT t.*,
-        min(first_message_id) FILTER (WHERE state IN ('pending','awaiting'))
-          OVER (PARTITION BY session_id, agent_id, owner_id, access_scope) AS barrier,
-        sum(has_human) FILTER (WHERE state = 'completed') OVER (
-          PARTITION BY session_id, agent_id, owner_id, access_scope ORDER BY first_message_id ROWS UNBOUNDED PRECEDING
+        count(*) FILTER (WHERE receipt_id IS NULL AND failure_code = 'provider_outcome_unknown'
+          AND state IN ('completed','interrupted') AND attempt_id IS NOT NULL AND retry_at IS NULL
+          AND (lease_until IS NULL OR lease_until <= ${now}::timestamptz)) OVER (
+          PARTITION BY session_id, agent_id, owner_id, access_scope
+          ORDER BY first_message_id, id ROWS UNBOUNDED PRECEDING
+        ) AS review_segment
+      FROM memory_review_turns t
+    ), ranges AS (
+      SELECT t.*,
+        min(first_message_id) FILTER (WHERE state IN ('pending','awaiting') OR (
+          failure_code IS NOT NULL AND NOT (
+            failure_code IS NOT DISTINCT FROM 'provider_outcome_unknown'
+            AND state IN ('completed','interrupted') AND attempt_id IS NOT NULL
+            AND retry_at IS NULL
+            AND (lease_until IS NULL OR lease_until <= ${now}::timestamptz))))
+          OVER (PARTITION BY session_id, agent_id, owner_id, access_scope, review_segment) AS barrier,
+        sum(has_human) FILTER (WHERE state = 'completed' AND failure_code IS NULL) OVER (
+          PARTITION BY session_id, agent_id, owner_id, access_scope, review_segment
+          ORDER BY first_message_id, id ROWS UNBOUNDED PRECEDING
         ) AS completed_position,
         max(completed_at) FILTER (WHERE state IN ('completed','interrupted')) OVER (
-          PARTITION BY session_id, agent_id, owner_id, access_scope ORDER BY first_message_id ROWS UNBOUNDED PRECEDING
+          PARTITION BY session_id, agent_id, owner_id, access_scope, review_segment
+          ORDER BY first_message_id, id ROWS UNBOUNDED PRECEDING
         ) AS prefix_completed_at
-      FROM memory_review_turns t
-    ), scopes AS (
-      SELECT session_id, agent_id, owner_id, access_scope,
+      FROM segmented t
+    ), segment_scopes AS (
+      SELECT session_id, agent_id, owner_id, access_scope, review_segment,
         count(*) FILTER (WHERE state <> 'covered') AS pending,
-        coalesce(sum(has_human) FILTER (WHERE state = 'completed'
+        coalesce(sum(has_human) FILTER (WHERE state = 'completed' AND failure_code IS NULL
           AND (barrier IS NULL OR first_message_id < barrier)), 0) AS ready,
         coalesce(bool_or(state <> 'covered' AND attempt_id IS NOT NULL AND lease_until > ${now}::timestamptz), false) AS processing,
         bool_or(state <> 'covered' AND failure_code IS NOT NULL
@@ -52,15 +68,30 @@ export function buildMemoryReviewStatusQuery(input: MemoryReviewStatusInput) {
           AND (barrier IS NULL OR first_message_id < barrier)) AS due_since,
         min(created_at) AS tracked_since,
         max(last_attempt_at) AS last_attempt_at
-      FROM ranges GROUP BY session_id, agent_id, owner_id, access_scope
+      FROM ranges GROUP BY session_id, agent_id, owner_id, access_scope, review_segment
+    ), scopes AS (
+      SELECT session_id, agent_id, owner_id, access_scope,
+        sum(pending) AS pending,
+        max(ready) AS ready,
+        bool_or(processing) AS processing,
+        bool_or(unsafe_failure) AS unsafe_failure,
+        bool_or(blocked_failure) AS blocked_failure,
+        bool_or(safe_failure) AS safe_failure,
+        bool_or(blocked_range) AS blocked_range,
+        max(retry_at) AS retry_at,
+        min(due_since) AS due_since,
+        min(tracked_since) AS tracked_since,
+        max(last_attempt_at) AS last_attempt_at
+      FROM segment_scopes GROUP BY session_id, agent_id, owner_id, access_scope
     ), classified AS (
       SELECT *, CASE
         WHEN pending = 0 THEN 'caughtUp'
         WHEN processing THEN 'processing'
+        WHEN ready >= ${input.threshold} THEN 'due'
+        WHEN safe_failure AND retry_at <= ${now}::timestamptz THEN 'due'
         WHEN blocked_failure THEN 'blocked'
         WHEN safe_failure AND retry_at > ${now}::timestamptz THEN 'retrying'
         WHEN safe_failure AND retry_at IS NULL THEN 'blocked'
-        WHEN ready >= ${input.threshold} THEN 'due'
         WHEN blocked_range THEN 'blocked'
         ELSE 'accumulating' END AS state
       FROM scopes
@@ -72,9 +103,9 @@ export function buildMemoryReviewStatusQuery(input: MemoryReviewStatusInput) {
         'retrying', count(*) FILTER (WHERE state = 'retrying'),
         'blocked', count(*) FILTER (WHERE state = 'blocked'),
         'caughtUp', count(*) FILTER (WHERE state = 'caughtUp'),
-        'safelyRetryable', count(*) FILTER (WHERE safe_failure AND NOT processing AND NOT unsafe_failure),
+        'safelyRetryable', count(*) FILTER (WHERE safe_failure AND NOT processing),
         'oldestOverdueMs', greatest(0, extract(epoch FROM (${now}::timestamptz -
-          min(due_since) FILTER (WHERE state = 'due'))) * 1000)
+          min(coalesce(due_since, retry_at)) FILTER (WHERE state = 'due'))) * 1000)
       ) AS data, min(tracked_since) AS tracked_since, max(last_attempt_at) AS last_attempt_at
       FROM classified
     ), receipts AS (
@@ -156,11 +187,6 @@ export function buildRetryFailedMemoryReviewsQuery(now: Date) {
           WHERE active.session_id = t.session_id AND active.agent_id = t.agent_id
             AND active.owner_id = t.owner_id AND active.access_scope = t.access_scope
             AND active.attempt_id IS NOT NULL AND active.lease_until > ${now.toISOString()}::timestamptz)
-        AND NOT EXISTS (SELECT 1 FROM memory_review_turns blocked
-          WHERE blocked.session_id = t.session_id AND blocked.agent_id = t.agent_id
-            AND blocked.owner_id = t.owner_id AND blocked.access_scope = t.access_scope
-            AND blocked.state <> 'covered' AND blocked.failure_code IS NOT NULL
-            AND NOT (blocked.failure_code = ANY(${sql.param(MEMORY_REVIEW_MANUAL_RETRY_CODES)}::text[])))
       RETURNING t.session_id, t.agent_id, t.owner_id, t.access_scope
     ) SELECT count(*)::integer AS requested FROM (
       SELECT DISTINCT session_id, agent_id, owner_id, access_scope FROM retried

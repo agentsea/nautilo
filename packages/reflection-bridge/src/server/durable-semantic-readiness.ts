@@ -13,8 +13,13 @@ import { advanceTerminalAuthorityClosure } from "./authority-closure";
 import type {
   AuthorityReconciliationPorts,
   AuthorityProjectionStorePort,
+  CurrentAuthorityProjection,
 } from "./authority-contracts";
-import { reconcileRecordAuthority } from "./authority-reconciliation";
+import {
+  readAuthorityReconciliationContinuation,
+  reconcileRecordAuthority,
+  sealedAuthorityReconciliationContinuation,
+} from "./authority-reconciliation";
 import type { ProjectedAuthorityEligibility } from "./authority-eligibility";
 import type { RecordRepositoryPort } from "./contracts";
 import type {
@@ -80,6 +85,7 @@ implements DurableSemanticReadinessPort {
     searchProjections: PostgresRecordSearchProjectionStore;
     commitments: Pick<RecordSearchCommitmentPort, "roomAnchor">;
     missingTerminalDependencies?: MissingTerminalStructuralDependencyRepairPort;
+    historicalRepairRetryAt?: () => number;
   }>) {}
 
   async ensureAuthority(
@@ -95,6 +101,70 @@ implements DurableSemanticReadinessPort {
       && existing.recordDisposition === "available"
       && (this.ports.authorityReconciliation.selection.selectedRepresentation === "ordinary" || existing.protectedAuthorityCurrent === true)
     ) return { status: "ready" };
+
+    const reconcileWithDurableProgress = async (input: Readonly<{
+      recordRef: string;
+      current: CurrentAuthorityProjection;
+      workBindingRef: string;
+    }>): Promise<"applied" | "waiting" | "unavailable"> => {
+      const [lease] = await this.ports.authorityProjections
+        .claimDueReconciliations(1, {
+          recordRef: input.recordRef,
+          sourceChangeGeneration: input.current.sourceChangeGeneration,
+        });
+      if (lease === undefined) {
+        if (input.current.processingState !== "current") {
+          // Dirty/reconciling work can be leased or durably deferred by another
+          // worker. Never bypass that ownership by restarting from scratch.
+          return this.ports.historicalRepairRetryAt === undefined
+            ? "unavailable"
+            : "waiting";
+        }
+        // A representation augmentation can legitimately reuse a completed
+        // receipt for the shared logical projection. It has no dirty lease or
+        // checkpoint to resume, so retain the established direct path.
+        const reconciled = await reconcileRecordAuthority({
+          recordRef: input.recordRef,
+          sourceChangeGeneration: input.current.sourceChangeGeneration,
+          workBindingRef: input.workBindingRef,
+          maxOperations: AUTHORITY_WORK_MAXIMUM,
+        }, this.ports.authorityReconciliation);
+        return reconciled.status === "applied" ? "applied" : "unavailable";
+      }
+      const continuation = readAuthorityReconciliationContinuation(
+        lease,
+        this.ports.authorityReconciliation.commitments,
+      );
+      const reconciled = await reconcileRecordAuthority({
+        recordRef: input.recordRef,
+        sourceChangeGeneration: input.current.sourceChangeGeneration,
+        workBindingRef: input.workBindingRef,
+        maxOperations: AUTHORITY_WORK_MAXIMUM,
+        ...(continuation === undefined ? {} : { continuation }),
+      }, this.ports.authorityReconciliation);
+      if (reconciled.status === "applied") return "applied";
+      const retryAt = this.ports.historicalRepairRetryAt?.();
+      if (reconciled.status === "paused" && retryAt !== undefined) {
+        const sealedCheckpoint = sealedAuthorityReconciliationContinuation({
+          recordRef: lease.recordRef,
+          expectedProjectionGeneration: lease.expectedProjectionGeneration,
+          continuation: reconciled.continuation,
+        }, this.ports.authorityReconciliation.commitments);
+        try {
+          const deferred = await this.ports.authorityProjections
+            .deferReconciliation({
+              ...lease,
+              sealedCheckpoint,
+              nextAttemptAt: new Date(retryAt),
+              terminal: false,
+            });
+          return deferred === "deferred" ? "waiting" : "unavailable";
+        } finally {
+          sealedCheckpoint.fill(0);
+        }
+      }
+      return "unavailable";
+    };
 
     // Generic encrypted Record dependencies are not public metadata. The native
     // Stenographer bootstrap is performed by its source-owned metadata adapter.
@@ -181,6 +251,215 @@ implements DurableSemanticReadinessPort {
         }
         return null;
       };
+      const repairHistoricalAuthority = async (input: Readonly<{
+        record: DurableRecordEnvelope;
+        exposure: Extract<
+          NonNullable<DurableRecordEnvelope["semantic"]["modelExposureDependencies"]>[number],
+          { kind: "record" }
+        >;
+      }>): Promise<"ready" | "progress" | "waiting" | "unavailable"> => {
+        const expected = new Map<string, Readonly<{
+          processingGeneration: number;
+          terminalAuthorityLeafHandles: readonly string[];
+        }>>([[input.record.recordRef, {
+          processingGeneration: input.exposure.observedProcessingGeneration,
+          terminalAuthorityLeafHandles: input.exposure.terminalAuthorityLeafHandles,
+        }]]);
+        const pending = [input.record.recordRef];
+        const indexed = new Set<string>();
+        while (pending.length > 0) {
+          const recordRef = pending.shift()!;
+          if (indexed.has(recordRef)) continue;
+          if (indexed.size >= AUTHORITY_WORK_MAXIMUM) return "unavailable";
+          indexed.add(recordRef);
+          const opened = await open(recordRef);
+          if (opened === null || opened.status !== "available") {
+            return "unavailable";
+          }
+          pending.push(...opened.record.semantic.childRecordRefs);
+          for (
+            const exposure of opened.record.semantic
+              .modelExposureDependencies ?? []
+          ) {
+            if (exposure.kind !== "record") continue;
+            const prior = expected.get(exposure.recordRef);
+            if (
+              prior !== undefined
+              && (
+                prior.processingGeneration
+                  !== exposure.observedProcessingGeneration
+                || !sameSortedStrings(
+                  prior.terminalAuthorityLeafHandles,
+                  exposure.terminalAuthorityLeafHandles,
+                )
+              )
+            ) return "unavailable";
+            expected.set(exposure.recordRef, {
+              processingGeneration: exposure.observedProcessingGeneration,
+              terminalAuthorityLeafHandles:
+                exposure.terminalAuthorityLeafHandles,
+            });
+            pending.push(exposure.recordRef);
+          }
+        }
+        const closure = await advanceTerminalAuthorityClosure({
+          rootRecordRef: input.record.recordRef,
+          maxVisitedRecords: AUTHORITY_WORK_MAXIMUM,
+          nodes: {
+            readNode: async (recordRef) => {
+              const opened = await open(recordRef);
+              if (opened === null || opened.status !== "available") {
+                return { status: "unavailable" as const };
+              }
+              const coordinate = expected.get(recordRef);
+              if (coordinate !== undefined) {
+                if (!sameSortedStrings(
+                  opened.record.semantic.terminalAuthorityLeafHandles,
+                  coordinate.terminalAuthorityLeafHandles,
+                )) return { status: "unavailable" as const };
+                if (opened.record.lifecycle === "current") {
+                  if (
+                    opened.record.processingGeneration
+                      !== coordinate.processingGeneration
+                  ) return { status: "unavailable" as const };
+                } else {
+                  if (
+                    (opened.record.lifecycle !== "superseded"
+                      && opened.record.lifecycle !== "resolved")
+                    || opened.record.processingGeneration
+                      !== coordinate.processingGeneration + 1
+                  ) return { status: "unavailable" as const };
+                  const work = await workFor(recordRef);
+                  if (work === null || !consumeAdditionalTraversalWork()) {
+                    return { status: "unavailable" as const };
+                  }
+                  const successors = await this.ports.repository.readSuccessors({
+                    recordRef,
+                    readBindingRef: work.readBindingRef,
+                    limit: 2,
+                  });
+                  if (
+                    successors.status !== "available"
+                    || successors.page.continuation !== undefined
+                    || successors.page.items.length !== 1
+                    || successors.page.items[0]!.predecessorRecordRef !== recordRef
+                    || successors.page.items[0]!.relation
+                      !== (opened.record.lifecycle === "superseded"
+                        ? "supersedes"
+                        : "resolves")
+                  ) return { status: "unavailable" as const };
+                }
+              } else if (opened.record.lifecycle !== "current") {
+                // A retired structural input has no exact historical coordinate
+                // unless the producing payload also recorded it as model
+                // exposure. Never infer that coordinate from its current body.
+                return { status: "unavailable" as const };
+              }
+
+              const childRecordRefs = new Set(
+                opened.record.semantic.childRecordRefs,
+              );
+              const directAuthorityLeafHandles = opened.record.semantic
+                .sourceDependencies
+                .filter((source) => source.authorityBearing)
+                .map((source) => source.terminalAuthorityLeafHandle);
+              for (
+                const exposure of opened.record.semantic
+                  .modelExposureDependencies ?? []
+              ) {
+                if (exposure.kind === "source") {
+                  directAuthorityLeafHandles.push(
+                    exposure.terminalAuthorityLeafHandle,
+                  );
+                  continue;
+                }
+                childRecordRefs.add(exposure.recordRef);
+              }
+              return {
+                status: "available" as const,
+                node: {
+                  recordRef,
+                  childRecordRefs: [...childRecordRefs],
+                  directAuthorityLeafHandles,
+                  declaredTerminalAuthorityLeafHandles:
+                    opened.record.semantic.terminalAuthorityLeafHandles,
+                },
+              };
+            },
+          },
+        });
+        if (
+          closure.status !== "complete"
+          || !sameSortedStrings(
+            closure.terminalAuthorityLeafHandles,
+            input.exposure.terminalAuthorityLeafHandles,
+          )
+        ) return "unavailable";
+        // Reserve the same bounded work budget that reconciliation will spend
+        // resolving current canonical access for every original terminal leaf.
+        for (const _handle of closure.terminalAuthorityLeafHandles) {
+          if (!consumeAdditionalTraversalWork()) return "unavailable";
+        }
+        const installed = await this.ports.authorityProjections
+          .installInitialClosure({
+            recordRef: input.record.recordRef,
+            closureGeneration: 1,
+            terminalAuthorityLeafHandles:
+              closure.terminalAuthorityLeafHandles,
+          });
+        if (installed === "conflict") return "unavailable";
+        let current = await this.ports.authorityProjections.readCurrent(
+          input.record.recordRef,
+        );
+        if (
+          current === null
+          || current.recordLifecycle !== input.record.lifecycle
+          || current.recordDisposition !== "available"
+          || !sameSortedStrings(
+            current.terminalAuthorityLeafHandles,
+            input.exposure.terminalAuthorityLeafHandles,
+          )
+        ) return "unavailable";
+        if (
+          current.processingState === "current"
+          && (
+            this.ports.authorityReconciliation.selection
+              .selectedRepresentation === "ordinary"
+            || current.protectedAuthorityCurrent === true
+          )
+        ) return "ready";
+        if (
+          current.processingState === "unavailable"
+          || current.processingState === "purged"
+        ) return "unavailable";
+        const reconciled = await reconcileWithDurableProgress({
+          recordRef: input.record.recordRef,
+          current,
+          workBindingRef:
+            `semantic:${claim.recordRef}:${claim.generation}:historical`,
+        });
+        if (reconciled !== "applied") return reconciled;
+        current = await this.ports.authorityProjections.readCurrent(
+          input.record.recordRef,
+        );
+        return current !== null
+          && current.processingState === "current"
+          && current.recordLifecycle === input.record.lifecycle
+          && current.recordDisposition === "available"
+          && sameSortedStrings(
+            current.terminalAuthorityLeafHandles,
+            input.exposure.terminalAuthorityLeafHandles,
+          )
+          && (
+            this.ports.authorityReconciliation.selection
+              .selectedRepresentation === "ordinary"
+            || current.protectedAuthorityCurrent === true
+          )
+          ? "progress"
+          : "unavailable";
+      };
+      let historicalRepairProgress = false;
+      let historicalRepairWaiting = false;
       const closure = await advanceTerminalAuthorityClosure({
         rootRecordRef: claim.recordRef,
         maxVisitedRecords: AUTHORITY_WORK_MAXIMUM,
@@ -260,7 +539,35 @@ implements DurableSemanticReadinessPort {
                     ? "supersedes"
                     : "resolves")
               ) return { status: "unavailable" as const };
-              const currentAuthority = await this.ports.authorityProjections.readCurrent(
+              let currentAuthority = await this.ports.authorityProjections.readCurrent(
+                dependency.recordRef,
+              );
+              if (
+                (
+                  currentAuthority === null
+                  || currentAuthority.processingState !== "current"
+                  || currentAuthority.recordDisposition !== "available"
+                  || currentAuthority.recordLifecycle !== exposed.record.lifecycle
+                  || !sameSortedStrings(
+                    currentAuthority.terminalAuthorityLeafHandles,
+                    dependency.terminalAuthorityLeafHandles,
+                  )
+                  || this.ports.authorityReconciliation.selection
+                    .selectedRepresentation === "protected"
+                    && currentAuthority.protectedAuthorityCurrent !== true
+                )
+              ) {
+                const repair = await repairHistoricalAuthority({
+                  record: exposed.record,
+                  exposure: dependency,
+                });
+                if (repair === "progress") historicalRepairProgress = true;
+                if (repair === "waiting") historicalRepairWaiting = true;
+                if (repair !== "ready") {
+                  return { status: "unavailable" as const };
+                }
+              }
+              currentAuthority = await this.ports.authorityProjections.readCurrent(
                 dependency.recordRef,
               );
               if (
@@ -323,7 +630,18 @@ implements DurableSemanticReadinessPort {
           },
         },
       });
-      if (closure.status !== "complete") return unavailable("authority_unavailable");
+      if (closure.status !== "complete") {
+        if (
+          (historicalRepairProgress || historicalRepairWaiting)
+          && this.ports.historicalRepairRetryAt !== undefined
+        ) {
+          return {
+            status: "waiting",
+            retryAt: this.ports.historicalRepairRetryAt(),
+          };
+        }
+        return unavailable("authority_unavailable");
+      }
       const installed = await this.ports.authorityProjections.installInitialClosure({
         recordRef: claim.recordRef,
         closureGeneration: 1,
@@ -344,15 +662,17 @@ implements DurableSemanticReadinessPort {
       || current.processingState === "purged"
       || current.recordDisposition !== "available"
     ) return unavailable("authority_unavailable");
-    const reconciled = await reconcileRecordAuthority({
+    const reconciled = await reconcileWithDurableProgress({
       recordRef: claim.recordRef,
-      sourceChangeGeneration: current.sourceChangeGeneration,
+      current,
       workBindingRef: `semantic:${claim.recordRef}:${claim.generation}`,
-      maxOperations: AUTHORITY_WORK_MAXIMUM,
-    }, this.ports.authorityReconciliation);
-    return reconciled.status === "applied"
-      ? { status: "ready" }
-      : unavailable("authority_unavailable");
+    });
+    if (reconciled === "applied") return { status: "ready" };
+    if (
+      reconciled === "waiting"
+      && this.ports.historicalRepairRetryAt !== undefined
+    ) return { status: "waiting", retryAt: this.ports.historicalRepairRetryAt() };
+    return unavailable("authority_unavailable");
   }
 
   async ensureSearchProjection(

@@ -278,6 +278,7 @@ async function recordUnknownAttempt(input: Readonly<{
   at: Date;
   fundingKind?: "personal" | "server" | "service" | null;
   payerHumanId?: string;
+  settledActual?: boolean;
 }>): Promise<void> {
   const fundingKind = input.fundingKind === undefined
     ? "service"
@@ -293,8 +294,16 @@ async function recordUnknownAttempt(input: Readonly<{
     ...(fundingKind === null ? {} : {
       endpoint: "/v1/chat/completions",
       attemptOutcome: "succeeded" as const,
-      costState: "estimated" as const,
-      estimatedCostUsd: "0.01",
+      ...(input.settledActual === true
+        ? {
+            costState: "actual" as const,
+            actualCostUsd: "0.01",
+            providerRequestId: `journal-recovery-${randomUUID()}`,
+          }
+        : {
+            costState: "estimated" as const,
+            estimatedCostUsd: "0.01",
+          }),
     }),
     occurredAt: input.at,
     metadata: { operationId: input.operationId },
@@ -661,6 +670,180 @@ describe("manual Journal recovery on PostgreSQL", () => {
       roomJournalModelRecoveries.roomId,
       f.roomId,
     ))).toHaveLength(1);
+  }, 30_000);
+
+  test("recovers the exact legacy pre-dispatch unknown shape once and holds unsafe history", async () => {
+    const prepareLegacy = async (
+      label: string,
+      attempt: Readonly<{
+        fundingKind: "personal" | "service";
+        settledActual?: boolean;
+      }>,
+    ) => {
+      const f = await fixture(`legacy-predispatch-${label}`);
+      const firstClaimedAt = new Date(Date.now() - 40_000);
+      const first = await tryClaimRoom(db, f.roomId, firstClaimedAt);
+      if (!first) throw new Error("expected initial extraction claim");
+      await funding(() => async () => "unused", f.userId)
+        .admitExtractionModel(first, extractionModelExposureDependencies(first));
+      const firstWireAt = new Date(firstClaimedAt.getTime() + 1_000);
+      await recordUnknownAttempt({
+        roomId: f.roomId,
+        callType: "room_stenographer",
+        operationId: first.batchId,
+        modelId: MODEL,
+        at: firstWireAt,
+        fundingKind: attempt.fundingKind,
+        payerHumanId: f.userId,
+        ...(attempt.settledActual === undefined ? {} : { settledActual: attempt.settledActual }),
+      });
+      await failExtraction({
+        claim: first,
+        errorCode: "provider_outcome_unknown",
+        modelId: MODEL,
+        db,
+        now: firstWireAt,
+      });
+      const legacyStartedAt = new Date(firstWireAt.getTime() + 1_000);
+      await db.update(roomJournalBatches).set({
+        status: "failed",
+        errorCode: "provider_outcome_unknown",
+        attemptCount: 2,
+        startedAt: legacyStartedAt,
+        lastErrorAt: legacyStartedAt,
+        lastErrorAttempt: 1,
+        lastErrorModelId: MODEL,
+      }).where(eq(roomJournalBatches.id, first.batchId));
+      const [legacy] = await db.select({
+        binding: roomJournalBatches.acceptedModelBinding,
+        attemptCount: roomJournalBatches.attemptCount,
+        startedAt: roomJournalBatches.startedAt,
+        lastErrorAt: roomJournalBatches.lastErrorAt,
+        lastErrorAttempt: roomJournalBatches.lastErrorAttempt,
+      }).from(roomJournalBatches).where(eq(roomJournalBatches.id, first.batchId));
+      expect(legacy?.binding).toMatchObject({
+        kind: "service",
+        role: "memorySummarization",
+        modelId: MODEL,
+      });
+      expect(legacy).toMatchObject({ attemptCount: 2, lastErrorAttempt: 1 });
+      expect(legacy?.lastErrorAt).toEqual(legacyStartedAt);
+      expect(legacy?.startedAt).toEqual(legacyStartedAt);
+      return { f, first, legacyStartedAt };
+    };
+
+    const service = await prepareLegacy("service-paid", {
+      fundingKind: "service",
+      settledActual: true,
+    });
+    const personal = await prepareLegacy("personal", {
+      fundingKind: "personal",
+    });
+    const published = await prepareLegacy("already-published", {
+      fundingKind: "service",
+    });
+    await addNativeCompactionEvents(
+      published.f,
+      published.first.batchId,
+      1,
+      1,
+    );
+
+    // The worker must not treat the mismatched legacy coordinate as automatic
+    // replay permission. Recreate the historical stamp after observing that
+    // the modern worker blocked without returning a claim.
+    const automaticAt = new Date(service.legacyStartedAt.getTime() + 1_000);
+    expect(await tryClaimRoom(db, service.f.roomId, automaticAt)).toBeNull();
+    const [blocked] = await db.select({
+      attemptCount: roomJournalBatches.attemptCount,
+    }).from(roomJournalBatches).where(eq(
+      roomJournalBatches.id,
+      service.first.batchId,
+    ));
+    if (!blocked) throw new Error("expected blocked extraction batch");
+    await db.update(roomJournalBatches).set({
+      status: "failed",
+      errorCode: "provider_outcome_unknown",
+      startedAt: automaticAt,
+      lastErrorAt: automaticAt,
+      lastErrorAttempt: blocked.attemptCount - 1,
+      lastErrorModelId: MODEL,
+    }).where(eq(roomJournalBatches.id, service.first.batchId));
+
+    const authorizedAt = new Date(Math.max(
+      automaticAt.getTime(),
+      personal.legacyStartedAt.getTime(),
+      published.legacyStartedAt.getTime(),
+    ) + 1_000);
+    const assessment = await requestManualJournalRecovery({
+      db,
+      now: authorizedAt,
+      observedThrough: authorizedAt,
+      authorizedBy: service.f.userId,
+      modelId: RECOVERY_MODEL,
+    });
+    expect(assessment.queued).toBeGreaterThanOrEqual(1);
+    expect(assessment.held).toBeGreaterThanOrEqual(2);
+
+    const serviceRecoveries = await db.select().from(roomJournalModelRecoveries)
+      .where(eq(roomJournalModelRecoveries.roomId, service.f.roomId));
+    const personalRecoveries = await db.select().from(roomJournalModelRecoveries)
+      .where(eq(roomJournalModelRecoveries.roomId, personal.f.roomId));
+    const publishedRecoveries = await db.select().from(roomJournalModelRecoveries)
+      .where(eq(roomJournalModelRecoveries.roomId, published.f.roomId));
+    expect(serviceRecoveries).toHaveLength(1);
+    expect(serviceRecoveries[0]).toMatchObject({
+      observedAttempt: blocked.attemptCount,
+      observedFailureAt: automaticAt,
+      spentAt: null,
+    });
+    expect(personalRecoveries).toHaveLength(0);
+    expect(publishedRecoveries).toHaveLength(0);
+
+    const claimedAt = new Date(authorizedAt.getTime() + 1_000);
+    const recovered = await tryClaimRoom(db, service.f.roomId, claimedAt);
+    if (!recovered?.manualModelRecoveryId) {
+      throw new Error("expected legacy manual extraction recovery claim");
+    }
+    let dispatches = 0;
+    const admitted = await funding(
+      () => async () => (dispatches += 1, "[]"),
+      service.f.userId,
+    ).admitExtractionModel(
+      recovered,
+      extractionModelExposureDependencies(recovered),
+    );
+    await admitted.invoke("legacy recovery extraction");
+    expect(dispatches).toBe(1);
+    const [spent] = await db.select({
+      spentAt: roomJournalModelRecoveries.spentAt,
+    }).from(roomJournalModelRecoveries).where(eq(
+      roomJournalModelRecoveries.id,
+      recovered.manualModelRecoveryId,
+    ));
+    expect(spent?.spentAt).not.toBeNull();
+
+    await requestManualJournalRecovery({
+      db,
+      now: new Date(claimedAt.getTime() + 1_000),
+      observedThrough: authorizedAt,
+      authorizedBy: service.f.userId,
+      modelId: RECOVERY_MODEL,
+    });
+    expect(await db.select().from(roomJournalModelRecoveries).where(eq(
+      roomJournalModelRecoveries.roomId,
+      service.f.roomId,
+    ))).toHaveLength(1);
+
+    // These synthetic negative rows have served their assertion. Keep later
+    // whole-file recovery clicks isolated from their deliberately durable
+    // holds without changing the production behavior under test.
+    await db.update(roomJournalBatches).set({
+      errorCode: "input_authority_unavailable",
+    }).where(inArray(roomJournalBatches.id, [
+      personal.first.batchId,
+      published.first.batchId,
+    ]));
   }, 30_000);
 
   test.each(["edit", "delete"] as const)(
