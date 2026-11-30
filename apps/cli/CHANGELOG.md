@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.42] - 2026-11-30
+
+### Fixed
+
+- Provision the bootstrap token in the canonical instance configuration so
+  fresh and retried local Compose deployments can reach owner setup.
+
 ## [0.1.41] - 2026-11-20
 
 ### Fixed
