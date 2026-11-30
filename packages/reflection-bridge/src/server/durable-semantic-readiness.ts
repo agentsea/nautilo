@@ -14,6 +14,7 @@ import type {
   AuthorityReconciliationPorts,
   AuthorityProjectionStorePort,
   CurrentAuthorityProjection,
+  MaterializedAccessAudience,
 } from "./authority-contracts";
 import {
   readAuthorityReconciliationContinuation,
@@ -177,9 +178,16 @@ implements DurableSemanticReadinessPort {
     }
     if (existing === null && this.ports.coldProof) {
       const repairs: Parameters<MissingTerminalStructuralDependencyRepairPort["repairMissingTerminalStructuralDependency"]>[0][] = [];
-      const result = await this.ports.coldProof.run(claim, cells => advanceColdAuthorityProof(
+      const proof = this.ports.coldProof;
+      let requestedAudience: readonly string[] | undefined;
+      const advance = (access?: MaterializedAccessAudience) => proof.run(claim, cells => advanceColdAuthorityProof(
         claim.recordRef, cells, {
-          materialize: humans => this.ports.authorityReconciliation.accessAudiences.resolveOrCreateExact(humans),
+          materialize: humans => {
+            if (access && humans.length === access.humanRefs.length
+              && humans.every((id, index) => id === access.humanRefs[index])) return Promise.resolve(access);
+            requestedAudience = humans;
+            return Promise.resolve(null);
+          },
           repairSunset: (parent, child) => {
             repairs.push({parentRecordRef: parent.recordRef, parentProcessingGeneration: parent.generation,
               childRecordRef: child.recordRef, childProcessingGeneration: child.generation});
@@ -187,6 +195,15 @@ implements DurableSemanticReadinessPort {
           },
         }, AUTHORITY_WORK_MAXIMUM, signal,
       ));
+      let result = await advance();
+      if (result === "progress" && requestedAudience) {
+        // The access-Room resolver uses the same connection pool as the proof.
+        // Release the proof transaction first. The next visit checks the lease,
+        // every recorded authority coordinate, and the exact resolved audience.
+        signal?.throwIfAborted();
+        const access = await this.ports.authorityReconciliation.accessAudiences.resolveOrCreateExact(requestedAudience);
+        result = await advance(access);
+      }
       for (const repair of repairs) await this.ports.missingTerminalDependencies?.repairMissingTerminalStructuralDependency(repair);
       if (result === "installed") return { status: "ready" };
       if (result !== "unavailable" && this.ports.historicalRepairRetryAt) {

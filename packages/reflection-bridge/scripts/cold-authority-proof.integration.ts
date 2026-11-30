@@ -41,8 +41,13 @@ export async function assertColdAuthorityProof(input: {
   const commitments = createHmacAuthorityProjectionCheckpointPort(key);
   const projections = new PostgresAuthorityProjectionStore(handle, selection);
   const access = { accessNamespaceId: ns, accessRoomId, humanRefs: [humanActorId] };
+  let openProofTransactions = 0;
   const accessAudiences = {
-    resolveOrCreateExact(humans: readonly string[]) { assert.deepEqual(humans, [humanActorId]); return Promise.resolve(access); },
+    resolveOrCreateExact(humans: readonly string[]) {
+      assert.equal(openProofTransactions, 0, "Access Room resolution must be free to acquire a shared pool connection");
+      assert.deepEqual(humans, [humanActorId]);
+      return Promise.resolve(access);
+    },
     readExactSet() { return Promise.resolve({ status: "available" as const, audiences: [[humanActorId]] }); },
   };
   let bodyReads = 0;
@@ -55,7 +60,10 @@ export async function assertColdAuthorityProof(input: {
     },
   });
   const countedHandle = await verifyRecordProductPostgresHandle({ ...counted(handle),
-    transaction: (callback, options) => handle.transaction(tx => callback(counted(tx)), options) });
+    transaction: (callback, options) => handle.transaction(async tx => {
+      openProofTransactions++;
+      try { return await callback(counted(tx)); } finally { openProofTransactions--; }
+    }, options) });
   const readiness = () => new DurableRecordSemanticReadiness({
     authorityProjections: projections,
     authorityReconciliation: { selection, commitments, projections, accessAudiences, sourceAuthority: {} as never },

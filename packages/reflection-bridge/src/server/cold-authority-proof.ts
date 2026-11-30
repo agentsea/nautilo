@@ -47,7 +47,7 @@ export interface ColdProofStore {
 export type ColdProofResult = "installed" | "progress" | "unavailable" | "changed";
 
 export interface ColdProofServices {
-  materialize(humans: readonly string[]): Promise<MaterializedAccessAudience>;
+  materialize(humans: readonly string[]): Promise<MaterializedAccessAudience | null>;
   repairSunset?(parent: ColdProofObservation, child: ColdProofObservation): Promise<void>;
 }
 
@@ -218,7 +218,9 @@ export async function advanceColdAuthorityProof(
         continue;
       }
       if (!frame.access) {
-        frame.access = await services.materialize(frame.audience.humanRefs);
+        const access = await services.materialize(frame.audience.humanRefs);
+        if (!access) return save();
+        frame.access = access;
         await cells.set("frame", id, frame);
         // A newly materialized exact-access Room must be visible to the
         // following serializable installation transaction.
