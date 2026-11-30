@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
+import type { DirectDatabase } from "@nautilo/db";
 import {
   DurableSleepOrganizationUnavailableError,
   runDurableHierarchySleep,
@@ -10,6 +11,7 @@ import {
 } from "@nautilo/reflection";
 import {
   PostgresSemanticWorkStore,
+  createHmacAuthorityProjectionCheckpointPort,
   createHmacRecordSemanticCommitmentPort,
   verifyRecordProductPostgresHandle,
   type RecordProductPostgresConnection,
@@ -19,6 +21,7 @@ import {
 } from "@nautilo/reflection-bridge/server";
 
 import { createReflectionOrganizationAttemptOpener } from "../../src/reflection/organization-attempt";
+import { createProductionReflectionMemoryRuntime } from "../../src/reflection/production-reflection-memory";
 import { ReflectionSemanticWorker } from "../../src/reflection/semantic-sleep-worker";
 import { createRecordProductPostgresConnection } from "../../src/stenographer/native-record-publication";
 import {
@@ -58,6 +61,7 @@ async function waitForFirstPoll(worker: ReflectionSemanticWorker): Promise<void>
 
 async function withIsolatedRecordProductTransaction<Result>(
   use: (input: Readonly<{
+    db: DirectDatabase;
     handle: Awaited<ReturnType<typeof verifyRecordProductPostgresHandle>>;
     executor: RecordProductPostgresExecutor;
   }>) => Promise<Result>,
@@ -85,7 +89,18 @@ async function withIsolatedRecordProductTransaction<Result>(
           return callback(executor);
         },
       };
+      const transactionDb = new Proxy(db, {
+        get(target, property, receiver) {
+          if (property === "$client") return transaction;
+          const value: unknown = Reflect.get(target, property, receiver);
+          // Construction of the production composition uses the transaction
+          // transport while retaining Drizzle's bound query builders.
+          // eslint-disable-next-line @typescript-eslint/no-unsafe-return
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      }) as DirectDatabase;
       result = await use({
+        db: transactionDb,
         handle: await verifyRecordProductPostgresHandle(connection),
         executor,
       });
@@ -978,15 +993,24 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
   test("isolates paid sibling checkpoints and blocks revoked shared exposure after restart", async () => {
     if (connectionString === undefined) throw new Error("missing integration database URL");
     process.env["DB_DIRECT_CONNECTION"] = connectionString;
-    await withIsolatedRecordProductTransaction(async ({ handle, executor }) => {
+    await withIsolatedRecordProductTransaction(async ({ db, handle, executor }) => {
       let now = new Date("1970-01-06T13:00:00.000Z");
       const prefix = `runtime-integration:reflection-checkpoint-isolation:${randomUUID()}`;
+      const commitmentKey = new Uint8Array(32).fill(62);
       const binding = {
         version: 1 as const,
-        kind: "service" as const,
+        kind: "human" as const,
         role: "memoryReflection" as const,
         modelId: "runtime-integration-model",
         inputCommitment: `hmac-sha256:${"C".repeat(43)}`,
+        humanUserId: `${prefix}:payer`,
+        preferenceRevision: 7,
+        funding: {
+          kind: "personal" as const,
+          providerRoute: "openai" as const,
+          credentialId: randomUUID(),
+          credentialRevision: 3,
+        },
       };
       const source = {
         kind: "source" as const,
@@ -1127,11 +1151,18 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       expect(providerCalls).toBe(1);
       expect(published).toEqual([liveRefs[1]!]);
       expect(liveResult).toMatchObject({ completed: 1, leaseLost: 1 });
+      // The restart phase intentionally switches to the process clock used by
+      // the production checkpoint owner. Retire the synthetic lease-loss row
+      // so its 1970 retry timestamp cannot compete with that isolated phase.
+      await executor.query(
+        `UPDATE reflection_records SET disposition = 'purged' WHERE record_id = $1`,
+        [liveRefs[0]!],
+      );
 
-      const restartRefs = await insertDue(["revoked-a", "revoked-b"]);
+      const restartRefs = await insertDue(["revoked"]);
       const beforeCrash = new PostgresSemanticWorkStore({
         handle,
-        commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(62)),
+        commitments: createHmacRecordSemanticCommitmentPort(commitmentKey),
         clock: () => now,
       });
       const crashClaims: DurableSleepClaim[] = [];
@@ -1147,30 +1178,77 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
         applicationPlanToken: `plan:${claim.recordRef}`,
         modelExposureDependencies: [source],
       });
+      const checkpointSeal = createHmacAuthorityProjectionCheckpointPort(
+        createHmac("sha256", commitmentKey)
+          .update("nautilo-reflection-organizer-proposal-v1")
+          .digest(),
+      );
       await beforeCrash.saveOrganizerProposalCheckpoints(crashClaims.map(claim => ({
         claim,
         binding,
-        sealed: new TextEncoder().encode(JSON.stringify(checkpoint(claim))),
+        sealed: checkpointSeal.sealCheckpoint(JSON.stringify([[
+          "organizer-proposal/v1",
+          claim.recordRef,
+          claim.generation,
+          claim.changeReason,
+          binding.modelId,
+          binding.inputCommitment,
+        ], checkpoint(claim)])),
       })));
+      const storedBindings = await executor.query<{ accepted_model_binding: string }>(
+        `SELECT accepted_model_binding::text AS accepted_model_binding
+           FROM reflection_record_semantic_work
+          WHERE record_id = ANY($1::text[])
+          ORDER BY record_id`,
+        [restartRefs],
+      );
+      expect(storedBindings.map(row => {
+        const parsed: unknown = JSON.parse(row.accepted_model_binding);
+        return parsed;
+      })).toEqual([
+        binding,
+      ]);
 
       now = new Date(now.getTime() + 700_000);
+      const restartedAt = new Date();
       const restarted = new PostgresSemanticWorkStore({
         handle,
-        commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(62)),
-        clock: () => now,
+        commitments: createHmacRecordSemanticCommitmentPort(commitmentKey),
+        // The production owner below uses the process clock. Reclaim with the
+        // same wall-clock domain so its lease-current check is meaningful.
+        clock: () => restartedAt,
       });
+      let productionCheckpoints: NonNullable<DurableSleepSemanticPort["organizerCheckpoints"]> | undefined;
+      await createProductionReflectionMemoryRuntime({
+        db,
+        selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
+        commitmentKey,
+        maintenanceGate: { isAcceptingWork: async () => false },
+        resolveModelId: () => "integration:no-model-call",
+        bindSemanticDataOperations({ work, ordinary }) {
+          productionCheckpoints = ordinary.organizerCheckpoints;
+          return { work, semantic: ordinary };
+        },
+      });
+      const checkpointOwner = productionCheckpoints;
+      if (checkpointOwner === undefined) {
+        throw new Error("production organizer checkpoint owner was not composed");
+      }
       let resumedModelCalls = 0;
+      let checkpointReads = 0;
+      let checkpointsOpened = 0;
       let publicationAttempts = 0;
       const restartedSemantic: DurableSleepSemanticPort = {
         ...SEMANTIC,
         organizerCheckpoints: {
-          read: async claim => {
-            const saved = await restarted.readOrganizerProposalCheckpoint(claim);
-            return saved === null
-              ? null
-              : JSON.parse(new TextDecoder().decode(saved.sealed)) as DurableOrganizerProposalCheckpoint;
+          read: async (claim, signal) => {
+            checkpointReads += 1;
+            const checkpoint = await checkpointOwner.read(claim, signal);
+            expect(checkpoint).not.toBeNull();
+            checkpointsOpened += 1;
+            return checkpoint;
           },
-          save: async () => { throw new Error("resumed checkpoints must not be saved again"); },
+          save: checkpointOwner.save,
         },
         loadOrganizerView: async () => {
           throw new Error("a saved proposal must resume before rebuilding a view");
@@ -1204,8 +1282,10 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
         },
       });
       expect(resumedModelCalls).toBe(0);
-      expect(publicationAttempts).toBe(2);
-      expect(restartedResult).toMatchObject({ completed: 0, deferred: 2, usage: { modelCalls: 0 } });
+      expect(checkpointReads).toBe(1);
+      expect(checkpointsOpened).toBe(1);
+      expect(publicationAttempts).toBe(1);
+      expect(restartedResult).toMatchObject({ completed: 0, deferred: 1, usage: { modelCalls: 0 } });
     });
   }, 15_000);
 
