@@ -35,6 +35,8 @@ export const SENSITIVE_TABLES = [
   // must never inspect or mutate the diagnostic rows directly.
   "memory_review_model_recoveries",
   "memory_recovery_runs",
+  "memory_recovery_deferred_items",
+  "memory_review_effect_deliveries",
   "room_journal_model_recoveries",
   "protected_task_run_output_bindings",
   "task_run_message_associations",
