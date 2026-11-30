@@ -7,6 +7,9 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Fix local Compose installation and retries that failed before owner setup
+  with a private filesystem error.
+
 - Recover when a Workspace document changes size while it is opening or syncing.
   Keep unsaved editor text in place when the connection resumes.
 

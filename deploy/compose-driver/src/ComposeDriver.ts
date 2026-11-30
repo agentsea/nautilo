@@ -616,11 +616,13 @@ export interface ComposeDriverDeps {
    * with the rest of the CLI; moving the impl into this package
    * would drag bootstrap-tokens.ts along with it).
    *
+   * When provided, instanceEnvPath is the operator's canonical config file.
    * Returns the active token (newly minted or pre-existing).
    */
   ensureBootstrapToken?: (
     profile: ComposeDriverProfile,
     operatorHome: string,
+    instanceEnvPath?: string,
   ) => string;
   /**
    * M139 — preflight doctor for `upgrade`. Throws to abort the upgrade
@@ -2156,11 +2158,14 @@ export class ComposeDriver {
           process.env["USERPROFILE"]?.trim() ||
           homedir();
         log("deploy: provisioning NAUTILO_BOOTSTRAP_TOKEN (operator-side)...");
-        this.deps.ensureBootstrapToken(profile, home);
-        // The compatibility helper may atomically rename over the legacy
-        // symlink. Adopt that completed file back into runtime-config before
-        // mirroring it to the deployment host.
+        // Logto bootstrap may replace the compatibility symlink with a
+        // regular file. Adopt those settings before adding the token.
         await ensureCanonicalConfigLayout(operatorInstanceRootDir);
+        this.deps.ensureBootstrapToken(
+          profile,
+          home,
+          canonicalInstanceEnvPath(operatorInstanceRootDir),
+        );
       }
 
       if (profile.transport === "remote") {
@@ -9667,8 +9672,12 @@ export function createComposeDriver(
   }
   if (options.log !== undefined) deps.log = options.log;
   if (options.ensureBootstrapToken !== undefined) {
-    deps.ensureBootstrapToken = (profile, providedHome) =>
-      options.ensureBootstrapToken!(profile, options.operatorHome ?? providedHome);
+    deps.ensureBootstrapToken = (profile, providedHome, instanceEnvPath) =>
+      options.ensureBootstrapToken!(
+        profile,
+        options.operatorHome ?? providedHome,
+        instanceEnvPath,
+      );
   }
   if (options.resolveSourceBuildSha !== undefined) {
     deps.resolveSourceBuildSha = options.resolveSourceBuildSha;
