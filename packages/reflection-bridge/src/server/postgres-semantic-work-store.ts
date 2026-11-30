@@ -769,19 +769,22 @@ export async function indexSemanticSourceDependenciesWithinTransaction(
   }>,
 ): Promise<void> {
   assertOpaque(input.recordRef, "Record reference");
-  if (input.sourceDependencyCommitments.length > MAXIMUM_REPAIR_PAGE) {
-    throw new RangeError(`source dependency commitments must be at most ${MAXIMUM_REPAIR_PAGE}`);
-  }
   const seen = new Map<string, Uint8Array>();
   for (const commitment of input.sourceDependencyCommitments) {
     assertCommitment(commitment, "source dependency commitment");
     const key = Buffer.from(commitment).toString("hex");
     if (!seen.has(key)) seen.set(key, commitment);
   }
-  if (seen.size > 0) {
+  const uniqueCommitments = [...seen.values()];
+  for (
+    let offset = 0;
+    offset < uniqueCommitments.length;
+    offset += MAXIMUM_REPAIR_PAGE
+  ) {
+    const page = uniqueCommitments.slice(offset, offset + MAXIMUM_REPAIR_PAGE);
     await executeTypedRecordProductQuery(tx, recordProductTypedDb
       .insert(reflectionRecordSourceDependencyIndex)
-      .values([...seen.values()].map((sourceDependencyCommitment) => ({
+      .values(page.map((sourceDependencyCommitment) => ({
         sourceDependencyCommitment,
         recordId: input.recordRef,
       })))

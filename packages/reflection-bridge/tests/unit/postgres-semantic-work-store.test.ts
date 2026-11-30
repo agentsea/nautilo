@@ -9,6 +9,7 @@ import type { DurableRecordPublication } from "@nautilo/reflection/durable";
 import {
   admitSemanticWorkWithinTransaction,
   createHmacRecordSemanticCommitmentPort,
+  indexSemanticSourceDependenciesWithinTransaction,
   manualRecoveryConnectedFamilyRoots,
   PostgresSemanticWorkStore,
   reflectionManualRecoveryFamilyKey,
@@ -95,6 +96,52 @@ async function verifiedConnection(
 }
 
 describe("PostgreSQL semantic work commitments and admission", () => {
+  test.each([255, 256, 257])(
+    "deduplicates %i distinct commitments before writing bounded dependency-index pages",
+    async (distinctCount) => {
+      const queries: Query[] = [];
+      const tx: RecordProductPostgresExecutor = {
+        async query<Row extends RecordProductPostgresRow>(
+          statement: string,
+          parameters?: readonly RecordProductPostgresScalar[],
+        ) {
+          queries.push({
+            statement,
+            ...(parameters === undefined ? {} : { parameters }),
+          });
+          return [] as Row[];
+        },
+      };
+      const commitments = Array.from({ length: distinctCount }, (_, index) => {
+        const commitment = new Uint8Array(32);
+        commitment[0] = Math.floor(index / 256);
+        commitment[1] = index % 256;
+        return commitment;
+      });
+
+      await indexSemanticSourceDependenciesWithinTransaction(tx, {
+        recordRef: "record:large-journal-window",
+        sourceDependencyCommitments: [
+          ...commitments,
+          commitments[0]!,
+          commitments.at(-1)!,
+        ],
+      });
+
+      expect(queries).toHaveLength(distinctCount > 256 ? 2 : 1);
+      const pageSizes = queries.map((query) =>
+        query.parameters?.filter((parameter) => parameter instanceof Uint8Array)
+          .length ?? 0
+      );
+      expect(pageSizes).toEqual(
+        distinctCount > 256 ? [256, 1] : [distinctCount],
+      );
+      expect(queries.every((query) => normalizedSql(query.statement).includes(
+        "insert into reflection_record_source_dependency_index",
+      ))).toBeTrue();
+    },
+  );
+
   test("keeps a contended manual recovery family held without advisory locks", async () => {
     const now = new Date("2026-11-27T10:05:00.000Z");
     const observedThrough = new Date(now.getTime() - 1_000);

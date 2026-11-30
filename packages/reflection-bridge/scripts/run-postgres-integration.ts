@@ -21,9 +21,11 @@ import {
   createHmacRecordSearchCommitmentPort,
   createHmacRecordSemanticCommitmentPort,
   readOrdinaryStenographerJournalEventsWithHandle,
+  stenographerMessageObservationFingerprint,
   verifyRecordProductPostgresHandle,
   type RecordProductPostgresConnection,
   type RecordProductPostgresExecutor,
+  type RecordProductPostgresRow,
   type RecordProductPostgresScalar,
   type RecordRepositoryPort,
 } from "../src/server/index";
@@ -651,8 +653,46 @@ async function retireSyntheticIntegrationRecords(
   }, { isolationLevel: "serializable" });
 }
 
+async function ensureIntegrationActors(
+  handle: Awaited<ReturnType<typeof verifyRecordProductPostgresHandle>>,
+): Promise<void> {
+  const [human] = await handle.query<{ id: string }>(
+    `INSERT INTO users (name, email, handle)
+     VALUES ('Reflection bridge integration',
+             'reflection-bridge@integration.test',
+             'reflection_bridge_integration')
+     ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name
+     RETURNING id::text AS id`,
+  );
+  assert(typeof human?.id === "string", "integration Human seed failed");
+  await handle.query(
+    `INSERT INTO actors (owner_id, display_name, kind)
+     SELECT $1, 'Reflection bridge integration Human', 'user'
+      WHERE NOT EXISTS (
+        SELECT 1 FROM actors WHERE owner_id = $1 AND kind = 'user'
+      )`,
+    [human.id],
+  );
+  const [agent] = await handle.query<{ id: string }>(
+    `INSERT INTO agents (handle)
+     VALUES ('reflection-bridge-integration')
+     ON CONFLICT (handle) DO UPDATE SET handle = EXCLUDED.handle
+     RETURNING id::text AS id`,
+  );
+  assert(typeof agent?.id === "string", "integration Agent seed failed");
+  await handle.query(
+    `INSERT INTO actors (owner_id, display_name, kind, agent_id)
+     SELECT $1, 'Reflection bridge integration Agent', 'agent', $2
+      WHERE NOT EXISTS (
+        SELECT 1 FROM actors WHERE agent_id = $2 AND kind = 'agent'
+      )`,
+    [human.id, agent.id],
+  );
+}
+
 async function assertOrdinaryStenographerPublication(input: Readonly<{
   handle: Awaited<ReturnType<typeof verifyRecordProductPostgresHandle>>;
+  semanticWork: PostgresSemanticWorkStore;
   ownerId: string;
   humanActorId: string;
 }>): Promise<void> {
@@ -746,6 +786,7 @@ async function assertOrdinaryStenographerPublication(input: Readonly<{
     handle: input.handle,
     selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
     commitment: createHmacRecordRequestCommitmentPort(randomBytes(32)),
+    semanticWork: input.semanticWork,
   });
   const first = await publisher.publishExtraction({
     claim: {
@@ -929,6 +970,215 @@ async function assertOrdinaryStenographerPublication(input: Readonly<{
       && secondRow["event_count"] === 1,
     "ordinary Stenographer zero-operation publication did not atomically finalize",
   );
+
+  const largeBatchId = randomUUID();
+  const largeLeaseToken = randomUUID();
+  const largeNow = new Date(secondNow.getTime() + 1_000);
+  const largeMessageRows = await input.handle.transaction(async (transaction) => {
+    const messages = await transaction.query<{
+      id: number;
+      content: string;
+      edit_revision: number;
+    }>(
+      `INSERT INTO session_messages (
+         session_id, role, content, fingerprint, created_at, human_turn_id
+       )
+       SELECT $1,
+              CASE
+                WHEN ordinal IN (1, 214) THEN 'user'
+                WHEN ordinal BETWEEN 2 AND 213 THEN 'assistant'
+                ELSE 'tool'
+              END,
+              CASE
+                WHEN ordinal BETWEEN 2 AND 211 THEN ''
+                ELSE 'large-window-' || ordinal::text
+              END,
+              CASE WHEN ordinal IN (1, 214)
+                THEN 'stenographer-large:' || $2::text || ':' || ordinal::text
+                ELSE NULL
+              END,
+              $3::timestamptz + ordinal * interval '1 millisecond',
+              CASE WHEN ordinal IN (1, 214)
+                THEN 'stenographer-large:' || $2::text || ':' || ordinal::text
+                ELSE NULL
+              END
+         FROM generate_series(1, 427) AS ordinal
+        RETURNING id, content, edit_revision`,
+      [sessionId, largeBatchId, largeNow],
+    );
+    const firstLargeId = messages[0]?.id;
+    const lastLargeId = messages.at(-1)?.id;
+    assert(
+      typeof firstLargeId === "number" && typeof lastLargeId === "number",
+      "large Stenographer fixture insert failed",
+    );
+    await transaction.query(
+      `UPDATE room_journal_state
+          SET lease_token = $2, lease_expires_at = $3, updated_at = $4
+        WHERE room_id = $1`,
+      [roomId, largeLeaseToken, new Date(largeNow.getTime() + 60_000), largeNow],
+    );
+    await transaction.query(
+      `INSERT INTO room_journal_batches (
+         id, room_id, from_message_id_exclusive,
+         through_message_id_inclusive, extractor_version, status,
+         attempt_count, started_at, lane, observation_publication_version
+       ) VALUES ($1, $2, $3, $4, $6, 'running', 1, $5, 'live', 1)`,
+      [
+        largeBatchId,
+        roomId,
+        secondMessageId,
+        lastLargeId,
+        largeNow,
+        STENOGRAPHER_INTEGRATION_POLICY_VERSION,
+      ],
+    );
+    return messages;
+  }, { isolationLevel: "serializable" });
+  assert(largeMessageRows.length === 427, "large Stenographer fixture is incomplete");
+  const largeMessageIds = largeMessageRows.map((row) => row.id);
+  const largeExposure = largeMessageRows.map((row) => ({
+    kind: "source" as const,
+    sourceKind: "message",
+    logicalSourceRef: `message:${row.id}`,
+    observedRevision: String(row.edit_revision),
+    observedContentFingerprint: stenographerMessageObservationFingerprint({
+      messageId: row.id,
+      editRevision: row.edit_revision,
+      content: row.content,
+    }),
+    terminalAuthorityLeafHandle: namespaceId,
+  }));
+  const largePublicationInput = {
+    claim: {
+      batchId: largeBatchId,
+      roomId,
+      leaseToken: largeLeaseToken,
+      lane: "live",
+      fromMessageIdExclusive: secondMessageId,
+      throughMessageIdInclusive: largeMessageIds.at(-1)!,
+      rebuildGeneration: null,
+    },
+    transition: {
+      statusUpdates: [],
+      inserts: [0, 1, 2].map((index) => ({
+        batchLocalOrdinal: index,
+        sequence: 2 + index,
+        kind: "fact" as const,
+        statement: `Large publication fact ${index + 1}.`,
+        sourceMessageIds: [largeMessageIds[index * 212]!, largeMessageIds[index * 212 + 1]!],
+        status: "active" as const,
+        supersedesEventId: null,
+        resolvesEventId: null,
+      })),
+      foldedBatchLocalOrdinals: [],
+      nextSequence: 5,
+    },
+    operationCount: 3,
+    modelId: "integration:stenographer",
+    extractorVersion: STENOGRAPHER_INTEGRATION_POLICY_VERSION,
+    now: largeNow,
+    modelExposureDependencies: largeExposure,
+  } as const;
+  let dependencyInsertPage = 0;
+  const failureConnection: RecordProductPostgresConnection = {
+    query: input.handle.query.bind(input.handle),
+    transaction: (callback, options) => input.handle.transaction(
+      (transaction) => callback({
+        async query<Row extends RecordProductPostgresRow>(
+          statement: string,
+          parameters = [],
+        ) {
+          if (statement.includes("reflection_record_source_dependency_index")) {
+            dependencyInsertPage += 1;
+            if (dependencyInsertPage === 2) {
+              throw new Error("injected later dependency-index page failure");
+            }
+          }
+          return transaction.query<Row>(statement, parameters);
+        },
+      }),
+      options,
+    ),
+  };
+  const failureHandle = await verifyRecordProductPostgresHandle(failureConnection);
+  const failurePublisher = new PostgresOrdinaryStenographerRecordPublisher({
+    handle: failureHandle,
+    selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
+    commitment: createHmacRecordRequestCommitmentPort(randomBytes(32)),
+    semanticWork: new PostgresSemanticWorkStore({
+      handle: failureHandle,
+      commitments: createHmacRecordSemanticCommitmentPort(randomBytes(32)),
+    }),
+  });
+  let injectedFailureObserved = false;
+  try {
+    await failurePublisher.publishExtraction(largePublicationInput);
+  } catch (error) {
+    injectedFailureObserved = error instanceof Error
+      && error.message === "injected later dependency-index page failure";
+  }
+  assert(injectedFailureObserved, "later dependency-index page failure was not observed");
+  const rolledBackLargePublication = await input.handle.query<{
+    event_count: number;
+    record_count: number;
+    batch_status: string;
+    last_processed_message_id: number;
+  }>(
+    `SELECT (SELECT count(*)::integer FROM room_events
+              WHERE source_batch_id = $2) AS event_count,
+            (SELECT count(*)::integer FROM reflection_records
+              WHERE producer_policy_version = $3
+                AND created_at = $4) AS record_count,
+            batch.status AS batch_status,
+            state.last_processed_message_id
+       FROM room_journal_state state
+       JOIN room_journal_batches batch ON batch.id = $2
+      WHERE state.room_id = $1`,
+    [roomId, largeBatchId, STENOGRAPHER_INTEGRATION_POLICY_VERSION, largeNow],
+  );
+  assert(
+    rolledBackLargePublication[0]?.event_count === 0
+      && rolledBackLargePublication[0].record_count === 0
+      && rolledBackLargePublication[0].batch_status === "running"
+      && rolledBackLargePublication[0].last_processed_message_id === secondMessageId,
+    "later dependency-index page failure did not roll back the complete publication",
+  );
+
+  const largePublication = await publisher.publishExtraction(largePublicationInput);
+  assert(
+    largePublication.published && largePublication.eventsWritten === 3,
+    "large Stenographer publication failed",
+  );
+  const largeState = await input.handle.query<{
+    event_count: number;
+    dependency_count: number;
+    batch_status: string;
+    operation_count: number;
+    last_processed_message_id: number;
+  }>(
+    `SELECT count(DISTINCT event.id)::integer AS event_count,
+            (count(dependency.source_dependency_commitment)
+              / count(DISTINCT event.id))::integer AS dependency_count,
+            max(batch.status)::text AS batch_status,
+            max(batch.operation_count)::integer AS operation_count,
+            max(state.last_processed_message_id)::integer AS last_processed_message_id
+       FROM room_journal_state state
+       JOIN room_journal_batches batch ON batch.id = $2
+       JOIN room_events event ON event.source_batch_id = batch.id
+       JOIN reflection_record_source_dependency_index dependency
+         ON dependency.record_id = event.record_id
+      WHERE state.room_id = $1`,
+    [roomId, largeBatchId],
+  );
+  assert(
+    largeState[0]?.event_count === 3
+      && largeState[0].dependency_count === 427
+      && largeState[0].batch_status === "completed"
+      && largeState[0].operation_count === 3
+      && largeState[0].last_processed_message_id === largeMessageIds.at(-1),
+    "large Stenographer publication did not commit exact records, dependencies, and receipt",
+  );
 }
 
 try {
@@ -938,6 +1188,7 @@ try {
   // creating any synthetic rows. Repeated runs remain allowed because this
   // suite owns every integration:* Record.
   await assertDisposableReflectionDatabase(handle);
+  await ensureIntegrationActors(handle);
   // A failed prior run may have left a due test-owned authority receipt. Settle
   // that exact synthetic prefix so retries remain deterministic; Record
   // identities themselves are intentionally immutable.
@@ -1761,6 +2012,7 @@ try {
   const ownerId: string = ownerIdValue;
   await assertOrdinaryStenographerPublication({
     handle,
+    semanticWork,
     ownerId,
     humanActorId,
   });
