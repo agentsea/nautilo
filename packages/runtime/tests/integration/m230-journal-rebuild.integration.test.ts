@@ -318,6 +318,41 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
     }
   });
 
+  test("a locked Room leaves the next extraction claim available throughout contention", async () => {
+    const blocked = await makeFixture("locked");
+    const healthy = await makeFixture("independent");
+    const holder = createDirectDb(1);
+    let release!: () => void;
+    let locked!: () => void;
+    const lockedRoom = new Promise<void>(resolve => { locked = resolve; });
+    const releaseRoom = new Promise<void>(resolve => { release = resolve; });
+    let tx: Promise<unknown> | undefined;
+    try {
+      await initializeFixtureJournal(blocked);
+      await initializeFixtureJournal(healthy);
+      await db.update(roomJournalState).set({ updatedAt: new Date(0) }).where(eq(roomJournalState.roomId, blocked.roomId));
+      tx = holder.transaction(async connection => {
+        await connection.select({id: rooms.id}).from(rooms).where(eq(rooms.id, blocked.roomId)).for("update");
+        locked();
+        await releaseRoom;
+      });
+      await Promise.race([lockedRoom, tx]);
+      const watchdog = setTimeout(release, 2000);
+      try {
+        expect((await claimNextExtraction({ db, now: FIRST_EXTRACTION_TIME, candidateLimit: 1 }))?.roomId).toBe(healthy.roomId);
+      } finally { clearTimeout(watchdog); }
+      release();
+      await tx;
+      expect((await claimNextExtraction({ db, now: FIRST_EXTRACTION_TIME }))?.roomId).toBe(blocked.roomId);
+    } finally {
+      release();
+      await tx;
+      await holder.$client.end();
+      await cleanupFixture(healthy);
+      await cleanupFixture(blocked);
+    }
+  });
+
   test("prepares a dirty Room through the typed cleanup transaction", async () => {
     const fixture = await makeFixture("typed-cleanup");
     try {

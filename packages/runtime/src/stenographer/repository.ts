@@ -10,6 +10,7 @@ import {
   gt,
   inArray,
   isNotNull,
+  isRetryableContention,
   isNull,
   lt,
   lte,
@@ -1032,7 +1033,7 @@ export async function tryClaimRoom(
   try {
     return await db.transaction(async (tx) => {
       await tx.execute(
-        sql`SELECT id FROM rooms WHERE id = ${roomId} FOR UPDATE`,
+        sql`SELECT id FROM rooms WHERE id = ${roomId} FOR UPDATE NOWAIT`,
       );
     const cursorExpression =
       lane === "live"
@@ -1131,7 +1132,7 @@ export async function tryClaimRoom(
           LIMIT 1
         ) replay_batch ON TRUE
         WHERE rjs.room_id = ${roomId}
-        FOR UPDATE OF rjs
+        FOR UPDATE OF rjs NOWAIT
       `),
     );
       const state = stateRows[0];
@@ -1624,6 +1625,7 @@ export async function tryClaimRoom(
       };
     });
   } catch (error) {
+    if (isRetryableContention(error)) return null;
     if (error instanceof StenographerSourceRepresentationUnavailableError) {
       return null;
     }
@@ -1673,7 +1675,7 @@ export async function prepareNextJournalRebuild(
         SELECT set_config('nautilo.stenographer_writer_version', '2', true)
       `);
       await tx.execute(sql`
-        SELECT id FROM rooms WHERE id = ${candidate.room_id} FOR UPDATE
+        SELECT id FROM rooms WHERE id = ${candidate.room_id} FOR UPDATE NOWAIT
       `);
       const state = rowsFromExecute<{
         rebuild_generation: number | string;
@@ -1688,7 +1690,7 @@ export async function prepareNextJournalRebuild(
           FROM room_journal_state rjs
           WHERE rjs.room_id = ${candidate.room_id}
             AND rjs.rebuild_requested_at IS NOT NULL
-          FOR UPDATE
+          FOR UPDATE NOWAIT
         `),
       )[0];
       if (!state?.rebuild_requested_at) return false;
@@ -1799,6 +1801,9 @@ export async function prepareNextJournalRebuild(
         return false;
       }
       return true;
+    }).catch((error: unknown) => {
+      if (isRetryableContention(error)) return false;
+      throw error;
     });
     if (prepared) return candidate.room_id;
   }
@@ -1842,6 +1847,11 @@ export async function claimNextExtraction(
         return claim;
       }
     }
+    if (offset > 0 && candidates.length === 0 && page === 0) {
+      // Leases and completions can shorten the list between visits.
+      offset = 0;
+      continue;
+    }
     offset += candidates.length;
     if (candidates.length < candidateLimit) {
       offset = 0;
@@ -1880,6 +1890,11 @@ export async function claimNextHistoricalExtraction(
         historicalCandidateOffsets.set(db, reachedEnd ? 0 : offset + index + 1);
         return claim;
       }
+    }
+    if (offset > 0 && candidates.length === 0 && page === 0) {
+      // Leases and completions can shorten the list between visits.
+      offset = 0;
+      continue;
     }
     offset += candidates.length;
     if (candidates.length < candidateLimit) {
@@ -2463,7 +2478,7 @@ export async function tryClaimCompactionRoom(
   try {
     return await db.transaction(async (tx) => {
       await tx.execute(
-        sql`SELECT id FROM rooms WHERE id = ${roomId} FOR UPDATE`,
+        sql`SELECT id FROM rooms WHERE id = ${roomId} FOR UPDATE NOWAIT`,
       );
     const stateRows = rowsFromExecute<{
       owner_id: string;
@@ -2515,7 +2530,7 @@ export async function tryClaimCompactionRoom(
         WHERE rjs.room_id = ${roomId}
           AND rjs.compaction_due_at IS NOT NULL
           AND rjs.rebuild_requested_at IS NULL
-        FOR UPDATE OF rjs
+        FOR UPDATE OF rjs NOWAIT
       `),
     );
       const state = stateRows[0];
@@ -2884,6 +2899,7 @@ export async function tryClaimCompactionRoom(
       };
     });
   } catch (error) {
+    if (isRetryableContention(error)) return null;
     if (!(error instanceof StenographerSourceRepresentationUnavailableError)) {
       throw error;
     }
@@ -3040,6 +3056,11 @@ export async function claimNextCompaction(
         compactionCandidateOffsets.set(db, reachedEnd ? 0 : offset + index + 1);
         return claim;
       }
+    }
+    if (offset > 0 && candidates.length === 0 && page === 0) {
+      // Leases and completions can shorten the list between visits.
+      offset = 0;
+      continue;
     }
     offset += candidates.length;
     if (candidates.length < candidateLimit) {
