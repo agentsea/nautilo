@@ -2243,6 +2243,15 @@ export async function createApp(options?: CreateAppOptions) {
             ensureSearchProjection: async (claim, signal) => (await resolveProtected()).ensureSearchProjection(claim, signal),
             openOrganizationAttempt: async (claim, signal) => (await resolveProtected()).openOrganizationAttempt!(claim, signal),
             loadOrganizerView: async (claim, signal) => (await resolveProtected()).loadOrganizerView(claim, signal),
+            // Protected evidence exists only inside the question-owned model
+            // gate, after family selection. Never classify it through the
+            // ordinary evidence readers before that gate opens.
+            resolveOrganizerBatchFamily: input => Promise.resolve(
+              input.claim.modelBatchFamilyKey !== undefined
+                  && input.claim.modelBatchFamilyKey !== "fresh"
+                ? `retained:${input.claim.modelBatchFamilyKey}`
+                : `isolated:${input.claim.recordRef}:${input.claim.generation}`,
+            ),
             resolveParentConflict: async operation => (await resolveProtected()).resolveParentConflict(operation),
             resolveDependencyLoss: async operation => (await resolveProtected()).resolveDependencyLoss(operation),
             invokeOrganizer: async (claim, prompt, signal, dependencies) => (await resolveProtected()).invokeOrganizer(claim, prompt, signal, dependencies),

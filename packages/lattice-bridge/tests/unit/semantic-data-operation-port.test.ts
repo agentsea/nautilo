@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import type {
-  DurableSleepClaim,
-  DurableSleepClaimOptions,
-  DurableSleepClaimResult,
-  DurableSleepSemanticPort,
-  DurableSleepWorkPort,
+import {
+  runDurableHierarchySleep,
+  type DurableSleepClaim,
+  type DurableSleepClaimOptions,
+  type DurableSleepClaimResult,
+  type DurableSleepSemanticPort,
+  type DurableSleepWorkPort,
 } from "@nautilo/reflection/durable";
 
 import {
@@ -103,6 +104,8 @@ function semanticPort(input: Readonly<{
   includeAttempt?: boolean;
   includeBatch?: boolean;
   includeCheckpoints?: boolean;
+  checkpointSave?: NonNullable<DurableSleepSemanticPort["organizerCheckpoints"]>["save"];
+  resolveBatchFamily?: (claim: DurableSleepClaim) => string;
 }>): DurableSleepSemanticPort {
   const call = (method: string) => input.calls.push(`${input.label}:${method}`);
   return {
@@ -113,7 +116,7 @@ function semanticPort(input: Readonly<{
               call("checkpoint-read");
               return null;
             },
-            save: async () => { call("checkpoint-save"); },
+            save: input.checkpointSave ?? (async () => { call("checkpoint-save"); }),
           },
         }
       : {}),
@@ -132,6 +135,12 @@ function semanticPort(input: Readonly<{
           },
         }
       : {}),
+    ...(input.resolveBatchFamily === undefined
+      ? {}
+      : {
+          resolveOrganizerBatchFamily: ({ claim: current }) =>
+            Promise.resolve(input.resolveBatchFamily!(current)),
+        }),
     resolveParentConflict: async () => {
       call("parent-conflict");
       return { status: "not_applicable" };
@@ -198,6 +207,141 @@ const HIERARCHY_BUDGET = Object.freeze({
   maxStatementCharacters: 1_024,
 });
 
+function organizerView(current: DurableSleepClaim) {
+  const snapshot = (recordRef: string) => ({
+    recordRef,
+    observedContentFingerprint: `fingerprint:${recordRef}`,
+    posture: "derived" as const,
+    anchors: ["room:wrapped-runtime"],
+    statement: `Evidence ${recordRef}`,
+    sourceRefs: [],
+    childRecordRefs: [],
+    structuralHeight: 0,
+    lifecycle: "current" as const,
+  });
+  return {
+    status: "ready" as const,
+    view: {
+      changed: {
+        handle: "R1",
+        snapshot: snapshot(current.recordRef),
+        dependency: { kind: "record" as const, recordRef: current.recordRef },
+      },
+      candidates: [{
+        handle: "R2",
+        snapshot: snapshot(`neighbor:${current.recordRef}`),
+        dependency: {
+          kind: "record" as const,
+          recordRef: `neighbor:${current.recordRef}`,
+        },
+      }],
+      existingParents: [],
+      maxSelectedChildren: 2,
+    },
+  };
+}
+
+async function runWrappedOrganizerScenario(input: Readonly<{
+  policy: LiveShadowEncryptionTransitionPolicy;
+  representation: "ordinary" | "protected";
+  family: (claim: DurableSleepClaim) => string;
+}>): Promise<Readonly<{
+  outboundCalls: number;
+  ordinaryCheckpointWrites: number;
+  completed: number;
+}>> {
+  const claims = [
+    claim(`${input.representation}-batch-a`, "organization"),
+    claim(`${input.representation}-batch-b`, "organization"),
+  ];
+  const queue = [...claims];
+  const calls: string[] = [];
+  let ordinaryCheckpointWrites = 0;
+  const ordinary = semanticPort({
+    calls,
+    label: "ordinary",
+    includeAttempt: true,
+    includeCheckpoints: true,
+    checkpointSave: async items => {
+      ordinaryCheckpointWrites += items.length;
+      return items.map(item => item.claim);
+    },
+    resolveBatchFamily: input.family,
+  });
+  const protectedSemantic = semanticPort({
+    calls,
+    label: "protected",
+    includeAttempt: true,
+    ...(input.representation === "protected"
+      ? { resolveBatchFamily: input.family }
+      : {}),
+  });
+  const selected = input.representation === "ordinary"
+    ? ordinary
+    : protectedSemantic;
+  selected.loadOrganizerView = current => Promise.resolve(organizerView(current));
+  selected.applyProposal = async () => ({
+    status: "applied",
+    operation: "no_change",
+    replayed: false,
+    usage: {
+      modelCalls: 0,
+      visitedRecords: 0,
+      createdRecords: 0,
+      traversalWork: 0,
+    },
+  });
+  let outboundCalls = 0;
+  const paid: NonNullable<DurableSleepSemanticPort["invokeOrganizerBatch"]> =
+    async batch => {
+      outboundCalls += 1;
+      return JSON.stringify({
+        answers: batch.map((_, index) => ({
+          question: `Q${index + 1}`,
+          proposal: { operation: "no_change" },
+        })),
+      });
+    };
+  selected.invokeOrganizerBatch = paid;
+  const ports = bindReflectionSemanticDataOperationPort({
+    policy: policyBinding({ policy: input.policy, calls }),
+    work: workPort({
+      next: async () => {
+        const current = queue.shift();
+        return current === undefined
+          ? { status: "empty" }
+          : {
+              status: "claimed",
+              claim: current,
+              executionRepresentation: input.representation,
+              maximumStage: "organization",
+            };
+      },
+    }),
+    ordinary,
+    protected: {
+      ensureAuthority: protectedSemantic.ensureAuthority.bind(protectedSemantic),
+      semantic: protectedSemantic,
+    },
+    invokePreparedOrganizerBatch: paid,
+  });
+  const result = await runDurableHierarchySleep({
+    work: ports.work,
+    semantic: ports.semantic,
+    budget: {
+      maxWorkItems: 2,
+      hierarchy: {
+        maxModelCalls: 8,
+        maxVisitedRecords: 32,
+        maxCreatedRecords: 8,
+        maxTraversalWork: 32,
+        maxStatementCharacters: 4_096,
+      },
+    },
+  });
+  return { outboundCalls, ordinaryCheckpointWrites, completed: result.completed };
+}
+
 describe("Reflection semantic data operation port", () => {
   test("Plain routes Organizer checkpoint reads and saves through policy revalidation", async () => {
     const selected = claim("plain-checkpoint", "organization");
@@ -223,10 +367,10 @@ describe("Reflection semantic data operation port", () => {
     calls.length = 0;
 
     expect(await ports.semantic.organizerCheckpoints?.read(selected)).toBeNull();
-    await ports.semantic.organizerCheckpoints?.save([{
+    expect(await ports.semantic.organizerCheckpoints?.save([{
       claim: selected,
       checkpoint: { proposal: { operation: "no_change" } },
-    }]);
+    }])).toEqual([selected]);
 
     expect(calls).toEqual([
       "revalidate:1",
@@ -272,10 +416,10 @@ describe("Reflection semantic data operation port", () => {
       calls.length = 0;
 
       expect(await ports.semantic.organizerCheckpoints?.read(selected)).toBeNull();
-      await ports.semantic.organizerCheckpoints?.save([{
+      expect(await ports.semantic.organizerCheckpoints?.save([{
         claim: selected,
         checkpoint: { proposal: { operation: "no_change" } },
-      }]);
+      }])).toEqual([selected]);
 
       expect(calls).not.toContain("ordinary:checkpoint-read");
       expect(calls).not.toContain("ordinary:checkpoint-save");
@@ -318,6 +462,136 @@ describe("Reflection semantic data operation port", () => {
 
     expect(calls).not.toContain("ordinary:checkpoint-read");
     expect(calls).not.toContain("ordinary:checkpoint-save");
+  });
+
+  test("one stale policy sibling cannot discard another paid checkpoint", async () => {
+    const stale = claim("checkpoint-stale-sibling", "organization");
+    const current = claim("checkpoint-current-sibling", "organization");
+    const queue = [stale, current];
+    const validTokens = new Set([1, 2]);
+    const calls: string[] = [];
+    const saved: string[] = [];
+    const policy = policyBinding({
+      policy: POLICIES.plain,
+      validTokens,
+      calls,
+    });
+    const ordinary = semanticPort({
+      calls,
+      label: "ordinary",
+      includeCheckpoints: true,
+      checkpointSave: async items => {
+        saved.push(...items.map(item => item.claim.recordRef));
+        return items.map(item => item.claim);
+      },
+    });
+    const ports = bindReflectionSemanticDataOperationPort({
+      policy,
+      work: workPort({
+        next: async () => ({
+          status: "claimed",
+          claim: queue.shift()!,
+          executionRepresentation: "ordinary",
+          maximumStage: "organization",
+        }),
+      }),
+      ordinary,
+      protected: semanticPort({ calls, label: "protected" }),
+    });
+    await ports.work.claimNext();
+    policy.token = 2;
+    await ports.work.claimNext();
+    validTokens.delete(1);
+
+    expect(await ports.semantic.organizerCheckpoints!.save([
+      { claim: stale, checkpoint: { proposal: { operation: "no_change" } } },
+      { claim: current, checkpoint: { proposal: { operation: "no_change" } } },
+    ])).toEqual([current]);
+    expect(saved).toEqual([current.recordRef]);
+  });
+
+  test("wrapped ordinary runtime preserves compatible batches and splits mixed payers", async () => {
+    expect(await runWrappedOrganizerScenario({
+      policy: POLICIES.plain,
+      representation: "ordinary",
+      family: () => "payer:a",
+    })).toEqual({
+      outboundCalls: 1,
+      ordinaryCheckpointWrites: 2,
+      completed: 2,
+    });
+    expect(await runWrappedOrganizerScenario({
+      policy: POLICIES.plain,
+      representation: "ordinary",
+      family: current => current.recordRef.endsWith("a") ? "payer:a" : "payer:b",
+    })).toEqual({
+      outboundCalls: 2,
+      ordinaryCheckpointWrites: 2,
+      completed: 2,
+    });
+  });
+
+  test("strict protected runtime isolates fresh questions and never writes ordinary checkpoints", async () => {
+    expect(await runWrappedOrganizerScenario({
+      policy: POLICIES.strict,
+      representation: "protected",
+      family: current => `isolated:${current.recordRef}:${current.generation}`,
+    })).toEqual({
+      outboundCalls: 2,
+      ordinaryCheckpointWrites: 0,
+      completed: 2,
+    });
+  });
+
+  test("protected family fallback isolates fresh claims but preserves retained grouping", async () => {
+    const freshA = claim("protected-fresh-a", "organization");
+    const freshB = claim("protected-fresh-b", "organization");
+    const retainedA = Object.freeze({
+      ...claim("protected-retained-a", "organization"),
+      modelBatchFamilyKey: "accepted-family",
+    });
+    const retainedB = Object.freeze({
+      ...claim("protected-retained-b", "organization"),
+      modelBatchFamilyKey: "accepted-family",
+    });
+    const queue = [freshA, freshB, retainedA, retainedB];
+    const calls: string[] = [];
+    const ordinary = semanticPort({
+      calls,
+      label: "ordinary",
+      resolveBatchFamily: () => {
+        calls.push("ordinary:batch-family");
+        return "ordinary-must-not-be-used";
+      },
+    });
+    const protectedSemantic = semanticPort({ calls, label: "protected" });
+    const ports = bindReflectionSemanticDataOperationPort({
+      policy: policyBinding({ policy: POLICIES.strict, calls }),
+      work: workPort({
+        next: async () => ({
+          status: "claimed",
+          claim: queue.shift()!,
+          executionRepresentation: "protected",
+          maximumStage: "organization",
+        }),
+      }),
+      ordinary,
+      protected: {
+        ensureAuthority: protectedSemantic.ensureAuthority.bind(protectedSemantic),
+        semantic: protectedSemantic,
+      },
+    });
+    for (let index = 0; index < 4; index += 1) await ports.work.claimNext();
+    const keys = await Promise.all(
+      [freshA, freshB, retainedA, retainedB].map(current =>
+        ports.semantic.resolveOrganizerBatchFamily!({
+          claim: current,
+          modelExposureDependencies: undefined,
+        })),
+    );
+    expect(keys[0]).not.toBe(keys[1]);
+    expect(keys[2]).toBe(keys[3]);
+    expect(calls).not.toContain("ordinary:batch-family");
   });
 
   test.each([
