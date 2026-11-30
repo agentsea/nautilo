@@ -64,6 +64,7 @@ export const SENSITIVE_TABLES = [
   "reflection_record_publications",
   // rebuildable authority projections are likewise product-owned.
   "reflection_record_authority_closure",
+  "reflection_record_cold_proof_cells",
   "reflection_record_authority_projections",
   "reflection_record_authority_alternatives",
   "reflection_record_authority_changes",

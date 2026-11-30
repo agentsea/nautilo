@@ -21,9 +21,9 @@ async function source(path: string): Promise<string> {
 
 describe("manual Memory recovery encryption review", () => {
   test("classifies only the exact new operational metadata surfaces", () => {
-    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(37);
-    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(37);
-    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(39);
+    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(64);
+    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(64);
+    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(66);
 
     for (const entry of REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE) {
       expect(validateCoverageEntry(entry)).toEqual({ ok: true });
@@ -51,8 +51,18 @@ describe("manual Memory recovery encryption review", () => {
       additionalAuthenticatedData: "nautilo-reflection-authority-checkpoint-v1",
       maximumStoredBytes: 3_407_872,
     });
+    const coldCell = REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE.find(entry =>
+      entry.locator === "public.reflection_record_cold_proof_cells.sealed_value"
+    );
+    expect(coldCell).toMatchObject({
+      classification: "server_encrypted", keyCustody: "server_instance_commitment_key",
+      maximumStoredBytes: 262_144, supportsEncryptedMode: false, algorithm: "AES-256-GCM",
+    });
+    expect(new Set(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE
+      .filter(entry => entry.surface === "db").map(entry => entry.locator)))
+      .toEqual(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS));
     expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE.filter((entry) =>
-      entry !== checkpoint
+      entry !== checkpoint && entry !== coldCell
     ).every((entry) => entry.classification === "bounded_metadata")).toBe(true);
 
     const allowlist = REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE.flatMap(

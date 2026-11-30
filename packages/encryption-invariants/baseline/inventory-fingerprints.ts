@@ -24,10 +24,10 @@ export const SOURCE_ALARM_BASELINE = {
 // migration inventory pins those exact generated SQL and snapshot bytes and
 // proves the earlier schema/snapshot tree remains byte-identical without a DB.
 export const MIGRATION_TREE_BASELINE = {
-  "migrations": 405,
-  "snapshots": 376,
-  "tip": 404,
-  "sha256": "252275a1c65546cc11189de113f8ede32933e1bcb817fef42af0635679028511"
+  "migrations": 406,
+  "snapshots": 377,
+  "tip": 405,
+  "sha256": "2990be3bcf6fcddf1c28493ed2eb3962640d03865f9c72cdd8020823db1c8565"
 } as const;
 
 /**

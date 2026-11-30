@@ -104,6 +104,14 @@ const JOURNAL_FIELDS = [
 ] as const;
 
 const REFLECTION_TABLE = "public.reflection_record_semantic_work";
+const DEFERRED_TABLE = "public.memory_recovery_deferred_items";
+const DEFERRED_FIELDS = ["request_id", "processor", "candidate", "after", "retry_at"] as const;
+const EFFECT_TABLE = "public.memory_review_effect_deliveries";
+const EFFECT_FIELDS = ["id", "receipt_id", "sequence", "effect_id", "claim_id", "lease_until", "retry_at", "attempt_count", "delivered_at", "last_failure_code", "created_at"] as const;
+const TURN_TABLE = "public.memory_review_turns";
+const TURN_FIELDS = ["hold_fingerprint", "failure_count"] as const;
+const COLD_TABLE = "public.reflection_record_cold_proof_cells";
+const COLD_FIELDS = ["root_record_id", "generation", "kind", "cell_key", "expires_at"] as const;
 const REFLECTION_CHECKPOINT = `${REFLECTION_TABLE}.organizer_proposal_checkpoint`;
 const REFLECTION_FIELDS = [
   "manual_recovery_authorized_at",
@@ -172,8 +180,8 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
   }),
   ...metadataEntries({
     id: "deferred",
-    table: "public.memory_recovery_deferred_items",
-    fields: ["request_id", "processor", "candidate", "after", "retry_at"],
+    table: DEFERRED_TABLE,
+    fields: DEFERRED_FIELDS,
     owner: "packages/server",
     readers: ["packages/server/src/lib/manual-memory-recovery.ts"],
     writers: ["packages/server/src/lib/manual-memory-recovery.ts"],
@@ -184,8 +192,8 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
   }),
   ...metadataEntries({
     id: "effect-delivery",
-    table: "public.memory_review_effect_deliveries",
-    fields: ["id", "receipt_id", "sequence", "effect_id", "claim_id", "lease_until", "retry_at", "attempt_count", "delivered_at", "last_failure_code", "created_at"],
+    table: EFFECT_TABLE,
+    fields: EFFECT_FIELDS,
     owner: "packages/runtime",
     readers: ["packages/runtime/src/memory-review/repository.ts"],
     writers: ["packages/runtime/src/memory-review/repository.ts"],
@@ -196,8 +204,8 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
   }),
   ...metadataEntries({
     id: "turn-hold",
-    table: "public.memory_review_turns",
-    fields: ["hold_fingerprint", "failure_count"],
+    table: TURN_TABLE,
+    fields: TURN_FIELDS,
     owner: "packages/runtime",
     readers: ["packages/runtime/src/memory-review/repository.ts"],
     writers: ["packages/runtime/src/memory-review/repository.ts"],
@@ -297,6 +305,43 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
     ],
   },
   ...metadataEntries({
+    id: "cold-authority-proof",
+    table: COLD_TABLE,
+    fields: COLD_FIELDS,
+    owner: "packages/reflection-bridge",
+    readers: ["packages/reflection-bridge/src/server/postgres-cold-authority-proof.ts"],
+    writers: ["packages/reflection-bridge/src/server/postgres-cold-authority-proof.ts"],
+    retention: "Removed on settlement, invalidation, expiry, or deletion of the owning semantic work.",
+    tests: ["packages/reflection-bridge/tests/unit/cold-authority-proof.test.ts"],
+    reason: "Product-only coordinates identify the root, generation, closed cell kind, opaque cell key and expiry needed for bounded continuation and cleanup.",
+    includeTable: true,
+  }),
+  {
+    id: "db.manual-memory-recovery.cold-authority-proof-cell",
+    surface: "db",
+    locator: `${COLD_TABLE}.sealed_value`,
+    owner: "packages/reflection-bridge",
+    readers: ["packages/reflection-bridge/src/server/postgres-cold-authority-proof.ts"],
+    writers: ["packages/reflection-bridge/src/server/postgres-cold-authority-proof.ts"],
+    migrationState: "ciphertext_only",
+    retention: "Temporary proof fragments expire and cascade with the owning work.",
+    testEvidence: ["packages/reflection-bridge/tests/unit/cold-authority-proof.test.ts", SECURITY_TEST],
+    classification: "server_encrypted",
+    representationScope: "ordinary_only",
+    supportsEncryptedMode: false,
+    keyCustody: "server_instance_commitment_key",
+    keyDerivation: "SHA-256 derives the AES key in the nautilo-reflection-authority-checkpoint-key-v1 domain from the instance commitment key.",
+    algorithm: "AES-256-GCM",
+    envelopeVersion: 1,
+    nonceBytes: 12,
+    authenticationTagBytes: 16,
+    additionalAuthenticatedData: "nautilo-reflection-authority-checkpoint-v1",
+    maximumStoredBytes: 262_144,
+    plaintextContents: "An epoch, traversal coordinates, evidence stamps or verified leaf handles, bound to the owning root, generation, epoch, cell kind and key.",
+    lifecycle: "The leased worker authenticates each sealed fragment and revalidates dependencies before installing any completed proof.",
+    clearConditions: ["Completed or invalidated proof.", "Expired generation.", "Deletion of the owning semantic work."],
+  },
+  ...metadataEntries({
     id: "reflection-checkpoint-resume",
     table: REFLECTION_TABLE,
     fields: ["organizer_proposal_resumed_at"],
@@ -353,5 +398,13 @@ export const MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS = [
   ...JOURNAL_FIELDS.map((field) => `${JOURNAL_TABLE}.${field}`),
   ...REFLECTION_FIELDS.map((field) => `${REFLECTION_TABLE}.${field}`),
   REFLECTION_CHECKPOINT,
+  DEFERRED_TABLE,
+  ...DEFERRED_FIELDS.map(field => `${DEFERRED_TABLE}.${field}`),
+  EFFECT_TABLE,
+  ...EFFECT_FIELDS.map(field => `${EFFECT_TABLE}.${field}`),
+  ...TURN_FIELDS.map(field => `${TURN_TABLE}.${field}`),
+  COLD_TABLE,
+  ...COLD_FIELDS.map(field => `${COLD_TABLE}.${field}`),
+  `${COLD_TABLE}.sealed_value`,
   `${REFLECTION_TABLE}.organizer_proposal_resumed_at`,
 ] as const;
