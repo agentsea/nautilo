@@ -68,6 +68,16 @@ afterEach(cleanup);
 const show = () => render(<MemoryRouter><MemoryRecoveryCard /></MemoryRouter>);
 
 describe("MemoryRecoveryCard", () => {
+  test("explains present source and capacity holds even when another review is due", () => {
+    const status = memoryFixture();
+    const summary = summarizeMemory({ ...status, current: { ...status.current, due: 1 },
+      heldTurns: { sourceChanged: 3, inputTooLarge: 1 } });
+    expect(summary.state).toBe("needs_attention");
+    expect(summary.detail).toContain("3 held for unavailable sources");
+    expect(summary.detail).toContain("1 turn exceeds");
+    expect(summarizeMemory({ ...status, heldTurns: { sourceChanged: 0, inputTooLarge: 0 } }).state)
+      .toBe(summarizeMemory(status).state);
+  });
   test("shows a server-wide read-only summary without Room, job, or model controls", async () => {
     const view = show();
     await waitFor(() => expect(view.getByTestId("memory-recovery-summary")).toBeTruthy());
@@ -95,6 +105,17 @@ describe("MemoryRecoveryCard", () => {
     } finally {
       await act(async () => slow.resolve(reflectionFixture()));
     }
+  });
+
+  test("shows partial admissions on the original request while busy candidates wait", async () => {
+    latest.mockResolvedValueOnce({ run: { ...receipt, stenographer: null,
+      progress: { stenographer: { queued: 100, held: 1, revisiting: true } },
+    } });
+    const view = show();
+    await waitFor(() => expect(view.getByRole("status").textContent).toContain(
+      "100 queued · 1 held so far. Waiting to reassess busy items.",
+    ));
+    expect(recover).not.toHaveBeenCalled();
   });
 
   test("keeps available processors visible when one status read fails", async () => {

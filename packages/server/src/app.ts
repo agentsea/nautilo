@@ -2732,7 +2732,7 @@ export async function createApp(options?: CreateAppOptions) {
     },
   });
   memoryStatusRoutes(app, { ...memoryReviewRuntime, recovery: {
-    latest: () => manualMemoryRecovery.latest(),
+    latest: includeProgress => manualMemoryRecovery.latest(includeProgress),
     request: input => manualMemoryRecovery.request(input),
   } });
   stenographerStatusRoutes(app, {

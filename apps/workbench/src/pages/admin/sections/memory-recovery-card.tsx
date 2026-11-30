@@ -184,11 +184,19 @@ function reflectionHealth(status: ReflectionAdminStatus): RecoverySummary {
 
 export function summarizeMemory(status: MemoryAdminStatus): RecoverySummary {
   if (!status.enabled) return { state: "paused", detail: "Automatic Memory review is paused; pending conversation is preserved." };
+  if (!status.model.available) return { state: "needs_attention", detail: "Select an available Memory review model in Server Models." };
+  if (!status.encryption.available) return { state: "waiting", detail: "Waiting for authorized processing access." };
+  const holds = status.heldTurns;
+  if (holds && (holds.sourceChanged > 0 || holds.inputTooLarge > 0)) {
+    const reasons = [
+      holds.sourceChanged > 0 && `${holds.sourceChanged.toLocaleString()} held for unavailable sources. Processing can resume when the original sources are available.`,
+      holds.inputTooLarge > 0 && `${holds.inputTooLarge.toLocaleString()} ${holds.inputTooLarge === 1 ? "turn exceeds" : "turns exceed"} the review input budget. Check the configured review model's capacity.`,
+    ].filter(Boolean);
+    return { state: "needs_attention", detail: reasons.join(" ") };
+  }
   if (status.current.blocked > 0 || status.health === "degraded" || status.health === "unavailable") {
     return { state: "needs_attention", detail: "Memory details show the current blocked reviews and their recorded failures." };
   }
-  if (!status.model.available) return { state: "waiting", detail: "Waiting for an effective Memory model in Server Models." };
-  if (!status.encryption.available) return { state: "waiting", detail: "Waiting for authorized processing access." };
   const active = memoryActiveWork(status);
   if (active > 0) return { state: "catching_up", detail: "Memory review or follow-up work is queued, retrying, or processing automatically." };
   if (status.current.accumulating > 0 || status.trackedSince === null || status.health === "waiting") {
@@ -214,7 +222,11 @@ function ProcessorRow({ name, href, summary }: { name: string; href: string; sum
   );
 }
 
-function admissionText(lane: MemoryRecoveryLaneResult | null): string {
+function admissionText(lane: MemoryRecoveryLaneResult | null, progress?: { queued: number; held: number; revisiting: boolean }): string {
+  if (lane === null && progress) {
+    const remaining = progress.revisiting ? "Waiting to reassess busy items" : "Assessing remaining items";
+    return `${progress.queued.toLocaleString()} queued · ${progress.held.toLocaleString()} held so far. ${remaining}.`;
+  }
   if (lane === null) return "Request in progress";
   if (lane.state === "paused") return "Assessment paused by server policy. Earlier batches may already be queued.";
   if (lane.state === "unavailable") return "Assessment incomplete. Earlier batches may already be queued. Use Recover all memory to assess the remaining failures.";
@@ -300,7 +312,7 @@ function OperatorMemoryRecoveryCard({ operatorId }: { operatorId: string | null 
       } }));
       return reflectionActiveWork(value) > 0;
     });
-    void read("memory", signal => apiClient.admin.memoryStatus.get({ signal }), value => {
+    void read("memory", signal => apiClient.admin.memoryStatus.get({ signal, includeRecovery: true }), value => {
       const completed = value.last24h.completedReviews;
       setSummaries(previous => ({ ...previous, memory: {
         ...summarizeMemory(value),
@@ -308,7 +320,7 @@ function OperatorMemoryRecoveryCard({ operatorId }: { operatorId: string | null 
       } }));
       return memoryActiveWork(value) > 0;
     });
-    void read("receipt", signal => apiClient.admin.memoryRecovery.latest({ signal }), value => {
+    void read("receipt", signal => apiClient.admin.memoryRecovery.latest({ signal, includeProgress: true }), value => {
       setRun(value.run);
       setReceiptKnown(true);
       return value.run !== null && [value.run.stenographer, value.run.reflection, value.run.memory].some(lane => lane === null);
@@ -396,7 +408,7 @@ function OperatorMemoryRecoveryCard({ operatorId }: { operatorId: string | null 
       {run ? <div role="status" className="mt-3 text-xs">
         <p className="font-semibold">Last recovery request · {new Date(run.observedThrough).toLocaleString()}</p>
         <ul className="mt-1 text-foreground-muted">
-          {(["stenographer", "reflection", "memory"] as const).map(lane => <li key={lane}><span className="capitalize">{lane}</span> — {admissionText(run[lane])}</li>)}
+          {(["stenographer", "reflection", "memory"] as const).map(lane => <li key={lane}><span className="capitalize">{lane}</span> — {admissionText(run[lane], run.progress?.[lane])}</li>)}
         </ul>
         <p className="mt-1 text-foreground-muted">The counts below show activity across the server, including work started outside this request.</p>
       </div> : null}

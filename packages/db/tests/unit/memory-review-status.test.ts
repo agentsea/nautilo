@@ -26,7 +26,7 @@ test("status uses exact scope, source-order barrier, published outcomes, and typ
   const { sql: query, params } = new PgDialect().sqlToQuery(buildMemoryReviewStatusQuery(input));
   expect(query).toContain("PARTITION BY session_id, agent_id, owner_id, access_scope");
   expect(query).toContain("review_segment");
-  expect(query).toContain("failure_code = 'provider_outcome_unknown'");
+  expect(query).toContain("failure_code IN ('provider_outcome_unknown','source_changed','input_too_large')");
   expect(query).toContain("state = 'completed' AND failure_code IS NULL");
   expect(query).toContain("first_message_id < barrier");
   expect(query).toContain("outcome = 'published'");

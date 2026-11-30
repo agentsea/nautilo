@@ -183,7 +183,7 @@ export function createServerMemoryReviewRuntime(
     },
     async stop() { stopped = true; await worker?.stop(); },
     wake() { worker?.wake(); },
-    async queryStatus(input: Pick<MemoryReviewStatusInput, "now" | "since" | "until">) {
+    async queryStatus(input: Pick<MemoryReviewStatusInput, "now" | "since" | "until" | "includeRecovery">) {
       const policy = await getEncryptionTransitionPolicy(getServerDirectDb());
       const mode = policy.mode === "plaintext_only" ? "ordinary" : policy.shadowBehavior;
       return queryMemoryReviewStatus(getServerDirectDb(), { ...input, enabled: await enabled(),

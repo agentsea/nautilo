@@ -1,5 +1,6 @@
 import { describe, expect, mock, test } from "bun:test";
 import Fastify from "fastify";
+import type { MemoryRecoveryRun } from "@nautilo/types";
 import { memoryStatusRoutes } from "../../src/routes/memory-status";
 
 function fixture() {
@@ -15,7 +16,8 @@ function fixture() {
   >[0]) => "queued" as const);
   const requestId = "11111111-1111-4111-8111-111111111111";
   const report = { requestId, observedThrough: new Date().toISOString(), stenographer: { state: "assessed" as const, queued: 1, held: 0 }, reflection: null, memory: null };
-  const recovery = { latest: mock(async () => report), request: mock(async (_input: { requestId: string; authorizedBy: string; now: Date }) => report) };
+  const recovery = { latest: mock(async (includeProgress?: boolean) => includeProgress ? { ...report,
+    progress: { reflection: { queued: 5, held: 1, revisiting: true } } } : report), request: mock(async (_input: { requestId: string; authorizedBy: string; now: Date }) => report) };
   memoryStatusRoutes(app, {
     queryStatus, retryFailed, requestModelRecovery, recovery,
     getCapabilities: async (id) => id === "reader" ? ["read_server_settings"] : id === "operator" ? ["manage_server_operations"] : [],
@@ -78,6 +80,8 @@ describe("Memory operational routes", () => {
       expect(recovery.request).not.toHaveBeenCalled();
       const read = await app.inject({ url, headers: { "x-user": "reader" } });
       expect(read.json()).toEqual({ run: report });
+      const partial = await app.inject({ url: url + "?progress=1", headers: { "x-user": "reader" } });
+      expect(partial.json<{ run: MemoryRecoveryRun }>().run.progress).toEqual({ reflection: { queued: 5, held: 1, revisiting: true } });
       expect((await app.inject({ method, url, headers, payload })).json()).toEqual(report);
       expect(recovery.request.mock.calls[0]?.[0]).toMatchObject({ requestId: report.requestId, authorizedBy: "operator" });
       expect(recovery.request.mock.calls[0]?.[0].now).toBeInstanceOf(Date);
