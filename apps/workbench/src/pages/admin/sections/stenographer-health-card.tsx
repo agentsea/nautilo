@@ -179,6 +179,9 @@ function StatusBody({
         <Fact label="Accumulating" value={formatCount(current.accumulatingRooms)} />
         <Fact label="Processing" value={formatCount(current.processingRooms)} />
         <Fact label="Due" value={formatCount(current.dueRooms)} />
+        {status.disabledSourceOwnerRooms !== undefined && status.disabledSourceOwnerRooms > 0 && (
+          <Fact label="Waiting for disabled source owner" value={formatCount(status.disabledSourceOwnerRooms)} />
+        )}
         <Fact label="Retrying" value={formatCount(current.retryingRooms)} />
         <Fact label="Stale leases" value={formatCount(current.staleLeases)} />
         <Fact
@@ -327,7 +330,7 @@ export function StenographerHealthCard() {
     setLoading(true);
     setError(null);
     const [statusResult, protectionResult] = await Promise.allSettled([
-      apiClient.admin.stenographerStatus.get({ includeRecovery: true }),
+      apiClient.admin.stenographerStatus.get({ includeRecovery: true, includeAuthorityHolds: true }),
       apiClient.admin.stenographerStatus.getProtection(),
     ]);
     if (statusResult.status === "fulfilled") {

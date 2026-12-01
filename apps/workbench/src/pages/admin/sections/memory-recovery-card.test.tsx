@@ -275,6 +275,18 @@ describe("MemoryRecoveryCard", () => {
     );
   });
 
+  test("shows disabled source owners separately from runnable Rooms", () => {
+    const status = { ...stenographerFixture(), disabledSourceOwnerRooms: 2 };
+    expect(summarizeStenographer(status)).toMatchObject({
+      state: "catching_up", counts: expect.stringContaining("2 Rooms are waiting"),
+    });
+    const waiting = summarizeStenographer({ ...status,
+      current: { ...status.current, processingRooms: 0, retryingRooms: 0 },
+    });
+    expect(waiting.state).toBe("waiting");
+    expect(waiting.detail).toContain("when source access is restored");
+  });
+
   test("refreshes all processor summaries", async () => {
     const view = show();
     await waitFor(() => expect(getMemory).toHaveBeenCalledTimes(1));
@@ -284,6 +296,7 @@ describe("MemoryRecoveryCard", () => {
     expect(getStenographer).toHaveBeenLastCalledWith({
       includeRecovery: true,
       includeRecoverySources: true,
+      includeAuthorityHolds: true,
       signal: expect.any(AbortSignal),
     });
     expect(getReflection).toHaveBeenCalledTimes(2);

@@ -15,6 +15,7 @@ export interface StenographerStatusQueryInput {
   until: Date;
   includeRecovery?: boolean;
   includeRecoverySources?: boolean;
+  includeAuthorityHolds?: boolean;
 }
 
 /**
@@ -77,11 +78,12 @@ export function stenographerStatusRoutes(
     });
   const now = deps.now ?? (() => new Date());
 
-  app.get<{ Querystring: { recovery?: string; sources?: string } }>("/api/admin/stenographer-status", async (request, reply) => {
+  app.get<{ Querystring: { recovery?: string; sources?: string; holds?: string } }>("/api/admin/stenographer-status", async (request, reply) => {
     if (!(await requireServerSettingsRead(request, reply, hasCapability))) return;
 
     const includeRecovery = request.query.recovery === "1";
     const includeRecoverySources = includeRecovery && request.query.sources === "1";
+    const includeAuthorityHolds = includeRecovery && request.query.holds === "1";
     const until = now();
     const since = new Date(until.getTime() - STENOGRAPHER_STATUS_WINDOW_MS);
 
@@ -92,11 +94,15 @@ export function stenographerStatusRoutes(
         until,
         ...(includeRecovery ? { includeRecovery } : {}),
         ...(includeRecoverySources ? { includeRecoverySources } : {}),
+        ...(includeAuthorityHolds ? { includeAuthorityHolds } : {}),
       });
       const parsed = stenographerAdminStatusSchema.parse(status);
-      if (includeRecoverySources) return reply.send(parsed);
-      const { staleAuthorizedSourceRooms: _staleAuthorizedSourceRooms, ...legacyStatus } = parsed;
-      return reply.send(legacyStatus);
+      const { staleAuthorizedSourceRooms, disabledSourceOwnerRooms, ...statusFields } = parsed;
+      return reply.send({
+        ...statusFields,
+        ...(includeRecoverySources ? { staleAuthorizedSourceRooms } : {}),
+        ...(includeAuthorityHolds ? { disabledSourceOwnerRooms } : {}),
+      });
     } catch {
       return reply.code(500).send({ error: "Stenographer status unavailable" });
     }

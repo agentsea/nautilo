@@ -7,6 +7,11 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Reflection can verify an intact oversized Room message or Memory entry without
+  sending its body to a model. Journal rebuilds can advance when older events
+  fill the prompt. Stenographer shows when extraction is waiting for a disabled
+  source owner and resumes eligible work when access returns.
+
 - Update process-spawning dependencies to the patched cross-spawn 7.1.0 release.
 
 - Delete a heading with the HTML text editor’s trash button and restore it with Undo.
