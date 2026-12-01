@@ -35,6 +35,8 @@ export const SENSITIVE_TABLES = [
   // must never inspect or mutate the diagnostic rows directly.
   "memory_review_model_recoveries",
   "memory_recovery_runs",
+  "memory_recovery_deferred_items",
+  "memory_review_effect_deliveries",
   "room_journal_model_recoveries",
   "protected_task_run_output_bindings",
   "task_run_message_associations",
@@ -62,6 +64,7 @@ export const SENSITIVE_TABLES = [
   "reflection_record_publications",
   // rebuildable authority projections are likewise product-owned.
   "reflection_record_authority_closure",
+  "reflection_record_cold_proof_cells",
   "reflection_record_authority_projections",
   "reflection_record_authority_alternatives",
   "reflection_record_authority_changes",

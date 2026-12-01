@@ -14,6 +14,7 @@ import type {
   AuthorityReconciliationPorts,
   AuthorityProjectionStorePort,
   CurrentAuthorityProjection,
+  MaterializedAccessAudience,
 } from "./authority-contracts";
 import {
   readAuthorityReconciliationContinuation,
@@ -31,6 +32,9 @@ import type {
   SameRoomSemanticBindingPort,
 } from "./durable-semantic-composition";
 import type { RecordSearchCommitmentPort } from "./record-search-composition";
+
+import { advanceColdAuthorityProof, type ColdProofStore } from "./cold-authority-proof";
+export { PostgresColdAuthorityProof } from "./postgres-cold-authority-proof";
 
 const AUTHORITY_WORK_MAXIMUM = 256;
 
@@ -76,6 +80,7 @@ function projectionMatches(
 export class DurableRecordSemanticReadiness
 implements DurableSemanticReadinessPort {
   constructor(private readonly ports: Readonly<{
+    coldProof?: ColdProofStore;
     repository: RecordRepositoryPort;
     bindings: SameRoomSemanticBindingPort;
     eligibility: ProjectedAuthorityEligibility;
@@ -90,7 +95,7 @@ implements DurableSemanticReadinessPort {
 
   async ensureAuthority(
     claim: DurableSleepClaim,
-    _signal?: AbortSignal,
+    signal?: AbortSignal,
   ): Promise<DurableSleepReadinessResult> {
     const existing = await this.ports.authorityProjections.readCurrent(
       claim.recordRef,
@@ -169,6 +174,41 @@ implements DurableSemanticReadinessPort {
     // Generic encrypted Record dependencies are not public metadata. The native
     // Stenographer bootstrap is performed by its source-owned metadata adapter.
     if (existing === null && this.ports.authorityReconciliation.selection.selectedRepresentation === "protected") {
+      return unavailable("authority_unavailable");
+    }
+    if (existing === null && this.ports.coldProof) {
+      const repairs: Parameters<MissingTerminalStructuralDependencyRepairPort["repairMissingTerminalStructuralDependency"]>[0][] = [];
+      const proof = this.ports.coldProof;
+      let requestedAudience: readonly string[] | undefined;
+      const advance = (access?: MaterializedAccessAudience) => proof.run(claim, cells => advanceColdAuthorityProof(
+        claim.recordRef, cells, {
+          materialize: humans => {
+            if (access && humans.length === access.humanRefs.length
+              && humans.every((id, index) => id === access.humanRefs[index])) return Promise.resolve(access);
+            requestedAudience = humans;
+            return Promise.resolve(null);
+          },
+          repairSunset: (parent, child) => {
+            repairs.push({parentRecordRef: parent.recordRef, parentProcessingGeneration: parent.generation,
+              childRecordRef: child.recordRef, childProcessingGeneration: child.generation});
+            return Promise.resolve();
+          },
+        }, AUTHORITY_WORK_MAXIMUM, signal,
+      ));
+      let result = await advance();
+      if (result === "progress" && requestedAudience) {
+        // The access-Room resolver uses the same connection pool as the proof.
+        // Release the proof transaction first. The next visit checks the lease,
+        // every recorded authority coordinate, and the exact resolved audience.
+        signal?.throwIfAborted();
+        const access = await this.ports.authorityReconciliation.accessAudiences.resolveOrCreateExact(requestedAudience);
+        result = await advance(access);
+      }
+      for (const repair of repairs) await this.ports.missingTerminalDependencies?.repairMissingTerminalStructuralDependency(repair);
+      if (result === "installed") return { status: "ready" };
+      if (result !== "unavailable" && this.ports.historicalRepairRetryAt) {
+        return { status: "waiting", retryAt: this.ports.historicalRepairRetryAt() };
+      }
       return unavailable("authority_unavailable");
     }
     if (existing === null) {

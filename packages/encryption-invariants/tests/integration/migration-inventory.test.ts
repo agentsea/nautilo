@@ -34,6 +34,9 @@ const TABLES_ADDED_SINCE_THE_PRIOR_MIGRATION_ASSERTION = [
   "public.foreground_memory_crypto_publication_receipts",
   "public.group_moderation_scopes",
   "public.message_deletion_receipts",
+  "public.reflection_record_cold_proof_cells",
+  "public.memory_recovery_deferred_items",
+  "public.memory_review_effect_deliveries",
   "public.memory_recovery_runs",
   "public.memory_review_model_recoveries",
   "public.moderation_actions",
@@ -316,11 +319,11 @@ describe("migration inventory", () => {
     expect(inventory.missingSnapshotIndices).toContain(6);
     expect(inventory.missingSnapshotIndices).toContain(118);
     expect(inventory.latestSnapshotIndex).toBe(MIGRATION_TREE_BASELINE.tip);
-    expect(inventory.currentTables).toHaveLength(244);
+    expect(inventory.currentTables).toHaveLength(247);
     const currentTableLocators = new Set(
       inventory.currentTables.map((table) => table.locator),
     );
-    expect(TABLES_ADDED_SINCE_THE_PRIOR_MIGRATION_ASSERTION).toHaveLength(32);
+    expect(TABLES_ADDED_SINCE_THE_PRIOR_MIGRATION_ASSERTION).toHaveLength(35);
     for (const locator of TABLES_ADDED_SINCE_THE_PRIOR_MIGRATION_ASSERTION) {
       expect(currentTableLocators).toContain(locator);
     }
@@ -331,8 +334,8 @@ describe("migration inventory", () => {
       schema: "public",
       name: "session_messages",
     });
-    expect(inventory.currentColumns).toHaveLength(3355);
-    expect(inventory.currentConstraints).toHaveLength(943);
+    expect(inventory.currentColumns).toHaveLength(3380);
+    expect(inventory.currentConstraints).toHaveLength(951);
     expect(inventory.currentConstraints).toContainEqual({
       locator: "public.actors#foreign_key:actors_owner_id_users_id_fk",
       tableLocator: "public.actors",
@@ -344,7 +347,7 @@ describe("migration inventory", () => {
       onDelete: "cascade",
       onUpdate: "no action",
     });
-    expect(inventory.historicalCreatedTables).toHaveLength(260);
+    expect(inventory.historicalCreatedTables).toHaveLength(263);
     expect(inventory.historicalDroppedTables).toEqual([
       "public.collaboration_sessions",
       "public.grant_domain_envelope_acknowledgements",
@@ -547,6 +550,9 @@ describe("migration inventory", () => {
       { path: "0401_fearless_giant_girl.sql", sha256: "c7017122e7825da9754778c73985182b1d2deccf69495a96bf18421fa5a0ed81" },
       { path: "0402_romantic_frightful_four.sql", sha256: "b3e4a9df3482257f8e6453a5de512411bbbb1538e667400a56c2924f84908323" },
       { path: "0403_brainy_puppet_master.sql", sha256: "85bd41418f7a63dfd9a6868e7bd281057940ccbfa076da8e177ce2c7a86368da" },
+      { path: "0404_volatile_zarek.sql", sha256: "2f1ad58822fa6f074847fcfb4bae82e94a696aba0129d81913b76591b9fca5c9" },
+      { path: "0405_opposite_wildside.sql", sha256: "c5ddecc3fccad46b2c116121685ceff17177920a3c73b1608384b781db988dff" },
+      { path: "0406_spooky_the_captain.sql", sha256: "5c557fcd02130d87c7f5083dc9242d72055f8aaf9f58774688c935b2b77fb21e" },
     ]);
 
     const comparison = compareSchemaAndMigrationInventory(

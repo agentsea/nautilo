@@ -134,6 +134,21 @@ describe("backup restore target allowlists", () => {
       expect(DATA_TABLES.indexOf(parent)).toBeLessThan(DATA_TABLES.indexOf("public.memory_review_turns"));
     }
   });
+  test("restores isolated recovery work after each durable parent", () => {
+    const parents: Record<string, string> = {
+      "public.memory_recovery_deferred_items": "public.memory_recovery_runs",
+      "public.memory_review_effect_deliveries": "public.memory_review_receipts",
+      "public.reflection_record_cold_proof_cells": "public.reflection_record_semantic_work",
+    };
+    for (const [table, parent] of Object.entries(parents)) {
+      expect(DATA_TABLES.indexOf(parent)).toBeGreaterThanOrEqual(0);
+      expect(DATA_TABLES.indexOf(table)).toBeGreaterThan(DATA_TABLES.indexOf(parent));
+      expect(RESTORE_DATA_TABLES.has(table)).toBe(true);
+      // These rows are portable durable work, including the encrypted proof
+      // cells; older backups may omit them, but populated backups must not.
+      expect(RESTORE_MIGRATIONS.find(rule => rule.table === table)).toBeUndefined();
+    }
+  });
   test("restores Journal recovery authorizations after their source batches", () => {
     const journal = DATA_TABLES.indexOf("public.room_journal_batches");
     const recoveries = DATA_TABLES.indexOf("public.room_journal_model_recoveries");

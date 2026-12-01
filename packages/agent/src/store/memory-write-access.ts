@@ -18,6 +18,10 @@ export type MemoryAuditSinkInput = {
   readonly kind: "memory.edit" | "memory.delete";
   /** Stable receipt mutation identity for replayed background delivery. */
   readonly operationId?: string;
+  /** Retry after an ambiguous delivery; the sink confirms the stable identity before append. */
+  readonly ambiguousRedelivery?: boolean;
+  /** Immutable publication time used by durable effect redelivery. */
+  readonly occurredAt?: string;
   readonly memoryId: string;
   readonly outcome: "success" | "failure";
   readonly action?: MemoryAuditEditAction;

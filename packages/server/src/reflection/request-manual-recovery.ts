@@ -25,7 +25,7 @@ export interface RequestManualReflectionRecoveryInput {
   readonly observedThrough: Date;
   readonly authorizedBy: string;
   readonly modelId: string;
-  readonly page?: Readonly<{ after: string | null; limit: number }>;
+  readonly page?: Readonly<{ after: string | null; limit: number; onCandidate?(cursor: string): void }>;
 }
 
 type ReflectionRecoveryPhase = "derived" | "provider" | "refused";
@@ -127,6 +127,9 @@ export async function requestManualReflectionRecovery(
     handle,
     commitments,
   });
+  const onCandidate = (phase: ReflectionRecoveryPhase, after: string) => input.page?.onCandidate?.(
+    encodeReflectionRecoveryCursor({ ...cursor, phase, after }),
+  );
   const repaired = cursor.phase === "derived"
     ? await repairBlockedDerivedRecordLineage({
         handle,
@@ -135,7 +138,7 @@ export async function requestManualReflectionRecovery(
         authorizedBy: operator.id,
         ...(input.page === undefined
           ? {}
-          : { page: { after: cursor.after, limit: input.page.limit } }),
+          : { page: { after: cursor.after, limit: input.page.limit, onCandidate: key => onCandidate("derived", key) } }),
       })
     : { requeued: 0, scanned: 0 };
   if (input.page !== undefined && repaired.nextCursor !== undefined) {
@@ -189,6 +192,7 @@ export async function requestManualReflectionRecovery(
               page: {
                 after: cursor.phase === "provider" ? cursor.after : null,
                 limit: remaining,
+                onCandidate: key => onCandidate("provider", key),
               },
             }),
       });
@@ -237,6 +241,7 @@ export async function requestManualReflectionRecovery(
       observedThrough: input.observedThrough,
       after,
       limit,
+      onCandidate: key => onCandidate("refused", key),
     });
     refusedHeld += proof.held;
     if (proof.recordRefs.length > 0) {

@@ -3,7 +3,7 @@ import { AIMessage, HumanMessage, SystemMessage, ToolMessage, type BaseMessage }
 import {
   acquireEncryptionConsumptionFence, and, asc, desc, lt, eq, inArray, isNull, sql,
   getSharedDirectDb, memoryReviewTurns, acquireRoomWriteLock,
-  llmUsageEvents, memoryReviewModelRecoveries, memoryReviewReceipts, sessionMessages, users,
+  llmUsageEvents, memoryReviewEffectDeliveries, memoryReviewModelRecoveries, memoryReviewReceipts, sessionMessages, users,
   hasOnlyRefusedServiceAttempts, hasSettledServiceMemoryReview,
   KNOWN_NONUSABLE_MEMORY_REVIEW_FAILURES, resolveModelAttemptReplaySafety,
   type DirectDatabase,
@@ -52,13 +52,20 @@ export function memoryReviewOrdinaryPolicyAvailable(policy: Readonly<{
  * permanent scope barrier. Callers pass the first independently claimable row
  * after any such gaps.
  */
-export function selectMemoryReviewPrefix(turns: readonly Turn[], threshold: number): Turn[] {
+export function selectMemoryReviewPrefix(turns: readonly Turn[], threshold: number, now = new Date()): Turn[] {
   const selected: Turn[] = [];
+  const skippedSourceIds = new Set<number>();
+  const independentGapAttempts = independentMemoryReviewGapAttempts(turns, now);
   let completedHumans = 0;
   let failedAttempt: { attemptId: string; code: string } | null = null;
   for (const turn of turns) {
     if (turn.state === "pending" || turn.state === "awaiting") break;
     if (turn.state === "covered") continue;
+    if (isIndependentMemoryReviewGap(turn, now, independentGapAttempts)) {
+      for (const sourceId of turn.sourceIds) skippedSourceIds.add(sourceId);
+      continue;
+    }
+    if (turn.sourceIds.some((sourceId) => skippedSourceIds.has(sourceId))) break;
     if (typeof turn.failureCode === "string") {
       if (selected.length === 0 && typeof turn.attemptId === "string") {
         failedAttempt = { attemptId: turn.attemptId, code: turn.failureCode };
@@ -72,20 +79,48 @@ export function selectMemoryReviewPrefix(turns: readonly Turn[], threshold: numb
   return [];
 }
 
-function isIndependentMemoryReviewGap(turn: Turn, now: Date): boolean {
-  return turn.failureCode === "provider_outcome_unknown"
+function independentMemoryReviewGapAttempts(turns: readonly Turn[], now: Date): ReadonlySet<string> {
+  const candidates = new Set(turns.filter((turn) => isIndependentMemoryReviewGap(turn, now))
+    .map((turn) => turn.attemptId!));
+  const codes = new Map<string, string>();
+  for (const turn of turns) {
+    if (!turn.attemptId || !candidates.has(turn.attemptId)) continue;
+    const code = codes.get(turn.attemptId);
+    if (!isIndependentMemoryReviewGap(turn, now)
+      || code !== undefined && code !== turn.failureCode) candidates.delete(turn.attemptId);
+    else codes.set(turn.attemptId, turn.failureCode!);
+  }
+  return candidates;
+}
+
+function isIndependentMemoryReviewGap(
+  turn: Turn,
+  now: Date,
+  independentAttempts?: ReadonlySet<string>,
+): boolean {
+  return (turn.failureCode === "provider_outcome_unknown"
+      || turn.failureCode === "source_changed"
+      || turn.failureCode === "input_too_large")
     && (turn.state === "completed" || turn.state === "interrupted")
     && typeof turn.attemptId === "string"
-    && turn.retryAt === null
-    && (turn.leaseUntil === null || turn.leaseUntil <= now);
+    && (turn.leaseUntil === null || turn.leaseUntil <= now)
+    && (independentAttempts === undefined || independentAttempts.has(turn.attemptId));
 }
 
 function claimableScopeSuffix(turns: readonly Turn[], head: Turn, now: Date): Turn[] {
   const index = turns.findIndex((turn) => turn.id === head.id);
-  if (index < 0 || turns.slice(0, index).some((turn) => !isIndependentMemoryReviewGap(turn, now))) {
+  const independentGapAttempts = independentMemoryReviewGapAttempts(turns, now);
+  const prior = turns.slice(0, index);
+  if (index < 0 || prior.some((turn) => !isIndependentMemoryReviewGap(turn, now, independentGapAttempts))) {
     return [];
   }
-  return turns.slice(index);
+  const heldSourceIds = new Set(prior.flatMap((turn) => turn.sourceIds));
+  const suffix = turns.slice(index);
+  const dependency = suffix.findIndex((turn) =>
+    turn.sourceIds.some((sourceId) => heldSourceIds.has(sourceId)));
+  // A disjoint head may advance, but no later member can hide a dependency on
+  // an omitted hold. Everything after that first causal barrier remains queued.
+  return dependency < 0 ? suffix : suffix.slice(0, dependency);
 }
 
 type MemoryReviewModelRecoveryRequest = Readonly<{
@@ -101,6 +136,7 @@ const AUTOMATIC_MODEL_CHANGE_FAILURES = [
   ...KNOWN_NONUSABLE_MEMORY_REVIEW_FAILURES,
   "provider_failed",
   "model_unavailable",
+  "input_too_large",
 ] as const;
 
 function serviceModelId(binding: Turn["acceptedModelBinding"]): string | null {
@@ -160,6 +196,48 @@ export function memoryReviewSourceRevisionFingerprint(
   return createHash("sha256")
     .update(JSON.stringify(["memory-review-source-revisions-v1", predecessorTurnId, coordinates]), "utf8")
     .digest("hex");
+}
+
+function memoryReviewSourceHoldFingerprint(
+  turnId: string,
+  expectedSourceIds: readonly number[],
+  rows: readonly MemoryReviewSourceRevision[],
+): string {
+  const revisions = new Map(rows.map((row) => [row.id, row]));
+  const coordinates = [...new Set(expectedSourceIds)].sort((left, right) => left - right).map((id) => {
+    const row = revisions.get(id);
+    return row === undefined
+      ? [id, "missing"] as const
+      : [id, row.sessionId, row.editRevision, row.cryptoObjectId] as const;
+  });
+  return createHash("sha256")
+    .update(JSON.stringify(["memory-review-source-hold-v1", turnId, coordinates]), "utf8")
+    .digest("hex");
+}
+
+type MemoryReviewInputHold = Readonly<{
+  version: 1;
+  modelId: string;
+  inputBudget: number;
+  serviceFunded: boolean;
+  sourceRevisionFingerprint: string;
+}>;
+
+function memoryReviewInputHoldFingerprint(input: MemoryReviewInputHold): string {
+  return `memory-input-v1:${Buffer.from(JSON.stringify(input), "utf8").toString("base64url")}`;
+}
+
+function parseMemoryReviewInputHoldFingerprint(value: string | null): MemoryReviewInputHold | null {
+  if (!value?.startsWith("memory-input-v1:")) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(value.slice("memory-input-v1:".length), "base64url").toString("utf8")) as Partial<MemoryReviewInputHold>;
+    return parsed.version === 1 && typeof parsed.modelId === "string" && parsed.modelId.length > 0
+      && Number.isSafeInteger(parsed.inputBudget) && (parsed.inputBudget ?? 0) > 0
+      && typeof parsed.serviceFunded === "boolean"
+      && typeof parsed.sourceRevisionFingerprint === "string"
+      && /^[0-9a-f]{64}$/.test(parsed.sourceRevisionFingerprint)
+      ? parsed as MemoryReviewInputHold : null;
+  } catch { return null; }
 }
 
 export type MemoryReviewSourceTurn = Pick<Turn,
@@ -249,6 +327,8 @@ function legacyServiceBinding(value: unknown): { kind: "service"; modelId: strin
 
 export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
   private readonly sources = new Map<string, { ids: number[]; fingerprint: string }>();
+  private readonly effectTasks = new Map<string, Promise<void>>();
+  private effectsStopped = false;
   constructor(private readonly policy: {
     threshold(): number;
     leaseMs: number;
@@ -257,11 +337,59 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
     retentionBatchSize: number;
     assertAvailable(): Promise<void>;
     fingerprintProfileSoul?: (input: ProfileSoulFingerprintInput) => string;
-  }, private readonly db: Pick<DirectDatabase, "select" | "execute" | "update" | "transaction"> = getSharedDirectDb()) {}
+  }, private readonly db: Pick<DirectDatabase, "select" | "execute" | "insert" | "update" | "transaction"> = getSharedDirectDb()) {}
 
   private async lockScope(tx: Tx, head: Turn): Promise<Turn[]> {
     return tx.select().from(memoryReviewTurns).where(reviewScope(head))
       .orderBy(asc(memoryReviewTurns.firstMessageId), asc(memoryReviewTurns.id)).for("update");
+  }
+
+  private async sourceHolds(
+    tx: Tx,
+    turns: readonly Turn[],
+  ): Promise<Array<{ turn: Turn; fingerprint: string }>> {
+    const sourceIds = [...new Set(turns.flatMap((turn) => turn.sourceIds))];
+    if (sourceIds.length === 0) return turns.map((turn) => ({
+      turn,
+      fingerprint: memoryReviewSourceHoldFingerprint(turn.id, turn.sourceIds, []),
+    }));
+    const rows = await tx.select({
+      id: sessionMessages.id,
+      sessionId: sessionMessages.sessionId,
+      editRevision: sessionMessages.editRevision,
+      cryptoObjectId: sessionMessages.cryptoObjectId,
+    }).from(sessionMessages).where(and(
+      inArray(sessionMessages.id, sourceIds),
+      eq(sessionMessages.sessionId, turns[0]!.sessionId),
+    )).for("share");
+    const found = new Set(rows.map((row) => row.id));
+    return turns.filter((turn) => turn.sourceIds.some((id) => !found.has(id))).map((turn) => ({
+      turn,
+      fingerprint: memoryReviewSourceHoldFingerprint(turn.id, turn.sourceIds, rows),
+    }));
+  }
+
+  private async holdInvalidSources(
+    tx: Tx,
+    invalid: readonly { turn: Turn; fingerprint: string }[],
+    now: Date,
+  ): Promise<void> {
+    for (const { turn, fingerprint } of invalid) {
+      await tx.update(memoryReviewTurns).set({
+        attemptId: randomUUID(),
+        leaseUntil: null,
+        retryAt: new Date(now.getTime() + this.policy.retryMs),
+        failurePhase: "input",
+        failureCode: "source_changed",
+        holdFingerprint: fingerprint,
+        failureCount: sql`${memoryReviewTurns.failureCount} + 1`,
+        lastAttemptAt: now,
+        updatedAt: now,
+      }).where(and(
+        eq(memoryReviewTurns.id, turn.id),
+        isNull(memoryReviewTurns.receiptId),
+      ));
+    }
   }
 
   private async recoverySourcesRemainCurrent(
@@ -405,9 +533,10 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
     });
   }
 
-  async claimNext({ now, currentServiceModelId }: {
+  async claimNext({ now, currentServiceModelId, currentServiceInputBudget }: {
     now: Date;
     currentServiceModelId?: string;
+    currentServiceInputBudget?: number;
   }): Promise<MemoryReviewClaim | null> {
     // One scope per scan; SQL groups only durable metadata, never transcript text.
     const recoveryPending = sql`(t.failure_code IS NOT NULL AND t.failure_code<>'publication_uncertain' AND EXISTS (
@@ -415,6 +544,8 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
       WHERE recovery.work_id=t.generation_id AND recovery.head_turn_id=t.id AND recovery.spent_at IS NULL
         AND recovery.recovery_attempt_id IS NULL AND recovery.blocked_attempt_id=t.attempt_id
         AND recovery.source_revision_fingerprint IS NOT NULL AND recovery.source_changed_at IS NULL
+        AND t.hold_fingerprint IS NULL
+        AND (t.retry_at IS NULL OR t.retry_at <= ${now.toISOString()})
         AND NOT EXISTS (SELECT 1 FROM ${memoryReviewTurns} changed
           WHERE changed.session_id=t.session_id AND changed.agent_id=t.agent_id
             AND changed.owner_id=t.owner_id AND changed.access_scope=t.access_scope
@@ -441,6 +572,9 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
           OR ${recoveryPending}
           OR ${recoveryNeedsHold}
           OR ${automaticModelRecovery}
+          OR (t.failure_code='input_too_large' AND t.hold_fingerprint IS NOT NULL AND t.retry_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM memory_review_model_recoveries held_recovery
+              WHERE held_recovery.work_id=t.generation_id AND held_recovery.spent_at IS NULL))
           OR (t.retry_at IS NOT NULL AND t.retry_at <= ${now.toISOString()}))
         AND (t.lease_until IS NULL OR t.lease_until <= ${now.toISOString()})
         AND NOT EXISTS (SELECT 1 FROM memory_review_turns active
@@ -452,14 +586,23 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
           WHERE p.session_id=t.session_id AND p.agent_id=t.agent_id AND p.owner_id=t.owner_id
             AND p.access_scope=t.access_scope AND p.receipt_id IS NULL
             AND (p.first_message_id,p.id)<(t.first_message_id,t.id)
-            AND NOT (p.failure_code IS NOT DISTINCT FROM 'provider_outcome_unknown'
+            AND NOT (coalesce(p.failure_code=ANY(ARRAY['provider_outcome_unknown','source_changed','input_too_large']::text[]),false)
               AND p.state IN ('completed','interrupted') AND p.attempt_id IS NOT NULL
-              AND p.retry_at IS NULL
-              AND (p.lease_until IS NULL OR p.lease_until <= ${now.toISOString()})))
+              AND (p.lease_until IS NULL OR p.lease_until <= ${now.toISOString()})
+              AND NOT EXISTS (
+                SELECT 1 FROM jsonb_array_elements_text(p.source_ids) prior_source(value)
+                JOIN jsonb_array_elements_text(t.source_ids) candidate_source(value)
+                  ON candidate_source.value=prior_source.value
+              )))
       )
       SELECT t.id FROM candidate_heads t
       WHERE (${recoveryPending} OR ${recoveryNeedsHold} OR ${automaticModelRecovery}
+          OR (t.failure_code='input_too_large' AND t.hold_fingerprint IS NOT NULL AND t.retry_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM memory_review_model_recoveries held_recovery
+              WHERE held_recovery.work_id=t.generation_id AND held_recovery.spent_at IS NULL))
           OR (t.failure_code='publication_uncertain' AND t.retry_at IS NULL)
+          OR (t.failure_code IN ('source_changed','input_too_large')
+            AND t.retry_at IS NOT NULL AND t.retry_at <= ${now.toISOString()})
           OR (SELECT coalesce(sum(c.has_human),0) FROM memory_review_turns c
           WHERE c.session_id=t.session_id AND c.agent_id=t.agent_id AND c.owner_id=t.owner_id
             AND c.access_scope=t.access_scope AND c.receipt_id IS NULL AND c.state='completed'
@@ -474,14 +617,17 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
                 AND (barrier.first_message_id,barrier.id)<(c.first_message_id,c.id)
                 AND (barrier.state IN ('pending','awaiting') OR (
                   barrier.failure_code IS NOT NULL AND NOT (
-                    t.retry_at IS NOT NULL AND t.retry_at <= ${now.toISOString()}
-                    AND barrier.attempt_id=t.attempt_id AND barrier.failure_code=t.failure_code)))))
+                    (t.retry_at IS NOT NULL AND t.retry_at <= ${now.toISOString()}
+                      AND barrier.attempt_id=t.attempt_id AND barrier.failure_code=t.failure_code)
+                    OR (barrier.failure_code=ANY(ARRAY['provider_outcome_unknown','source_changed','input_too_large']::text[])
+                      AND barrier.state IN ('completed','interrupted')
+                      AND barrier.attempt_id IS NOT NULL
+                      AND (barrier.lease_until IS NULL OR barrier.lease_until <= ${now.toISOString()})))))))
             >= ${this.policy.threshold()})
-      ORDER BY (${recoveryPending} OR ${recoveryNeedsHold}) DESC,
-        t.updated_at, t.first_message_id, t.id LIMIT 1`);
-    const id = candidates[0]?.id;
-    if (!id) return null;
-    return this.db.transaction(async (tx) => {
+      ORDER BY coalesce(t.retry_at,t.updated_at), t.first_message_id, t.id
+      LIMIT ${this.policy.retentionBatchSize}`);
+    for (const { id } of candidates) {
+      const claim = await this.db.transaction(async (tx) => {
       const [observedHead] = await tx.select().from(memoryReviewTurns).where(eq(memoryReviewTurns.id, id));
       if (!observedHead) return null;
       const scopeTurns = await this.lockScope(tx, observedHead);
@@ -504,9 +650,80 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
         && serviceModelId(head.acceptedModelBinding) !== currentServiceModelId;
       const normallyDue = !head.failureCode
         || (head.retryAt ? head.retryAt <= now : head.failureCode === "publication_uncertain");
-      if (!recovering && !legacyRecoveryNeedsHold && !automaticRecoveryCandidate && !normallyDue) return null;
+      const legacyInputHold = recovery === undefined && head.failureCode === "input_too_large"
+        && head.holdFingerprint !== null && head.retryAt === null;
+      if (!recovering && !legacyRecoveryNeedsHold && !automaticRecoveryCandidate
+        && !legacyInputHold && !normallyDue) return null;
       const turns = claimableScopeSuffix(scopeTurns, head, now);
       if (turns[0]?.id !== head.id) return null;
+      let capacityRecheck: { attemptId: string; fingerprint: string } | null = null;
+      if (!recovering && !legacyRecoveryNeedsHold
+        && head.failureCode === "input_too_large"
+        && (legacyInputHold || head.retryAt !== null && head.retryAt <= now)) {
+        const held = parseMemoryReviewInputHoldFingerprint(head.holdFingerprint);
+        const snapshot = await readMemoryReviewSourceRevisionSnapshot(tx, { head, turns: [head] });
+        const sourceChanged = held !== null && snapshot !== null
+          && snapshot.fingerprint !== held.sourceRevisionFingerprint;
+        const serviceCapacityChanged = held?.serviceFunded === true
+          && currentServiceModelId !== undefined && currentServiceInputBudget !== undefined
+          && (held.modelId !== currentServiceModelId || held.inputBudget !== currentServiceInputBudget);
+        const acceptedServiceModel = serviceModelId(head.acceptedModelBinding);
+        const legacyServiceModelChanged = held === null && acceptedServiceModel !== null
+          && currentServiceModelId !== undefined && acceptedServiceModel !== currentServiceModelId;
+        // Old ordinary capacity holds carried neither a revision observation nor
+        // an accepted payer. Re-measure each once after upgrade through fresh
+        // live admission; this does not authorize a provider dispatch.
+        const legacyUnboundHold = held === null && acceptedServiceModel === null;
+        if (sourceChanged || serviceCapacityChanged || legacyServiceModelChanged || legacyUnboundHold) {
+          await tx.update(memoryReviewTurns).set({
+            ...(legacyServiceModelChanged ? { acceptedModelBinding: null } : {}),
+            attemptId: null,
+            retryAt: null,
+            failurePhase: null,
+            failureCode: null,
+            holdFingerprint: null,
+            updatedAt: now,
+          }).where(and(eq(memoryReviewTurns.id, head.id), isNull(memoryReviewTurns.receiptId)));
+        } else if (held?.serviceFunded === false && head.attemptId !== null && head.holdFingerprint !== null) {
+          // The current personal model/budget belongs to live funding
+          // admission, not server configuration. Give the exact held source a
+          // read-only preview opportunity; applyInputPlan restores an unchanged
+          // hold without reaching the provider or growing failure state.
+          capacityRecheck = { attemptId: head.attemptId, fingerprint: head.holdFingerprint };
+        } else {
+          // Revisit exact source revisions without manufacturing a payer/model
+          // grant or creating another attempt/receipt for an unchanged hold.
+          await tx.update(memoryReviewTurns).set({
+            retryAt: new Date(now.getTime() + this.policy.retryMs),
+          }).where(and(eq(memoryReviewTurns.id, head.id), isNull(memoryReviewTurns.receiptId)));
+        }
+        if (capacityRecheck === null) return null;
+      }
+      if (!recovering && !legacyRecoveryNeedsHold
+        && head.failureCode === "source_changed" && head.retryAt !== null && head.retryAt <= now) {
+        const invalid = await this.sourceHolds(tx, [head]);
+        if (invalid.length === 0) {
+          await tx.update(memoryReviewTurns).set({
+            attemptId: null,
+            retryAt: null,
+            failurePhase: null,
+            failureCode: null,
+            holdFingerprint: null,
+            updatedAt: now,
+          }).where(and(eq(memoryReviewTurns.id, head.id), isNull(memoryReviewTurns.receiptId)));
+        } else {
+          const fingerprint = invalid[0]!.fingerprint;
+          await tx.update(memoryReviewTurns).set({
+            retryAt: new Date(now.getTime() + this.policy.retryMs),
+            holdFingerprint: fingerprint,
+            ...(fingerprint === head.holdFingerprint ? {} : {
+              failureCount: sql`${memoryReviewTurns.failureCount} + 1`,
+              updatedAt: now,
+            }),
+          }).where(and(eq(memoryReviewTurns.id, head.id), isNull(memoryReviewTurns.receiptId)));
+        }
+        return null;
+      }
       if (legacyRecoveryNeedsHold && recovery) {
         await this.holdChangedRecovery(tx, recovery, now);
         return null;
@@ -531,11 +748,22 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
       const automaticBinding = automaticRecoveryCandidate && exactAttemptedPrefix
         ? await this.automaticModelRecoveryBinding(tx, head, attemptedPrefix, currentServiceModelId, now)
         : null;
+      const capacityPrefix = capacityRecheck === null || head.attemptId === null ? null
+        : turns.filter((turn) => turn.attemptId === head.attemptId);
+      const exactCapacityPrefix = capacityPrefix !== null && capacityPrefix.length > 0
+        && capacityPrefix.every((turn, index) => turn.id === turns[index]?.id
+          && (turn.state === "completed" || turn.state === "interrupted"));
       const prefix = operatorPrefix ?? (automaticBinding !== null ? attemptedPrefix
-        : normallyDue ? selectMemoryReviewPrefix(turns, this.policy.threshold()) : []);
+        : exactCapacityPrefix ? capacityPrefix
+        : normallyDue ? selectMemoryReviewPrefix(turns, this.policy.threshold(), now) : []);
       // Rotate ineligible scopes fairly without inventing overdue work.
       if (!prefix.length) {
         await tx.update(memoryReviewTurns).set({ updatedAt: now }).where(eq(memoryReviewTurns.id, id));
+        return null;
+      }
+      const invalid = await this.sourceHolds(tx, prefix);
+      if (invalid.length > 0) {
+        await this.holdInvalidSources(tx, invalid, now);
         return null;
       }
       // These row locks wait for any prior publisher to finish; rotating the
@@ -550,6 +778,7 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
         // An expired reservation stays fenced until the operator confirms again.
         failureCode: recovery ? head.failureCode : null,
         failurePhase: recovery ? head.failurePhase : null, retryAt: null,
+        holdFingerprint: null,
         ...(automaticBinding === null ? {} : { acceptedModelBinding: automaticBinding }),
       }).where(inArray(memoryReviewTurns.id, turnIds));
       if (recovering) {
@@ -557,13 +786,21 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
           .where(eq(memoryReviewModelRecoveries.workId, head.generationId));
       }
       return { workId: head.generationId, attemptId,
-        ...(recovery ? { modelRecovery: recovering ? "authorized" : "spent" } : {}),
+        ...(recovery ? { modelRecovery: recovering ? "authorized" as const : "spent" as const } : {}),
         ...(automaticBinding === null ? {} : { automaticModelRecovery: true as const }),
+        ...(capacityRecheck === null ? {} : {
+          capacityRecheck: true as const,
+          capacityHoldAttemptId: capacityRecheck.attemptId,
+          capacityHoldFingerprint: capacityRecheck.fingerprint,
+        }),
         ownerId: head.ownerId, actorId: head.actorId,
         agentId: head.agentId, roomId: head.roomId, threadId: head.threadId,
         scopeId: head.accessScope === "namespace" ? null : head.accessScope,
         turnIds, sourceIds: prefix.flatMap((turn) => turn.sourceIds).sort((a,b) => a-b), leaseUntil };
-    });
+      });
+      if (claim !== null) return claim;
+    }
+    return null;
   }
 
   /** Spend consent only after the reserved claim and its exact inputs still hold. */
@@ -731,6 +968,60 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
     return first ?? null;
   }
 
+  async hasAcceptedModelBinding(claim: MemoryReviewClaim): Promise<boolean> {
+    const turns = await this.db.select({ binding: memoryReviewTurns.acceptedModelBinding }).from(memoryReviewTurns).where(and(
+      inArray(memoryReviewTurns.id, claim.turnIds), eq(memoryReviewTurns.attemptId, claim.attemptId),
+      isNull(memoryReviewTurns.receiptId), sql`${memoryReviewTurns.leaseUntil} > now()`,
+    ));
+    if (turns.length !== claim.turnIds.length) throw new Error("lease_lost");
+    return turns.some((turn) => turn.binding !== null);
+  }
+
+  async previewServiceModel(claim: MemoryReviewClaim, resolveModelId: () => string): Promise<string> {
+    const turns = await this.db.select({ binding: memoryReviewTurns.acceptedModelBinding }).from(memoryReviewTurns).where(and(
+      inArray(memoryReviewTurns.id, claim.turnIds), eq(memoryReviewTurns.attemptId, claim.attemptId),
+      isNull(memoryReviewTurns.receiptId), sql`${memoryReviewTurns.leaseUntil} > now()`,
+    ));
+    if (turns.length !== claim.turnIds.length) throw new Error("lease_lost");
+    const raw = turns.flatMap((turn) => turn.binding === null ? [] : [turn.binding]);
+    const legacy = raw.map(legacyServiceBinding).filter((binding) => binding !== null);
+    const parsed = raw.map(acceptedOperation).filter((binding) => binding !== null);
+    const modelIds = [...legacy.map((binding) => binding.modelId), ...parsed.map((binding) => binding.modelId)];
+    if (legacy.length + parsed.length !== raw.length || (legacy.length && parsed.length)
+      || parsed.some((binding) => binding.kind === "human") || new Set(modelIds).size > 1) {
+      throw new MemoryReviewError("source_changed");
+    }
+    const modelId = modelIds[0] ?? resolveModelId().trim();
+    if (!modelId) throw new MemoryReviewError("model_unavailable");
+    return modelId;
+  }
+
+  async previewModelOperation(claim: MemoryReviewClaim, resolve: (
+    legacyServiceModelId?: string,
+  ) => Promise<MemoryOperationBinding>): Promise<MemoryOperationBinding> {
+    const turns = await this.db.select({ binding: memoryReviewTurns.acceptedModelBinding }).from(memoryReviewTurns).where(and(
+      inArray(memoryReviewTurns.id, claim.turnIds), eq(memoryReviewTurns.attemptId, claim.attemptId),
+      isNull(memoryReviewTurns.receiptId), sql`${memoryReviewTurns.leaseUntil} > now()`,
+    ));
+    if (turns.length !== claim.turnIds.length) throw new Error("lease_lost");
+    const raw = turns.flatMap((turn) => turn.binding === null ? [] : [turn.binding]);
+    const legacy = raw.map(legacyServiceBinding).filter((binding) => binding !== null);
+    const parsed = raw.map(acceptedOperation).filter((binding) => binding !== null);
+    if (legacy.length + parsed.length !== raw.length || new Set(legacy.map((binding) => binding.modelId)).size > 1
+      || (legacy.length && parsed.length)) throw new MemoryReviewError("source_changed");
+    const first = parsed[0];
+    if (first && parsed.some((binding) => !sameBinding(first, binding))) {
+      throw new MemoryReviewError("source_changed");
+    }
+    if (first) return first;
+    const proposed = acceptedOperation(await resolve(legacy[0]?.modelId));
+    if (!proposed || proposed.role !== "memoryReview") throw new MemoryReviewError("source_changed");
+    return legacy.length
+      ? { version: 1, kind: "service", role: "memoryReview", modelId: legacy[0]!.modelId,
+          inputCommitment: proposed.inputCommitment }
+      : proposed;
+  }
+
   async bindModelOperation(claim: MemoryReviewClaim, resolve: (
     legacyServiceModelId?: string,
     previousServiceBinding?: Extract<MemoryOperationBinding, { kind: "service" }>,
@@ -819,7 +1110,8 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
       : undefined);
     let completeExposure = namespaceId !== undefined;
     const dependencies = [] as NonNullable<MemoryReviewInput["modelExposureDependencies"]>[number][];
-    const messages = rows.flatMap((row) => {
+    const rowMessages = new Map<number, BaseMessage[]>();
+    for (const row of rows) {
       const message = messageFromRow(row);
       if (row.role !== "user") {
         const metadata = row.metadata?.[MODEL_INPUT_EXPOSURE_METADATA_KEY];
@@ -833,10 +1125,24 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
         observedContentFingerprint: reflectionMessageSourceFingerprint({ id: row.id, editRevision: row.editRevision, content: row.content ?? "" }),
         terminalAuthorityLeafHandle: namespaceId,
       });
-      return [
+      rowMessages.set(row.id, [
         ...(interruptedStarts.has(row.id) ? [new SystemMessage("This turn was interrupted. Only its persisted evidence follows; no completed response is implied.")] : []),
         message,
-      ];
+      ]);
+    }
+    const messages = rows.flatMap((row) => rowMessages.get(row.id) ?? []);
+    const claimedIds = new Set(turns.flatMap((turn) => turn.sourceIds));
+    const baseMessages = rows.filter((row) => !claimedIds.has(row.id))
+      .flatMap((row) => rowMessages.get(row.id) ?? []);
+    const assigned = new Set<number>();
+    const reviewSegments = turns.map((turn) => {
+      const ids = new Set(turn.sourceIds.filter((id) => {
+        if (assigned.has(id)) return false;
+        assigned.add(id);
+        return true;
+      }));
+      return { turnId: turn.id, sourceIds: [...turn.sourceIds], messages: rows.filter((row) => ids.has(row.id))
+        .flatMap((row) => rowMessages.get(row.id) ?? []) };
     });
     if (profile?.soulFile) {
       if (namespaceId === undefined || !this.policy.fingerprintProfileSoul) completeExposure = false;
@@ -848,8 +1154,104 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
         terminalAuthorityLeafHandle: namespaceId,
       });
     }
-    return { messages, memoryAccessEnvelope, assistantName: name ?? profile?.name ?? "Nautilo", soulFile: profile?.soulFile ?? "",
+    return { messages, baseMessages, reviewSegments, memoryAccessEnvelope, assistantName: name ?? profile?.name ?? "Nautilo", soulFile: profile?.soulFile ?? "",
       ...(completeExposure ? { modelExposureDependencies: dependencies } : {}) };
+  }
+
+  async applyInputPlan(claim: MemoryReviewClaim, input: {
+    selectedTurnIds: string[];
+    oversizedTurnIds: string[];
+    modelId: string;
+    inputBudget: number;
+    serviceFunded: boolean;
+    now: Date;
+  }): Promise<void> {
+    const selected = new Set(input.selectedTurnIds);
+    const oversized = new Set(input.oversizedTurnIds);
+    const retained = await this.db.transaction(async (tx) => {
+      const turns = await this.lockClaim(tx, claim);
+      if (claim.modelRecovery !== undefined) {
+        const [recovery] = await tx.select().from(memoryReviewModelRecoveries).where(and(
+          eq(memoryReviewModelRecoveries.workId, claim.workId),
+          eq(memoryReviewModelRecoveries.recoveryAttemptId, claim.attemptId),
+          isNull(memoryReviewModelRecoveries.spentAt),
+          isNull(memoryReviewModelRecoveries.sourceChangedAt),
+        )).for("update");
+        if (!recovery || recovery.sourceRevisionFingerprint === null
+          || !matchesRecoveryTurns(turns, recovery.turnIds)) {
+          throw new MemoryReviewError("source_changed");
+        }
+        const fingerprint = createHash("sha256").update(JSON.stringify([
+          "memory-review-recovery-input-hold-v1", input.modelId, input.inputBudget,
+          recovery.blockedAttemptId, turns.map((turn) => [turn.id, turn.sourceIds]),
+        ])).digest("hex");
+        await tx.update(memoryReviewTurns).set({
+          attemptId: recovery.blockedAttemptId,
+          leaseUntil: null,
+          retryAt: null,
+          holdFingerprint: fingerprint,
+          failureCount: sql`${memoryReviewTurns.failureCount} + 1`,
+          lastAttemptAt: input.now,
+        }).where(and(
+          inArray(memoryReviewTurns.id, claim.turnIds),
+          eq(memoryReviewTurns.attemptId, claim.attemptId),
+          isNull(memoryReviewTurns.receiptId),
+        ));
+        await tx.update(memoryReviewModelRecoveries).set({ recoveryAttemptId: null }).where(and(
+          eq(memoryReviewModelRecoveries.workId, claim.workId),
+          eq(memoryReviewModelRecoveries.recoveryAttemptId, claim.attemptId),
+          isNull(memoryReviewModelRecoveries.spentAt),
+        ));
+        return [];
+      }
+      const selectedTurns = turns.filter((turn) => selected.has(turn.id));
+      if (selectedTurns.some((turn, index) => turn.id !== turns[index]?.id)
+        || input.oversizedTurnIds.some((id) => selected.has(id))) {
+        throw new MemoryReviewError("source_changed");
+      }
+      const released = turns.filter((turn) => !selected.has(turn.id));
+      if (released.length > 0) await tx.update(memoryReviewTurns).set({
+        attemptId: null,
+        leaseUntil: null,
+        retryAt: null,
+      }).where(and(
+        inArray(memoryReviewTurns.id, released.map((turn) => turn.id)),
+        eq(memoryReviewTurns.attemptId, claim.attemptId),
+        isNull(memoryReviewTurns.receiptId),
+      ));
+      for (const turn of released.filter((candidate) => oversized.has(candidate.id))) {
+        const source = await readMemoryReviewSourceRevisionSnapshot(tx, { head: turn, turns: [turn] });
+        if (source === null) throw new MemoryReviewError("source_changed");
+        const fingerprint = memoryReviewInputHoldFingerprint({
+          version: 1,
+          modelId: input.modelId,
+          inputBudget: input.inputBudget,
+          serviceFunded: input.serviceFunded,
+          sourceRevisionFingerprint: source.fingerprint,
+        });
+        const unchangedCapacityRecheck = claim.capacityRecheck === true
+          && claim.capacityHoldAttemptId !== undefined
+          && claim.capacityHoldFingerprint === fingerprint;
+        await tx.update(memoryReviewTurns).set({
+          attemptId: unchangedCapacityRecheck ? claim.capacityHoldAttemptId : randomUUID(),
+          retryAt: new Date(input.now.getTime() + this.policy.retryMs),
+          failurePhase: "input",
+          failureCode: "input_too_large",
+          holdFingerprint: fingerprint,
+          ...(unchangedCapacityRecheck ? {} : {
+            failureCount: sql`${memoryReviewTurns.failureCount} + 1`,
+            lastAttemptAt: input.now,
+            updatedAt: input.now,
+          }),
+        }).where(and(eq(memoryReviewTurns.id, turn.id), isNull(memoryReviewTurns.receiptId)));
+      }
+      return selectedTurns;
+    });
+    // The cached snapshot describes the pre-plan claim. No caller may reuse it
+    // after releasing a suffix; load() must establish the retained snapshot.
+    this.sources.delete(claim.attemptId);
+    claim.turnIds = retained.map((turn) => turn.id);
+    claim.sourceIds = retained.flatMap((turn) => turn.sourceIds).sort((left, right) => left - right);
   }
 
   async reconcile(claim: MemoryReviewClaim) {
@@ -903,6 +1305,23 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
       const order = new Map(input.claim.turnIds.map((turnId, index) => [turnId, index]));
       const current = [...selected].sort((left, right) => order.get(left.id)! - order.get(right.id)!);
       if (current.length !== input.claim.turnIds.length) return;
+      if (input.claim.capacityRecheck === true
+        && input.claim.capacityHoldAttemptId !== undefined
+        && input.claim.capacityHoldFingerprint !== undefined) {
+        await tx.update(memoryReviewTurns).set({
+          attemptId: input.claim.capacityHoldAttemptId,
+          leaseUntil: null,
+          retryAt: new Date(input.now.getTime() + this.policy.retryMs),
+          failurePhase: "input",
+          failureCode: "input_too_large",
+          holdFingerprint: input.claim.capacityHoldFingerprint,
+        }).where(and(
+          inArray(memoryReviewTurns.id, input.claim.turnIds),
+          eq(memoryReviewTurns.attemptId, input.claim.attemptId),
+          isNull(memoryReviewTurns.receiptId),
+        ));
+        return;
+      }
       await tx.insert(memoryReviewReceipts).values({
         id: input.claim.attemptId, workId: input.claim.workId, actorId: input.claim.actorId, ownerId: input.claim.ownerId, agentId: input.claim.agentId,
         outcome: "failed", phase: input.phase, code: input.reason, modelId: "",
@@ -941,6 +1360,7 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
           await tx.update(memoryReviewTurns).set({
             attemptId: recovery.blockedAttemptId,
             leaseUntil: null,
+            retryAt: new Date(input.now.getTime() + this.policy.retryMs),
           }).where(and(
             inArray(memoryReviewTurns.id, input.claim.turnIds),
             eq(memoryReviewTurns.attemptId, input.claim.attemptId),
@@ -996,17 +1416,189 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
   }
 
   async drainEffects({ now }: { now: Date }) {
+    if (this.effectsStopped) return;
     await this.prune(now);
-    const [receipt] = await this.db.select().from(memoryReviewReceipts).where(sql`${memoryReviewReceipts.delivered} < jsonb_array_length(${memoryReviewReceipts.effects})`).orderBy(memoryReviewReceipts.createdAt).limit(1);
-    if (!receipt) return;
-    for (let index = receipt.delivered; index < receipt.effects.length; index++) {
-      try {
-        await deliverMemoryReviewEffect(receipt.effects[index] as MemoryReviewEffect);
-      } catch (error) {
-        await this.db.update(memoryReviewReceipts).set({ phase: "effects", code: "effect_delivery_failed" }).where(eq(memoryReviewReceipts.id, receipt.id));
-        throw error;
+    await this.materializeLegacyEffectDeliveries(now);
+    const available = this.policy.retentionBatchSize - this.effectTasks.size;
+    if (available <= 0) return;
+    const claimId = randomUUID();
+    const leaseUntil = new Date(now.getTime() + this.policy.leaseMs);
+    const claimed = await this.db.transaction(async (tx) => tx.execute<{
+      id: string; receipt_id: string; sequence: number; effect: MemoryReviewEffect;
+      attempt_count: number; occurred_at: Date | string;
+    }>(sql`
+      WITH candidates AS (
+        SELECT delivery.id
+        FROM memory_review_effect_deliveries delivery
+        WHERE delivery.delivered_at IS NULL
+          AND (delivery.retry_at IS NULL OR delivery.retry_at <= ${now.toISOString()}::timestamptz)
+          AND (delivery.lease_until IS NULL OR delivery.lease_until <= ${now.toISOString()}::timestamptz)
+          AND NOT EXISTS (
+            SELECT 1 FROM memory_review_effect_deliveries predecessor
+            WHERE predecessor.receipt_id=delivery.receipt_id
+              AND predecessor.sequence<delivery.sequence
+              AND predecessor.delivered_at IS NULL
+          )
+        ORDER BY delivery.created_at,delivery.receipt_id,delivery.sequence
+        LIMIT ${available}
+        FOR UPDATE OF delivery SKIP LOCKED
+      ), claimed AS (
+        UPDATE memory_review_effect_deliveries delivery
+        SET claim_id=${claimId}::uuid, lease_until=${leaseUntil.toISOString()}::timestamptz,
+          retry_at=NULL, attempt_count=delivery.attempt_count+1
+        FROM candidates WHERE delivery.id=candidates.id
+        RETURNING delivery.id,delivery.receipt_id,delivery.sequence,delivery.attempt_count
+      )
+      SELECT claimed.id,claimed.receipt_id,claimed.sequence,claimed.attempt_count,
+        receipt.created_at AS occurred_at,
+        receipt.effects -> claimed.sequence AS effect
+      FROM claimed JOIN memory_review_receipts receipt ON receipt.id=claimed.receipt_id
+    `));
+    for (const delivery of claimed) {
+      const task = this.deliverClaimedEffect({
+        id: delivery.id,
+        receiptId: delivery.receipt_id,
+        sequence: delivery.sequence,
+        effect: delivery.effect,
+        attemptCount: delivery.attempt_count,
+        occurredAt: delivery.occurred_at,
+        claimId,
+      }).finally(() => {
+        if (this.effectTasks.get(delivery.id) === task) this.effectTasks.delete(delivery.id);
+      });
+      this.effectTasks.set(delivery.id, task);
+    }
+  }
+
+  private async materializeLegacyEffectDeliveries(now: Date): Promise<void> {
+    const receipts = await this.db.select().from(memoryReviewReceipts)
+      .where(sql`${memoryReviewReceipts.delivered} < jsonb_array_length(${memoryReviewReceipts.effects})
+        AND ${memoryReviewReceipts.code} IS DISTINCT FROM 'effect_identity_unavailable'
+        AND NOT EXISTS (
+          SELECT 1 FROM memory_review_effect_deliveries delivery
+          WHERE delivery.receipt_id=${memoryReviewReceipts.id}
+        )`)
+      .orderBy(memoryReviewReceipts.createdAt).limit(this.policy.retentionBatchSize);
+    for (const receipt of receipts) {
+      const pending: Array<{ receiptId: string; sequence: number; effectId: string; createdAt: Date }> = [];
+      let malformed = false;
+      for (const [offset, raw] of receipt.effects.slice(receipt.delivered).entries()) {
+        const effect = raw as MemoryReviewEffect;
+        if (!effect || typeof effect.operationId !== "string" || !effect.operationId) {
+          malformed = true;
+          break;
+        }
+        pending.push({ receiptId: receipt.id, sequence: receipt.delivered + offset,
+          effectId: effect.operationId, createdAt: receipt.createdAt ?? now });
       }
-      await this.db.update(memoryReviewReceipts).set({ delivered: index + 1 }).where(and(eq(memoryReviewReceipts.id, receipt.id), eq(memoryReviewReceipts.delivered, index)));
+      if (malformed) {
+        await this.db.update(memoryReviewReceipts).set({
+          phase: "effects",
+          code: "effect_identity_unavailable",
+        }).where(eq(memoryReviewReceipts.id, receipt.id));
+        continue;
+      }
+      if (pending.length > 0) await this.db.insert(memoryReviewEffectDeliveries)
+        .values(pending).onConflictDoNothing();
+    }
+  }
+
+  async stopEffects(waitMs: number): Promise<void> {
+    this.effectsStopped = true;
+    const tasks = [...this.effectTasks.values()];
+    if (tasks.length === 0) return;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled(tasks).then(() => undefined),
+        new Promise<void>((resolve) => {
+          timeout = setTimeout(resolve, waitMs);
+          timeout.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timeout) clearTimeout(timeout);
+    }
+  }
+
+  private async deliverClaimedEffect(input: {
+    id: string;
+    receiptId: string;
+    sequence: number;
+    effect: MemoryReviewEffect;
+    attemptCount: number;
+    occurredAt: Date | string;
+    claimId: string;
+  }): Promise<void> {
+    let renewing: Promise<void> | null = null;
+    let lost = false;
+    const renew = async (): Promise<void> => {
+      const rows = await this.db.update(memoryReviewEffectDeliveries).set({
+        leaseUntil: new Date(Date.now() + this.policy.leaseMs),
+      }).where(and(
+        eq(memoryReviewEffectDeliveries.id, input.id),
+        eq(memoryReviewEffectDeliveries.claimId, input.claimId),
+        isNull(memoryReviewEffectDeliveries.deliveredAt),
+      )).returning({ id: memoryReviewEffectDeliveries.id });
+      if (rows.length !== 1) throw new Error("memory_effect_lease_lost");
+    };
+    const timer = setInterval(() => {
+      if (this.effectsStopped || renewing || lost) return;
+      renewing = renew().catch(() => { lost = true; }).finally(() => { renewing = null; });
+    }, Math.max(1, Math.floor(this.policy.leaseMs / 3)));
+    timer.unref?.();
+    try {
+      await deliverMemoryReviewEffect(input.effect, {
+        ambiguousRedelivery: input.attemptCount > 1,
+        occurredAt: input.occurredAt instanceof Date
+          ? input.occurredAt.toISOString() : new Date(input.occurredAt).toISOString(),
+        beforeAudit: async () => {
+          await renewing;
+          if (lost || this.effectsStopped) throw new Error("memory_effect_lease_lost");
+          await renew();
+        },
+      });
+      await this.db.transaction(async (tx) => {
+        const delivered = await tx.update(memoryReviewEffectDeliveries).set({
+          deliveredAt: new Date(),
+          claimId: null,
+          leaseUntil: null,
+          retryAt: null,
+          lastFailureCode: null,
+        }).where(and(
+          eq(memoryReviewEffectDeliveries.id, input.id),
+          eq(memoryReviewEffectDeliveries.claimId, input.claimId),
+          isNull(memoryReviewEffectDeliveries.deliveredAt),
+        )).returning({ id: memoryReviewEffectDeliveries.id });
+        if (delivered.length !== 1) return;
+        await tx.update(memoryReviewReceipts).set({
+          delivered: input.sequence + 1,
+          phase: null,
+          code: null,
+        }).where(and(
+          eq(memoryReviewReceipts.id, input.receiptId),
+          eq(memoryReviewReceipts.delivered, input.sequence),
+        ));
+      });
+    } catch {
+      const failed = await this.db.update(memoryReviewEffectDeliveries).set({
+        claimId: null,
+        leaseUntil: null,
+        retryAt: new Date(Date.now() + this.policy.retryMs),
+        lastFailureCode: "effect_delivery_failed",
+      }).where(and(
+        eq(memoryReviewEffectDeliveries.id, input.id),
+        eq(memoryReviewEffectDeliveries.claimId, input.claimId),
+        isNull(memoryReviewEffectDeliveries.deliveredAt),
+      )).returning({ id: memoryReviewEffectDeliveries.id });
+      if (failed.length === 1) {
+        await this.db.update(memoryReviewReceipts).set({
+          phase: "effects",
+          code: "effect_delivery_failed",
+        }).where(eq(memoryReviewReceipts.id, input.receiptId));
+      }
+    } finally {
+      clearInterval(timer);
     }
   }
 }

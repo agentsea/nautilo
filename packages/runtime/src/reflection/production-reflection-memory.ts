@@ -54,6 +54,7 @@ import {
   DualModeRecordRepository,
   DualModeSyntheticRecordEvidence,
   DurableRecordSemanticReadiness,
+  PostgresColdAuthorityProof,
   ExactGroundedDependencyLossResolver,
   ExactCrossRoomPublicationPlanner,
   ExactRecordSourceEvidenceReader,
@@ -90,6 +91,7 @@ import {
   type RoomLocalMemoryCandidatePort,
 } from "@nautilo/reflection-bridge/server";
 
+import { createHmacProfileSoulFingerprint } from "../executors/foreground-authored-context";
 import { BackgroundAttemptUnavailableError } from "../background-processing/attempt";
 import { createReflectionOrganizationAttemptOpener } from "./organization-attempt";
 import type { MaintenanceGate } from "../maintenance-controller";
@@ -239,6 +241,12 @@ export interface ProductionReflectionMemoryInput {
   readonly admitMemoryModel?: (
     request: AdmitReflectionMemoryModelRequest,
   ) => Promise<AdmittedReflectionMemoryModel>;
+  readonly resolveMemoryModelBatchKey?: (input: Readonly<{
+    claim: DurableSleepClaim;
+    retainedFamilyKey?: string;
+    roomId: string;
+    dependencies: readonly DurableModelExposureDependency[] | undefined;
+  }>) => Promise<string>;
   /** Deterministic composition seam for integration qualification. Production
    * omits it and retains the canonical configured embedding provider. */
   readonly recordEmbedding?: RecordEmbeddingPort;
@@ -288,6 +296,22 @@ export function selectRetainedReflectionRepair<T extends object>(
     || consumed.has(first)
   ) throw new Error("Reflection model batch admission changed");
   return first;
+}
+
+export function reflectionAdmissionFamilyLimits(
+  total: number,
+  familyCount = 6,
+): readonly number[] {
+  if (!Number.isSafeInteger(total) || !Number.isSafeInteger(familyCount)
+    || total < familyCount || familyCount < 1) {
+    throw new RangeError("Reflection admission budget must fund every maintenance family");
+  }
+  const base = Math.floor(total / familyCount);
+  const remainder = total % familyCount;
+  return Array.from(
+    { length: familyCount },
+    (_, index) => base + (index < remainder ? 1 : 0),
+  );
 }
 
 /** Process-local model state belongs to the exact leased claim objects.
@@ -485,11 +509,12 @@ export async function createProductionReflectionMemoryRuntime(
       if (reserved.reserved) workerHolder.current?.wakeup(1);
     },
   };
+  const sourceFingerprints = createHmacOrdinarySourceFingerprintPort(input.commitmentKey);
   const sources = new SelectedRoomLocalSourceAdapter({
     selection: input.selection,
     bindings: bindings.evidence,
     ordinary: createDirectDatabaseOrdinaryRoomSourceQueries(input.db),
-    fingerprints: createHmacOrdinarySourceFingerprintPort(input.commitmentKey),
+    fingerprints: sourceFingerprints,
     authorityBlocks: authorityProjections,
     ...(input.protectedMemoryCandidates === undefined
       ? {}
@@ -659,22 +684,35 @@ export async function createProductionReflectionMemoryRuntime(
       return checkpoint;
     },
     async save(items, signal) {
-      const sealed = [];
+      const saved: DurableSleepClaim[] = [];
       for (const { claim, checkpoint } of items) {
-        signal?.throwIfAborted();
-        // A complete authenticated plan is needed to revalidate all original
-        // question evidence, including uncited inputs and batch siblings.
-        if (checkpoint.applicationPlanToken === undefined || checkpoint.modelExposureDependencies === undefined) continue;
-        const admitted = modelInvocationState.admissionFor(claim);
-        if (admitted === undefined) continue;
-        await admitted.assertCurrent();
-        const ciphertext = organizerCheckpointSeal.sealCheckpoint(
-          JSON.stringify([checkpointIdentity(claim, admitted.binding), checkpoint]),
-        );
-        if (ciphertext.byteLength > organizerCheckpointMaxBytes) throw new Error("Organizer checkpoint exceeds its bound");
-        sealed.push({ claim, binding: admitted.binding, sealed: ciphertext });
+        try {
+          signal?.throwIfAborted();
+          // A complete authenticated plan is needed to revalidate all original
+          // question evidence, including uncited inputs and batch siblings.
+          if (checkpoint.applicationPlanToken === undefined || checkpoint.modelExposureDependencies === undefined) {
+            saved.push(claim);
+            continue;
+          }
+          const admitted = modelInvocationState.admissionFor(claim);
+          if (admitted === undefined) continue;
+          await admitted.assertCurrent();
+          const ciphertext = organizerCheckpointSeal.sealCheckpoint(
+            JSON.stringify([checkpointIdentity(claim, admitted.binding), checkpoint]),
+          );
+          if (ciphertext.byteLength > organizerCheckpointMaxBytes) throw new Error("Organizer checkpoint exceeds its bound");
+          await semanticWork.saveOrganizerProposalCheckpoints([{
+            claim,
+            binding: admitted.binding,
+            sealed: ciphertext,
+          }]);
+          saved.push(claim);
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          if (!(error instanceof DurableSleepOrganizationUnavailableError)) throw error;
+        }
       }
-      if (sealed.length > 0) await semanticWork.saveOrganizerProposalCheckpoints(sealed);
+      return saved;
     },
   };
   const dispatchForRecords = async (
@@ -991,8 +1029,37 @@ export async function createProductionReflectionMemoryRuntime(
       }
     },
   };
+  const coldProof = new PostgresColdAuthorityProof({
+    handle,
+    selection: input.selection,
+    key: input.commitmentKey,
+    commitments: authorityReconciliation.commitments,
+    sourceFingerprints: {
+      memory: row => sourceFingerprints.memory(row),
+      profileSoul: createHmacProfileSoulFingerprint(input.commitmentKey),
+    },
+  });
   const semantic = new SameRoomDurableSemanticComposition({
     organizerCheckpoints,
+    resolveOrganizerBatchFamily: async ({ claim, modelExposureDependencies }) => {
+      const retainedFamilyKey = claim.modelBatchFamilyKey !== undefined
+          && claim.modelBatchFamilyKey !== "fresh"
+        ? claim.modelBatchFamilyKey
+        : undefined;
+      if (input.resolveMemoryModelBatchKey === undefined) {
+        return `${retainedFamilyKey ?? "fresh"}:${claim.recordRef}:${claim.generation}`;
+      }
+      const binding = await bindings.invocation.resolve(claim.recordRef);
+      if (binding === null || !await semanticWork.isClaimCurrent(claim)) {
+        throw new DurableSleepOrganizationUnavailableError();
+      }
+      return input.resolveMemoryModelBatchKey({
+        claim,
+        ...(retainedFamilyKey === undefined ? {} : { retainedFamilyKey }),
+        roomId: binding.roomId,
+        dependencies: modelExposureDependencies,
+      });
+    },
     openOrganizationAttempt: createReflectionOrganizationAttemptOpener({
       checkAvailable: () => input.maintenanceGate.isAcceptingWork(),
       assertClaimCurrent: (claim) => semanticWork.isClaimCurrent(claim),
@@ -1018,6 +1085,7 @@ export async function createProductionReflectionMemoryRuntime(
     }),
     repository,
     readiness: new DurableRecordSemanticReadiness({
+      coldProof,
       commitments: searchCommitments,
       repository,
       bindings: bindings.semantic,
@@ -1141,6 +1209,7 @@ export async function createProductionReflectionMemoryRuntime(
     budget: REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.budget,
     bootstrap: {
       async bootstrapPage(pageInput, signal) {
+        await coldProof.sweepExpired(pageInput.limit);
         await dataOperations.maintain?.({ limit: pageInput.limit });
         const bootstrapInput = {
           limit: pageInput.limit,
@@ -1152,9 +1221,12 @@ export async function createProductionReflectionMemoryRuntime(
           return semanticWork.bootstrapPage(bootstrapInput);
         }
         await input.recoverProviderRefusals?.({ now: new Date(), limit: pageInput.limit, signal });
+        const familyLimits = reflectionAdmissionFamilyLimits(pageInput.limit);
+        const familyLimit = (index: number) => familyLimits[index]!;
+        let admitted = 0;
         if (!candidateRecoveryComplete && !signal.aborted) {
           const recovery = await semanticWork.recoverCandidatePolicyQuarantinesPage({
-            limit: pageInput.limit,
+            limit: familyLimit(0),
             policyVersion: "candidate-record-changed-v1",
             undispatchedCandidateRecordChangedOnly: true,
             ...(candidateRecoveryContinuation === undefined ? {} : { continuation: candidateRecoveryContinuation }),
@@ -1163,37 +1235,33 @@ export async function createProductionReflectionMemoryRuntime(
             candidateRecoveryContinuation = recovery.continuation;
             candidateRecoveryComplete = recovery.continuation === undefined;
           }
-          if (recovery.admitted > 0) {
-            return {
-              admitted: recovery.admitted,
-              ...(pageInput.continuation === undefined ? {} : { continuation: pageInput.continuation }),
-            };
-          }
+          admitted += recovery.admitted;
         }
         const projectionRepair = await semanticWork.admitMissingRoomProjectionPage({
-          limit: pageInput.limit,
+          limit: familyLimit(1),
           policyVersion: "semantic-room-projection-v1",
           ...(roomProjectionContinuation === undefined ? {} : {continuation: roomProjectionContinuation}),
         });
         roomProjectionContinuation = projectionRepair.continuation;
+        admitted += projectionRepair.admitted;
         const parentConflicts = await semanticWork.admitParentConflictsPage({
-          limit: pageInput.limit,
+          limit: familyLimit(2),
         });
-        if (parentConflicts.admitted > 0) return {...parentConflicts, admitted: parentConflicts.admitted + projectionRepair.admitted};
+        admitted += parentConflicts.admitted;
         const repair = await semanticWork.repairSourceDependentsPage({
-          limit: pageInput.limit,
+          limit: familyLimit(3),
         });
-        if (repair.consumed > 0) {
-          return { admitted: repair.admitted + projectionRepair.admitted };
-        }
+        admitted += repair.admitted;
         const recordRepair = await semanticWork.repairRecordDependentsPage({
-          limit: pageInput.limit,
+          limit: familyLimit(4),
         });
-        if (recordRepair.consumed > 0) {
-          return { admitted: recordRepair.admitted + projectionRepair.admitted };
-        }
-        const bootstrap = await semanticWork.bootstrapPage(bootstrapInput);
-        return {...bootstrap, admitted: bootstrap.admitted + projectionRepair.admitted};
+        admitted += recordRepair.admitted;
+        const bootstrap = await semanticWork.bootstrapPage({
+          ...bootstrapInput,
+          limit: familyLimit(5),
+        });
+        admitted += bootstrap.admitted;
+        return { ...bootstrap, admitted };
       },
     },
     readPressure: async () => {

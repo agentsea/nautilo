@@ -8,6 +8,7 @@ import {
   type DirectDatabase,
 } from "@nautilo/db";
 import { isCurrentOrdinaryCompactionAcceptedPlan, reflectionModelOperationId } from "@nautilo/runtime";
+import { RECOVERY_LOCK_TIMEOUT_MS, isRetryableContention } from "./memory-recovery-contention";
 import { parseMemoryOperationBinding, type MemoryOperationBinding } from "@nautilo/types";
 
 type ReflectionWork = typeof reflectionRecordSemanticWork.$inferSelect;
@@ -164,6 +165,7 @@ export async function readManualReflectionRefusalRecoveryPage(
     observedThrough: Date;
     after: string | null;
     limit: number;
+    onCandidate?(cursor: string): void;
   }>,
 ): Promise<ManualReflectionRefusalRecoveryPage> {
   if (!Number.isFinite(input.observedThrough.getTime())
@@ -197,6 +199,7 @@ export async function readManualReflectionRefusalRecoveryPage(
   const recordRefs: string[] = [];
   let held = 0;
   for (const key of seedKeys) {
+    input.onCandidate?.(key);
     const seedRows = await db.select().from(work).where(and(
       seedEligibility,
       eq(familyKey, key),
@@ -268,7 +271,7 @@ export async function readManualReflectionRefusalRecoveryPage(
 }
 
 async function recoverReflectionFamily(
-  db: DirectDatabase,
+  db: Pick<DirectDatabase, "select" | "transaction">,
   seed: ReflectionWork,
   modelId: string,
   now: Date,
@@ -309,9 +312,35 @@ async function recoverReflectionFamily(
   });
 }
 
+/** A busy Room is revisited on the next pass. Preserve all canonical locks and
+ * release the transaction before allowing another scope or normal worker tick. */
+async function visitRecoveryCandidate(
+  db: DirectDatabase,
+  signal: AbortSignal,
+  onFailure: () => void,
+  visit: (tx: Parameters<Parameters<DirectDatabase["transaction"]>[0]>[0]) => Promise<unknown>,
+) {
+  let visiting = false;
+  try {
+    await db.transaction(async tx => {
+      signal.throwIfAborted();
+      await tx.execute(sql`SELECT set_config('lock_timeout', ${`${RECOVERY_LOCK_TIMEOUT_MS}ms`}, true)`);
+      visiting = true;
+      await visit(tx);
+      signal.throwIfAborted();
+    });
+  } catch (error) {
+    signal.throwIfAborted();
+    if (isRetryableContention(error)) return;
+    if (!visiting) throw error;
+    onFailure();
+  }
+}
+
 /** Recovery runs inside each enabled worker's normal maintenance-gated poll. */
 export function createAutomaticMemoryRecovery(options: Readonly<{
   db(): DirectDatabase;
+  onCandidateFailure?(lane: "stenographer" | "reflection"): void;
   resolveJournalModel(): string;
   resolveReflectionModel(): string;
 }>) {
@@ -331,7 +360,8 @@ export function createAutomaticMemoryRecovery(options: Readonly<{
       });
       for (const candidate of page) {
         if (input.signal.aborted || options.resolveJournalModel() !== modelId) return;
-        await rebindRoomJournalFailedBatchServiceModel(db, { ...candidate, modelId, now: input.now });
+        await visitRecoveryCandidate(db, input.signal, () => options.onCandidateFailure?.("stenographer"), tx =>
+          rebindRoomJournalFailedBatchServiceModel(tx, { ...candidate, modelId, now: input.now }));
         journalAfter = candidate.batchId;
       }
       if (page.length < input.limit) journalAfter = undefined;
@@ -341,14 +371,14 @@ export function createAutomaticMemoryRecovery(options: Readonly<{
       });
       for (const candidate of compactions) {
         if (input.signal.aborted || options.resolveJournalModel() !== modelId) return;
-        await rebindRoomJournalFailedCompactionServiceModel(
-          db,
+        await visitRecoveryCandidate(db, input.signal, () => options.onCandidateFailure?.("stenographer"), candidateTx => rebindRoomJournalFailedCompactionServiceModel(
+          candidateTx,
           { ...candidate, modelId, now: input.now },
           (tx, current) => isCurrentOrdinaryCompactionAcceptedPlan(
             tx,
             current.roomId,
           ),
-        );
+        ));
         journalCompactionAfter = candidate.roomId;
       }
       if (compactions.length < input.limit) journalCompactionAfter = undefined;
@@ -375,7 +405,7 @@ export function createAutomaticMemoryRecovery(options: Readonly<{
         const commitment = eligibleReflectionBinding(seed)?.inputCommitment;
         if (commitment !== undefined && !seen.has(commitment)) {
           seen.add(commitment);
-          await recoverReflectionFamily(db, seed, modelId, input.now);
+          await visitRecoveryCandidate(db, input.signal, () => options.onCandidateFailure?.("reflection"), tx => recoverReflectionFamily(tx, seed, modelId, input.now));
         }
         reflectionAfter = seed.recordId;
       }

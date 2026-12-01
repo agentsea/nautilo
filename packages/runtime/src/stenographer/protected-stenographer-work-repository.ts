@@ -1741,12 +1741,25 @@ export class PostgresProtectedStenographerWorkRepository {
         roomId,
         cursor,
         upperBound,
-        PROTECTED_STENOGRAPHER_MAX_INPUT_OBJECTS,
+        PROTECTED_STENOGRAPHER_MAX_INPUT_OBJECTS + 1,
       ],
     );
+    if (
+      state.retryFixedRange
+      && sourceRows.length > PROTECTED_STENOGRAPHER_MAX_INPUT_OBJECTS
+    ) {
+      return Object.freeze({
+        status: "blocked",
+        reason: "protected_source_unavailable",
+      });
+    }
     let sources: readonly ReturnType<typeof messageMetadata>[];
     try {
-      sources = Object.freeze(sourceRows.map(messageMetadata));
+      sources = Object.freeze(
+        sourceRows
+          .slice(0, PROTECTED_STENOGRAPHER_MAX_INPUT_OBJECTS)
+          .map(messageMetadata),
+      );
     } catch {
       return Object.freeze({ status: "blocked", reason: "invalid_metadata" });
     }

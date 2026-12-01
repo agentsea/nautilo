@@ -769,19 +769,22 @@ export async function indexSemanticSourceDependenciesWithinTransaction(
   }>,
 ): Promise<void> {
   assertOpaque(input.recordRef, "Record reference");
-  if (input.sourceDependencyCommitments.length > MAXIMUM_REPAIR_PAGE) {
-    throw new RangeError(`source dependency commitments must be at most ${MAXIMUM_REPAIR_PAGE}`);
-  }
   const seen = new Map<string, Uint8Array>();
   for (const commitment of input.sourceDependencyCommitments) {
     assertCommitment(commitment, "source dependency commitment");
     const key = Buffer.from(commitment).toString("hex");
     if (!seen.has(key)) seen.set(key, commitment);
   }
-  if (seen.size > 0) {
+  const uniqueCommitments = [...seen.values()];
+  for (
+    let offset = 0;
+    offset < uniqueCommitments.length;
+    offset += MAXIMUM_REPAIR_PAGE
+  ) {
+    const page = uniqueCommitments.slice(offset, offset + MAXIMUM_REPAIR_PAGE);
     await executeTypedRecordProductQuery(tx, recordProductTypedDb
       .insert(reflectionRecordSourceDependencyIndex)
-      .values([...seen.values()].map((sourceDependencyCommitment) => ({
+      .values(page.map((sourceDependencyCommitment) => ({
         sourceDependencyCommitment,
         recordId: input.recordRef,
       })))
@@ -957,7 +960,7 @@ export class PostgresSemanticWorkStore
     authorizedBy: string;
     authorizedAt?: Date;
     modelId: string;
-    page?: Readonly<{ after: string | null; limit: number }>;
+    page?: Readonly<{ after: string | null; limit: number; onCandidate?(cursor: string): void }>;
     provenRefusedRecordRefs?: readonly string[];
     onlyProvenRefusals?: boolean;
   }>): Promise<Readonly<{
@@ -1042,6 +1045,7 @@ export class PostgresSemanticWorkStore
               .orderBy(asc(familyKey))
               .limit(input.page.limit)))
           .map(row => row.family_key);
+      for (const key of selectedFamilyKeys ?? []) input.page?.onCandidate?.(key);
       if (selectedFamilyKeys?.length === 0) {
         return { queued: 0, held: 0, scanned: 0 };
       }
@@ -1779,6 +1783,13 @@ export class PostgresSemanticWorkStore
                ON parent.record_id = dependency.parent_record_id
             WHERE parent.lifecycle = 'current'
               AND parent.disposition = 'available'
+              AND NOT EXISTS (
+                SELECT 1
+                  FROM reflection_record_semantic_work AS admitted
+                 WHERE admitted.record_id = dependency.child_record_id
+                   AND admitted.change_reason = 'parent_conflict'
+                   AND admitted.state <> 'complete'
+              )
            GROUP BY dependency.child_record_id
            HAVING count(*) > 1 AND count(*) <= $2
             ORDER BY dependency.child_record_id
@@ -3112,6 +3123,7 @@ export class PostgresSemanticWorkStore
         }
       }
       const exhausted = input.requiresFreshCalculation === true
+        || input.stableCapacityHold === true
         ? sql`true`
         : sql`${reflectionRecordSemanticWork.attemptCount}
           >= ${MAXIMUM_ATTEMPTS}`;
@@ -3128,6 +3140,7 @@ export class PostgresSemanticWorkStore
             quarantineRound: sql`${reflectionRecordSemanticWork.quarantineRound}
               + case when ${exhausted} then 1 else 0 end`,
             recoverAfter: input.requiresFreshCalculation === true
+              || input.stableCapacityHold === true
               ? sql`'infinity'::timestamptz`
               : sql`case when ${exhausted} then
                   ${now}::timestamptz + least(
@@ -3150,6 +3163,11 @@ export class PostgresSemanticWorkStore
               ? {
                   organizerProposalCheckpoint: null,
                   organizerProposalResumedAt: now,
+                }
+              : {}),
+            ...(input.requiresFreshCalculation === true
+                || input.stableCapacityHold === true
+              ? {
                   recoveryPolicyVersion:
                     DURABLE_SLEEP_QUARANTINE_RECOVERY_POLICY_VERSION,
                 }

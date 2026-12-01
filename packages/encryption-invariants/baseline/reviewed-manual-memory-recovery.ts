@@ -5,10 +5,13 @@ const GET_RECOVERY_ROUTE =
   "http:request_response:GET /api/admin/memory-recovery";
 const POST_RECOVERY_ROUTE =
   "http:request_response:POST /api/admin/memory-recovery";
+const MEMORY_STATUS_ROUTE =
+  "http:request_response:GET /api/admin/memory-status";
 
 const REVIEWED_MANUAL_RECOVERY_DTO_LOCATORS = new Set([
   GET_RECOVERY_ROUTE,
   POST_RECOVERY_ROUTE,
+  MEMORY_STATUS_ROUTE,
   "http:request_response:GET /api/admin/reflection-status",
   "http:request_response:GET /api/admin/stenographer-status",
 ]);
@@ -20,8 +23,9 @@ export const REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS:
       "wire.http.request.response.get.api.admin.memory.recovery.pmqz63",
     locator: GET_RECOVERY_ROUTE,
     structuralSignatures: [
+      "request.query:{progress?:string}",
       "response.body:{error:string}",
-      "response.body:{run:{memory?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"};observedThrough:string;reflection?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"};requestId:string;stenographer?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"}}}",
+      "response.body:{run:{memory?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"};observedThrough:string;progress?:{memory?:{held:number;queued:number;revisiting:boolean};reflection?:{held:number;queued:number;revisiting:boolean};stenographer?:{held:number;queued:number;revisiting:boolean}};reflection?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"};requestId:string;stenographer?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"}}}",
     ],
     arbitraryPayloads: [],
   },
@@ -31,7 +35,17 @@ export const REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS:
     locator: POST_RECOVERY_ROUTE,
     structuralSignatures: [
       "response.body:{error:string}",
-      "response.body:{memory?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"};observedThrough:string;reflection?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"};requestId:string;stenographer?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"}}",
+      "response.body:{memory?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"};observedThrough:string;progress?:{memory?:{held:number;queued:number;revisiting:boolean};reflection?:{held:number;queued:number;revisiting:boolean};stenographer?:{held:number;queued:number;revisiting:boolean}};reflection?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"};requestId:string;stenographer?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"}}",
+    ],
+    arbitraryPayloads: [],
+  },
+  {
+    observationId: "wire.http.request.response.get.api.admin.memory.status.cl6oda",
+    locator: MEMORY_STATUS_ROUTE,
+    structuralSignatures: [
+      "request.query:{recovery?:string}",
+      "response.body:{current:{accumulating:number;blocked:number;caughtUp:number;due:number;oldestOverdueMs?:number;processing:number;retrying:number;safelyRetryable:number};enabled:boolean;encryption:{available:boolean;mode:\"fallback\"|\"ordinary\"|\"strict\"};exitFlush:\"not_scheduled\";followUpPending:number;generatedAt:string;health:\"degraded\"|\"delayed\"|\"healthy\"|\"paused\"|\"unavailable\"|\"waiting\";heldTurns?:{inputTooLarge:number;sourceChanged:number};last24h:{completedReviews?:number;created?:number;demoted?:number;failures?:number;lastReviewDurationMs?:number;noChangeReviews?:number;promoted?:number;replaced?:number};lastAttemptAt?:string;lastSuccessfulReviewAt?:string;model:{available:boolean;id?:string;provider?:string;source:\"conductor\"|\"server\"};recentFailures:{code:\"authority_or_source_unavailable\"|\"cancelled\"|\"embedding_failed\"|\"execution_unavailable\"|\"input_too_large\"|\"invalid_proposal\"|\"iteration_exhausted\"|\"memory_unavailable\"|\"model_unavailable\"|\"provider_failed\"|\"provider_outcome_unknown\"|\"publication_uncertain\"|\"source_changed\"|\"source_or_lease_changed\"|\"storage_failed\"|\"unknown\";nextRetryAt?:string;occurredAt:string;phase:\"access\"|\"effects\"|\"input\"|\"model\"|\"publication\"|\"reconciliation\"|\"unknown\";retryable:boolean}[];trackedSince?:string;window:{since:string;until:string}}",
+      "response.body:{error:string}",
     ],
     arbitraryPayloads: [],
   },
@@ -40,7 +54,7 @@ export const REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS:
     locator: "http:request_response:GET /api/admin/reflection-status",
     structuralSignatures: [
       "request.query:{recovery?:string}",
-      "response.body:{current:{backlog:number;checkpointed:number;claimed:number;complete:number;currentParentViolations:number;deferred:number;due:number;maximumAttempts:number;maximumRecoveryRound:number;oldestOverdueMs:number;quarantined:number;recoveryEligible:number;staleLeases:number;totalRecords:number};currentFailures:{attemptCount:number;errorCode:\"authority_unavailable\"|\"candidate_unavailable\"|\"embedding_unavailable\"|\"invalid_model_output\"|\"projection_unavailable\"|\"publication_unavailable\"|\"record_unavailable\"|\"retry_exhausted\"|\"unexpected_failure\";occurredAt:string;stage:\"authority_projection\"|\"organization\"|\"search_projection\"}[];generatedAt:string;health:\"degraded\"|\"delayed\"|\"healthy\";last24h:{completedWork:number;syntheticParentsCreated:number};lastCompletedAt?:string;nextRecoveryAt?:string;projections:{availableRecords:number;current:number;incompatible:number;pending:number};protectedAuthority?:{current:{awaitingEligibleDeviceAndKeys:string;awaitingRecipient:string;readyOrRunning:string;reconciliationPending:string;retirementPending:string;terminalOrStale:string;verifiedAuthority:string};dtoVersion:1;last24h:{terminalOrStale:string;verifiedAuthority:string};scope:\"authority_maintenance_only\"};providerSucceededResultMissing?:number;quarantinedByReason?:{invalidSelection:number;missingAuthority:number;stalePlan?:number;unavailableSource?:number};resumedFromSavedProposal?:number;scheduler:{amplification:\"normal\"|\"pressure\"|\"watch\";backlog:{oldestAgeMs:number;size:number};lastPoll?:{authorityElapsedMs:number;candidateElapsedMs:number;candidatesOpened:number;capacityOutcomes:number;claims:number;crossRoomCompletions:number;crossRoomPlans:number;databaseWork:number;deterministicNoChanges:number;elapsedMs:number;modelCalls:number;modelElapsedMs:number;modelFailures:number;noEffectiveAudience:number;protectedExecutionUnavailable:number;publicationElapsedMs:number;sameRoomCompletions:number;sameRoomPlans:number;searchProjectionElapsedMs:number;stalePlans:number;unsupportedAuthorityShapes:number};latency:{crossRoom:{candidate:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};endToEnd:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};model:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};publication:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};queue:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number}};sameRoom:{candidate:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};endToEnd:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};model:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};publication:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};queue:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number}}};nextEligiblePollAt?:string;pauseReason?:\"backlog_growth\"|\"elapsed_budget\"|\"recursive_amplification\"|\"repeated_failure\";recoveryIntervalMs:number;state:\"cooldown\"|\"disabled\"|\"pressure_paused\"|\"running\";window:{admitted:number;completed:number;created:number;polls:number}};stages:{authorityProjection:number;organization:number;searchProjection:number};unresolvedProviderOutcomes?:number;window:{since:string;until:string}}",
+      "response.body:{current:{backlog:number;checkpointed:number;claimed:number;complete:number;currentParentViolations:number;deferred:number;due:number;maximumAttempts:number;maximumRecoveryRound:number;oldestOverdueMs:number;quarantined:number;recoveryEligible:number;staleLeases:number;totalRecords:number};currentFailures:{attemptCount:number;cause?:\"access_unavailable\"|\"capacity\"|\"invalid_output\"|\"missing_proof\"|\"missing_source\"|\"provider_unavailable\"|\"stale_input\"|\"storage_unavailable\"|\"timeout\"|\"unknown\";errorCode:\"authority_unavailable\"|\"candidate_unavailable\"|\"embedding_unavailable\"|\"invalid_model_output\"|\"projection_unavailable\"|\"publication_unavailable\"|\"record_unavailable\"|\"retry_exhausted\"|\"unexpected_failure\";occurredAt:string;phase?:\"authority\"|\"candidate\"|\"model\"|\"organization\"|\"projection\"|\"publication\"|\"unknown\";stage:\"authority_projection\"|\"organization\"|\"search_projection\"}[];generatedAt:string;health:\"degraded\"|\"delayed\"|\"healthy\";last24h:{completedWork:number;syntheticParentsCreated:number};lastCompletedAt?:string;nextRecoveryAt?:string;projections:{availableRecords:number;current:number;incompatible:number;pending:number};protectedAuthority?:{current:{awaitingEligibleDeviceAndKeys:string;awaitingRecipient:string;readyOrRunning:string;reconciliationPending:string;retirementPending:string;terminalOrStale:string;verifiedAuthority:string};dtoVersion:1;last24h:{terminalOrStale:string;verifiedAuthority:string};scope:\"authority_maintenance_only\"};providerSucceededResultMissing?:number;quarantinedByReason?:{capacity?:number;invalidSelection:number;missingAuthority:number;stalePlan?:number;unavailableSource?:number;unknown?:number};resumedFromSavedProposal?:number;scheduler:{amplification:\"normal\"|\"pressure\"|\"watch\";backlog:{oldestAgeMs:number;size:number};lastPoll?:{authorityElapsedMs:number;candidateElapsedMs:number;candidatesOpened:number;capacityOutcomes:number;claims:number;crossRoomCompletions:number;crossRoomPlans:number;databaseWork:number;deterministicNoChanges:number;elapsedMs:number;modelCalls:number;modelElapsedMs:number;modelFailures:number;noEffectiveAudience:number;protectedExecutionUnavailable:number;publicationElapsedMs:number;sameRoomCompletions:number;sameRoomPlans:number;searchProjectionElapsedMs:number;stalePlans:number;unsupportedAuthorityShapes:number};latency:{crossRoom:{candidate:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};endToEnd:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};model:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};publication:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};queue:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number}};sameRoom:{candidate:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};endToEnd:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};model:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};publication:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};queue:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number}}};nextEligiblePollAt?:string;pauseReason?:\"backlog_growth\"|\"elapsed_budget\"|\"recursive_amplification\"|\"repeated_failure\";recoveryIntervalMs:number;state:\"cooldown\"|\"disabled\"|\"pressure_paused\"|\"running\";window:{admitted:number;completed:number;created:number;polls:number}};stages:{authorityProjection:number;organization:number;searchProjection:number};unresolvedProviderOutcomes?:number;window:{since:string;until:string}}",
       "response.body:{error:string}",
     ],
     arbitraryPayloads: [],
@@ -104,6 +118,14 @@ const JOURNAL_FIELDS = [
 ] as const;
 
 const REFLECTION_TABLE = "public.reflection_record_semantic_work";
+const DEFERRED_TABLE = "public.memory_recovery_deferred_items";
+const DEFERRED_FIELDS = ["request_id", "processor", "candidate", "after", "retry_at"] as const;
+const EFFECT_TABLE = "public.memory_review_effect_deliveries";
+const EFFECT_FIELDS = ["id", "receipt_id", "sequence", "effect_id", "claim_id", "lease_until", "retry_at", "attempt_count", "delivered_at", "last_failure_code", "created_at"] as const;
+const TURN_TABLE = "public.memory_review_turns";
+const TURN_FIELDS = ["hold_fingerprint", "failure_count"] as const;
+const COLD_TABLE = "public.reflection_record_cold_proof_cells";
+const COLD_FIELDS = ["root_record_id", "generation", "kind", "cell_key", "expires_at"] as const;
 const REFLECTION_CHECKPOINT = `${REFLECTION_TABLE}.organizer_proposal_checkpoint`;
 const REFLECTION_FIELDS = [
   "manual_recovery_authorized_at",
@@ -117,6 +139,72 @@ const REFLECTION_FIELDS = [
 
 const SECURITY_TEST =
   "packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts";
+
+const SYNTHETIC_INTEGRATION_DATABASE_WRITERS = [
+  "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:insert:public.actors:1",
+  "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:insert:public.namespaces:1",
+  "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:insert:public.rooms:1",
+  "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:insert:public.server_admission:1",
+  "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:insert:public.session_messages:1",
+  "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:insert:public.sessions:1",
+  "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:insert:public.users:1",
+  "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:update:public.reflection_record_cold_proof_cells:1",
+  "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:update:public.reflection_record_cold_proof_cells:2",
+  "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:update:public.reflection_record_cold_proof_cells:3",
+  "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:update:public.reflection_record_cold_proof_cells:4",
+  "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:update:public.encryption_transition_policy:1",
+  "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:update:public.reflection_record_authority_reconciliations:1",
+  "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:update:public.reflection_records:1",
+  "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:update:public.server_admission:1",
+  "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:update:public.server_admission:2",
+  "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:update:public.session_messages:1",
+  "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#lease:raw_sql:insert:public.reflection_record_semantic_work:1",
+  "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#query:raw_sql:unresolved:unresolved.dynamic_sql:1",
+  "packages/reflection-bridge/scripts/run-postgres-integration.ts#assertOrdinaryStenographerPublication:raw_sql:insert:public.room_journal_batches:3",
+  "packages/reflection-bridge/scripts/run-postgres-integration.ts#assertOrdinaryStenographerPublication:raw_sql:insert:public.session_messages:3",
+  "packages/reflection-bridge/scripts/run-postgres-integration.ts#assertOrdinaryStenographerPublication:raw_sql:update:public.room_journal_state:2",
+  "packages/reflection-bridge/scripts/run-postgres-integration.ts#ensureIntegrationActors:raw_sql:insert:public.actors:1",
+  "packages/reflection-bridge/scripts/run-postgres-integration.ts#ensureIntegrationActors:raw_sql:insert:public.actors:2",
+  "packages/reflection-bridge/scripts/run-postgres-integration.ts#ensureIntegrationActors:raw_sql:insert:public.agents:1",
+  "packages/reflection-bridge/scripts/run-postgres-integration.ts#ensureIntegrationActors:raw_sql:insert:public.users:1",
+] as const;
+
+const SYNTHETIC_INTEGRATION_METADATA_ALLOWLIST = new Map<string, readonly string[]>([
+  [SYNTHETIC_INTEGRATION_DATABASE_WRITERS[3], ["user_id", "admitted"]],
+  [SYNTHETIC_INTEGRATION_DATABASE_WRITERS[11], [
+    "mode", "shadow_behavior", "shadow_encryption_started_at", "revision",
+  ]],
+  [SYNTHETIC_INTEGRATION_DATABASE_WRITERS[12], ["lease_expires_at"]],
+  [SYNTHETIC_INTEGRATION_DATABASE_WRITERS[13], ["disposition"]],
+  [SYNTHETIC_INTEGRATION_DATABASE_WRITERS[14], ["admitted"]],
+  [SYNTHETIC_INTEGRATION_DATABASE_WRITERS[15], ["admitted"]],
+  [SYNTHETIC_INTEGRATION_DATABASE_WRITERS[17], [
+    "record_id", "generation", "completed_generation", "change_reason", "stage",
+    "state", "claim_generation", "attempt_count", "lease_token", "lease_expires_at",
+  ]],
+  [SYNTHETIC_INTEGRATION_DATABASE_WRITERS[21], [
+    "lease_token", "lease_expires_at", "updated_at",
+  ]],
+]);
+
+const RECOVERY_METADATA_DATABASE_WRITERS = [
+  {
+    locator:
+      "packages/reflection-bridge/src/server/postgres-cold-authority-proof.ts#sweepExpired:raw_sql:delete:public.reflection_record_cold_proof_cells:1",
+    owner: "packages/reflection-bridge",
+    allowlist: ["row_deletion"],
+    reason:
+      "The bounded expiry sweep deletes only expired server-encrypted cold-proof cells whose live manifest no longer protects them; it writes no plaintext or replacement value.",
+  },
+  {
+    locator:
+      "packages/runtime/src/memory-review/repository.ts#drainEffects:raw_sql:update:public.memory_review_effect_deliveries:1",
+    owner: "packages/runtime",
+    allowlist: ["claim_id", "lease_until", "retry_at", "attempt_count"],
+    reason:
+      "The delivery claim updates only an opaque worker claim UUID, lease and retry timestamps, and an attempt counter before reading the already classified receipt effect.",
+  },
+] as const;
 
 function metadataEntries(input: {
   readonly id: string;
@@ -153,6 +241,52 @@ function metadataEntries(input: {
 
 export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
   readonly EncryptionCoverageEntry[] = [
+  ...SYNTHETIC_INTEGRATION_DATABASE_WRITERS.map(
+    (locator, index): EncryptionCoverageEntry => {
+      const common = {
+        id: `db.manual-memory-recovery.synthetic-integration-writer.${index + 1}`,
+        surface: "db" as const,
+        locator,
+        owner: "packages/reflection-bridge",
+        readers: ["packages/reflection-bridge/scripts"],
+        writers: ["packages/reflection-bridge/scripts"],
+        migrationState: "not_applicable" as const,
+        retention:
+          "Disposable integration-database lifetime only; the runner refuses non-test-looking database URLs.",
+        testEvidence: [SECURITY_TEST],
+      };
+      const metadataAllowlist = SYNTHETIC_INTEGRATION_METADATA_ALLOWLIST.get(locator);
+      if (metadataAllowlist) return {
+        ...common,
+        classification: "bounded_metadata",
+        metadataAllowlist,
+        plaintextReason:
+          "This exact integration-only writer changes only the enumerated synthetic authority, lease, lifecycle, or encryption-mode coordinates in a disposable database. It receives no product content or operator input.",
+      };
+      return {
+        ...common,
+        classification: "public",
+        plaintextReason:
+          "This exact integration-only writer creates or mutates fixed synthetic fixture identities, labels, statements, source text, or sealed-byte tamper evidence in a disposable database. It is not imported by product runtime code and cannot receive customer or operator content.",
+      };
+    },
+  ),
+  ...RECOVERY_METADATA_DATABASE_WRITERS.map(
+    (writer, index): EncryptionCoverageEntry => ({
+      id: `db.manual-memory-recovery.operational-writer.${index + 1}`,
+      surface: "db",
+      locator: writer.locator,
+      owner: writer.owner,
+      readers: [writer.owner],
+      writers: [writer.owner],
+      migrationState: "not_applicable",
+      retention: "Bound to the owning recovery work lifecycle.",
+      testEvidence: [SECURITY_TEST],
+      classification: "bounded_metadata",
+      metadataAllowlist: [...writer.allowlist],
+      plaintextReason: writer.reason,
+    }),
+  ),
   ...metadataEntries({
     id: "run",
     table: RUN_TABLE,
@@ -169,6 +303,54 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
     reason:
       "The product-only run contains one request UUID, one operator UUID, an observation timestamp, three closed lane results containing only state and counts, and internal progress containing the click-time configured service-model identifier for each lane plus a servicing timestamp. It contains no prompt, Memory content, model output, provider response, credential, or cryptographic material.",
     includeTable: true,
+  }),
+  ...metadataEntries({
+    id: "deferred",
+    table: DEFERRED_TABLE,
+    fields: DEFERRED_FIELDS,
+    owner: "packages/server",
+    readers: ["packages/server/src/lib/manual-memory-recovery.ts"],
+    writers: ["packages/server/src/lib/manual-memory-recovery.ts"],
+    retention: "Removed on successful revisit or when the owning operator request is deleted.",
+    tests: ["packages/server/tests/integration/manual-memory-recovery.integration.test.ts"],
+    reason: "Product-only candidate coordinates identify the item and its predecessor cursor within the original click. The worker stores the lane and next eligible visit time.",
+    includeTable: true,
+  }),
+  ...metadataEntries({
+    id: "effect-delivery",
+    table: EFFECT_TABLE,
+    fields: EFFECT_FIELDS,
+    owner: "packages/runtime",
+    readers: ["packages/runtime/src/memory-review/repository.ts"],
+    writers: ["packages/runtime/src/memory-review/repository.ts"],
+    retention: "Bound to the committed receipt by a cascading foreign key.",
+    tests: ["packages/runtime/tests/integration/m319-memory-review.integration.test.ts"],
+    reason: "The product worker stores the stable operation identifier, order, lease and lifecycle of delivery. The receipt owns its payload.",
+    includeTable: true,
+  }),
+  ...metadataEntries({
+    id: "journal-scan",
+    table: "public.room_journal_state",
+    fields: ["extraction_scan_progress"],
+    owner: "packages/runtime",
+    readers: ["packages/runtime/src/stenographer/repository.ts"],
+    writers: ["packages/runtime/src/stenographer/repository.ts"],
+    retention: "Belongs to one Room and journal cursor. Later windows replace the checkpoint.",
+    tests: ["packages/runtime/tests/unit/stenographer-repository-parameters.test.ts"],
+    reason: "Stores a version and separate live/historical lane checkpoints containing integer message coordinates and counts, the newest eligible source timestamp, and a content-derived authority token used only to invalidate stale progress. The token can reveal equality of authority observations; source bodies, audience lists and model output stay outside the checkpoint.",
+    includeTable: false,
+  }),
+  ...metadataEntries({
+    id: "turn-hold",
+    table: TURN_TABLE,
+    fields: TURN_FIELDS,
+    owner: "packages/runtime",
+    readers: ["packages/runtime/src/memory-review/repository.ts"],
+    writers: ["packages/runtime/src/memory-review/repository.ts"],
+    retention: "Held on the owning review turn until its state changes or the turn is pruned.",
+    tests: ["packages/runtime/tests/integration/m319-memory-review.integration.test.ts"],
+    reason: "The source digest reveals equality of repeated source observations. The versioned capacity hold also records the selected model identifier, token budget and funding class. The turn records a failure counter. Neither the source digest nor the planning fields carry prompt text or provider output.",
+    includeTable: false,
   }),
   ...metadataEntries({
     id: "journal",
@@ -261,6 +443,43 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
     ],
   },
   ...metadataEntries({
+    id: "cold-authority-proof",
+    table: COLD_TABLE,
+    fields: COLD_FIELDS,
+    owner: "packages/reflection-bridge",
+    readers: ["packages/reflection-bridge/src/server/postgres-cold-authority-proof.ts"],
+    writers: ["packages/reflection-bridge/src/server/postgres-cold-authority-proof.ts"],
+    retention: "Removed on settlement, invalidation, expiry, or deletion of the owning semantic work.",
+    tests: ["packages/reflection-bridge/tests/unit/cold-authority-proof.test.ts"],
+    reason: "Product-only coordinates identify the root, generation, closed cell kind, opaque cell key and expiry needed for bounded continuation and cleanup.",
+    includeTable: true,
+  }),
+  {
+    id: "db.manual-memory-recovery.cold-authority-proof-cell",
+    surface: "db",
+    locator: `${COLD_TABLE}.sealed_value`,
+    owner: "packages/reflection-bridge",
+    readers: ["packages/reflection-bridge/src/server/postgres-cold-authority-proof.ts"],
+    writers: ["packages/reflection-bridge/src/server/postgres-cold-authority-proof.ts"],
+    migrationState: "ciphertext_only",
+    retention: "Temporary proof fragments expire and cascade with the owning work.",
+    testEvidence: ["packages/reflection-bridge/tests/unit/cold-authority-proof.test.ts", SECURITY_TEST],
+    classification: "server_encrypted",
+    representationScope: "ordinary_only",
+    supportsEncryptedMode: false,
+    keyCustody: "server_instance_commitment_key",
+    keyDerivation: "SHA-256 derives the AES key in the nautilo-reflection-authority-checkpoint-key-v1 domain from the instance commitment key.",
+    algorithm: "AES-256-GCM",
+    envelopeVersion: 1,
+    nonceBytes: 12,
+    authenticationTagBytes: 16,
+    additionalAuthenticatedData: "nautilo-reflection-authority-checkpoint-v1",
+    maximumStoredBytes: 262_144,
+    plaintextContents: "An epoch, traversal coordinates, evidence stamps or verified leaf handles, bound to the owning root, generation, epoch, cell kind and key.",
+    lifecycle: "The leased worker authenticates each sealed fragment and revalidates dependencies before installing any completed proof.",
+    clearConditions: ["Completed or invalidated proof.", "Expired generation.", "Deletion of the owning semantic work."],
+  },
+  ...metadataEntries({
     id: "reflection-checkpoint-resume",
     table: REFLECTION_TABLE,
     fields: ["organizer_proposal_resumed_at"],
@@ -302,6 +521,8 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
         "retired",
         "sourcesQueued",
         "summariesQueued",
+        "progress",
+        "revisiting",
         "error",
       ],
       plaintextReason:
@@ -317,5 +538,16 @@ export const MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS = [
   ...JOURNAL_FIELDS.map((field) => `${JOURNAL_TABLE}.${field}`),
   ...REFLECTION_FIELDS.map((field) => `${REFLECTION_TABLE}.${field}`),
   REFLECTION_CHECKPOINT,
+  DEFERRED_TABLE,
+  ...DEFERRED_FIELDS.map(field => `${DEFERRED_TABLE}.${field}`),
+  EFFECT_TABLE,
+  ...EFFECT_FIELDS.map(field => `${EFFECT_TABLE}.${field}`),
+  "public.room_journal_state.extraction_scan_progress",
+  ...TURN_FIELDS.map(field => `${TURN_TABLE}.${field}`),
+  COLD_TABLE,
+  ...COLD_FIELDS.map(field => `${COLD_TABLE}.${field}`),
+  `${COLD_TABLE}.sealed_value`,
   `${REFLECTION_TABLE}.organizer_proposal_resumed_at`,
+  ...SYNTHETIC_INTEGRATION_DATABASE_WRITERS,
+  ...RECOVERY_METADATA_DATABASE_WRITERS.map(writer => writer.locator),
 ] as const;

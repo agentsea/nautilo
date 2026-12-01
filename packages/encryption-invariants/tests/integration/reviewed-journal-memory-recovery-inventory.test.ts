@@ -28,6 +28,10 @@ const addedWriters = [
   "update|public.memory_review_model_recoveries|packages/runtime/src/memory-review/repository.ts#holdChangedRecovery:update:public.memory_review_model_recoveries:1",
   "update|public.memory_review_turns|packages/runtime/src/memory-review/repository.ts#bindModelOperation:update:public.memory_review_turns:2",
   "update|public.memory_review_turns|packages/runtime/src/memory-review/repository.ts#fail:update:public.memory_review_turns:2",
+  "update|public.memory_review_turns|packages/runtime/src/memory-review/repository.ts#fail:update:public.memory_review_turns:3",
+  "update|public.memory_review_turns|packages/runtime/src/memory-review/repository.ts#claimNext:update:public.memory_review_turns:3",
+  "update|public.memory_review_turns|packages/runtime/src/memory-review/repository.ts#claimNext:update:public.memory_review_turns:6",
+  "update|public.room_journal_state|packages/runtime/src/stenographer/repository.ts#advanceExtractionMetadataScan:update:public.room_journal_state:1",
   "update|public.room_journal_state|packages/runtime/src/stenographer/repository.ts#failCompaction:update:public.room_journal_state:2",
   "update|public.room_journal_state|packages/runtime/src/stenographer/repository.ts#failExtraction:update:public.room_journal_state:2",
   "update|public.room_journal_model_recoveries|packages/runtime/src/stenographer/repository.ts#parkUnspentJournalGrant:update:public.room_journal_model_recoveries:1",
@@ -41,7 +45,6 @@ const addedWriters = [
   "insert|public.memory_recovery_runs|packages/server/src/lib/manual-memory-recovery.ts#request:insert:public.memory_recovery_runs:1",
   "update|public.memory_recovery_runs|packages/server/src/lib/manual-memory-recovery.ts#processNextPage:update:public.memory_recovery_runs:1",
   "update|public.memory_recovery_runs|packages/server/src/lib/manual-memory-recovery.ts#processNextPage:update:public.memory_recovery_runs:2",
-  "update|public.memory_recovery_runs|packages/server/src/lib/manual-memory-recovery.ts#processNextPage:update:public.memory_recovery_runs:3",
   "update|public.memory_recovery_runs|packages/server/src/lib/manual-memory-recovery.ts#request:update:public.memory_recovery_runs:1",
   "update|public.reflection_record_semantic_work|packages/server/src/lib/memory-recovery-service.ts#recoverReflectionFamily:update:public.reflection_record_semantic_work:1",
   "insert|public.room_journal_model_recoveries|packages/server/src/lib/request-manual-journal-recovery.ts#queueCandidate:insert:public.room_journal_model_recoveries:1",
@@ -58,17 +61,17 @@ const addedWriters = [
 const removedWriters: readonly DatabaseWriterObservation[] = [
   {
     operation: "update",
-    table: "public.memory_review_turns",
-    path: "packages/runtime/src/memory-review/repository.ts",
-    symbol: "requestModelRecovery",
-    locator: "packages/runtime/src/memory-review/repository.ts#requestModelRecovery:update:public.memory_review_turns:1",
+    table: "public.memory_recovery_runs",
+    path: "packages/server/src/lib/manual-memory-recovery.ts",
+    symbol: "processNextPage",
+    locator: "packages/server/src/lib/manual-memory-recovery.ts#processNextPage:update:public.memory_recovery_runs:3",
   },
   {
     operation: "update",
     table: "public.memory_review_turns",
     path: "packages/runtime/src/memory-review/repository.ts",
-    symbol: "claimNext",
-    locator: "packages/runtime/src/memory-review/repository.ts#claimNext:update:public.memory_review_turns:3",
+    symbol: "requestModelRecovery",
+    locator: "packages/runtime/src/memory-review/repository.ts#requestModelRecovery:update:public.memory_review_turns:1",
   },
   {
     operation: "insert",
@@ -129,5 +132,24 @@ describe("reviewed Journal and Memory recovery inventory", () => {
     }
     for (const removed of removedWriters) expect(current).not.toContainEqual(removed);
 
+  });
+
+  test("pins the reused claim ordinal to a source hold, not terminalization", async () => {
+    const source = await Bun.file(resolve(
+      repoRoot,
+      "packages/runtime/src/memory-review/repository.ts",
+    )).text();
+    const claimNext = source.slice(
+      source.indexOf("async claimNext"),
+      source.indexOf("async beginModelRecoveryDispatch"),
+    );
+    expect(claimNext).toContain(
+      "retryAt: new Date(now.getTime() + this.policy.retryMs)",
+    );
+    expect(claimNext).toContain("holdFingerprint: fingerprint");
+    expect(claimNext).toContain(
+      "failureCount: sql`${memoryReviewTurns.failureCount} + 1`",
+    );
+    expect(claimNext).not.toMatch(/\.set\(\{[^}]*state:\s*"interrupted"/su);
   });
 });

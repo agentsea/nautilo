@@ -369,9 +369,11 @@ export class SameRoomDurableSemanticComposition
 implements DurableSleepSemanticPort {
   readonly openOrganizationAttempt?: NonNullable<DurableSleepSemanticPort["openOrganizationAttempt"]>;
   readonly organizerCheckpoints?: NonNullable<DurableSleepSemanticPort["organizerCheckpoints"]>;
+  readonly resolveOrganizerBatchFamily?: NonNullable<DurableSleepSemanticPort["resolveOrganizerBatchFamily"]>;
   constructor(private readonly ports: Readonly<{
     openOrganizationAttempt?: NonNullable<DurableSleepSemanticPort["openOrganizationAttempt"]>;
     organizerCheckpoints?: NonNullable<DurableSleepSemanticPort["organizerCheckpoints"]>;
+    resolveOrganizerBatchFamily?: NonNullable<DurableSleepSemanticPort["resolveOrganizerBatchFamily"]>;
     repository: DurableRecordReadPort;
     readiness: DurableSemanticReadinessPort;
     bindings: SameRoomSemanticBindingPort;
@@ -387,6 +389,9 @@ implements DurableSleepSemanticPort {
   }>) {
     if (ports.openOrganizationAttempt) this.openOrganizationAttempt = ports.openOrganizationAttempt;
     if (ports.organizerCheckpoints) this.organizerCheckpoints = ports.organizerCheckpoints;
+    if (ports.resolveOrganizerBatchFamily) {
+      this.resolveOrganizerBatchFamily = ports.resolveOrganizerBatchFamily;
+    }
   }
 
   resolveParentConflict(input: Readonly<{

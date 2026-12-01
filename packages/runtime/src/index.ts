@@ -780,7 +780,7 @@ export {
 
 export { MemoryReviewWorker, type MemoryReviewClaim, type MemoryReviewRepository,
   type MemoryReviewWorkerDeps, type MemoryReviewInput, type AdmittedMemoryReviewModel, type MemoryReviewPhase,
-  type MemoryReviewPublicationState } from "./memory-review/worker";
+  type MemoryReviewModelAdmissionOptions, type MemoryReviewPublicationState } from "./memory-review/worker";
 export {
   memoryReviewOrdinaryPolicyAvailable,
   memoryReviewSourceRevisionFingerprint,
@@ -791,7 +791,11 @@ export {
   type MemoryReviewSourceRevision,
 } from "./memory-review/repository";
 export { memoryReviewAdmission, finishMemoryReviewTurn } from "./memory-review/admission";
-export { recoverMemoryReviewTurnsAtStartup, readOrdinaryMemoryReviewCheckpoint } from "./memory-review/startup-recovery";
+export {
+  MemoryReviewCheckpointReconciler,
+  recoverMemoryReviewTurnsAtStartup,
+  readOrdinaryMemoryReviewCheckpoint,
+} from "./memory-review/startup-recovery";
 
 export { canResumeSecurityResearchContextFailure } from "./tasks/security-report-recovery";
 

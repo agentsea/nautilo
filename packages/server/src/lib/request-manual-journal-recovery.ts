@@ -47,6 +47,7 @@ export interface ManualJournalRecoveryInput {
   readonly page?: Readonly<{
     readonly after: string | null;
     readonly limit: number;
+    onCandidate?(cursor: string): void;
   }>;
 }
 
@@ -608,6 +609,8 @@ export async function requestManualJournalRecovery(
     let queued = 0;
     let held = 0;
     for (const candidate of candidates) {
+      input.page?.onCandidate?.(candidate.workKind === "extraction"
+        ? `extraction:${candidate.roomId}:${candidate.workId}` : `compaction:${candidate.roomId}`);
       const outcome = await queueCandidate(tx, candidate, input);
       if (outcome === "queued") queued += 1;
       else if (outcome === "held") held += 1;

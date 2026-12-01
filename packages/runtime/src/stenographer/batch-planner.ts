@@ -68,6 +68,15 @@ function rowEligibleForEvidence(row: StenographerSourceRow): boolean {
   return row.eligibleSource !== false && row.excludedFromEvidence !== true;
 }
 
+/** Count the same unique conversational boundaries during metadata paging and final planning. */
+export function takeConversationalBoundary(row: StenographerSourceRow, seen: Set<string>): boolean {
+  if (!rowEligibleForEvidence(row) || !isConversationalSourceRow(row)) return false;
+  if (row.role !== "user" || row.fingerprint == null) return true;
+  if (seen.has(row.fingerprint)) return false;
+  seen.add(row.fingerprint);
+  return true;
+}
+
 function compareByMessageId(
   a: StenographerSourceRow,
   b: StenographerSourceRow,
@@ -124,18 +133,7 @@ export function planStenographerBatch(
   let excludedConversationalRows = 0;
 
   for (const row of pending) {
-    let conversational =
-      rowEligibleForEvidence(row) && isConversationalSourceRow(row);
-
-    if (rowEligibleForEvidence(row) &&
-      row.role === "user" && row.fingerprint !== null &&
-      row.fingerprint !== undefined) {
-      if (seenFingerprints.has(row.fingerprint)) {
-        conversational = false;
-      } else {
-        seenFingerprints.add(row.fingerprint);
-      }
-    }
+    const conversational = takeConversationalBoundary(row, seenFingerprints);
 
     if (
       !rowEligibleForEvidence(row) &&

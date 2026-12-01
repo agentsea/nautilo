@@ -1,0 +1,1 @@
+ALTER TABLE "room_journal_state" ADD COLUMN "extraction_scan_progress" jsonb;

@@ -4,7 +4,7 @@ const count = z.number().int().nonnegative();
 const timestamp = z.string().datetime({ offset: true });
 
 export const memoryReviewFailureCodeSchema = z.enum([
-  "invalid_proposal", "memory_unavailable", "source_changed", "embedding_failed",
+  "invalid_proposal", "memory_unavailable", "source_changed", "input_too_large", "embedding_failed",
   "iteration_exhausted", "model_unavailable", "provider_failed", "cancelled",
   "provider_outcome_unknown",
   "execution_unavailable", "publication_uncertain", "source_or_lease_changed",
@@ -57,6 +57,7 @@ export const memoryAdminStatusSchema = z.object({
     phase: memoryReviewFailurePhaseSchema, code: memoryReviewFailureCodeSchema, occurredAt: timestamp,
     nextRetryAt: timestamp.nullable(), retryable: z.boolean(),
   }).strict()),
+  heldTurns: z.object({ sourceChanged: count, inputTooLarge: count }).strict().optional(),
   followUpPending: count,
   exitFlush: z.literal("not_scheduled"),
 }).strict();
@@ -80,8 +81,15 @@ const memoryRecoveryLaneResultSchema = z.discriminatedUnion("state", [
 ]);
 export type MemoryRecoveryLaneResult = z.infer<typeof memoryRecoveryLaneResultSchema>;
 
+const admissionProgress = z.object({
+  queued: count, held: count, revisiting: z.boolean(),
+}).strict().optional();
+
 export const memoryRecoveryRunSchema = z.object({
   requestId: z.string().uuid(),
+  progress: z.object({
+    stenographer: admissionProgress, reflection: admissionProgress, memory: admissionProgress,
+  }).strict().optional(),
   observedThrough: timestamp,
   stenographer: memoryRecoveryLaneResultSchema.nullable(),
   reflection: memoryRecoveryLaneResultSchema.nullable(),

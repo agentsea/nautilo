@@ -29,6 +29,9 @@ export const memoryReviewTurns = pgTable("memory_review_turns", {
   retryAt: timestamp("retry_at", { withTimezone: true }),
   failurePhase: text("failure_phase"),
   failureCode: text("failure_code"),
+  /** Structural source/input revision that produced the current deterministic hold. */
+  holdFingerprint: text("hold_fingerprint"),
+  failureCount: integer("failure_count").notNull().default(0),
   completedAt: timestamp("completed_at", { withTimezone: true }),
   lastAttemptAt: timestamp("last_attempt_at", { withTimezone: true }),
   receiptId: uuid("receipt_id"),
@@ -98,5 +101,28 @@ export const memoryReviewReceipts = pgTable("memory_review_receipts", {
   pgPolicy("memory_review_receipts_agent", { for: "all", to: pgRole("nautilo_agent").existing(),
     using: sql`${table.agentId} = app_current_agent_id() AND EXISTS (SELECT 1 FROM actors a WHERE a.id::text = ${table.actorId} AND a.owner_id = app_current_user_id() AND a.kind = 'user')`,
     withCheck: sql`${table.outcome} = 'published' AND ${table.agentId} = app_current_agent_id() AND EXISTS (SELECT 1 FROM actors a WHERE a.id::text = ${table.actorId} AND a.owner_id = app_current_user_id() AND a.kind = 'user')`,
+  }),
+]).enableRLS();
+
+/** Independently claimable at-least-once deliveries; effectId is the replay key. */
+export const memoryReviewEffectDeliveries = pgTable("memory_review_effect_deliveries", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  receiptId: uuid("receipt_id").notNull().references(() => memoryReviewReceipts.id, { onDelete: "cascade" }),
+  sequence: integer("sequence").notNull(),
+  effectId: text("effect_id").notNull(),
+  claimId: uuid("claim_id"),
+  leaseUntil: timestamp("lease_until", { withTimezone: true }),
+  retryAt: timestamp("retry_at", { withTimezone: true }),
+  attemptCount: integer("attempt_count").notNull().default(0),
+  deliveredAt: timestamp("delivered_at", { withTimezone: true }),
+  lastFailureCode: text("last_failure_code"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  unique("memory_review_effect_receipt_sequence").on(table.receiptId, table.sequence),
+  unique("memory_review_effect_identity").on(table.effectId),
+  check("memory_review_effect_sequence_nonnegative", sql`${table.sequence} >= 0`),
+  index("memory_review_effect_claim_idx").on(table.deliveredAt, table.retryAt, table.leaseUntil, table.createdAt),
+  pgPolicy("memory_review_effect_deliveries_product", {
+    for: "all", to: pgRole("nautilo").existing(), using: sql`true`, withCheck: sql`true`,
   }),
 ]).enableRLS();

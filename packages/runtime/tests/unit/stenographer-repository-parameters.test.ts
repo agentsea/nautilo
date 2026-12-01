@@ -22,16 +22,43 @@ import {
 } from "../../src/stenographer";
 import {
   tryClaimCompactionRoom,
-  tryClaimRoom,
+  tryClaimRoom as productionTryClaimRoom,
 } from "../../src/stenographer/repository";
-import {
-  publishLegacyExtractionBeforeRecordCutoverForTests,
-} from "../support/legacy-stenographer-writer";
-import {
-  stenographerJournalEventObservationFingerprint,
-} from "@nautilo/reflection-bridge/server";
+import { publishLegacyExtractionBeforeRecordCutoverForTests } from "../support/legacy-stenographer-writer";
+import { stenographerJournalEventObservationFingerprint } from "@nautilo/reflection-bridge/server";
 
 const NOW = new Date("2026-07-27T12:00:00.000Z");
+
+function tryClaimRoom(
+  db: Parameters<typeof productionTryClaimRoom>[0],
+  roomId: string,
+  now: Date,
+  leaseMs = 2 * 60_000,
+  lane: "live" | "historical" = "live",
+  scan: { ready?: boolean; completedThroughMessageId?: number } = {},
+) {
+  return productionTryClaimRoom(db, roomId, now, leaseMs, lane,
+    async (_db, _roomId, _now, _lane, accepted) => ({
+      ready: scan.ready ?? true,
+      checkpoint: accepted === undefined ? null : {
+        cursorMessageId: accepted.cursorMessageId,
+        upperBoundMessageId: accepted.currentUpperBoundMessageId,
+        scannedThroughMessageId: accepted.currentUpperBoundMessageId,
+        totalMessageCount: 0,
+        conversationalMessageCount: 0,
+        newestEligibleSourceAt: null,
+        completedThroughMessageId: scan.completedThroughMessageId
+          ?? accepted.currentUpperBoundMessageId,
+        sourceAuthorityToken: accepted.sourceAuthorityToken,
+      },
+    }),
+    async (tx) => {
+      const rows = await tx.execute({} as never) as unknown as Array<{
+        id: number | string;
+      }>;
+      return rows.map(row => Number(row.id));
+    });
+}
 
 function recordingDb() {
   const queries: SQL[] = [];
@@ -55,21 +82,26 @@ function recordingDb() {
 function resultBuilder(
   result: () => unknown,
   onValues?: (value: unknown) => void,
+  onCall?: (property: string, value: unknown) => void,
 ) {
-  const builder: object = new Proxy({}, {
-    get: (_target, property) => {
+  const builder: object = new Proxy(
+    {},
+    {
+      get: (_target, property) => {
       if (property === "then") {
         return (
           resolve: (value: unknown) => unknown,
           reject: (reason: unknown) => unknown,
         ) => Promise.resolve(result()).then(resolve, reject);
       }
-      return (value: unknown) => {
-        if (property === "values") onValues?.(value);
-        return builder;
-      };
+        return (value: unknown) => {
+          if (property === "values") onValues?.(value);
+          onCall?.(String(property), value);
+          return builder;
+        };
+      },
     },
-  });
+  );
   return builder;
 }
 
@@ -223,7 +255,6 @@ describe("stenographer postgres-js parameters", () => {
         hasAgent: true,
       }],
       [],
-      eventRows,
       eventRows,
       [{
         id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -489,7 +520,8 @@ describe("stenographer postgres-js parameters", () => {
     const roomId = "44444444-4444-4444-8444-444444444444";
     let executes = 0;
     const tx = {
-      execute: async () => (++executes === 1 ? [] : [{
+      execute: async () =>
+        ++executes === 1 ? [] : [{
         room_id: roomId,
         owner_id: "55555555-5555-4555-8555-555555555555",
         kind: "private",
@@ -511,7 +543,7 @@ describe("stenographer postgres-js parameters", () => {
         replay_batch_status: "failed",
         replay_batch_error_code: "provider_outcome_unknown",
         replay_through_message_id: 11,
-      }]),
+      }],
     };
     const db = {
       transaction: async <T>(run: (executor: typeof tx) => Promise<T>) =>
@@ -528,7 +560,8 @@ describe("stenographer postgres-js parameters", () => {
       const roomId = "44444444-4444-4444-8444-444444444444";
       let executes = 0;
       const tx = {
-        execute: async () => (++executes === 1 ? [] : [{
+        execute: async () =>
+          ++executes === 1 ? [] : [{
           room_id: roomId,
           owner_id: "55555555-5555-4555-8555-555555555555",
           kind: "private",
@@ -550,12 +583,12 @@ describe("stenographer postgres-js parameters", () => {
           replay_batch_status: "failed",
           replay_batch_error_code: "input_authority_unavailable",
           replay_through_message_id: 11,
-        }]),
+        }],
       };
-      const db = {
-        transaction: async <T>(run: (executor: typeof tx) => Promise<T>) =>
-          run(tx),
-      };
+    const db = {
+      transaction: async <T>(run: (executor: typeof tx) => Promise<T>) =>
+        run(tx),
+    };
 
       expect(await tryClaimRoom(db as never, roomId, NOW, 120_000, lane))
         .toBeNull();
@@ -604,6 +637,21 @@ describe("stenographer postgres-js parameters", () => {
         created_at: new Date(NOW.getTime() - 180_000),
         role: "user",
         content: `message-${id}`,
+        content_nonempty: true,
+        fingerprint: null,
+        edit_revision: 0,
+        transcript_origin: "main",
+        originated_by: null,
+        display_name: "Alice",
+        handle: "alice",
+        excluded_from_evidence: false,
+      })),
+      [11, 12, 13, 14, 15].map((id) => ({
+        id,
+        created_at: new Date(NOW.getTime() - 180_000),
+        role: "user",
+        content: `message-${id}`,
+        content_nonempty: true,
         fingerprint: null,
         edit_revision: 0,
         transcript_origin: "main",
@@ -619,7 +667,7 @@ describe("stenographer postgres-js parameters", () => {
         return executeResponses.shift() ?? [];
       },
       selectDistinct: () => resultBuilder(() => []),
-      select: scriptedSelect([[
+      select: scriptedSelect([[], [], [
         {
           id: "88888888-8888-4888-8888-888888888888",
           attemptOutcome: "succeeded",
@@ -657,8 +705,10 @@ describe("stenographer postgres-js parameters", () => {
     const stateQuery = queryText(queries[1]!);
     expect(stateQuery).toContain("LEFT JOIN LATERAL");
     expect(stateQuery).toContain("rjb.status = 'running'");
-    expect(stateQuery).toMatch(/COALESCE\(\s*replay_batch\.through_message_id_inclusive/);
-    const sourceQueryParameters = parameterValues(queries[2]!);
+    expect(stateQuery).toMatch(
+      /COALESCE\(\s*replay_batch\.through_message_id_inclusive/,
+    );
+    const sourceQueryParameters = queries.flatMap(parameterValues);
     expect(sourceQueryParameters).toContain(15);
     expect(sourceQueryParameters).not.toContain(20);
   });
@@ -709,19 +759,38 @@ describe("stenographer postgres-js parameters", () => {
       const executeResponses: unknown[] = [
         [],
         [state],
-        [{
-          id: through,
-          created_at: new Date(NOW.getTime() - 180_000),
-          role: "user",
-          content: "message before recovery dispatch",
-          fingerprint: null,
-          edit_revision: 0,
-          transcript_origin: "main",
-          originated_by: null,
-          display_name: "Alice",
-          handle: "alice",
-          excluded_from_evidence: false,
-        }],
+        [
+          {
+            id: through,
+            created_at: new Date(NOW.getTime() - 180_000),
+            role: "user",
+            content: "message before recovery dispatch",
+            content_nonempty: true,
+            fingerprint: null,
+            edit_revision: 0,
+            transcript_origin: "main",
+            originated_by: null,
+            display_name: "Alice",
+            handle: "alice",
+            excluded_from_evidence: false,
+          },
+        ],
+        [
+          {
+            id: through,
+            created_at: new Date(NOW.getTime() - 180_000),
+            role: "user",
+            content: "message before recovery dispatch",
+            content_nonempty: true,
+            fingerprint: null,
+            edit_revision: 0,
+            transcript_origin: "main",
+            originated_by: null,
+            display_name: "Alice",
+            handle: "alice",
+            excluded_from_evidence: false,
+          },
+        ],
         [],
       ];
       const accepted = {
@@ -737,9 +806,8 @@ describe("stenographer postgres-js parameters", () => {
           targetModelId: recoveryModel,
           claimLeaseToken: expiredLease,
         }],
+        [], [], // selected Journal context
         [{ binding: accepted }],
-        [],
-        [],
         [],
       ]);
       const tx = {
@@ -757,17 +825,12 @@ describe("stenographer postgres-js parameters", () => {
           },
         }),
       };
-      const db = {
-        transaction: async <T>(run: (executor: typeof tx) => Promise<T>) => run(tx),
-      };
+    const db = {
+      transaction: async <T>(run: (executor: typeof tx) => Promise<T>) =>
+        run(tx),
+    };
 
-      const claim = await tryClaimRoom(
-        db as never,
-        roomId,
-        NOW,
-        120_000,
-        lane,
-      );
+      const claim = await tryClaimRoom(db as never, roomId, NOW, 120_000, lane);
 
       expect(claim).toMatchObject({
         batchId,
@@ -782,7 +845,9 @@ describe("stenographer postgres-js parameters", () => {
         value["claimLeaseToken"] === claim?.leaseToken
         && value["claimedAt"] === NOW
       )).toBeTrue();
-      expect(updates.some((value) => "acceptedModelBinding" in value)).toBeFalse();
+      expect(
+        updates.some((value) => "acceptedModelBinding" in value),
+      ).toBeFalse();
       const stateQuery = queries.map(queryText).find((text) =>
         text.includes("LEFT JOIN LATERAL")
       );
@@ -795,7 +860,8 @@ describe("stenographer postgres-js parameters", () => {
     const roomId = "44444444-4444-4444-8444-444444444444";
     let executes = 0;
     const tx = {
-      execute: async () => (++executes === 1 ? [] : [{
+      execute: async () =>
+        ++executes === 1 ? [] : [{
         owner_id: "55555555-5555-4555-8555-555555555555",
         kind: "private",
         suspended_at: null,
@@ -806,7 +872,7 @@ describe("stenographer postgres-js parameters", () => {
         compaction_retry_after: null,
         compaction_failure_count: 0,
         last_compaction_error_code: "provider_outcome_unknown",
-      }]),
+      }],
     };
     const db = {
       transaction: async <T>(run: (executor: typeof tx) => Promise<T>) =>
@@ -845,7 +911,8 @@ describe("stenographer postgres-js parameters", () => {
     let executes = 0;
     const updates: Record<string, unknown>[] = [];
     const tx = {
-      execute: async () => (++executes === 1 ? [] : [{
+      execute: async () =>
+        ++executes === 1 ? [] : [{
         owner_id: "66666666-6666-4666-8666-666666666666",
         namespace_id: namespaceId,
         kind: "private",
@@ -861,13 +928,17 @@ describe("stenographer postgres-js parameters", () => {
         rebuild_generation: 7,
         compaction_accepted_model_binding: { version: 1 },
         compaction_accepted_plan: acceptedPlan,
-      }]),
-      select: scriptedSelect([[], eventRows, eventRows, [{
+      }],
+      select: scriptedSelect([
+        [],
+        eventRows.slice(0, 52),
+        [{
         id: "attempt-1",
         attemptOutcome: "succeeded",
         failureCode: null,
         metadata: { operationId: acceptedPlan.operationId },
-      }]]),
+      }],
+      ]),
       update: () => ({
         set: (values: Record<string, unknown>) => {
           updates.push(values);
@@ -921,7 +992,8 @@ describe("stenographer postgres-js parameters", () => {
     let executes = 0;
     const updates: Record<string, unknown>[] = [];
     const tx = {
-      execute: async () => (++executes === 1 ? [] : [{
+      execute: async () =>
+        ++executes === 1 ? [] : [{
         owner_id: "66666666-6666-4666-8666-666666666666",
         namespace_id: namespaceId,
         kind: "private",
@@ -937,7 +1009,7 @@ describe("stenographer postgres-js parameters", () => {
         rebuild_generation: 7,
         compaction_accepted_model_binding: { version: 1 },
         compaction_accepted_plan: acceptedPlan,
-      }]),
+      }],
       select: scriptedSelect([[], eventRows, eventRows, [{
         id: "attempt-1",
         attemptOutcome: "succeeded",
@@ -965,9 +1037,11 @@ describe("stenographer postgres-js parameters", () => {
     });
   });
 
-  test("bodyless protected source defers without claiming or advancing", async () => {
+  test.each(["selected source", "prior context", "active event"] as const)("unavailable %s records a scoped hold before reserving a batch", async (missing) => {
     const roomId = "44444444-4444-4444-8444-444444444444";
-    const writes: string[] = [];
+    const writes: Array<
+      Readonly<{ kind: string; values?: Record<string, unknown> }>
+    > = [];
     const executeResponses: unknown[] = [
       [],
       [{
@@ -992,29 +1066,43 @@ describe("stenographer postgres-js parameters", () => {
         replay_batch_status: null,
         replay_through_message_id: null,
       }],
-      [{
-        id: 11,
-        created_at: NOW,
-        role: "user",
-        content: null,
-        fingerprint: null,
-        transcript_origin: "main",
-        originated_by: null,
-        display_name: "Alice",
-        handle: "alice",
-        excluded_from_evidence: false,
-      }],
+      [
+        {
+          id: 11,
+          created_at: new Date(NOW.getTime() - 180_000),
+          role: "user",
+          content: null,
+          content_nonempty: false,
+          fingerprint: null,
+          edit_revision: 0,
+          transcript_origin: "main",
+          originated_by: null,
+          display_name: "Alice",
+          handle: "alice",
+          excluded_from_evidence: false,
+        },
+      ],
     ];
+    const metadata = (executeResponses[2] as [{ content: string | null; content_nonempty: boolean }])[0];
+    const validSource = { ...metadata, content: "Fixture evidence", content_nonempty: true };
+    executeResponses[2] = [validSource];
+    executeResponses.push([{ ...validSource, content: missing === "selected source" ? null : validSource.content }]);
+    if (missing === "prior context") executeResponses.push([{ ...validSource, content: null }]);
     const tx = {
       execute: async () => executeResponses.shift() ?? [],
+      select: scriptedSelect([[], missing === "active event" ? [{ sequence: 1, statement: null }] : []]),
       selectDistinct: () => resultBuilder(() => []),
       insert: () => {
-        writes.push("insert");
+        writes.push({ kind: "insert" });
         return resultBuilder(() => []);
       },
       update: () => {
-        writes.push("update");
-        return resultBuilder(() => []);
+        return {
+          set: (values: Record<string, unknown>) => {
+            writes.push({ kind: "update", values });
+            return { where: async () => [] };
+          },
+        };
       },
     };
     const db = {
@@ -1023,8 +1111,548 @@ describe("stenographer postgres-js parameters", () => {
     };
 
     expect(await tryClaimRoom(db as never, roomId, NOW)).toBeNull();
-    expect(writes).toEqual([]);
+    expect(writes).toHaveLength(1);
+    expect(writes[0]?.kind).toBe("update");
+    expect(writes[0]?.values?.["lastExtractionErrorCode"]).toBe(
+      "input_authority_unavailable",
+    );
+    expect(writes[0]?.values?.["lastExtractionErrorAt"]).toBe(NOW);
+    expect(writes[0]?.values?.["extractionRetryAfter"]).toBeInstanceOf(Date);
     expect(executeResponses).toEqual([]);
+  });
+
+  test("missing active compaction evidence records a bounded authority hold", async () => {
+    const roomId = "44444444-4444-4444-8444-444444444444";
+    const updates: Record<string, unknown>[] = [];
+    const metadataRows = Array.from({ length: 200 }, (_, index) => ({
+      id: `${(index + 1).toString(16).padStart(8, "0")}-0000-4000-8000-000000000001`,
+      room_id: roomId,
+      sequence: index + 1,
+      kind: "fact",
+      statement_code_points: 8,
+      status: "active",
+      supersedes_event_id: null,
+      resolves_event_id: null,
+    }));
+    const eventRows = metadataRows.map((row, index) => ({
+      ...row,
+      projection_kind: "legacy",
+      record_id: null,
+      processing_generation: null,
+      statement: index === 0 ? null : `event-${index + 1}`,
+    }));
+    let executes = 0;
+    const tx = {
+      execute: async () =>
+        ++executes === 1
+          ? []
+          : [
+              {
+                owner_id: "55555555-5555-4555-8555-555555555555",
+                namespace_id: "66666666-6666-4666-8666-666666666666",
+                kind: "private",
+                suspended_at: null,
+                has_agent: true,
+                compaction_due_at: NOW,
+                compaction_lease_token: null,
+                compaction_lease_expires_at: null,
+                compaction_retry_after: null,
+                compaction_failure_count: 0,
+                compaction_last_attempt_known_nonusable: false,
+                last_compaction_error_code: null,
+                last_compaction_error_at: null,
+                last_compaction_error_attempt: null,
+                last_compaction_error_model_id: null,
+                rebuild_generation: 0,
+                compaction_accepted_model_binding: null,
+                compaction_accepted_plan: null,
+              },
+            ],
+      select: scriptedSelect([
+        [],
+        metadataRows,
+        metadataRows.slice(-50).reverse(),
+        eventRows,
+      ]),
+    };
+    const db = {
+      transaction: async <T>(run: (executor: typeof tx) => Promise<T>) =>
+        run(tx),
+        update: () => ({
+          set: (values: Record<string, unknown>) => {
+            updates.push(values);
+            return { where: async () => [] };
+          },
+        }),
+    };
+
+    expect(await tryClaimCompactionRoom(db as never, roomId, NOW)).toBeNull();
+    expect(updates).toHaveLength(1);
+    expect(updates[0]?.["lastCompactionErrorCode"]).toBe(
+      "input_authority_unavailable",
+    );
+    expect(updates[0]?.["lastCompactionErrorAt"]).toBe(NOW);
+    expect(updates[0]?.["compactionLeaseToken"]).toBeNull();
+    expect(updates[0]?.["compactionRetryAfter"]).toBeInstanceOf(Date);
+  });
+
+  test("compaction metadata and exact selected body reads are bounded", async () => {
+    const roomId = "44444444-4444-4444-8444-444444444444";
+    const metadataRows = Array.from({ length: 200 }, (_, index) => ({
+      id: `${(index + 1).toString(16).padStart(8, "0")}-0000-4000-8000-000000000001`,
+      room_id: roomId,
+      sequence: index + 1,
+      kind: "fact",
+      statement_code_points: 8,
+      status: "active",
+      supersedes_event_id: null,
+      resolves_event_id: null,
+    }));
+    const eventRows = metadataRows.map((row, index) => ({
+      ...row,
+      projection_kind: "legacy",
+      record_id: null,
+      processing_generation: null,
+      statement: `event-${index + 1}`,
+    }));
+    const selectResults: unknown[][] = [
+      [],
+      metadataRows,
+      metadataRows.slice(-50).reverse(),
+      eventRows,
+      [],
+    ];
+    const selectedFields: string[][] = [];
+    const limits: unknown[] = [];
+    let executes = 0;
+    const tx = {
+      execute: async () =>
+        ++executes === 1
+          ? []
+          : [
+              {
+                owner_id: "55555555-5555-4555-8555-555555555555",
+                namespace_id: "66666666-6666-4666-8666-666666666666",
+                kind: "private",
+                suspended_at: null,
+                has_agent: true,
+                compaction_due_at: NOW,
+                compaction_lease_token: null,
+                compaction_lease_expires_at: null,
+                compaction_retry_after: null,
+                compaction_failure_count: 0,
+                compaction_last_attempt_known_nonusable: false,
+                last_compaction_error_code: null,
+                last_compaction_error_at: null,
+                last_compaction_error_attempt: null,
+                last_compaction_error_model_id: null,
+                rebuild_generation: 0,
+                compaction_accepted_model_binding: null,
+                compaction_accepted_plan: null,
+              },
+            ],
+      select: (fields: Record<string, unknown>) => {
+        selectedFields.push(Object.keys(fields));
+        return resultBuilder(
+          () => selectResults.shift() ?? [],
+          undefined,
+          (property, value) => {
+            if (property === "limit") limits.push(value);
+          },
+        );
+      },
+      update: () => ({ set: () => ({ where: async () => [] }) }),
+    };
+    const db = {
+      transaction: async <T>(run: (executor: typeof tx) => Promise<T>) =>
+        run(tx),
+    };
+
+    const claim = await tryClaimCompactionRoom(db as never, roomId, NOW);
+
+    expect(claim?.plan.selectedEvents).toHaveLength(150);
+    expect(claim?.plan.protectedTail).toHaveLength(50);
+    expect(
+      selectedFields.filter((fields) => fields.includes("statement")),
+    ).toHaveLength(1);
+    expect(
+      selectedFields.filter((fields) =>
+        fields.includes("statement_code_points"),
+      ),
+    ).toHaveLength(2);
+    expect(limits).toContain(100_001);
+    expect(limits).toContain(50);
+    expect(limits).toContain(200);
+  });
+
+  test("plans the live window from metadata before opening selected bodies", async () => {
+    const roomId = "44444444-4444-4444-8444-444444444444";
+    const namespaceId = "66666666-6666-4666-8666-666666666666";
+    const batchId = "33333333-3333-4333-8333-333333333333";
+    const queries: SQL[] = [];
+    const metadata = Array.from({ length: 6 }, (_, index) => ({
+      id: 11 + index,
+      created_at: new Date(NOW.getTime() - 180_000 + index),
+      role: "user",
+      content_nonempty: index < 5,
+      fingerprint: null,
+      edit_revision: 0,
+      transcript_origin: "main",
+      originated_by: null,
+      excluded_from_evidence: false,
+    }));
+    const opened = metadata.slice(0, 5).map((row) => ({
+      ...row,
+      content: `selected-${row.id}`,
+      display_name: "Alice",
+      handle: "alice",
+    }));
+    const executeResponses: unknown[] = [
+      [],
+      [
+        {
+          room_id: roomId,
+          owner_id: "55555555-5555-4555-8555-555555555555",
+          namespace_id: namespaceId,
+          kind: "private",
+          last_processed_message_id: 10,
+          suspended_at: null,
+          lease_token: null,
+          lease_expires_at: null,
+          extraction_retry_after: null,
+          historical_backfill_status: "not_needed",
+          historical_backfill_cursor_message_id: null,
+          historical_backfill_target_message_id: null,
+          stenographer_prior_conversation_limit: 10,
+          prior_context_floor_message_id: 0,
+          rebuild_generation: 0,
+          rebuild_requested_at: null,
+          rebuild_target_message_id: null,
+          has_agent: true,
+          upper_bound_message_id: 16,
+          replay_batch_status: null,
+          replay_through_message_id: null,
+        },
+      ],
+      metadata,
+      opened,
+      [],
+    ];
+    const tx = {
+      execute: async (query: SQL) => {
+        queries.push(query);
+        return executeResponses.shift() ?? [];
+      },
+      selectDistinct: () => resultBuilder(() => []),
+      select: scriptedSelect([[], []]),
+      insert: () => resultBuilder(() => [{ id: batchId, attempt_count: 1 }]),
+      update: () => ({ set: () => ({ where: async () => [] }) }),
+    };
+    const db = {
+      transaction: async <T>(run: (executor: typeof tx) => Promise<T>) =>
+        run(tx),
+    };
+
+    const claim = await tryClaimRoom(db as never, roomId, NOW, undefined,
+      undefined, { completedThroughMessageId: 15 });
+
+    expect(claim?.plan.throughMessageIdInclusive).toBe(15);
+    expect(claim?.sourceRows.map((row) => row.id)).toEqual([
+      11, 12, 13, 14, 15,
+    ]);
+    const bodyQuery = queryText(queries[3]!);
+    expect(bodyQuery).toContain("sm.content");
+    expect(bodyQuery).toContain("sm.transcript_origin = 'main'");
+  });
+
+  test.each([
+    "hidden prefix",
+    "recent tail",
+    "count on later page",
+    "prior duplicate",
+  ] as const)("plans across metadata pages with %s", async (scenario) => {
+    const roomId = "44444444-4444-4444-8444-444444444444";
+    const namespaceId = "66666666-6666-4666-8666-666666666666";
+    const batchId = "33333333-3333-4333-8333-333333333333";
+    const queries: SQL[] = [];
+    const hidden = Array.from({ length: 500 }, (_, index) => ({
+      id: 11 + index,
+      created_at: new Date(NOW.getTime() - 180_000 + index),
+      role: "tool",
+      content_nonempty: true,
+      fingerprint: null,
+      edit_revision: 0,
+      transcript_origin: "main",
+      originated_by: "task",
+      excluded_from_evidence: false,
+    }));
+    const human = {
+      id: 511,
+      created_at: new Date(NOW.getTime() - 180_000),
+      role: "user",
+      content_nonempty: true,
+      fingerprint: null,
+      edit_revision: 0,
+      transcript_origin: "main",
+      originated_by: null,
+      excluded_from_evidence: false,
+    };
+    const first = {
+      ...human,
+      id: 11,
+      fingerprint: scenario === "prior duplicate" ? "seen" : null,
+    };
+    const firstPage =
+      scenario === "hidden prefix" ? hidden : [first, ...hidden.slice(1)];
+    const tail = Array.from(
+      { length: scenario === "count on later page" ? 4 : 1 },
+      (_, i) => ({
+        ...human,
+        id: 511 + i,
+        created_at:
+          scenario === "recent tail" || scenario === "count on later page"
+            ? NOW
+            : human.created_at,
+      }),
+    );
+    const expected = scenario === "hidden prefix" ? tail : [first, ...tail];
+    const executeResponses: unknown[] = [
+      [],
+      [
+        {
+          room_id: roomId,
+          owner_id: "55555555-5555-4555-8555-555555555555",
+          namespace_id: namespaceId,
+          kind: "private",
+          last_processed_message_id: 10,
+          suspended_at: null,
+          lease_token: null,
+          lease_expires_at: null,
+          extraction_retry_after: null,
+          historical_backfill_status: "not_needed",
+          historical_backfill_cursor_message_id: null,
+          historical_backfill_target_message_id: null,
+          stenographer_prior_conversation_limit: 10,
+          prior_context_floor_message_id: 0,
+          rebuild_generation: 0,
+          rebuild_requested_at: null,
+          rebuild_target_message_id: null,
+          has_agent: true,
+          upper_bound_message_id: tail.at(-1)!.id,
+          replay_batch_status: null,
+          replay_through_message_id: null,
+        },
+      ],
+      [...firstPage, ...tail],
+      expected.map((row) => ({
+        ...row,
+        content: "Synthetic source.",
+        display_name: "Alice",
+        handle: "alice",
+      })),
+      [],
+    ];
+    const tx = {
+      execute: async (query: SQL) => {
+        queries.push(query);
+        return executeResponses.shift() ?? [];
+      },
+      selectDistinct: () =>
+        resultBuilder(() =>
+          scenario === "prior duplicate" ? [{ fingerprint: "seen" }] : [],
+        ),
+      select: scriptedSelect([[], []]),
+      insert: () => resultBuilder(() => [{ id: batchId, attempt_count: 1 }]),
+      update: () => ({ set: () => ({ where: async () => [] }) }),
+    };
+    const db = {
+      transaction: async <T>(run: (executor: typeof tx) => Promise<T>) =>
+        run(tx),
+    };
+
+    const claim = await tryClaimRoom(db as never, roomId, NOW, undefined,
+      undefined, { ready: scenario !== "recent tail" });
+
+    if (scenario === "recent tail") {
+      expect(claim).toBeNull();
+      expect(queries).toHaveLength(0);
+    } else {
+      expect(claim?.plan.throughMessageIdInclusive).toBe(tail.at(-1)!.id);
+      expect(claim?.sourceRows.map((row) => row.id)).toEqual(
+        expected.map((row) => row.id),
+      );
+      expect(claim?.plan.trigger).toBe(
+        scenario === "count on later page" ? "count" : "silence",
+      );
+      if (scenario === "prior duplicate")
+        expect(claim?.plan.conversationalMessageCount).toBe(1);
+    }
+  });
+
+  test("replays an accepted range beyond one metadata page without truncating its tail", async () => {
+    const roomId = "44444444-4444-4444-8444-444444444444";
+    const namespaceId = "66666666-6666-4666-8666-666666666666";
+    const batchId = "33333333-3333-4333-8333-333333333333";
+    const metadata = Array.from({ length: 501 }, (_, index) => ({
+      id: 11 + index,
+      created_at: new Date(NOW.getTime() - 180_000 + index),
+      role: index < 5 ? "user" : "tool",
+      content_nonempty: true,
+      fingerprint: null,
+      edit_revision: 0,
+      transcript_origin: "main",
+      originated_by: null,
+      excluded_from_evidence: false,
+    }));
+    const opened = metadata.map((row) => ({
+      ...row,
+      content: `source-${row.id}`,
+      display_name: "Alice",
+      handle: "alice",
+    }));
+    const executeResponses: unknown[] = [
+      [],
+      [
+        {
+          room_id: roomId,
+          owner_id: "55555555-5555-4555-8555-555555555555",
+          namespace_id: namespaceId,
+          kind: "private",
+          last_processed_message_id: 10,
+          suspended_at: null,
+          lease_token: null,
+          lease_expires_at: null,
+          extraction_retry_after: null,
+          historical_backfill_status: "not_needed",
+          historical_backfill_cursor_message_id: null,
+          historical_backfill_target_message_id: null,
+          stenographer_prior_conversation_limit: 10,
+          prior_context_floor_message_id: 0,
+          rebuild_generation: 0,
+          rebuild_requested_at: null,
+          rebuild_target_message_id: null,
+          has_agent: true,
+          upper_bound_message_id: 511,
+          replay_batch_id: batchId,
+          replay_batch_status: "failed",
+          replay_batch_error_code: "provider",
+          replay_batch_attempt_count: 1,
+          replay_batch_started_at: NOW,
+          replay_batch_last_error_at: NOW,
+          replay_batch_last_error_model_id: "test:model",
+          replay_through_message_id: 511,
+        },
+      ],
+      metadata,
+      opened,
+      [],
+    ];
+    const tx = {
+      execute: async () => executeResponses.shift() ?? [],
+      selectDistinct: () => resultBuilder(() => []),
+      select: scriptedSelect([[], []]),
+      insert: () => resultBuilder(() => [{ id: batchId, attempt_count: 2 }]),
+      update: () => ({ set: () => ({ where: async () => [] }) }),
+    };
+    const db = {
+      transaction: async <T>(run: (executor: typeof tx) => Promise<T>) =>
+        run(tx),
+    };
+
+    const claim = await tryClaimRoom(db as never, roomId, NOW);
+
+    expect(claim?.plan.throughMessageIdInclusive).toBe(511);
+    expect(claim?.sourceRows).toHaveLength(501);
+    expect(claim?.sourceRows.at(-1)?.id).toBe(511);
+  });
+
+  test("uses JavaScript trim semantics for metadata and exact body recheck", async () => {
+    const roomId = "44444444-4444-4444-8444-444444444444";
+    const namespaceId = "66666666-6666-4666-8666-666666666666";
+    const batchId = "33333333-3333-4333-8333-333333333333";
+    const whitespace = ["\t\n", "\u00a0\ufeff"];
+    const metadata = [
+      ...whitespace.map((_, index) => ({
+        id: 11 + index,
+        created_at: new Date(NOW.getTime() - 180_000 + index),
+        role: "assistant",
+        content_nonempty: false,
+        fingerprint: null,
+        edit_revision: 0,
+        transcript_origin: "main",
+        originated_by: null,
+        excluded_from_evidence: false,
+      })),
+      ...Array.from({ length: 5 }, (_, index) => ({
+        id: 13 + index,
+        created_at: new Date(NOW.getTime() - 180_000 + index),
+        role: "user",
+        content_nonempty: true,
+        fingerprint: null,
+        edit_revision: 0,
+        transcript_origin: "main",
+        originated_by: null,
+        excluded_from_evidence: false,
+      })),
+    ];
+    const opened = metadata.map((row, index) => ({
+      ...row,
+      content:
+        index < whitespace.length ? whitespace[index]! : `human-${row.id}`,
+      display_name: "Alice",
+      handle: "alice",
+    }));
+    const executeResponses: unknown[] = [
+      [],
+      [
+        {
+          room_id: roomId,
+          owner_id: "55555555-5555-4555-8555-555555555555",
+          namespace_id: namespaceId,
+          kind: "private",
+          last_processed_message_id: 10,
+          suspended_at: null,
+          lease_token: null,
+          lease_expires_at: null,
+          extraction_retry_after: null,
+          historical_backfill_status: "not_needed",
+          historical_backfill_cursor_message_id: null,
+          historical_backfill_target_message_id: null,
+          stenographer_prior_conversation_limit: 10,
+          prior_context_floor_message_id: 0,
+          rebuild_generation: 0,
+          rebuild_requested_at: null,
+          rebuild_target_message_id: null,
+          has_agent: true,
+          upper_bound_message_id: 17,
+          replay_batch_status: null,
+          replay_through_message_id: null,
+        },
+      ],
+      metadata,
+      opened,
+      [],
+    ];
+    const tx = {
+      execute: async () => executeResponses.shift() ?? [],
+      selectDistinct: () => resultBuilder(() => []),
+      select: scriptedSelect([[], []]),
+      insert: () => resultBuilder(() => [{ id: batchId, attempt_count: 1 }]),
+      update: () => ({ set: () => ({ where: async () => [] }) }),
+    };
+    const db = {
+      transaction: async <T>(run: (executor: typeof tx) => Promise<T>) =>
+        run(tx),
+    };
+
+    const claim = await tryClaimRoom(db as never, roomId, NOW);
+
+    expect(claim?.plan.conversationalMessageCount).toBe(5);
+    expect(
+      [11, 12].map(
+        (id) => claim?.sourceRows.find((row) => row.id === id)?.text,
+      ),
+    ).toEqual(whitespace);
   });
 
   test("historical initialization casts its nullable completion timestamp", async () => {
@@ -1230,18 +1858,38 @@ describe("stenographer postgres-js parameters", () => {
         replay_batch_error_code: "invalid_output",
         replay_through_message_id: 11,
       }],
-      [{
-        id: 11,
-        created_at: "2026-07-27T11:00:00.000Z",
-        role: "user",
-        content: "An old decision.",
-        fingerprint: null,
-        transcript_origin: "main",
-        originated_by: null,
-        display_name: "Alice",
-        handle: "alice",
-        excluded_from_evidence: false,
-      }],
+      [
+        {
+          id: 11,
+          created_at: "2026-07-27T11:00:00.000Z",
+          role: "user",
+          content: "An old decision.",
+          content_nonempty: true,
+          fingerprint: null,
+          edit_revision: 0,
+          transcript_origin: "main",
+          originated_by: null,
+          display_name: "Alice",
+          handle: "alice",
+          excluded_from_evidence: false,
+        },
+      ],
+      [
+        {
+          id: 11,
+          created_at: "2026-07-27T11:00:00.000Z",
+          role: "user",
+          content: "An old decision.",
+          content_nonempty: true,
+          fingerprint: null,
+          edit_revision: 0,
+          transcript_origin: "main",
+          originated_by: null,
+          display_name: "Alice",
+          handle: "alice",
+          excluded_from_evidence: false,
+        },
+      ],
       [{
         id: 9,
         created_at: "2026-07-27T10:59:00.000Z",
@@ -1255,11 +1903,7 @@ describe("stenographer postgres-js parameters", () => {
         excluded_from_evidence: false,
       }],
     ];
-    const selectResponses: unknown[][] = [
-      [],
-      [],
-      [],
-    ];
+    const selectResponses: unknown[][] = [[], [], []];
     const insertedValues: unknown[] = [];
     const tx = {
       execute: async (query: SQL) => {
@@ -1289,10 +1933,8 @@ describe("stenographer postgres-js parameters", () => {
         run(tx),
     };
 
-    const claimed = await claimNextHistoricalExtraction({
-      db: db as never,
-      now: NOW,
-    });
+    const claimed = await tryClaimRoom(db as never, roomId, NOW, undefined,
+      "historical");
     expect(claimed?.lane).toBe("historical");
     expect(claimed?.previousModelResultKnownNonusable).toBeTrue();
     expect(claimed?.plan.fromMessageIdExclusive).toBe(10);
@@ -1373,21 +2015,107 @@ describe("stenographer postgres-js parameters", () => {
       "last_processed_message_id = GREATEST",
     );
   });
+
+  test("paginates past twenty waiting rooms before claiming a healthy room", async () => {
+    const waiting = Array.from({ length: 20 }, (_, index) => ({
+      room_id: `${(index + 1).toString(16).padStart(8, "0")}-0000-4000-8000-000000000001`,
+    }));
+    const healthyRoomId = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+    const expected = { roomId: healthyRoomId } as ExtractionClaim;
+    let transactions = 0;
+    const db = {
+      select: scriptedSelect([waiting, [{ room_id: healthyRoomId }]]),
+      transaction: async () => {
+        transactions += 1;
+        return transactions <= waiting.length ? null : expected;
+      },
+    };
+
+    const claim = await claimNextExtraction({
+      db: db as never,
+      now: NOW,
+      candidateLimit: 20,
+      claimRoom: async () => {
+        transactions += 1;
+        return transactions <= waiting.length ? null : expected;
+      },
+    });
+
+    expect(claim).toBe(expected);
+    expect(transactions).toBe(21);
+  });
+
+  test("retains a bounded continuation past two waiting-room pages", async () => {
+    const waiting = Array.from({ length: 40 }, (_, index) => ({
+      room_id: `${(index + 1).toString(16).padStart(8, "0")}-0000-4000-8000-000000000002`,
+    }));
+    const healthyRoomId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+    const expected = { roomId: healthyRoomId } as ExtractionClaim;
+    let transactions = 0;
+    const db = {
+      select: scriptedSelect([
+        waiting.slice(0, 20),
+        waiting.slice(20),
+        [{ room_id: healthyRoomId }],
+      ]),
+      transaction: async () => {
+        transactions += 1;
+        return transactions <= waiting.length ? null : expected;
+      },
+    };
+
+    expect(
+      await claimNextExtraction({
+        db: db as never,
+        now: NOW,
+        candidateLimit: 20,
+        claimRoom: async () => {
+          transactions += 1;
+          return transactions <= waiting.length ? null : expected;
+        },
+      }),
+    ).toBeNull();
+    expect(
+      await claimNextExtraction({
+        db: db as never,
+        now: NOW,
+        candidateLimit: 20,
+        claimRoom: async () => {
+          transactions += 1;
+          return transactions <= waiting.length ? null : expected;
+        },
+      }),
+    ).toBe(expected);
+    expect(transactions).toBe(41);
+  });
 });
 
 test("compaction discovery excludes ineligible Rooms before applying the candidate page", async () => {
   const { drizzle } = await import("drizzle-orm/postgres-js");
-  const { compactionCandidateRooms } = await import("../../src/stenographer/repository");
+  const { compactionCandidateRooms } =
+    await import("../../src/stenographer/repository");
   const statements: string[] = [];
-  const mockDb = drizzle.mock({ logger: { logQuery: (query: string) => { statements.push(query); } } });
+  const mockDb = drizzle.mock({
+    logger: {
+      logQuery: (query: string) => {
+        statements.push(query);
+      },
+    },
+  });
   // drizzle.mock has no client. It compiles/logs the real query before rejecting
   // execution, so this checks SQL without starting or connecting to a database.
-  try { await compactionCandidateRooms(mockDb as never, NOW, 20); } catch { /* no mock client */ }
+  try {
+    await compactionCandidateRooms(mockDb as never, NOW, 20);
+  } catch {
+    /* no mock client */
+  }
   expect(statements).toHaveLength(1);
   const query = statements[0]!;
   expect(query).toContain('"rooms"."kind" not in');
   expect(query).toContain('"room_journal_state"."suspended_at" is null');
-  expect(query).toContain('exists (select');
+  expect(query).toContain("exists (select");
   expect(query).toContain('"actors"."kind" =');
-  expect(query.indexOf('"actors"."kind" =')).toBeLessThan(query.indexOf(" limit "));
+  expect(query.indexOf('"actors"."kind" =')).toBeLessThan(
+    query.indexOf(" limit "),
+  );
 });

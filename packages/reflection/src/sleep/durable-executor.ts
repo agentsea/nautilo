@@ -308,6 +308,10 @@ export interface DurableSleepWorkPort {
      * Drop only its saved proposal and hold this generation for a fresh,
      * explicitly authorized computation. */
     readonly requiresFreshCalculation?: true;
+    /** The exact saved proposal is deterministically over the publication
+     * capacity. Preserve it as a stable hold until a new generation changes
+     * the qualifying input; ordinary quarantine recovery must not replay it. */
+    readonly stableCapacityHold?: true;
   }): Promise<DurableSleepDeferralResult>;
   /** Coalesced admission is adapter-owned and monotonically generation-aware. */
   enqueue(input: {
@@ -488,7 +492,7 @@ export interface DurableSleepSemanticPort {
     save(
       items: readonly Readonly<{ claim: DurableSleepClaim; checkpoint: DurableOrganizerProposalCheckpoint }>[],
       signal?: AbortSignal,
-    ): Promise<void>;
+    ): Promise<void | readonly DurableSleepClaim[]>;
   }>;
   openOrganizationAttempt?(
     claim: DurableSleepClaim, signal?: AbortSignal,
@@ -506,6 +510,13 @@ export interface DurableSleepSemanticPort {
   modelLaneReadiness?(
     signal?: AbortSignal,
   ): Promise<DurableSleepModelLaneReadiness>;
+  /** Current, opaque provider-admission affinity. Fresh claims with different
+   * origin, payer/funding, access, model, or replay context must not share a
+   * request. The provider admission path rechecks every fact before dispatch. */
+  resolveOrganizerBatchFamily?(input: Readonly<{
+    claim: DurableSleepClaim;
+    modelExposureDependencies: readonly DurableModelExposureDependency[] | undefined;
+  }>): Promise<string>;
   /** Must establish current terminal authority without opening payload bytes. */
   ensureAuthority(
     claim: DurableSleepClaim,
@@ -1195,6 +1206,7 @@ export async function runDurableHierarchySleep(input: {
     failureCode: DurableSleepFailureCode,
     failureDetail?: DurableSleepFailureDetail,
     requiresFreshCalculation = false,
+    stableCapacityHold = false,
   ): Promise<void> => {
     failures[failureCode] = (failures[failureCode] ?? 0) + 1;
     if (failureDetail !== undefined) {
@@ -1206,6 +1218,7 @@ export async function runDurableHierarchySleep(input: {
         failureCode,
         ...(failureDetail === undefined ? {} : { failureDetail }),
         ...(requiresFreshCalculation ? { requiresFreshCalculation: true } : {}),
+        ...(stableCapacityHold ? { stableCapacityHold: true } : {}),
       });
       switch (result.status) {
         case "deferred": deferred += 1; break;
@@ -1232,6 +1245,7 @@ export async function runDurableHierarchySleep(input: {
     modelExposureDependencies?: readonly DurableModelExposureDependency[];
     applicationPlanTokens?: readonly string[];
     modelExposureIncomplete?: boolean;
+    batchFamilyKey: string;
   };
   const pendingOrganizer: PendingOrganizerItem[] = [];
   const executionWindowExhausted = () => modelWindowRemaining(input.executionWindow) <= 0;
@@ -1306,7 +1320,13 @@ export async function runDurableHierarchySleep(input: {
     }
     if (application.status === "unavailable") {
       item.outcome = "unavailable";
-      await deferClaim(item.claim, application.failureCode, application.failureDetail);
+      await deferClaim(
+        item.claim,
+        application.failureCode,
+        application.failureDetail,
+        false,
+        application.failureDetail === "publication_budget_exhausted",
+      );
       return { status: "settled" };
     }
     if (application.operation !== "no_change") item.outcome = "completed";
@@ -1622,6 +1642,7 @@ export async function runDurableHierarchySleep(input: {
     }
 
     const checkpoints = new Map<PendingOrganizerItem, DurableOrganizerProposalCheckpoint>();
+    const checkpointSaveRejected = new Set<PendingOrganizerItem>();
     for (const [index, item] of batch.entries()) {
       const result = organized[index]?.result;
       if (result?.ok !== true) continue;
@@ -1650,10 +1671,20 @@ export async function runDurableHierarchySleep(input: {
     // can invalidate a sibling's lease or change its view.
     if (checkpoints.size > 0 && input.semantic.organizerCheckpoints !== undefined) {
       try {
-        await input.semantic.organizerCheckpoints.save(
+        const savedClaims = await input.semantic.organizerCheckpoints.save(
           [...checkpoints].map(([item, checkpoint]) => ({ claim: item.claim, checkpoint })),
           input.signal,
         );
+        if (savedClaims !== undefined) {
+          const saved = new Set(savedClaims.map(itemCoordinate));
+          for (const item of batch) {
+            if (checkpoints.has(item) && !saved.has(itemCoordinate(item.claim))) {
+              checkpoints.delete(item);
+              checkpointSaveRejected.add(item);
+              item.outcome = "unavailable";
+            }
+          }
+        }
       } catch (error) {
         for (const item of batch) {
           item.outcome = "unavailable";
@@ -1693,6 +1724,10 @@ export async function runDurableHierarchySleep(input: {
         } else {
           await deferClaim(item.claim, "unexpected_failure", "unexpected_model_invocation_failure");
         }
+        continue;
+      }
+      if (checkpointSaveRejected.has(item)) {
+        await deferClaim(item.claim, "authority_unavailable");
         continue;
       }
       if (organizedItem === undefined || !organizedItem.result.ok || !checkpoints.has(item)) {
@@ -2251,11 +2286,15 @@ export async function runDurableHierarchySleep(input: {
         }
         continue;
       }
-      const batchFamilyKey = claim.modelBatchFamilyKey ?? "fresh";
+      const batchFamilyKey = input.semantic.resolveOrganizerBatchFamily === undefined
+        ? claim.modelBatchFamilyKey ?? "fresh"
+        : await input.semantic.resolveOrganizerBatchFamily({
+            claim,
+            modelExposureDependencies: loaded.view.modelExposureDependencies,
+          });
       while (
         pendingOrganizer.length > 0
-        && (pendingOrganizer[0]!.claim.modelBatchFamilyKey ?? "fresh")
-          !== batchFamilyKey
+        && pendingOrganizer[0]!.batchFamilyKey !== batchFamilyKey
       ) {
         if (!reserveAllowsAnotherModelOperation(input.budget.hierarchy, usage)) {
           await pausePendingOrganizerForBudget();
@@ -2302,6 +2341,7 @@ export async function runDurableHierarchySleep(input: {
       pendingOrganizer.push({
         ...(attempt ? { attempt } : {}),
         outcome: "failed",
+        batchFamilyKey,
         claim,
         view: loaded.view,
         ...(itemAccumulator === undefined ? {} : { accumulator: itemAccumulator }),

@@ -122,6 +122,29 @@ export const reflectionSemanticFailureCodeSchema = z.enum([
   "retry_exhausted",
 ]);
 
+export const reflectionSemanticFailurePhaseSchema = z.enum([
+  "authority",
+  "projection",
+  "candidate",
+  "model",
+  "publication",
+  "organization",
+  "unknown",
+]);
+
+export const reflectionSemanticFailureCauseSchema = z.enum([
+  "missing_source",
+  "missing_proof",
+  "access_unavailable",
+  "timeout",
+  "storage_unavailable",
+  "capacity",
+  "invalid_output",
+  "stale_input",
+  "provider_unavailable",
+  "unknown",
+]);
+
 const exactCount = z.string().regex(/^(0|[1-9][0-9]*)$/u);
 
 /** Content-free PR1 authority-maintenance facts. This does not report model
@@ -162,6 +185,7 @@ export const reflectionAdminStatusSchema = z.object({
   quarantinedByReason: z.object({
     invalidSelection: nonNegativeInteger, missingAuthority: nonNegativeInteger,
     stalePlan: nonNegativeInteger.optional(), unavailableSource: nonNegativeInteger.optional(),
+    capacity: nonNegativeInteger.optional(), unknown: nonNegativeInteger.optional(),
   }).strict().optional(),
   unresolvedProviderOutcomes: nonNegativeInteger.optional(),
   /** Normal-worker resumptions from a durable saved proposal in this window.
@@ -204,6 +228,8 @@ export const reflectionAdminStatusSchema = z.object({
   currentFailures: z.array(z.object({
     stage: reflectionSemanticStageSchema,
     errorCode: reflectionSemanticFailureCodeSchema,
+    phase: reflectionSemanticFailurePhaseSchema.optional(),
+    cause: reflectionSemanticFailureCauseSchema.optional(),
     occurredAt: isoTimestamp,
     attemptCount: nonNegativeInteger,
   }).strict()).max(5),

@@ -14,14 +14,17 @@ const locators = REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS.map(
 );
 
 describe("reviewed Memory recovery source alarms", () => {
-  test("closes only the four bounded recovery warnings", async () => {
+  test("closes only the seven bounded recovery warnings", async () => {
     expect(locators).toEqual([
+      "packages/server/src/app.ts#log_emitter:792992874340ea2f:1",
       "packages/server/src/app.ts#log_emitter:4653f2598ab1da64:1",
       "packages/server/src/app.ts#log_emitter:4653f2598ab1da64:2",
       "packages/server/src/app.ts#log_emitter:52fc75dba775a07f:1",
+      "packages/server/src/lib/memory-review-runtime.ts#log_emitter:0b61bd7468613846:1",
+      "packages/server/src/lib/memory-review-runtime.ts#log_emitter:89b81c36ea23316a:1",
       "packages/server/src/routes/reflection-status.ts#log_emitter:a90c23f4818770fe:3",
     ]);
-    expect(new Set(locators).size).toBe(4);
+    expect(new Set(locators).size).toBe(7);
 
     const scan = await scanSourceAlarms({
       repoRoot,
@@ -34,6 +37,9 @@ describe("reviewed Memory recovery source alarms", () => {
       "log.warn(",
       "log.warn(",
       "log.warn(",
+      "log.warn(",
+      "warn(",
+      "warn(",
       "logError(",
     ]);
     expect(inspectSourceAlarmReviews(
@@ -41,7 +47,7 @@ describe("reviewed Memory recovery source alarms", () => {
       REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS,
     )).toMatchObject({
       errors: [],
-      counts: { declaration: 0, baselineDebt: 0, reviewedExclusion: 4, unmapped: 0 },
+      counts: { declaration: 0, baselineDebt: 0, reviewedExclusion: 7, unmapped: 0 },
     });
 
     for (const review of REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS) {
@@ -66,6 +72,20 @@ describe("reviewed Memory recovery source alarms", () => {
     );
     expect(app).not.toContain(
       'app.log.warn({ processor, error }, "Memory recovery could not assess processor")',
+    );
+    expect(app).toContain(
+      'warn("[memory] foreground effect recovery pass failed; durable receipts remain pending")',
+    );
+
+    const reviewRuntime = await Bun.file(resolve(
+      repoRoot,
+      "packages/server/src/lib/memory-review-runtime.ts",
+    )).text();
+    expect(reviewRuntime).toContain(
+      'warn("[memory-review] checkpoint reconciliation unavailable; row retained")',
+    );
+    expect(reviewRuntime).toContain(
+      'warn("[memory-review] checkpoint reconciliation scan unavailable; rows retained")',
     );
   });
 });

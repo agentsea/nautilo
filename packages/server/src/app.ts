@@ -65,6 +65,8 @@ import { resolveArtifactFeedAuthor, resolveArtifactFeedPeople, resolveArtifactCr
 import { setWorkspaceArtifactCreatedSink } from "@nautilo/agent";
 import { getCurrentProtectedMemoryEvidence } from "./lib/protected-memory-model-evidence";
 import {
+  memoryOperationBatchCompatibilityKey,
+  withReflectionFundingEvidence,
   openMemoryOperation,
   ordinaryHistoricalMemoryEvidenceReaders,
 } from "./lib/personal-memory-operation";
@@ -1953,6 +1955,7 @@ export async function createApp(options?: CreateAppOptions) {
     });
   };
   const automaticMemoryRecovery = createAutomaticMemoryRecovery({
+    onCandidateFailure: processor => app.log.warn({ processor }, "Automatic Memory recovery deferred a failed assessment"),
     db: getServerDirectDb,
     resolveJournalModel: resolveStenographerModel,
     resolveReflectionModel,
@@ -2241,6 +2244,15 @@ export async function createApp(options?: CreateAppOptions) {
             ensureSearchProjection: async (claim, signal) => (await resolveProtected()).ensureSearchProjection(claim, signal),
             openOrganizationAttempt: async (claim, signal) => (await resolveProtected()).openOrganizationAttempt!(claim, signal),
             loadOrganizerView: async (claim, signal) => (await resolveProtected()).loadOrganizerView(claim, signal),
+            // Protected evidence exists only inside the question-owned model
+            // gate, after family selection. Never classify it through the
+            // ordinary evidence readers before that gate opens.
+            resolveOrganizerBatchFamily: input => Promise.resolve(
+              input.claim.modelBatchFamilyKey !== undefined
+                  && input.claim.modelBatchFamilyKey !== "fresh"
+                ? `retained:${input.claim.modelBatchFamilyKey}`
+                : `isolated:${input.claim.recordRef}:${input.claim.generation}`,
+            ),
             resolveParentConflict: async operation => (await resolveProtected()).resolveParentConflict(operation),
             resolveDependencyLoss: async operation => (await resolveProtected()).resolveDependencyLoss(operation),
             invokeOrganizer: async (claim, prompt, signal, dependencies) => (await resolveProtected()).invokeOrganizer(claim, prompt, signal, dependencies),
@@ -2260,9 +2272,34 @@ export async function createApp(options?: CreateAppOptions) {
             app.log.warn("[reflection] automatic provider recovery scan failed");
           }
         },
+        resolveMemoryModelBatchKey: async (request) => {
+          const protectedEvidence = getCurrentProtectedMemoryEvidence();
+          const current = await withReflectionFundingEvidence(() => memoryOperationBatchCompatibilityKey({
+            role: "memoryReflection",
+            origin: request.roomId,
+            dependencies: request.dependencies,
+            ports: protectedEvidence ?? memoryEvidence,
+            budget: REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.budget.hierarchy,
+            commitmentKey: getReflectionCommitmentKey(),
+            ...ordinaryHistoricalMemoryEvidenceReaders(protectedEvidence, {
+              readHistoricalOrganizerPredecessor: dependency =>
+                reflectionRuntime().then(runtime =>
+                  runtime.readHistoricalOrganizerEvidenceRecord(dependency)
+                ),
+              readRetiredJournalPredecessor: dependency =>
+                reflectionRuntime().then(runtime =>
+                  runtime.readHistoricalJournalEvidenceRecord(dependency)
+                ),
+            }),
+            resolveServiceModel: resolveReflectionModel,
+          }));
+          return request.retainedFamilyKey === undefined
+            ? current
+            : `${request.retainedFamilyKey}:${current}`;
+        },
         admitMemoryModel: async (request) => {
           const protectedEvidence = getCurrentProtectedMemoryEvidence();
-          return openMemoryOperation({
+          const operation = await withReflectionFundingEvidence(() => openMemoryOperation({
             role: "memoryReflection", bindingScope: "claim_family",
             operationKey: `reflection:${[...request.claims].sort((left, right) => left.recordRef.localeCompare(right.recordRef)).map(claim => `${claim.recordRef}:${claim.generation}`).join(":")}`,
             dependencies: () => Promise.resolve(request.dependencies),
@@ -2281,7 +2318,12 @@ export async function createApp(options?: CreateAppOptions) {
             }),
             assertCurrent: async () => { await maintenanceGate.assertAcceptingNewWork(); await request.assertCurrent(); },
             resolveServiceModel: resolveReflectionModel,
-          });
+          }));
+          return {
+            ...operation,
+            assertCurrent: () => withReflectionFundingEvidence(() => operation.assertCurrent()),
+            assertExposure: dependencies => withReflectionFundingEvidence(() => operation.assertExposure(dependencies)),
+          };
         },
       });
       reflectionRuntimePromise = pending;
@@ -2731,7 +2773,7 @@ export async function createApp(options?: CreateAppOptions) {
     },
   });
   memoryStatusRoutes(app, { ...memoryReviewRuntime, recovery: {
-    latest: () => manualMemoryRecovery.latest(),
+    latest: includeProgress => manualMemoryRecovery.latest(includeProgress),
     request: input => manualMemoryRecovery.request(input),
   } });
   stenographerStatusRoutes(app, {

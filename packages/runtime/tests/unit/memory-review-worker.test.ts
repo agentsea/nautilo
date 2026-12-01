@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { AIMessage, HumanMessage } from "@langchain/core/messages";
-import { getUsageContext, type PreparedMemoryReview } from "@nautilo/agent";
+import { getUsageContext, measureMemoryReviewInputTokens, type PreparedMemoryReview } from "@nautilo/agent";
 import {
   MemoryReviewWorker,
   type MemoryReviewClaim,
@@ -257,6 +257,156 @@ describe("durable Memory review worker", () => {
     expect(failures).toEqual([]);
   });
 
+  test("a hanging effect delivery opportunity does not consume review capacity", async () => {
+    const { deps, events } = fixture();
+    deps.repository.drainEffects = async () => {
+      events.push("effects-started");
+      await new Promise<void>(() => {});
+    };
+    await run(deps);
+    expect(events).toContain("claim");
+    expect(events).toContain("publish");
+  });
+
+  test("partitions ordinary input at a complete turn and holds only an indivisible oversized turn", async () => {
+    const { deps, events, failures } = fixture();
+    const short = [new HumanMessage("remember this")];
+    const oversized = [new HumanMessage("evidence ".repeat(4_000))];
+    const plannedClaim = { ...claim, turnIds: ["turn-1", "turn-2"], sourceIds: [1, 2] };
+    const dependencies = [1, 2].map((id) => ({
+      kind: "source" as const,
+      sourceKind: "message",
+      logicalSourceRef: `message:${id}`,
+      observedRevision: "1",
+      observedContentFingerprint: `fingerprint:${id}`,
+      terminalAuthorityLeafHandle: "namespace",
+    }));
+    deps.repository.claimNext = async () => plannedClaim;
+    deps.repository.hasAcceptedModelBinding = async () => false;
+    deps.repository.load = async (active) => active.turnIds.length === 1 ? {
+      messages: short,
+      baseMessages: [],
+      reviewSegments: [{ turnId: "turn-1", sourceIds: [1], messages: short }],
+      memoryAccessEnvelope: envelope,
+      modelExposureDependencies: dependencies.slice(0, 1),
+    } : {
+      messages: [...short, ...oversized],
+      baseMessages: [],
+      reviewSegments: [
+        { turnId: "turn-1", sourceIds: [1], messages: short },
+        { turnId: "turn-2", sourceIds: [2], messages: oversized },
+      ],
+      memoryAccessEnvelope: envelope,
+      modelExposureDependencies: dependencies,
+    };
+    const plans: unknown[] = [];
+    deps.repository.applyInputPlan = async (active, plan) => {
+      plans.push(plan);
+      active.turnIds = [...plan.selectedTurnIds];
+      active.sourceIds = [1];
+    };
+    deps.resolveInputBudget = async () => measureMemoryReviewInputTokens(short);
+    const admissions: Array<{ turnIds: string[]; dependencies: unknown; preview: true | undefined }> = [];
+    deps.admitModel = async (active, input, _assertCurrent, options) => {
+      admissions.push({
+        turnIds: [...active.turnIds],
+        dependencies: input.modelExposureDependencies,
+        preview: options?.preview,
+      });
+      return {
+        modelId: "model",
+        invokeModel: async () => new AIMessage("Nothing to save."),
+        assertCurrent: async () => {},
+      };
+    };
+    deps.prepare = async (messages, options) => {
+      events.push("model");
+      expect(messages).toEqual(short);
+      expect(options?.modelExposureDependencies).toEqual(dependencies.slice(0, 1));
+      return { status: "prepared", turns: 1, modelId: "model", proposal };
+    };
+
+    await run(deps);
+
+    expect(plans).toEqual([expect.objectContaining({
+      selectedTurnIds: ["turn-1"],
+      oversizedTurnIds: ["turn-2"],
+      modelId: "model",
+    })]);
+    expect(admissions).toEqual([
+      { turnIds: ["turn-1", "turn-2"], dependencies, preview: true },
+      { turnIds: ["turn-1"], dependencies: dependencies.slice(0, 1), preview: true },
+      { turnIds: ["turn-1"], dependencies: dependencies.slice(0, 1), preview: undefined },
+    ]);
+    expect(events).toContain("publish");
+    expect(failures).toEqual([]);
+  });
+
+  test("an indivisible oversized first turn makes zero model calls and no failure receipt", async () => {
+    const { deps, events, failures } = fixture();
+    const oversized = [new HumanMessage("evidence ".repeat(4_000))];
+    deps.repository.load = async () => ({
+      messages: oversized,
+      baseMessages: [],
+      reviewSegments: [{ turnId: "turn", sourceIds: [1], messages: oversized }],
+      memoryAccessEnvelope: envelope,
+    });
+    deps.repository.hasAcceptedModelBinding = async () => false;
+    const plans: unknown[] = [];
+    deps.repository.applyInputPlan = async (active, plan) => {
+      plans.push(plan);
+      active.turnIds = [];
+      active.sourceIds = [];
+    };
+    deps.resolveInputBudget = async () => 1;
+
+    await run(deps);
+
+    expect(plans).toEqual([expect.objectContaining({
+      selectedTurnIds: [],
+      oversizedTurnIds: ["turn"],
+    })]);
+    expect(events).not.toContain("model");
+    expect(events).not.toContain("publish");
+    expect(failures).toEqual([]);
+  });
+
+  test("shared source coordinates prevent a squeezed split and make zero model calls", async () => {
+    const { deps, events, failures } = fixture();
+    const first = [new HumanMessage("first ".repeat(1_000))];
+    const second = [new HumanMessage("second ".repeat(1_000))];
+    const plannedClaim = { ...claim, turnIds: ["turn-1", "turn-2"], sourceIds: [41, 41] };
+    deps.repository.claimNext = async () => plannedClaim;
+    deps.repository.load = async () => ({
+      messages: [first[0]!, second[0]!],
+      baseMessages: [],
+      reviewSegments: [
+        { turnId: "turn-1", sourceIds: [41], messages: first },
+        { turnId: "turn-2", sourceIds: [41], messages: second },
+      ],
+      memoryAccessEnvelope: envelope,
+    });
+    deps.repository.hasAcceptedModelBinding = async () => false;
+    const plans: Array<{ selectedTurnIds: string[]; oversizedTurnIds: string[] }> = [];
+    deps.repository.applyInputPlan = async (active, plan) => {
+      plans.push(plan);
+      active.turnIds = [];
+      active.sourceIds = [];
+    };
+    deps.resolveInputBudget = async () => Math.max(
+      measureMemoryReviewInputTokens(first), measureMemoryReviewInputTokens(second),
+    );
+
+    await run(deps);
+
+    expect(plans).toHaveLength(1);
+    expect(plans[0]?.selectedTurnIds).toEqual([]);
+    expect(plans[0]?.oversizedTurnIds).toEqual(["turn-1", "turn-2"]);
+    expect(events).not.toContain("model");
+    expect(events).not.toContain("publish");
+    expect(failures).toEqual([]);
+  });
+
   test("default service invocation is service-attributed and freezes the accepted model", async () => {
     const { deps, events } = fixture();
     let usageUserId: string | null | undefined = "unset";
@@ -265,6 +415,7 @@ describe("durable Memory review worker", () => {
       bound = [_claim.attemptId, resolveModelId()];
       return "frozen-model";
     };
+    deps.repository.previewServiceModel = async () => "frozen-model";
     deps.invokeModel = async () => {
       usageUserId = getUsageContext()?.userId;
       return new AIMessage("Nothing to save.");
@@ -285,6 +436,7 @@ describe("durable Memory review worker", () => {
     let resolved = false;
     deps.resolveModelId = () => { resolved = true; throw new Error("current default unavailable"); };
     deps.repository.bindServiceModel = async () => "previously-bound-model";
+    deps.repository.previewServiceModel = async () => "previously-bound-model";
     deps.prepare = async (_messages, options) => {
       events.push("model");
       expect(options.modelId).toBe("previously-bound-model");
@@ -295,17 +447,21 @@ describe("durable Memory review worker", () => {
     expect(events).toContain("publish");
   });
 
-  test("passes the effective service model into the ordinary repository scan", async () => {
+  test("passes the effective service model and budget into the ordinary repository scan", async () => {
     const { deps } = fixture();
     let scannedModel: string | undefined;
+    let scannedBudget: number | undefined;
     const claimNext = deps.repository.claimNext;
     deps.repository.claimNext = async (input) => {
       scannedModel = input.currentServiceModelId;
+      scannedBudget = input.currentServiceInputBudget;
       return claimNext(input);
     };
     deps.resolveModelId = () => " newly-configured-model ";
+    deps.resolveInputBudget = async () => 2_048;
     await run(deps);
     expect(scannedModel).toBe("newly-configured-model");
+    expect(scannedBudget).toBe(2_048);
   });
 
   test("trusted admission fences exposure, every invocation, and publication", async () => {

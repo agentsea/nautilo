@@ -653,6 +653,44 @@ describe("durable hierarchy Sleep state machine", () => {
     });
   });
 
+  test("holds an unchanged over-capacity proposal without quarantine replay", async () => {
+    const events: string[] = [];
+    const current = claim("record:over-capacity", "organization", 7);
+    const deferrals: Parameters<DurableSleepWorkPort["defer"]>[0][] = [];
+    const work = workHarness([current], events);
+    work.port.defer = async (input) => {
+      deferrals.push(input);
+      return { status: "quarantined" };
+    };
+    const semantic = semanticHarness(events, mixedView(), async () => ({
+      status: "unavailable",
+      failureCode: "publication_unavailable",
+      failureDetail: "publication_budget_exhausted",
+    }));
+    semantic.organizerCheckpoints = {
+      read: async () => null,
+      save: async () => undefined,
+    };
+
+    const result = await runDurableHierarchySleep({
+      work: work.port,
+      semantic,
+      budget: { hierarchy: hierarchyBudget, maxWorkItems: 1 },
+    });
+
+    expect(deferrals).toEqual([{
+      claim: current,
+      failureCode: "publication_unavailable",
+      failureDetail: "publication_budget_exhausted",
+      stableCapacityHold: true,
+    }]);
+    expect(result).toMatchObject({
+      quarantined: 1,
+      failures: { publication_unavailable: 1 },
+      failureDetails: { publication_budget_exhausted: 1 },
+    });
+  });
+
   test("saves every validated batch proposal before publishing the first item", async () => {
     const events: string[] = [];
     const claims = [
@@ -743,6 +781,67 @@ describe("durable hierarchy Sleep state machine", () => {
     });
   });
 
+  test("publishes valid paid siblings when one checkpoint lease is stale", async () => {
+    const events: string[] = [];
+    const claims = [
+      claim("record:stale-checkpoint", "organization"),
+      claim("record:valid-checkpoint", "organization"),
+    ];
+    const validClaim = claims[1]!;
+    const semantic = semanticHarness(events);
+    semantic.organizerCheckpoints = {
+      read: async () => null,
+      save: async () => [validClaim],
+    };
+    semantic.loadOrganizerView = async (current) => ({
+      status: "ready",
+      view: {
+        changed: {
+          handle: "R1",
+          snapshot: snapshot(current.recordRef),
+          dependency: { kind: "record", recordRef: current.recordRef },
+        },
+        candidates: [{
+          handle: "R2",
+          snapshot: snapshot(`neighbor:${current.recordRef}`),
+          dependency: { kind: "record", recordRef: `neighbor:${current.recordRef}` },
+        }],
+        existingParents: [],
+        maxSelectedChildren: 2,
+      },
+    });
+    semantic.invokeOrganizerBatch = async (batch) => JSON.stringify({
+      answers: batch.map((_, index) => ({
+        question: `Q${index + 1}`,
+        proposal: { operation: "no_change" },
+      })),
+    });
+    semantic.applyProposal = async ({ claim: current }) => {
+      events.push(`apply:${current.recordRef}`);
+      return {
+        status: "applied",
+        operation: "no_change",
+        replayed: false,
+        usage: { modelCalls: 0, visitedRecords: 0, createdRecords: 0, traversalWork: 0 },
+      };
+    };
+
+    const result = await runDurableHierarchySleep({
+      work: workHarness(claims, events).port,
+      semantic,
+      budget: { hierarchy: hierarchyBudget, maxWorkItems: 2 },
+    });
+
+    expect(events).toContain("apply:record:valid-checkpoint");
+    expect(events).not.toContain("apply:record:stale-checkpoint");
+    expect(result).toMatchObject({
+      completed: 1,
+      deferred: 1,
+      usage: { modelCalls: 1 },
+      failures: { authority_unavailable: 1 },
+    });
+  });
+
   test("partitions fresh and retained model-binding families before admission", async () => {
     const events: string[] = [];
     const claims = [
@@ -790,6 +889,54 @@ describe("durable hierarchy Sleep state machine", () => {
       completed: 5,
       usage: { modelCalls: 3 },
       diagnostics: { modelBatches: 3, modelBatchItems: 5 },
+    });
+  });
+
+  test("splits fresh organizer batches on current provider-admission affinity", async () => {
+    const events: string[] = [];
+    const claims = [
+      claim("record:compatible-a", "organization"),
+      claim("record:compatible-b", "organization"),
+      claim("record:different-payer", "organization"),
+    ];
+    const semantic = semanticHarness(events);
+    semantic.resolveOrganizerBatchFamily = async ({ claim: current }) =>
+      current.recordRef === "record:different-payer" ? "payer:b" : "payer:a";
+    semantic.loadOrganizerView = current => Promise.resolve({
+      status: "ready",
+      view: {
+        ...mixedView(),
+        changed: {
+          handle: "C0",
+          snapshot: snapshot(current.recordRef),
+          dependency: { kind: "record", recordRef: current.recordRef },
+        },
+      },
+    });
+    const batches: string[][] = [];
+    semantic.invokeOrganizerBatch = async batch => {
+      batches.push(batch.map(item => item.recordRef));
+      return JSON.stringify({
+        answers: batch.map((_, index) => ({
+          question: `Q${index + 1}`,
+          proposal: { operation: "no_change" },
+        })),
+      });
+    };
+
+    const result = await runDurableHierarchySleep({
+      work: workHarness(claims, events).port,
+      semantic,
+      budget: { hierarchy: hierarchyBudget, maxWorkItems: 3 },
+    });
+
+    expect(batches).toEqual([
+      ["record:compatible-a", "record:compatible-b"],
+      ["record:different-payer"],
+    ]);
+    expect(result).toMatchObject({
+      completed: 3,
+      usage: { modelCalls: 2 },
     });
   });
 

@@ -1,8 +1,9 @@
 import {
   and, asc, createPostgresJsCanonicalBridgeExecutor, desc, eq,
-  isNull, memoryRecoveryRuns, or, sql, type DirectDatabase,
+  isNotNull, isNull, memoryRecoveryDeferredItems, memoryRecoveryRuns, or, sql, type DirectDatabase,
   type PostgresJsBridgeExecutor,
 } from "@nautilo/db";
+import { RECOVERY_LOCK_TIMEOUT_MS, isRetryableContention } from "./memory-recovery-contention";
 import type { MemoryRecoveryLaneResult, MemoryRecoveryRun } from "@nautilo/types";
 
 const processors = ["stenographer", "reflection", "memory"] as const;
@@ -13,26 +14,21 @@ type Assessed = Extract<MemoryRecoveryLaneResult, { state: "assessed" }>;
 type Recover = (input: {
   db: Transaction; executor: PostgresJsBridgeExecutor; authorizedBy: string; now: Date; observedThrough: Date;
   modelId: string;
-  page: { after: string | null; limit: number };
+  page: { after: string | null; limit: number; onCandidate(cursor: string): void };
 }) => Promise<MemoryRecoveryLaneResult & { nextCursor?: string }>;
 
-const DEFAULT_LOCK_TIMEOUT_MS = 250;
-const RETRYABLE_CONTENTION_SQLSTATES = new Set(["55P03", "40P01", "40001"]);
 
-function isRetryableContention(error: unknown): boolean {
-  const visited = new Set<unknown>();
-  let current = error;
-  while (current !== null && typeof current === "object" && !visited.has(current)) {
-    visited.add(current);
-    const candidate = current as { code?: unknown; cause?: unknown };
-    if (typeof candidate.code === "string" && RETRYABLE_CONTENTION_SQLSTATES.has(candidate.code)) return true;
-    current = candidate.cause;
+function report(row: RunRow, includeProgress = false): MemoryRecoveryRun {
+  const progress: NonNullable<MemoryRecoveryRun["progress"]> = {};
+  if (includeProgress) {
+    for (const lane of processors) {
+      const partial = row.progress?.[lane];
+      if (row[lane] === null && partial) progress[lane] = {
+        queued: partial.queued, held: partial.held, revisiting: partial.scanComplete === true,
+      };
+    }
   }
-  return false;
-}
-
-function report(row: RunRow): MemoryRecoveryRun {
-  return { requestId: row.id, observedThrough: row.observedThrough.toISOString(),
+  return { ...(includeProgress && { progress }), requestId: row.id, observedThrough: row.observedThrough.toISOString(),
     stenographer: row.stenographer, reflection: row.reflection, memory: row.memory };
 }
 
@@ -64,7 +60,7 @@ export function createManualMemoryRecovery(options: {
   onError(processor: Processor | "worker"): void;
   wakeMemory?(): void;
 }) {
-  const lockTimeoutMs = options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
+  const lockTimeoutMs = options.lockTimeoutMs ?? RECOVERY_LOCK_TIMEOUT_MS;
   if (!Number.isSafeInteger(lockTimeoutMs) || lockTimeoutMs <= 0) {
     throw new TypeError("Manual Memory recovery lock timeout must be a positive safe integer");
   }
@@ -110,48 +106,87 @@ export function createManualMemoryRecovery(options: {
             .where(eq(memoryRecoveryRuns.id, row.id));
           return { wakeMemory: false, continueImmediately: true };
         }
+        const deferredScope = and(eq(memoryRecoveryDeferredItems.requestId, row.id),
+          eq(memoryRecoveryDeferredItems.processor, processor));
+        const [revisit] = prior?.scanComplete ? await tx.select().from(memoryRecoveryDeferredItems)
+          .where(and(deferredScope, isNotNull(memoryRecoveryDeferredItems.retryAt)))
+          .orderBy(asc(memoryRecoveryDeferredItems.retryAt), asc(memoryRecoveryDeferredItems.candidate)).limit(1) : [];
+        const after = revisit ? revisit.after : prior?.after ?? null;
+        const pages = (prior?.pages ?? 0) + 1;
+        const limit = prior?.isolate ? 1 : options.pageSize;
+        const deferredKey = (candidate: string) => and(deferredScope, eq(memoryRecoveryDeferredItems.candidate, candidate));
+        let candidate: string | undefined;
         let page: Awaited<ReturnType<Recover>>;
+        const moved = new Error("Deferred recovery candidate is no longer eligible");
+        const yieldLane = async (isolate: boolean, cursor: string | null, immediate: boolean) => {
+          progress[processor] = { ...(prior ?? { state: "assessed", queued: 0, held: 0 }), pages, after: cursor,
+            ...(isolate && { isolate: true }) };
+          progress.lastServicedAt = now.toISOString();
+          await tx.update(memoryRecoveryRuns).set({ progress }).where(eq(memoryRecoveryRuns.id, row.id));
+          const otherReady = processors.some(key => key !== processor && row[key] === null && (progress[key]?.pages ?? 0) < pages);
+          return { wakeMemory: false, continueImmediately: immediate || otherReady };
+        };
         try {
-          page = await tx.transaction(async savepoint => {
-            const executor = createPostgresJsCanonicalBridgeExecutor(savepoint);
-            const assessment = await options.recover[processor]({
-              db: savepoint, executor, authorizedBy: row.authorizedBy,
-              now, observedThrough: row.observedThrough, modelId,
-              page: { after: prior?.after ?? null, limit: options.pageSize },
+          if (revisit?.retryAt && revisit.retryAt > now) return yieldLane(true, after, false);
+          page = prior?.scanComplete && !revisit ? { state: "assessed", queued: 0, held: 0 }
+            : await tx.transaction(async savepoint => {
+              const assessment = await options.recover[processor]({
+                db: savepoint, executor: createPostgresJsCanonicalBridgeExecutor(savepoint),
+                authorizedBy: row.authorizedBy, now, observedThrough: row.observedThrough, modelId,
+                page: { after, limit, onCandidate(cursor) {
+                  if (revisit && revisit.candidate !== cursor) throw moved;
+                  candidate = cursor;
+                } },
+              });
+              if (assessment.nextCursor !== undefined && (!assessment.nextCursor || assessment.nextCursor === after)) {
+                throw new Error("Recovery cursor did not advance");
+              }
+              return assessment;
             });
-            if (assessment.nextCursor !== undefined && (!assessment.nextCursor || assessment.nextCursor === prior?.after)) {
-              throw new Error("Recovery cursor did not advance");
-            }
-            return assessment;
-          });
-        } catch (error) {
-          if (isRetryableContention(error)) {
-            // Preserve the exact grant and cursor, but advance this lane's round
-            // so every other unfinished lane gets a turn before it is retried.
-            const pages = (prior?.pages ?? 0) + 1;
-            progress[processor] = {
-              ...(prior ?? { state: "assessed", queued: 0, held: 0 }),
-              after: prior?.after ?? null,
-              pages,
-            };
-            progress.lastServicedAt = now.toISOString();
-            await tx.update(memoryRecoveryRuns).set({ progress }).where(eq(memoryRecoveryRuns.id, row.id));
-            const otherLaneReady = processors.some(key => key !== processor
-              && row[key] === null && (progress[key]?.pages ?? 0) < pages);
-            return { wakeMemory: false, continueImmediately: otherLaneReady };
+          if (revisit && page.state === "assessed") {
+            await tx.delete(memoryRecoveryDeferredItems).where(deferredKey(revisit.candidate));
           }
-          options.onError(processor);
-          page = { state: "unavailable" };
+        } catch (error) {
+          if (error === moved && revisit) {
+            // The exact unit disappeared. A subsequent candidate never inherits its visit.
+            await tx.delete(memoryRecoveryDeferredItems).where(deferredKey(revisit.candidate));
+            return yieldLane(true, after, true);
+          }
+          const contended = isRetryableContention(error);
+          if (candidate !== undefined && limit > 1) {
+            // The failed page rolled back. Re-read it one unit per transaction so the
+            // successful prefix commits and its blocked neighbor can be revisited.
+            return yieldLane(true, after, true);
+          }
+          if (candidate !== undefined) {
+            const retryAt = contended ? new Date(now.getTime() + options.pollMs) : null;
+            await tx.insert(memoryRecoveryDeferredItems).values({
+              requestId: row.id, processor, after, candidate, retryAt,
+            }).onConflictDoUpdate({ target: [memoryRecoveryDeferredItems.requestId,
+              memoryRecoveryDeferredItems.processor, memoryRecoveryDeferredItems.candidate], set: { retryAt } });
+            if (contended) return yieldLane(true, revisit ? after : candidate, !revisit);
+            options.onError(processor);
+            page = { state: "assessed", queued: 0, held: 1, nextCursor: candidate };
+          } else if (contended) {
+            return yieldLane(prior?.isolate === true, after, false);
+          } else {
+            options.onError(processor);
+            page = { state: "unavailable" };
+          }
         }
         let result: MemoryRecoveryLaneResult | null = page;
         if (page.state === "assessed") {
           const assessed = totals(prior, page);
-          if (page.nextCursor === undefined) {
+          const scanning = !prior?.scanComplete && page.nextCursor !== undefined;
+          const deferred = !scanning && prior?.isolate && (await tx.select({ key: memoryRecoveryDeferredItems.candidate })
+            .from(memoryRecoveryDeferredItems).where(and(deferredScope, isNotNull(memoryRecoveryDeferredItems.retryAt))).limit(1)).length > 0;
+          if (scanning || deferred) {
+            progress[processor] = { ...assessed, after: scanning ? page.nextCursor ?? null : null, pages,
+              ...(prior?.isolate && { isolate: true }), ...(!scanning && { scanComplete: true }) };
+            result = null;
+          } else {
             delete progress[processor];
             result = assessed;
-          } else {
-            progress[processor] = { ...assessed, after: page.nextCursor, pages: (prior?.pages ?? 0) + 1 };
-            result = null;
           }
         }
         const remainsPending = result === null
@@ -188,10 +223,10 @@ export function createManualMemoryRecovery(options: {
     processNextPage,
     start() { started = true; schedule(0); },
     async stop() { started = false; clearTimeout(timer); await processing; },
-    async latest(): Promise<MemoryRecoveryRun | null> {
+    async latest(includeProgress = false): Promise<MemoryRecoveryRun | null> {
       const [row] = await options.db().select().from(memoryRecoveryRuns)
         .orderBy(desc(memoryRecoveryRuns.observedThrough), desc(memoryRecoveryRuns.id)).limit(1);
-      return row ? report(row) : null;
+      return row ? report(row, includeProgress) : null;
     },
     async request(input: { requestId: string; authorizedBy: string; now: Date }): Promise<MemoryRecoveryRun> {
       await options.assertAvailable();

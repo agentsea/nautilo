@@ -14,6 +14,7 @@ import { join, sep } from "node:path";
 
 import {
   readSecurityAuditLog,
+  writeMemoryAuditEventOnce,
   writeSecurityAuditEvent,
   type PostureChangedAuditEvent,
   type CapabilityCheckFailedAuditEvent,
@@ -31,6 +32,7 @@ import {
   type GroupMemberAddedAuditEvent,
   type GroupMemberRemovedAuditEvent,
   type EncryptionTransitionPolicyChangeRequestedAuditEvent,
+  type MemoryEditAuditEvent,
 } from "../../src/lib/security-audit-log";
 
 let tmp: string;
@@ -203,6 +205,25 @@ afterEach(() => {
 });
 
 describe("writeSecurityAuditEvent", () => {
+  test("ambiguous Memory redelivery confirms one exact operation before appending", () => {
+    const path = join(tmp, "security-audit.log");
+    const event: MemoryEditAuditEvent & { operationId: string } = {
+      kind: "memory.edit",
+      operationId: "memory-effect:stable-1",
+      ts: "2026-11-30T10:00:00.000Z",
+      actorId: "human",
+      ip: "unknown",
+      userAgent: undefined,
+      memoryId: "memory-1",
+      action: "replace",
+      outcome: "success",
+    };
+    writeSecurityAuditEvent(path, event);
+    writeMemoryAuditEventOnce(path, event);
+    expect(readFileSync(path, "utf8").trim().split("\n")).toHaveLength(1);
+    expect(() => writeMemoryAuditEventOnce(path, { ...event, memoryId: "memory-2" }))
+      .toThrow("Memory audit operation conflict");
+  });
   test("round-trips the audit-before-CAS encryption policy request", () => {
     const path = join(tmp, "security-audit.log");
     const event: EncryptionTransitionPolicyChangeRequestedAuditEvent = {

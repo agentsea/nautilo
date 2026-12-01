@@ -13,6 +13,7 @@ import {
   REFLECTION_RECORD_SEARCH_PROJECTION_LIMITS,
   REFLECTION_RECORD_TABLES,
   nextReflectionRecordSemanticWorkStage,
+  reflectionRecordColdProofCells,
   reflectionRecordAuthorityAlternatives,
   reflectionRecordAuthorityBlocks,
   reflectionRecordAuthorityChanges,
@@ -47,6 +48,7 @@ const EXPECTED_TABLE_NAMES = [
   "reflection_record_source_change_repairs",
   "reflection_record_dependency_change_repairs",
   "reflection_record_semantic_work",
+  "reflection_record_cold_proof_cells",
   "reflection_record_authority_closure",
   "reflection_record_authority_projections",
   "reflection_record_authority_alternatives",
@@ -61,6 +63,15 @@ function columnNames(table: Parameters<typeof getTableConfig>[0]): string[] {
 }
 
 describe("Reflection durable Record schema", () => {
+  test("cold proof cells expose only scheduling coordinates and an authenticated ciphertext", () => {
+    expect(columnNames(reflectionRecordColdProofCells)).toEqual([
+      "root_record_id", "generation", "kind", "cell_key", "sealed_value", "expires_at",
+    ]);
+    const config = getTableConfig(reflectionRecordColdProofCells);
+    expect(config.enableRLS).toBe(true);
+    expect(config.policies.map(policy => policy.name)).toEqual(["reflection_record_cold_proof_cells_product_all"]);
+  });
+
   test("owns one bounded content-free product table family", () => {
     expect(REFLECTION_RECORD_TABLES.map(getTableName)).toEqual(
       [...EXPECTED_TABLE_NAMES],

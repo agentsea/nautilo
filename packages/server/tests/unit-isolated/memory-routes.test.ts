@@ -134,6 +134,9 @@ mock.module("@nautilo/trust", () => ({
   resolveActorsDisplayMap: resolveActorsDisplayMapMock,
 }));
 
+type MemoryAuditSink = Parameters<typeof import("@nautilo/agent").setMemoryAuditSink>[0];
+const registerAuditSink = mock((sink: MemoryAuditSink) => sink);
+
 mock.module("../../../agent/src/store/memory-store", () => ({
   lockAtomicProjectionDestinationAuthority: () => { throw new Error("Projection is outside this route fixture"); },
   commitForegroundMemoryOrdinaryFallback: () => { throw new Error("Unexpected Agent Memory fallback from a Human route"); },
@@ -167,7 +170,7 @@ mock.module("../../../agent/src/store/memory-store", () => ({
   updateMemory: updateMemoryMock,
   decodeMemoryListCursor: () => null,
   encodeMemoryListCursor: () => "",
-  setMemoryAuditSink: () => {},
+  setMemoryAuditSink: registerAuditSink,
   emitMemoryAudit: () => {},
   assertNamespaceWriteAccess: () => {},
   // Imported transitively by D476 projection sharing; routes under test never invoke it.
@@ -198,10 +201,13 @@ mock.module("../../../agent/src/store/scope-memory-store", () => ({
   promoteScopeMemory: async () => undefined,
 }));
 
-const writeSecurityAuditEventMock = mock(() => {});
+type AuditLog = typeof import("../../src/lib/security-audit-log");
+const writeSecurityAuditEventMock = mock<AuditLog["writeSecurityAuditEvent"]>(() => {});
+const writeMemoryAuditEventOnceMock = mock<AuditLog["writeMemoryAuditEventOnce"]>(() => {});
 
 mock.module("../../src/lib/security-audit-log", () => ({
   writeSecurityAuditEvent: writeSecurityAuditEventMock,
+  writeMemoryAuditEventOnce: writeMemoryAuditEventOnceMock,
 }));
 
 const { memoryRoutes } = await import("../../src/routes/memory");
@@ -498,6 +504,31 @@ describe("memory routes (D234)", () => {
     });
     return app;
   }
+
+  test("ambiguous Memory effect redelivery uses the same audit identity for confirmation", async () => {
+    const app = makeApp(nsEnvelope());
+    try {
+      const sink = registerAuditSink.mock.lastCall?.[0];
+      if (!sink) throw new Error("Memory routes did not register the audit sink");
+      writeSecurityAuditEventMock.mockClear();
+      writeMemoryAuditEventOnceMock.mockClear();
+      const event = {
+        kind: "memory.edit", outcome: "success", action: "patch",
+        operationId: "receipt:edit:1", occurredAt: "2026-01-01T00:00:00Z",
+        memoryId: UUID_MEM, actorId: "actor-1", ip: "",
+      } as const;
+      sink(event);
+      sink({ ...event, ambiguousRedelivery: true });
+      expect(writeSecurityAuditEventMock).toHaveBeenCalledTimes(1);
+      expect(writeMemoryAuditEventOnceMock).toHaveBeenCalledTimes(1);
+      expect(writeSecurityAuditEventMock.mock.calls[0]).toEqual(writeMemoryAuditEventOnceMock.mock.calls[0]);
+      expect(writeMemoryAuditEventOnceMock.mock.calls[0]).toEqual([
+        expect.any(String), expect.objectContaining({ operationId: event.operationId, ts: event.occurredAt }),
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
 
   async function sealFor(
     app: ReturnType<typeof makeApp>,

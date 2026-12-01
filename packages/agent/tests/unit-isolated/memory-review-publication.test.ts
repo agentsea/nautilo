@@ -191,12 +191,26 @@ describe("Memory transaction publication", () => {
     const received: string[] = [];
     installAuthoredMemorySemanticChangeSink(async (change) => { received.push(change.changeRef); });
     let failAudit = true;
-    const audits: string[] = [];
-    setMemoryAuditSink((audit) => { if (failAudit) throw new Error("disk unavailable"); audits.push(audit.operationId!); });
+    const audits: Array<{ operationId?: string; occurredAt?: string; ambiguousRedelivery?: boolean }> = [];
+    setMemoryAuditSink((audit) => { if (failAudit) throw new Error("disk unavailable"); audits.push(audit); });
     expect(await deliverMemoryReviewEffect(effect).catch((error: unknown) => error)).toBeInstanceOf(Error);
     failAudit = false;
-    await deliverMemoryReviewEffect(effect);
-    expect(received).toEqual(["memory-change:stable:work:mutation:0", "memory-change:stable:work:mutation:0"]);
-    expect(audits).toEqual(["work:mutation:0"]);
+    expect(await deliverMemoryReviewEffect(effect, {
+      beforeAudit: async () => { throw new Error("delivery lease lost"); },
+    }).catch((error: unknown) => error)).toBeInstanceOf(Error);
+    expect(audits).toEqual([]);
+    await deliverMemoryReviewEffect(effect, {
+      ambiguousRedelivery: true,
+      occurredAt: "2026-11-30T12:34:56.000Z",
+    });
+    expect(received).toEqual([
+      "memory-change:stable:work:mutation:0",
+      "memory-change:stable:work:mutation:0",
+      "memory-change:stable:work:mutation:0",
+    ]);
+    expect(audits).toHaveLength(1);
+    expect(audits[0]?.operationId).toBe("work:mutation:0");
+    expect(audits[0]?.occurredAt).toBe("2026-11-30T12:34:56.000Z");
+    expect(audits[0]?.ambiguousRedelivery).toBe(true);
   });
 });

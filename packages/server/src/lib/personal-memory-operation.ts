@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import type { CapabilityFundingSession, ForegroundChatFundingSession } from "@nautilo/agent";
-import type { OrganizerEvidenceBudget } from "@nautilo/reflection";
+import { DurableSleepOrganizationUnavailableError, type OrganizerEvidenceBudget } from "@nautilo/reflection";
 import type { DurableModelExposureDependency } from "@nautilo/reflection/durable";
 import { classifyPersonalMemoryEvidence, assertSamePersonalMemoryEvidence, PersonalMemoryEvidenceChangedError,
   type PersonalMemoryEvidencePort } from "@nautilo/reflection-bridge/server";
@@ -54,6 +54,68 @@ export function ordinaryHistoricalMemoryEvidenceReaders(
   readers: HistoricalMemoryEvidenceReaders,
 ): Partial<HistoricalMemoryEvidenceReaders> {
   return protectedEvidence === undefined ? readers : {};
+}
+
+/**
+ * Opaque, current compatibility coordinate used before Reflection constructs a
+ * shared provider request. Exact evidence remains inside this authority owner;
+ * admission repeats the proof and never trusts the coordinate by itself.
+ */
+export async function memoryOperationBatchCompatibilityKey(input: Readonly<{
+  role: MemoryCapabilityRole;
+  origin: string;
+  dependencies: readonly DurableModelExposureDependency[] | undefined;
+  ports: PersonalMemoryEvidencePort;
+  readHistoricalOrganizerPredecessor?: PersonalMemoryEvidencePort["readRecord"];
+  readRetiredJournalPredecessor?: PersonalMemoryEvidencePort["readRecord"];
+  budget: OrganizerEvidenceBudget;
+  commitmentKey: Uint8Array;
+  resolveServiceModel: () => string;
+  openHumanSession?: (humanUserId: string, recheck: () => Promise<void>) => CapabilityFundingSession;
+}>): Promise<string> {
+  if (input.commitmentKey.byteLength < 32) {
+    throw new TypeError("Memory commitment key is unavailable");
+  }
+  const classify = () => classifyPersonalMemoryEvidence({
+    dependencies: input.dependencies,
+    ports: input.ports,
+    budget: input.budget,
+    ...(input.readHistoricalOrganizerPredecessor === undefined ? {} : {
+      readHistoricalOrganizerPredecessor:
+        input.readHistoricalOrganizerPredecessor,
+    }),
+    ...(input.readRetiredJournalPredecessor === undefined ? {} : {
+      readRetiredJournalPredecessor:
+        input.readRetiredJournalPredecessor,
+    }),
+  });
+  const payer = await classify();
+  const authority = payer.kind === "service"
+    ? ["service", input.resolveServiceModel()]
+    : await (async () => {
+        const session = (input.openHumanSession ?? createCapabilityFundingSession)(
+          payer.humanUserId,
+          async () => {
+            const current = await classify();
+            assertSamePersonalMemoryEvidence(payer, current);
+          },
+        );
+        const selection = await session.resolveModel(input.role);
+        const admitted = await session.openModel(selection.modelId, "memory");
+        return [
+          "human",
+          payer.humanUserId,
+          selection.modelId,
+          selection.preferenceRevision,
+          admitted.binding,
+        ];
+      })();
+  return `memory-batch:v2:${createHmac("sha256", input.commitmentKey).update(JSON.stringify([
+    "nautilo/memory-batch-compatibility/v2",
+    input.origin,
+    input.role,
+    authority,
+  ])).digest("base64url")}`;
 }
 
 /** Personal eligibility is proved from actual inputs, never a Room owner. */
@@ -153,4 +215,16 @@ export async function openMemoryOperation(input: OpenMemoryOperationInput): Prom
       }
     },
   };
+}
+
+
+/** Missing or changed funding evidence is a durable Reflection authority hold.
+ * Preserve backend and programming errors so unrelated failures stay diagnosable. */
+export async function withReflectionFundingEvidence<T>(read: () => Promise<T>): Promise<T> {
+  try {
+    return await read();
+  } catch (error) {
+    if (error instanceof PersonalMemoryEvidenceChangedError) throw new DurableSleepOrganizationUnavailableError();
+    throw error;
+  }
 }

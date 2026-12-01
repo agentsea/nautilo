@@ -176,5 +176,19 @@ test("failed and gap-separated work report and retry only independently eligible
     const dueAfterGap = await queryMemoryReviewStatus(tx, dueInput);
     expect(dueAfterGap.current.due).toBe(1);
     expect(dueAfterGap.current.blocked).toBe(0);
+
+    for (const failureCode of ["source_changed", "input_too_large"]) {
+      await tx.update(memoryReviewTurns).set({ failureCode, failurePhase: "input",
+        holdFingerprint: "a".repeat(64), retryAt: now }).where(eq(memoryReviewTurns.turnId, "failed-barrier"));
+      const observed = await queryMemoryReviewStatus(tx, { ...dueInput, includeRecovery: true });
+      expect(observed.heldTurns).toEqual({ sourceChanged: Number(failureCode === "source_changed"),
+        inputTooLarge: Number(failureCode === "input_too_large") });
+      expect(observed.current.due).toBe(1);
+      expect(observed.current.safelyRetryable).toBe(0);
+      expect((await queryMemoryReviewStatus(tx, dueInput)).heldTurns).toBeUndefined();
+      expect(await retryFailedMemoryReviews(tx, now)).toEqual({ requested: 0 });
+    }
+    await tx.update(memoryReviewTurns).set({ sourceIds: [6, 7] }).where(eq(memoryReviewTurns.turnId, "after-barrier-0"));
+    expect((await queryMemoryReviewStatus(tx, dueInput)).current.due).toBe(0);
   });
 });

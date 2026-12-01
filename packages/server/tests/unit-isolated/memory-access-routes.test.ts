@@ -185,6 +185,7 @@ mock.module("../../../agent/src/store/scope-memory-store", () => ({
 
 mock.module("../../src/lib/security-audit-log", () => ({
   writeSecurityAuditEvent: () => {},
+  writeMemoryAuditEventOnce: () => {},
 }));
 
 const { memoryRoutes } = await import("../../src/routes/memory");

@@ -311,12 +311,39 @@ export function bindReflectionSemanticDataOperationPort(input: Readonly<{
         save: async (items: Parameters<NonNullable<DurableSleepSemanticPort["organizerCheckpoints"]>["save"]>[0], signal?: AbortSignal) => {
           // A protected or fallback answer requires a Namespace-protected
           // output. Never save it through the ordinary checkpoint store.
-          const selections = items.map(({ claim }) => selectionFor(claim));
-          if (selections.some(selection => selection.snapshot.policy.mode !== "plaintext_only"
-            || selection.executionRepresentation !== "ordinary")) return;
-          for (const selection of selections) await revalidate(selection, signal);
-          await input.ordinary.organizerCheckpoints!.save(items, signal);
-          for (const selection of selections) await revalidate(selection, signal);
+          const saved: DurableSleepClaim[] = [];
+          let firstStale: ClassifiedDataOperationError | undefined;
+          for (const item of items) {
+            const selection = selectionFor(item.claim);
+            try {
+              await revalidate(selection, signal);
+              // Protected and fallback answers remain owned by their live
+              // Namespace publication gate. They have no ordinary durable
+              // checkpoint, but are still current and safe to publish now.
+              if (selection.snapshot.policy.mode !== "plaintext_only"
+                || selection.executionRepresentation !== "ordinary") {
+                saved.push(item.claim);
+                continue;
+              }
+              const accepted = await input.ordinary.organizerCheckpoints!.save([item], signal);
+              await revalidate(selection, signal);
+              if (accepted === undefined || accepted.some(claim =>
+                claim.recordRef === item.claim.recordRef
+                && claim.generation === item.claim.generation
+                && claim.stage === item.claim.stage
+                && claim.leaseToken === item.claim.leaseToken)) saved.push(item.claim);
+            } catch (error) {
+              throwIfAborted(signal);
+              if (!(error instanceof ClassifiedDataOperationError)
+                || error.failureClass !== "stale") throw error;
+              // One policy-stale sibling cannot discard another paid result.
+              firstStale ??= error;
+            }
+          }
+          // Preserve the established single/all-stale denial contract while
+          // still returning the independently accepted subset from a batch.
+          if (saved.length === 0 && firstStale !== undefined) throw firstStale;
+          return saved;
         },
       },
     }),
@@ -398,6 +425,34 @@ export function bindReflectionSemanticDataOperationPort(input: Readonly<{
       return readiness;
     },
   };
+
+  if (input.ordinary.resolveOrganizerBatchFamily !== undefined
+    || input.protected.semantic?.resolveOrganizerBatchFamily !== undefined) {
+    semantic.resolveOrganizerBatchFamily = operation => useClaim(
+      operation.claim,
+      "organization",
+      undefined,
+      async selection => {
+        const port = selection.executionRepresentation === "protected"
+          ? input.protected.semantic
+          : input.ordinary;
+        const resolved = port?.resolveOrganizerBatchFamily === undefined
+          ? selection.executionRepresentation === "protected"
+            ? operation.claim.modelBatchFamilyKey !== undefined
+                && operation.claim.modelBatchFamilyKey !== "fresh"
+              ? `retained:${operation.claim.modelBatchFamilyKey}`
+              : `isolated:${operation.claim.recordRef}:${operation.claim.generation}`
+            : operation.claim.modelBatchFamilyKey ?? "fresh"
+          : await port.resolveOrganizerBatchFamily(operation);
+        return JSON.stringify([
+          "reflection-data-operation-batch-v1",
+          selection.executionRepresentation,
+          selection.snapshot.revalidationToken,
+          resolved,
+        ]);
+      },
+    );
+  }
 
   if (input.ordinary.openOrganizationAttempt !== undefined || input.protected.semantic?.openOrganizationAttempt !== undefined) {
     semantic.openOrganizationAttempt = async (claim, signal) => {

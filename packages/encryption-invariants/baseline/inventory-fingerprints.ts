@@ -3,8 +3,8 @@
 // and OfficeCLI scratch payloads remain explicit release-blocking alarm debt
 // in the review manifest.
 export const SOURCE_ALARM_BASELINE = {
-  "count": 3367,
-  "sha256": "7082465d4182595bf58475471cb3c823f4ca1cf040f5ab067004dc1fefbcb3d6"
+  "count": 3370,
+  "sha256": "76f78e1c85033c48a09e27f89d938ac032849e3338d5166db784a35d5c3fc089"
 } as const;
 
 // The complete immutable migration tree includes the reviewed protected-Task
@@ -24,10 +24,10 @@ export const SOURCE_ALARM_BASELINE = {
 // migration inventory pins those exact generated SQL and snapshot bytes and
 // proves the earlier schema/snapshot tree remains byte-identical without a DB.
 export const MIGRATION_TREE_BASELINE = {
-  "migrations": 404,
-  "snapshots": 375,
-  "tip": 403,
-  "sha256": "0ffa311affb5cec7e9c4ff6202ba557beab548fe4f18488a8b26250bcbdf7f62"
+  "migrations": 407,
+  "snapshots": 378,
+  "tip": 406,
+  "sha256": "54bdd170dc5ae8a01948990258d10c76c673dda661f06ef1f20648e2f2cbae57"
 } as const;
 
 /**
@@ -93,13 +93,19 @@ export const MIGRATION_TREE_BASELINE = {
 // remove an unspent extraction grant when its source disappears.
 // A Memory review records when the approved transcript snapshot changes.
 // Only the funding check on the claimed turns can replace a typed commitment.
+// Recovery continuity adds disposable integration fixtures for cold authority
+// traversal and exact metadata-only production claims/expiry cleanup. The
+// fixture runner refuses non-test-looking databases, and its product-like
+// source values are fixed synthetic evidence. Three new warnings are fixed
+// literals without caught exceptions, identifiers, content, or provider data.
+// Journal scan continuation and two Memory capacity rechecks update only scheduling metadata.
 export const DATABASE_WRITER_BASELINE = {
-  "count": 1712,
-  "insert": 539,
-  "update": 961,
-  "delete": 194,
-  "unresolved": 18,
-  "sha256": "22ac7a0d977dac05f138f446f9995eea1baf615055a58be5e8ee4b0e91d376cd"
+  "count": 1769,
+  "insert": 556,
+  "update": 994,
+  "delete": 200,
+  "unresolved": 19,
+  "sha256": "4585f8737b137042c41ca398baa6232019223e0442c73dc8ff027fb74792bb0d"
 } as const;
 
 /**

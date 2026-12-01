@@ -5,14 +5,14 @@ import { z } from "zod";
 import { STENOGRAPHER_STATUS_WINDOW_MS } from "./stenographer-status";
 
 export interface MemoryStatusRoutesDeps {
-  queryStatus(input: { now: Date; since: Date; until: Date }): Promise<MemoryAdminStatus>;
+  queryStatus(input: { now: Date; since: Date; until: Date; includeRecovery?: boolean }): Promise<MemoryAdminStatus>;
   /** The repository atomically marks only safely retryable failed work due. */
   retryFailed(): Promise<{ requested: number }>;
   requestModelRecovery(input: {
     workId: string; headTurnId: string; authorizedBy: string; now: Date;
   }): Promise<"queued" | "already_requested" | "blocked">;
   recovery: {
-    latest(): Promise<MemoryRecoveryRun | null>;
+    latest(includeProgress?: boolean): Promise<MemoryRecoveryRun | null>;
     request(input: { requestId: string; authorizedBy: string; now: Date }): Promise<MemoryRecoveryRun>;
   };
   getCapabilities?: typeof getUserCapabilities;
@@ -40,11 +40,12 @@ export function memoryStatusRoutes(app: FastifyInstance, deps: MemoryStatusRoute
     if (!allowed) reply.code(403).send({ error: `${capability} capability required` });
     return allowed;
   }
-  app.get("/api/admin/memory-status", async (request, reply) => {
+  app.get<{ Querystring: { recovery?: string } }>("/api/admin/memory-status", async (request, reply) => {
     if (!await authorize(request, reply, "read_server_settings")) return;
     const until = (deps.now ?? (() => new Date()))();
     try {
       return reply.send(memoryAdminStatusSchema.parse(await deps.queryStatus({
+        ...(request.query.recovery === "1" && { includeRecovery: true }),
         now: until, until, since: new Date(until.getTime() - STENOGRAPHER_STATUS_WINDOW_MS),
       })));
     } catch {
@@ -54,7 +55,8 @@ export function memoryStatusRoutes(app: FastifyInstance, deps: MemoryStatusRoute
   app.get("/api/admin/memory-recovery", async (request, reply) => {
     if (!await authorize(request, reply, "read_server_settings")) return;
     try {
-      return reply.send({ run: memoryRecoveryRunSchema.nullable().parse(await deps.recovery.latest()) });
+      const includeProgress = (request.query as { progress?: string }).progress === "1";
+      return reply.send({ run: memoryRecoveryRunSchema.nullable().parse(await deps.recovery.latest(includeProgress)) });
     } catch {
       return reply.code(503).send({ error: "Memory recovery status unavailable" });
     }

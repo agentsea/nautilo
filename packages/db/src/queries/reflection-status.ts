@@ -54,10 +54,72 @@ function count(value: number | string | null | undefined): number {
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
 }
 
-function date(value: string | Date | null): Date | null {
-  if (value === null) return null;
-  const parsed = value instanceof Date ? value : new Date(value);
+function date(value: unknown): Date | null {
+  if (value === null || value === undefined) return null;
+  const parsed = value instanceof Date
+    ? value
+    : typeof value === "string" || typeof value === "number"
+      ? new Date(value)
+      : null;
+  if (parsed === null) return null;
   return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+type CurrentFailure = ReflectionAdminStatus["currentFailures"][number];
+type FailurePhase = NonNullable<CurrentFailure["phase"]>;
+type FailureCause = NonNullable<CurrentFailure["cause"]>;
+
+export function classifyReflectionFailure(input: Readonly<{
+  stage: CurrentFailure["stage"];
+  failureCode: CurrentFailure["errorCode"];
+  failureDetail: string | null;
+}>): Readonly<{ phase: FailurePhase; cause: FailureCause }> {
+  const detail = input.failureDetail;
+  const phase: FailurePhase = detail === "unexpected_authority_stage_failure"
+    || detail === "unexpected_dependency_loss_stage_failure"
+    ? "authority"
+    : detail === "unexpected_search_projection_stage_failure"
+      ? "projection"
+      : detail?.startsWith("candidate_")
+    || detail?.startsWith("parent_conflict_")
+        || detail === "unexpected_candidate_stage_failure"
+        ? "candidate"
+        : detail?.startsWith("publication_")
+          || detail === "unexpected_publication_stage_failure"
+          ? "publication"
+          : detail === "unexpected_model_invocation_failure"
+            || detail === "unexpected_proposal_validation_failure"
+            || input.failureCode === "invalid_model_output"
+            ? "model"
+            : input.stage === "authority_projection"
+              ? "authority"
+              : input.stage === "search_projection"
+                ? "projection"
+                : input.stage === "organization"
+                  ? "organization"
+                  : "unknown";
+  let cause: FailureCause = "unknown";
+  if (detail?.includes("timeout")) cause = "timeout";
+  else if (detail?.includes("storage_unavailable")
+    || detail === "publication_repository_rejected") cause = "storage_unavailable";
+  else if (detail?.includes("capacity_exceeded")
+    || detail === "publication_budget_exhausted") cause = "capacity";
+  else if (detail === "publication_source_unavailable"
+    || detail === "publication_child_unavailable"
+    || input.failureCode === "record_unavailable") cause = "missing_source";
+  else if (detail === "publication_evidence_unavailable"
+    || detail === "publication_source_authority_unavailable"
+    || detail === "publication_legacy_leaf_unavailable"
+    || detail === "publication_incomplete"
+    || input.failureCode === "embedding_unavailable"
+    || input.failureCode === "projection_unavailable") cause = "missing_proof";
+  else if (detail?.includes("access_audience_unavailable")
+    || input.failureCode === "authority_unavailable") cause = "access_unavailable";
+  else if (detail?.includes("stale") || detail?.includes("changed")) cause = "stale_input";
+  else if (detail?.includes("invalid") || input.failureCode === "invalid_model_output") {
+    cause = "invalid_output";
+  }
+  return { phase, cause };
 }
 
 export function classifyReflectionHealth(input: Readonly<{
@@ -196,7 +258,9 @@ export async function queryReflectionAdminStatus(
       max(completed_at) FILTER (
         WHERE completion_outcome <> 'provider_outcome_unknown'
       ) AS last_completed_at,
-      min(recover_after) FILTER (WHERE state = 'quarantined') AS next_recovery_at
+      min(recover_after) FILTER (
+        WHERE state = 'quarantined' AND recover_after < 'infinity'::timestamptz
+      ) AS next_recovery_at
     FROM projection LEFT JOIN work ON true
     GROUP BY projection.available_records, projection.current_projections,
       projection.pending_projections, projection.incompatible_projections
@@ -237,6 +301,7 @@ export async function queryReflectionAdminStatus(
     .select({
       stage: reflectionRecordSemanticWork.stage,
       failureCode: reflectionRecordSemanticWork.failureCode,
+      failureDetail: reflectionRecordSemanticWork.failureDetail,
       updatedAt: reflectionRecordSemanticWork.updatedAt,
       attemptCount: reflectionRecordSemanticWork.attemptCount,
     })
@@ -287,6 +352,11 @@ export async function queryReflectionAdminStatus(
       // The query predicate excludes NULL; Drizzle does not narrow selected
       // column nullability from an isNotNull() predicate.
       errorCode: row.failureCode!,
+      ...classifyReflectionFailure({
+        stage: row.stage,
+        failureCode: row.failureCode!,
+        failureDetail: row.failureDetail,
+      }),
       occurredAt: date(row.updatedAt)?.toISOString() ?? input.now.toISOString(),
       attemptCount: count(row.attemptCount),
     })),

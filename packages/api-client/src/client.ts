@@ -4681,8 +4681,9 @@ export class NautiloApiClient {
     // content-free Room Stenographer operational health.
     // Requires `read_server_settings`.
     memoryStatus: {
-      get: async (): Promise<MemoryAdminStatus> => this.request({
-        path: "/api/admin/memory-status", schema: memoryAdminStatusSchema,
+      get: async (options?: { signal?: AbortSignal; includeRecovery?: boolean }): Promise<MemoryAdminStatus> => this.request({
+        path: options?.includeRecovery ? "/api/admin/memory-status?recovery=1" : "/api/admin/memory-status", schema: memoryAdminStatusSchema,
+        ...(options?.signal === undefined ? {} : { signal: options.signal }),
         defaultErrorPrefix: "GET /api/admin/memory-status",
       }),
       retry: async (): Promise<{ requested: number }> => this.request({
@@ -4692,8 +4693,9 @@ export class NautiloApiClient {
       }),
     },
     memoryRecovery: {
-      latest: async (): Promise<{ run: MemoryRecoveryRun | null }> => this.request({
-        path: "/api/admin/memory-recovery", schema: z.object({ run: memoryRecoveryRunSchema.nullable() }),
+      latest: async (options?: { signal?: AbortSignal; includeProgress?: boolean }): Promise<{ run: MemoryRecoveryRun | null }> => this.request({
+        path: options?.includeProgress ? "/api/admin/memory-recovery?progress=1" : "/api/admin/memory-recovery", schema: z.object({ run: memoryRecoveryRunSchema.nullable() }),
+        ...(options?.signal === undefined ? {} : { signal: options.signal }),
         defaultErrorPrefix: "GET /api/admin/memory-recovery",
       }),
       run: async (requestId: string): Promise<MemoryRecoveryRun> => this.request({
@@ -4702,7 +4704,7 @@ export class NautiloApiClient {
       }),
     },
     stenographerStatus: {
-      get: async (options?: { includeRecovery?: boolean; includeRecoverySources?: boolean }): Promise<StenographerAdminStatus> => {
+      get: async (options?: { includeRecovery?: boolean; includeRecoverySources?: boolean; signal?: AbortSignal }): Promise<StenographerAdminStatus> => {
         const includeRecoverySources = options?.includeRecovery === true
           && options.includeRecoverySources === true;
         return this.request<StenographerAdminStatus>({
@@ -4710,6 +4712,7 @@ export class NautiloApiClient {
             ? `?recovery=1${includeRecoverySources ? "&sources=1" : ""}`
             : ""}`,
           schema: stenographerAdminStatusSchema,
+          ...(options?.signal === undefined ? {} : { signal: options.signal }),
           defaultErrorPrefix: "GET /api/admin/stenographer-status",
         });
       },
@@ -4724,10 +4727,11 @@ export class NautiloApiClient {
     // content-free durable Reflection/Sleep operational health.
     // Requires `read_server_settings`.
     reflectionStatus: {
-      get: async (options?: { includeRecovery?: boolean }): Promise<ReflectionAdminStatus> => {
+      get: async (options?: { includeRecovery?: boolean; signal?: AbortSignal }): Promise<ReflectionAdminStatus> => {
         return this.request<ReflectionAdminStatus>({
           path: `/api/admin/reflection-status${options?.includeRecovery ? "?recovery=1" : ""}`,
           schema: reflectionAdminStatusSchema,
+          ...(options?.signal === undefined ? {} : { signal: options.signal }),
           defaultErrorPrefix: "GET /api/admin/reflection-status",
         });
       },

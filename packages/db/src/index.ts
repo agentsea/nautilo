@@ -1129,3 +1129,5 @@ export { getTaskLifecycleState, type TaskLifecycleState } from "./queries/task-l
 
 export * from "./queries/external-room-execution-claims";
 export * from "./queries/chatgpt-registrations";
+
+export { isRetryableContention } from "./utils/transaction-contention";

@@ -295,6 +295,55 @@ describe("StenographerWorker intent scheduling", () => {
     expect(calls).toEqual(["live"]);
   });
 
+  test("continuous live arrivals cannot starve rebuild, historical, conversion, or compaction", async () => {
+    const completedStages: string[] = [];
+    const worker = new StenographerWorker({
+      maintenanceGate: { isAcceptingWork: async () => true },
+      resolveModelId: () => "model",
+      candidates: candidates({
+        live: ["live"],
+        historical: ["historical"],
+        compaction: ["compaction"],
+      }),
+      operations: operations({
+        runNextRebuild: async () => ({
+          status: "prepared_rebuild",
+          processed: true,
+          roomId: "rebuild",
+        }),
+        runExtraction: async ({ roomId, lane }) => {
+          completedStages.push(lane === "rebuild" ? "rebuild" : roomId);
+          return completed();
+        },
+        runLegacyConversion: async () => {
+          completedStages.push("conversion");
+          return completed();
+        },
+        runCompaction: async ({ roomId }) => {
+          completedStages.push(roomId);
+          return completed();
+        },
+      }),
+      logger: silentLogger(),
+    }, { scanIntervalMs: 60_000 });
+
+    worker.start();
+    await letPollFinish();
+    for (let poll = 1; poll < 5; poll += 1) {
+      worker.poll();
+      await letPollFinish();
+    }
+    await worker.stop();
+
+    expect(completedStages).toEqual([
+      "rebuild",
+      "live",
+      "historical",
+      "conversion",
+      "compaction",
+    ]);
+  });
+
   test("a claimed conversion prevents compaction in the same tick", async () => {
     let compactions = 0;
     const worker = new StenographerWorker({

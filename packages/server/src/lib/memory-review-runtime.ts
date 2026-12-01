@@ -1,5 +1,5 @@
 import { fromRuntimeConfig } from "@nautilo/config";
-import { getProviderFromModelId } from "@nautilo/agent";
+import { getProviderFromModelId, resolveMemoryReviewInputBudget } from "@nautilo/agent";
 import type { CapabilityFundingSession } from "@nautilo/agent";
 import type { OrganizerEvidenceBudget } from "@nautilo/reflection";
 import type { DurableModelExposureDependency } from "@nautilo/reflection/durable";
@@ -7,11 +7,11 @@ import type { PersonalMemoryEvidencePort } from "@nautilo/reflection-bridge/serv
 import {
   getServerContextConfig, getCachedServerModelConfigRow, kickServerModelConfigRefresh,
   getEncryptionTransitionPolicy, getServerModelConfigRow, queryMemoryReviewStatus, recoverExpiredMaintenanceWith,
-  retryFailedMemoryReviews,
+  retryFailedMemoryReviews, and, inArray, jobs, sql,
   type DirectDatabase, type MemoryReviewStatusInput,
 } from "@nautilo/db";
 import { MemoryReviewWorker, PostgresMemoryReviewRepository,
-  recoverMemoryReviewTurnsAtStartup, readOrdinaryMemoryReviewCheckpoint, jobManager, resolveMemoryReviewModelId,
+  MemoryReviewCheckpointReconciler, readOrdinaryMemoryReviewCheckpoint, jobManager, resolveMemoryReviewModelId,
 } from "@nautilo/runtime";
 import { STENOGRAPHER_STATUS_WINDOW_MS } from "../routes/stenographer-status";
 import { log, warn } from "@nautilo/logger";
@@ -73,8 +73,6 @@ export function createServerMemoryReviewRuntime(
   let worker: MemoryReviewWorker | null = null;
   let repository: PostgresMemoryReviewRepository | null = null;
   let stopped = false;
-  const bootCutoff = new Date();
-  let recovered = false;
   const resolveModel = (config: Readonly<{
     memoryReviewModel: string | null | undefined;
     conductorModel: string | null | undefined;
@@ -124,17 +122,29 @@ export function createServerMemoryReviewRuntime(
     maintenanceAccepting: await maintenanceGate.isAcceptingWork(),
     ordinaryContentAvailable: await protection(),
   });
+  const checkpointReconciler = new MemoryReviewCheckpointReconciler({
+    db: getServerDirectDb(),
+    pageSize: MEMORY_REVIEW_RUNTIME_POLICY.recoveryPageSize,
+    checkAvailable: protection,
+    readCheckpoint: readOrdinaryMemoryReviewCheckpoint,
+    isTurnActive: (turnId) => jobManager.getActiveJobs().some((job) => job.input["turnId"] === turnId),
+    isTurnTerminal: async (turnId) => {
+      const [terminal] = await getServerDirectDb().select({ id: jobs.id }).from(jobs).where(and(
+        sql`${jobs.input}->>'turnId' = ${turnId}`,
+        inArray(jobs.status, ["completed", "failed", "cancelled"]),
+      )).limit(1);
+      return terminal !== undefined;
+    },
+    onError: () => warn("[memory-review] checkpoint reconciliation unavailable; row retained"),
+  });
   const available = async () => {
     if (!await admitted()) return false;
-    if (!recovered) {
-      const recovery = await recoverMemoryReviewTurnsAtStartup({
-        db: getServerDirectDb(), pageSize: MEMORY_REVIEW_RUNTIME_POLICY.recoveryPageSize,
-        checkAvailable: protection, readCheckpoint: readOrdinaryMemoryReviewCheckpoint,
-        bootCutoff, isTurnActive: (turnId) => jobManager.getActiveJobs().some((job) => job.input["turnId"] === turnId),
-      });
-      recovered = !recovery.unavailable;
-    }
-    return recovered;
+    // Completion repair is independently scheduled. A slow checkpoint never
+    // turns the whole Memory lane into an unavailable startup gate.
+    void checkpointReconciler.wake().catch(() => {
+      warn("[memory-review] checkpoint reconciliation scan unavailable; rows retained");
+    });
+    return true;
   };
   const ensure = () => {
     if (worker && repository) return { worker, repository };
@@ -155,6 +165,7 @@ export function createServerMemoryReviewRuntime(
     });
     worker = new MemoryReviewWorker({
       repository: store, checkAvailable: available,
+      resolveInputBudget: resolveMemoryReviewInputBudget,
       resolveModelId: () => { const current = model(); if (!current.available || !current.id) throw new Error("model_unavailable"); return current.id; },
       ...(admitModel === undefined ? {} : { admitModel }),
       openAccess: async (_identity, signal, claim) => {
@@ -181,9 +192,9 @@ export function createServerMemoryReviewRuntime(
       const current = ensure();
       if (!stopped) current.worker.start();
     },
-    async stop() { stopped = true; await worker?.stop(); },
+    async stop() { stopped = true; checkpointReconciler.stop(); await worker?.stop(); },
     wake() { worker?.wake(); },
-    async queryStatus(input: Pick<MemoryReviewStatusInput, "now" | "since" | "until">) {
+    async queryStatus(input: Pick<MemoryReviewStatusInput, "now" | "since" | "until" | "includeRecovery">) {
       const policy = await getEncryptionTransitionPolicy(getServerDirectDb());
       const mode = policy.mode === "plaintext_only" ? "ordinary" : policy.shadowBehavior;
       return queryMemoryReviewStatus(getServerDirectDb(), { ...input, enabled: await enabled(),
