@@ -22,10 +22,22 @@ async function source(path: string): Promise<string> {
 describe("manual Memory recovery encryption review", () => {
   test("the Room scan checkpoint carries only closed scheduling coordinates", async () => {
     const schema = await source("packages/db/src/schema/room-journal.ts");
-    const envelopeFields = /export type StenographerExtractionScanProgress = Readonly<\{([^}]+)\}>/u.exec(schema)?.[1];
-    expect(envelopeFields?.trim().split("\n").map(line =>
-      line.trim().split(":")[0]
-    )).toEqual(["version", "live", "historical"]);
+    const envelopeFields = /export type StenographerExtractionScanProgress = Readonly<\{([\s\S]*?)^\}>;/mu.exec(schema)?.[1];
+    // Pin the nested schema as well as the envelope so source content cannot
+    // enter the ordinary scheduling checkpoint via the authority-wait marker.
+    expect(envelopeFields?.split("\n").map(line => line.trim())
+      .filter(line => line && !line.startsWith("/**"))).toEqual([
+      "version: 1;",
+      "live: StenographerExtractionLaneScanProgress | null;",
+      "historical: StenographerExtractionLaneScanProgress | null;",
+      "authorityHold?: Readonly<{",
+      'lane: "live" | "historical" | "rebuild";',
+      "sources: readonly Readonly<{",
+      "messageId: number;",
+      "sourceOwnerId: string;",
+      "}>[];",
+      "}>;",
+    ]);
     const laneFields = /export type StenographerExtractionLaneScanProgress = Readonly<\{([^}]+)\}>/u.exec(schema)?.[1];
     expect(laneFields?.trim().split("\n").filter(line =>
       !line.trim().startsWith("/**")
@@ -51,9 +63,8 @@ describe("manual Memory recovery encryption review", () => {
         "export async function tryClaimRoom",
       ) + 1),
     );
-    expect(claim).toContain(
-      "extractionScanProgress: scanEnvelope === null",
-    );
+    expect(claim).toContain("authorityHold: _authorityHold, ...rest");
+    expect(claim).toContain("extractionScanProgress: scanWithoutAuthorityHold === null");
     for (const write of [metadataScan, claim]) {
       expect(write).not.toMatch(/\.set\(\{[^}]*\b(?:content|fingerprint|metadata)\s*:/su);
     }
@@ -218,7 +229,10 @@ describe("manual Memory recovery encryption review", () => {
         continue;
       }
       if (declaration.locator.endsWith("stenographer-status")) {
-        expect(declaration.structuralSignatures).toContain("request.query:{recovery?:string;sources?:string}");
+        expect(declaration.structuralSignatures).toContain("request.query:{holds?:string;recovery?:string;sources?:string}");
+        expect(declaration.structuralSignatures?.join("\n")).toContain(
+          "disabledSourceOwnerRooms?:number",
+        );
         expect(declaration.structuralSignatures?.join("\n")).toContain(
           "staleAuthorizedSourceRooms?:number",
         );
