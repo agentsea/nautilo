@@ -1060,6 +1060,7 @@ export {
   type RoomJournalMutationTransaction,
 } from "./queries/room-journal-state";
 export { queryStenographerAdminStatus } from "./queries/stenographer-status";
+export { stenographerDisabledSourceAuthorityReady } from "./queries/stenographer-disabled-source-authority";
 export {
   classifyReflectionHealth,
   queryReflectionAdminStatus,

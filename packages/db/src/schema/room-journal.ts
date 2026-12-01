@@ -80,6 +80,14 @@ export type StenographerExtractionScanProgress = Readonly<{
   version: 1;
   live: StenographerExtractionLaneScanProgress | null;
   historical: StenographerExtractionLaneScanProgress | null;
+  /** Exact Human source owners whose disabled state prevented this input set. */
+  authorityHold?: Readonly<{
+    lane: "live" | "historical" | "rebuild";
+    sources: readonly Readonly<{
+      messageId: number;
+      sourceOwnerId: string;
+    }>[];
+  }>;
 }>;
 
 function productPolicy(tableName: string) {

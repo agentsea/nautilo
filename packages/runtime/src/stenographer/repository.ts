@@ -34,6 +34,7 @@ import {
   sessionMessages,
   sessions,
   sql,
+  stenographerDisabledSourceAuthorityReady,
   type DirectDatabase,
   type StenographerExtractionLaneScanProgress,
   type StenographerExtractionScanProgress,
@@ -81,6 +82,8 @@ export type StenographerErrorCode =
 
 export interface ClaimedSourceRow extends StenographerSourceRow {
   displayLabel: string;
+  /** Operational authority coordinate; never rendered into the prompt. */
+  sourceOwnerId?: string;
   /** Absent only from legacy/test claims that cannot prove exact exposure. */
   editRevision?: number;
 }
@@ -222,6 +225,8 @@ interface StateRow {
   lease_token: string | null;
   lease_expires_at: string | Date | null;
   extraction_retry_after: string | Date | null;
+  extraction_authorization_wait_lane: "live" | "historical" | "rebuild" | null;
+  extraction_authorization_waiting_since: string | Date | null;
   has_agent: boolean;
   upper_bound_message_id: number | string | null;
   replay_batch_id: string | null;
@@ -256,6 +261,8 @@ interface SourceDbRow {
   display_name: string | null;
   handle: string | null;
   excluded_from_evidence: boolean;
+  source_owner_disabled: boolean;
+  source_owner_id: string;
   edit_revision?: number | string;
 }
 
@@ -278,6 +285,14 @@ const historicalCandidateOffsets = new WeakMap<object, number>();
 const compactionCandidateOffsets = new WeakMap<object, number>();
 
 class StenographerSourceRepresentationUnavailableError extends Error {}
+class StenographerSourceAuthorityUnavailableError extends Error {
+  constructor(readonly sources: readonly Readonly<{
+    messageId: number;
+    sourceOwnerId: string;
+  }>[]) {
+    super("selected Stenographer source owner is disabled");
+  }
+}
 
 interface EventRow {
   id: string;
@@ -428,6 +443,7 @@ function claimedSourceRow(row: SourceDbRow): ClaimedSourceRow {
       (row.role === "user" || row.role === "assistant" || row.role === "tool"),
     excludedFromEvidence: row.excluded_from_evidence,
     displayLabel: dbLabel(row),
+    sourceOwnerId: row.source_owner_id,
     ...(row.edit_revision === undefined
       ? {}
       : { editRevision: asNumber(row.edit_revision) }),
@@ -452,7 +468,7 @@ function planningSourceRow(row: SourceMetadataDbRow): StenographerSourceRow {
 }
 
 async function holdUnavailableExtractionSource(
-  db: JournalExecutor,
+  db: Pick<DirectDatabase, "update">,
   roomId: string,
   now: Date,
 ): Promise<void> {
@@ -468,6 +484,86 @@ async function holdUnavailableExtractionSource(
       updatedAt: now,
     })
     .where(eq(roomJournalState.roomId, roomId));
+}
+
+async function holdUnavailableExtractionAuthority(
+  db: Pick<DirectDatabase, "update">,
+  roomId: string,
+  lane: "live" | "historical" | "rebuild",
+  sources: readonly Readonly<{ messageId: number; sourceOwnerId: string }>[],
+  now: Date,
+): Promise<void> {
+  const authorityHold = JSON.stringify({
+    lane,
+    sources: [...new Map(sources.map(source => [
+      `${source.messageId}:${source.sourceOwnerId}`,
+      source,
+    ])).values()].sort((left, right) => left.messageId - right.messageId
+      || left.sourceOwnerId.localeCompare(right.sourceOwnerId)),
+  });
+  await db
+    .update(roomJournalState)
+    .set({
+      extractionAuthorizationWaitLane: lane,
+      extractionAuthorizationWaitingSince: sql`CASE
+        WHEN ${roomJournalState.extractionAuthorizationWaitLane} = ${lane}
+          THEN COALESCE(
+            ${roomJournalState.extractionAuthorizationWaitingSince},
+            ${timestampParam(now)}::timestamptz
+          )
+        ELSE ${timestampParam(now)}::timestamptz
+      END`,
+      extractionRetryAfter: null,
+      extractionScanProgress: sql`jsonb_set(
+        COALESCE(
+          ${roomJournalState.extractionScanProgress},
+          '{"version":1,"live":null,"historical":null}'::jsonb
+        ),
+        '{authorityHold}',
+        ${authorityHold}::jsonb,
+        true
+      )`,
+      lastExtractionErrorCode: "input_authority_unavailable",
+      lastExtractionErrorAt: sql`CASE
+        WHEN ${roomJournalState.lastExtractionErrorCode} = 'input_authority_unavailable'
+          THEN COALESCE(
+            ${roomJournalState.lastExtractionErrorAt},
+            ${timestampParam(now)}::timestamptz
+          )
+        ELSE ${timestampParam(now)}::timestamptz
+      END`,
+      updatedAt: now,
+    })
+    .where(eq(roomJournalState.roomId, roomId));
+}
+
+function extractionAuthorityReady(
+  lane: "live" | "historical" | "rebuild",
+) {
+  return stenographerDisabledSourceAuthorityReady({
+    lane,
+    roomId: roomJournalState.roomId,
+    cursorMessageId: lane === "historical"
+      ? roomJournalState.historicalBackfillCursorMessageId
+      : roomJournalState.lastProcessedMessageId,
+    extractionScanProgress: roomJournalState.extractionScanProgress,
+    lastExtractionErrorCode: roomJournalState.lastExtractionErrorCode,
+    extractionAuthorizationWaitLane:
+      roomJournalState.extractionAuthorizationWaitLane,
+    extractionAuthorizationWaitingSince:
+      roomJournalState.extractionAuthorizationWaitingSince,
+  });
+}
+
+function extractionRetryReady(
+  lane: "live" | "historical" | "rebuild",
+  now: Date,
+) {
+  return or(
+    isNull(roomJournalState.extractionRetryAfter),
+    lte(roomJournalState.extractionRetryAfter, now),
+    sql`${roomJournalState.extractionScanProgress}->'authorityHold'->>'lane' = ${lane}`,
+  );
 }
 
 export async function candidateRoomIds(
@@ -546,10 +642,8 @@ export async function candidateRoomIds(
         isNull(roomJournalState.rebuildRequestedAt),
         isNull(roomJournalState.suspendedAt),
         notExists(blockedFailedAttempt),
-      or(
-        isNull(roomJournalState.extractionRetryAfter),
-        lte(roomJournalState.extractionRetryAfter, now),
-      ),
+        extractionAuthorityReady("live"),
+        extractionRetryReady("live", now),
       or(
         isNull(roomJournalState.leaseToken),
         isNull(roomJournalState.leaseExpiresAt),
@@ -697,6 +791,7 @@ export async function historicalCandidateRoomIds(
       isNull(roomJournalState.rebuildRequestedAt),
       isNull(roomJournalState.suspendedAt),
       notExists(blockedFailedAttempt),
+      extractionAuthorityReady("historical"),
       eq(roomJournalState.historicalBackfillStatus, "pending"),
       isNotNull(roomJournalState.historicalBackfillCursorMessageId),
       isNotNull(roomJournalState.historicalBackfillTargetMessageId),
@@ -704,10 +799,7 @@ export async function historicalCandidateRoomIds(
         roomJournalState.historicalBackfillCursorMessageId,
         roomJournalState.historicalBackfillTargetMessageId,
       ),
-      or(
-        isNull(roomJournalState.extractionRetryAfter),
-        lte(roomJournalState.extractionRetryAfter, now),
-      ),
+      extractionRetryReady("historical", now),
       or(
         isNull(roomJournalState.leaseToken),
         isNull(roomJournalState.leaseExpiresAt),
@@ -949,6 +1041,8 @@ async function loadPriorContextRows(
         COALESCE(aa.display_name, ua.display_name) AS display_name,
         COALESCE(ag.handle, u.handle) AS handle,
         false AS excluded_from_evidence,
+        COALESCE(u.disabled_at IS NOT NULL, false) AS source_owner_disabled,
+        s.owner_id AS source_owner_id,
         CASE
           WHEN sm.role = 'user' AND sm.fingerprint IS NOT NULL
           THEN row_number() OVER (
@@ -1008,7 +1102,9 @@ async function loadPriorContextRows(
       b.originated_by,
       b.display_name,
       b.handle,
-      b.excluded_from_evidence
+      b.excluded_from_evidence,
+      b.source_owner_disabled,
+      b.source_owner_id
     FROM bounded b
     CROSS JOIN earliest first
     WHERE
@@ -1023,7 +1119,16 @@ async function loadPriorContextRows(
       )
     ORDER BY b.created_at ASC, b.id ASC
   `);
-  return rowsFromExecute<SourceDbRow>(result).map(claimedSourceRow);
+  const rows = rowsFromExecute<SourceDbRow>(result);
+  if (rows.some(row => row.source_owner_disabled)) {
+    throw new StenographerSourceAuthorityUnavailableError(
+      rows.map(row => ({
+        messageId: asNumber(row.id),
+        sourceOwnerId: row.source_owner_id,
+      })),
+    );
+  }
+  return rows.map(claimedSourceRow);
 }
 
 interface ExtractionScanStateRow {
@@ -1325,6 +1430,8 @@ export async function tryClaimRoom(
           rjs.lease_token,
           rjs.lease_expires_at,
           rjs.extraction_retry_after,
+          rjs.extraction_authorization_wait_lane,
+          rjs.extraction_authorization_waiting_since,
           rjs.extraction_scan_progress,
           md5(
             COALESCE((SELECT string_agg(
@@ -1414,6 +1521,14 @@ export async function tryClaimRoom(
       if (!state || state.kind === "task" || state.kind === "access")
         return null;
       if (!state.has_agent || state.suspended_at !== null) return null;
+      const authorityWaitLane = state.rebuild_requested_at === null
+        ? lane
+        : "rebuild" as const;
+      const durableScanEnvelope = extractionScanProgress(
+        state.extraction_scan_progress,
+      );
+      const recheckingAuthority =
+        durableScanEnvelope?.authorityHold?.lane === authorityWaitLane;
     const replayAttempt = state.replay_batch_attempt_count === null
       || state.replay_batch_attempt_count === undefined
       ? null
@@ -1542,6 +1657,7 @@ export async function tryClaimRoom(
       return null;
     }
     if (
+      !recheckingAuthority &&
       state.extraction_retry_after !== null &&
       asDate(state.extraction_retry_after).getTime() > now.getTime()
     ) {
@@ -1575,7 +1691,7 @@ export async function tryClaimRoom(
           sourceAuthorityToken: state.source_authority_token,
         });
       }
-      const scanEnvelope = extractionScanProgress(state.extraction_scan_progress);
+      const scanEnvelope = durableScanEnvelope;
       const scan = acceptedScan.checkpoint;
       if (scan === null || scan.cursorMessageId !== cursor
         || scan.completedThroughMessageId === null
@@ -1595,7 +1711,9 @@ export async function tryClaimRoom(
           sm.metadata->>'originatedBy' AS originated_by,
           COALESCE(aa.display_name, ua.display_name) AS display_name,
           COALESCE(ag.handle, u.handle) AS handle,
-          false AS excluded_from_evidence
+          false AS excluded_from_evidence,
+          COALESCE(u.disabled_at IS NOT NULL, false) AS source_owner_disabled,
+          s.owner_id AS source_owner_id
         FROM sessions s INNER JOIN session_messages sm ON sm.session_id = s.id
         LEFT JOIN agents ag ON ag.id = s.agent_id
         LEFT JOIN actors aa ON aa.agent_id = s.agent_id AND aa.kind = 'agent'
@@ -1610,6 +1728,19 @@ export async function tryClaimRoom(
               AND sm.created_at >= rss.started_at AND sm.created_at <= rss.expires_at)
         ORDER BY sm.id ASC
       `));
+      if (sourceDbRows.some(row => row.source_owner_disabled)) {
+        await holdUnavailableExtractionAuthority(
+          tx,
+          roomId,
+          authorityWaitLane,
+          sourceDbRows.map(row => ({
+            messageId: asNumber(row.id),
+            sourceOwnerId: row.source_owner_id,
+          })),
+          now,
+        );
+        return null;
+      }
       if (sourceDbRows.some(row => row.content === null)) {
         await holdUnavailableExtractionSource(tx, roomId, now);
         return null;
@@ -1673,6 +1804,22 @@ export async function tryClaimRoom(
           conversationalLimit: Math.max(0, Math.min(50, asNumber(state.stenographer_prior_conversation_limit))),
         });
       } catch (error) {
+        if (error instanceof StenographerSourceAuthorityUnavailableError) {
+          await holdUnavailableExtractionAuthority(
+            tx,
+            roomId,
+            authorityWaitLane,
+            [
+              ...sourceDbRows.map(row => ({
+                messageId: asNumber(row.id),
+                sourceOwnerId: row.source_owner_id,
+              })),
+              ...error.sources,
+            ],
+            now,
+          );
+          return null;
+        }
         if (!(error instanceof StenographerSourceRepresentationUnavailableError)) throw error;
         await holdUnavailableExtractionSource(tx, roomId, now);
         return null;
@@ -1789,13 +1936,18 @@ export async function tryClaimRoom(
       }).where(eq(roomJournalState.roomId, roomId));
       return null;
     }
+    const scanWithoutAuthorityHold = scanEnvelope === null
+      ? null
+      : (({ authorityHold: _authorityHold, ...rest }) => rest)(scanEnvelope);
     await tx
       .update(roomJournalState)
       .set({
         leaseToken,
         leaseExpiresAt,
-        extractionScanProgress: scanEnvelope === null
-          ? null : { ...scanEnvelope, [lane]: null },
+        extractionScanProgress: scanWithoutAuthorityHold === null
+          ? null : { ...scanWithoutAuthorityHold, [lane]: null },
+        extractionAuthorizationWaitLane: null,
+        extractionAuthorizationWaitingSince: null,
         updatedAt: now,
       })
       .where(eq(roomJournalState.roomId, roomId));
@@ -1828,6 +1980,7 @@ export async function tryClaimRoom(
   } catch (error) {
     if (isRetryableContention(error)) return null;
     if (error instanceof StenographerSourceRepresentationUnavailableError) {
+      await holdUnavailableExtractionSource(db, roomId, now);
       return null;
     }
     throw error;
@@ -1862,6 +2015,7 @@ export async function prepareNextJournalRebuild(
       isNull(roomJournalState.suspendedAt),
       notExists(protectedPublication),
       exists(agentMember),
+      extractionAuthorityReady("rebuild"),
     ))
     .orderBy(
       asc(roomJournalState.rebuildRequestedAt),
@@ -2592,7 +2746,10 @@ export async function failExtraction(input: {
     | "leaseToken"
     | "previousModelResultKnownNonusable"
     | "manualModelRecoveryId"
-  >;
+  > & Partial<Pick<
+    ExtractionClaim,
+    "lane" | "rebuildGeneration" | "sourceRows" | "priorContextRows"
+  >>;
   errorCode: StenographerErrorCode;
   modelId: string | null;
   now?: Date;
@@ -2616,6 +2773,16 @@ export async function failExtraction(input: {
     const current = rows[0];
     if (!current) return;
     const failureCount = asNumber(current.extraction_failure_count) + 1;
+    const authoritySources = input.errorCode === "input_authority_unavailable"
+      ? [...(input.claim.sourceRows ?? []), ...(input.claim.priorContextRows ?? [])]
+          .flatMap(row => row.sourceOwnerId === undefined ? [] : [{
+            messageId: row.id,
+            sourceOwnerId: row.sourceOwnerId,
+          }])
+      : [];
+    const authorityLane = input.claim.rebuildGeneration == null
+      ? input.claim.lane ?? "live"
+      : "rebuild" as const;
     const parkedToken = await parkUnspentJournalGrant(tx, input.claim, "extraction", input.claim.batchId);
     if (parkedToken !== null) {
       const retryAt = new Date(now.getTime() + retryDelayMs(failureCount));
@@ -2624,6 +2791,15 @@ export async function failExtraction(input: {
         extractionFailureCount: failureCount, lastExtractionErrorCode: input.errorCode,
         lastExtractionErrorAt: now, updatedAt: now,
       }).where(eq(roomJournalState.roomId, input.claim.roomId));
+      if (authoritySources.length > 0) {
+        await holdUnavailableExtractionAuthority(
+          tx,
+          input.claim.roomId,
+          authorityLane,
+          authoritySources,
+          now,
+        );
+      }
       return;
     }
     const retryAfter = input.errorCode === "provider_outcome_unknown"
@@ -2669,6 +2845,15 @@ export async function failExtraction(input: {
           eq(roomJournalState.leaseToken, input.claim.leaseToken),
         ),
       );
+    if (authoritySources.length > 0) {
+      await holdUnavailableExtractionAuthority(
+        tx,
+        input.claim.roomId,
+        authorityLane,
+        authoritySources,
+        now,
+      );
+    }
   });
 }
 
