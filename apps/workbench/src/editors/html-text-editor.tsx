@@ -5,7 +5,7 @@ import {
   REDO_COMMAND, UNDO_COMMAND, SKIP_DOM_SELECTION_TAG, SKIP_SCROLL_INTO_VIEW_TAG, type EditorState, type LexicalEditor,
 } from "@mdxeditor/lexical";
 import { registerPlainText } from "@mdxeditor/lexical-plain-text";
-import { applyHtmlRegionTexts, buildHtmlTextModel, deleteHtmlTextBlock, type HtmlDeletableBlockKind, type HtmlTextModel, type HtmlTextRegion } from "./html-text-model";
+import { applyHtmlRegionTexts, buildHtmlTextModel, deleteHtmlTextBlock, type HtmlDeletableBlockKind, type HtmlElementTarget, type HtmlTextModel, type HtmlTextRegion } from "./html-text-model";
 import { insertHtmlTextBreak } from "./html-text-breaks";
 import { htmlPageLinkTargets, prepareHtmlPageLinkTarget } from "./html-page-links";
 import { HtmlTextDocumentHistory, type HtmlTextHistoryView } from "./html-text-history";
@@ -14,6 +14,9 @@ import { HtmlFormattingToolbar, type HtmlFormattingMark, type HtmlFormattingSele
 import { describeHtmlFormatting, emptyHtmlFormattingSelection, mapHtmlSourceOwners } from "./html-formatting-selection";
 import { applyHtmlFormatting, htmlFormattingLinkRange, insertHtmlTextAfterAnnotation, normalizeHtmlLinkUrl, type HtmlFormattingAction } from "./html-text-formatting";
 import { $htmlTextSelectionOffsets, $htmlTextSelectionAtOffsets, captureHtmlDomSelection, type HtmlTextSelectionOffsets } from "./html-text-selection";
+
+import { HtmlDocumentFind } from "./html-document-find";
+import { installHtmlElementPicker } from "./html-element-picker";
 
 export type HtmlTextEditorProps = {
   value: string;
@@ -27,6 +30,9 @@ export type HtmlTextEditorProps = {
 // Parent-owned editing code can access this frame; authored scripts never can.
 const EDIT_CSP = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 const EDIT_STYLE = `
+::highlight(nautilo-find) { background-color: #ffcf48; color: #171717; }
+[data-nautilo-html-picking] * { cursor: pointer !important; }
+[data-nautilo-html-picked] { outline: 3px solid #6554eb !important; outline-offset: 2px !important; }
 html { scroll-behavior: auto !important; }
 [data-nautilo-html-region] { cursor: text; }
 [data-nautilo-html-region]:empty { min-height: 1em; }
@@ -52,6 +58,14 @@ export function HtmlTextEditor({ value, onChange, onSave, history: sharedHistory
   const initializeFrameRef = useRef<() => void>(() => {});
   const [formatSelection, setFormatSelection] = useState<HtmlFormattingSelection>(emptyHtmlFormattingSelection);
   const [deletableKind, setDeletableKind] = useState<HtmlDeletableBlockKind | null>(null);
+  const [picking, setPicking] = useState(false);
+  const [choices, setChoices] = useState<HtmlElementTarget[]>([]);
+  const [picked, setPicked] = useState<HtmlElementTarget>();
+  const [findOpen, setFindOpen] = useState(false);
+  const [frameDoc, setFrameDoc] = useState<Document | null>(null);
+  const container = useRef<HTMLDivElement>(null);
+  const scrollOnLoad = useRef<{ x: number; y: number } | null>(null);
+  const findButton = useRef<HTMLButtonElement>(null);
   const deleteBlockRef = useRef<() => void>(() => {});
   const [linkDialog, setLinkDialog] = useState<HtmlLinkDialogState | null>(null);
   const linkDialogRef = useRef(linkDialog);
@@ -79,6 +93,11 @@ export function HtmlTextEditor({ value, onChange, onSave, history: sharedHistory
 
   const rebuild = useCallback((source: string) => {
     disposeFrame.current();
+    const view = iframeRef.current?.contentWindow;
+    if (iframeRef.current?.contentDocument?.body?.hasAttribute("data-nautilo-html-picking") && view) {
+      scrollOnLoad.current = { x: view.scrollX, y: view.scrollY };
+    }
+    setPicked(undefined); setChoices([]); setFrameDoc(null);
     restoreInFrame.current = () => false;
     activeEditor.current = null;
     renderedSource.current = source;
@@ -122,6 +141,41 @@ export function HtmlTextEditor({ value, onChange, onSave, history: sharedHistory
   }, [active, history, rebuild]);
   useEffect(() => () => disposeFrame.current(), []);
 
+  const togglePicking = () => {
+    const view = iframeRef.current?.contentWindow;
+    scrollOnLoad.current = view ? { x: view.scrollX, y: view.scrollY } : null;
+    setPicking(!picking);
+    rebuild(emittedSource.current);
+  };
+  const deletePicked = () => {
+    const model = liveSession.current.model;
+    if (!picked || model.source !== emittedSource.current || model.elements.get(picked.start) !== picked) return;
+    const source = model.source.slice(0, picked.start) + model.source.slice(picked.end);
+    emittedSource.current = source;
+    rebuild(source);
+    history.record(source);
+    callbacks.current.onChange(source);
+  };
+  useEffect(() => {
+    if (!frameDoc || !picked) return;
+    const node = frameDoc.querySelector(`[data-nautilo-html-source="${picked.start}"]`);
+    node?.setAttribute("data-nautilo-html-picked", "");
+    return () => node?.removeAttribute("data-nautilo-html-picked");
+  }, [frameDoc, picked]);
+  useEffect(() => {
+    if (!active) return;
+    const findKey = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "f") return;
+      event.preventDefault(); event.stopPropagation();
+      setFindOpen(true);
+      const input = container.current?.querySelector<HTMLInputElement>('input[aria-label="Find in document"]');
+      input?.focus(); input?.select();
+    };
+    const root = container.current?.closest("section") ?? container.current;
+    root?.addEventListener("keydown", findKey, true);
+    frameDoc?.addEventListener("keydown", findKey, true);
+    return () => { root?.removeEventListener("keydown", findKey, true); frameDoc?.removeEventListener("keydown", findKey, true); };
+  }, [active, frameDoc]);
   const initializeFrame = useCallback(() => {
     disposeFrame.current();
     const frame = iframeRef.current;
@@ -130,6 +184,28 @@ export function HtmlTextEditor({ value, onChange, onSave, history: sharedHistory
     const frameWindow = frame.contentWindow;
     const currentSession = liveSession.current;
     const model = currentSession.model;
+    setFrameDoc(doc);
+    if (scrollOnLoad.current) {
+      frameWindow.scrollTo(scrollOnLoad.current.x, scrollOnLoad.current.y);
+      scrollOnLoad.current = null;
+    }
+    if (picking) {
+      const stopPicking = installHtmlElementPicker(doc, model, (options, target) => {
+        setChoices(options); setPicked(target);
+      });
+      const shortcut = (event: KeyboardEvent) => {
+        if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+        const key = event.key.toLowerCase();
+        if (key === "s") callbacks.current.onSave?.();
+        else if (key === "y" || (key === "z" && event.shiftKey)) history.redo();
+        else if (key === "z") history.undo();
+        else return;
+        event.preventDefault(); event.stopPropagation();
+      };
+      doc.addEventListener("keydown", shortcut, true);
+      disposeFrame.current = () => { stopPicking(); doc.removeEventListener("keydown", shortcut, true); };
+      return;
+    }
     const edits = new Map<string, string>();
     const editors = new Map<HTMLElement, LexicalEditor>();
     const cleanups: Array<() => void> = [];
@@ -616,19 +692,28 @@ export function HtmlTextEditor({ value, onChange, onSave, history: sharedHistory
       pendingRestore.current = null;
     }
     refreshFormatting();
-  }, [history]);
+  }, [history, picking]);
   initializeFrameRef.current = initializeFrame;
 
   if (session.model.blockedReason) return <div className="p-4 text-sm text-foreground-muted">{session.model.blockedReason} Use its app or Source to edit this document.</div>;
   return (
-    <div className="flex h-full min-h-0 flex-col" data-testid="html-text-editor">
+    <div ref={container} className="flex h-full min-h-0 flex-col" data-testid="html-text-editor">
       <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2 text-xs text-foreground-muted">
-        <span>{activeLabel ? `Editing ${activeLabel}. Enter for a paragraph, Shift+Enter for a line break, Esc to finish.` : "Click text to edit. Tab moves between text areas."}</span>
+        <button ref={findButton} type="button" className="rounded border border-border px-2 py-1" aria-keyshortcuts="Control+f Meta+f" title="Find in document (⌘/Ctrl+F)" aria-expanded={findOpen} onClick={() => setFindOpen(!findOpen)}>Find</button>
+        <button type="button" className="rounded border border-border px-2 py-1 aria-pressed:bg-primary-muted" aria-pressed={picking} onClick={togglePicking}>Select element</button>
+        <span>{picking ? "Click an element to select it." : activeLabel ? `Editing ${activeLabel}. Enter for a paragraph, Shift+Enter for a line break, Esc to finish.` : "Click text to edit. Tab moves between text areas."}</span>
         <span className="ml-auto">Page scripts paused while editing.</span>
       </div>
+      {findOpen ? <HtmlDocumentFind doc={frameDoc} onClose={() => { setFindOpen(false); findButton.current?.focus(); }} /> : null}
+      {picking ? <label className="flex items-center gap-2 px-3 pt-2 text-xs">Selected element
+        <select disabled={!picked} value={picked?.start ?? ""} onChange={event => setPicked(choices.find(item => item.start === Number(event.target.value)))}>
+          {!picked && <option value="">Choose an element on the page</option>}
+          {choices.map((item, index) => <option key={item.start} value={item.start}>{item.label}{index ? " (enclosing)" : ""}</option>)}
+        </select>
+      </label> : null}
       <HtmlFormattingToolbar selection={formatSelection} onToggle={mark => formatting.current.toggle(mark)}
         canUndo={historyStatus.canUndo} canRedo={historyStatus.canRedo} onUndo={() => history.undo()} onRedo={() => history.redo()}
-        deletableKind={deletableKind} onDeleteBlock={() => deleteBlockRef.current()}
+        deletableKind={picking ? picked?.label.toLowerCase() ?? null : deletableKind} onDeleteBlock={picking ? deletePicked : () => deleteBlockRef.current()}
         onOpenLink={() => formatting.current.openLink()} linkDialog={linkDialog}
         onLinkUrlChange={url => { setLinkDialog(current => current ? { ...current, url, pageTarget: undefined } : null); setLinkError(null); }}
         onLinkPageTargetChange={offset => { setLinkDialog(current => current ? { ...current, pageTarget: offset,
