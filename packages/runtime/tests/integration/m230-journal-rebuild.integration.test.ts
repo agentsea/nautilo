@@ -47,6 +47,9 @@ import {
 import { editHumanRoomMessage } from "@nautilo/trust";
 import { createProductionReflectionMemoryRuntime } from "../../src/reflection/production-reflection-memory";
 import {
+  createOrdinaryStenographerIntentAdapter,
+} from "../../src/stenographer/ordinary-stenographer-data-operation";
+import {
   advanceExtractionMetadataScan,
   claimJournalRebuildExtraction,
   claimNextExtraction,
@@ -608,6 +611,150 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
         leaseExpiresAt: null,
       });
     } finally {
+      await cleanupFixture(fixture);
+    }
+  });
+
+  test("publishes and advances a rebuild whose active journal exceeds the model input cap", async () => {
+    const fixture = await makeFixture("oversized-active-journal");
+    const publishedRecordRefs: string[] = [];
+    try {
+      await initializeFixtureJournal(fixture);
+      const additionalMessages = await db.insert(sessionMessages).values(
+        Array.from({ length: 174 }, (_, index) => ({
+          sessionId: fixture.sessionId,
+          role: "user" as const,
+          content: `rebuild source boundary ${index + 2}`,
+          fingerprint: `fp:v1:human:${randomUUID()}`,
+          createdAt: new Date(MESSAGE_TIME.getTime() + index + 1),
+        })),
+      ).returning({ id: sessionMessages.id });
+      const allMessageIds = [
+        fixture.messageId,
+        ...additionalMessages.map((message) => message.id),
+      ];
+      expect(allMessageIds).toHaveLength(175);
+      const rebuildTargetMessageId = allMessageIds.at(-1)!;
+
+      await editHumanRoomMessage({
+        roomId: fixture.roomId,
+        messageId: rebuildTargetMessageId,
+        callerUserId: fixture.userId,
+        callerActorId: fixture.userActorId,
+        content: "edited evidence must publish despite oversized journal context",
+        expectedRevision: 0,
+        now: FIRST_EDIT_TIME,
+      });
+      expect(await prepareNextJournalRebuild({ db, now: REBUILD_TIME }))
+        .toBe(fixture.roomId);
+
+      const prompts: string[] = [];
+      let publishedDependencies:
+        | readonly import("@nautilo/reflection/durable").DurableModelExposureDependency[]
+        | undefined;
+      const adapter = createOrdinaryStenographerIntentAdapter({
+        db,
+        now: () => REBUILD_TIME,
+        createInvoker: () => (prompt) => {
+          prompts.push(prompt);
+          const invocation = prompts.length;
+          return Promise.resolve(JSON.stringify({
+            operations: invocation <= 34
+              ? Array.from({ length: 5 }, (_, index) => ({
+                  op: "append",
+                  kind: "fact",
+                  statement:
+                    `journal event ${(invocation - 1) * 5 + index + 1}: ${"x".repeat(460)}`,
+                  sourceMessageIds: ["M1"],
+                }))
+              : [{
+                  op: "append",
+                  kind: "fact",
+                  statement: "The edited evidence remains current.",
+                  sourceMessageIds: ["M1"],
+                }],
+          }));
+        },
+        publishExtraction: (input) => {
+          publishedDependencies = input.modelExposureDependencies;
+          return publisher.publishExtraction(input);
+        },
+      });
+      let outcome: Awaited<ReturnType<
+        Awaited<ReturnType<typeof adapter.prepareExtraction>>["publish"]
+      >> | undefined;
+      for (let pass = 0; pass < 40; pass += 1) {
+        const prepared = await adapter.prepareExtraction({
+          roomId: fixture.roomId,
+          lane: "rebuild",
+          modelId: "integration-stub",
+          now: REBUILD_TIME,
+          signal: new AbortController().signal,
+        });
+        const currentOutcome = await prepared.publish({ revalidationToken: 1 });
+        outcome = currentOutcome;
+        if ((await readState(fixture.roomId))?.rebuildRequestedAt === null) {
+          break;
+        }
+      }
+      const journalEvents = await db.select({
+        id: roomEvents.id,
+        sequence: roomEvents.sequence,
+        sourceMessageIds: roomEvents.sourceMessageIds,
+        projectionKind: roomEvents.projectionKind,
+        recordId: roomEvents.recordId,
+      }).from(roomEvents)
+        .where(eq(roomEvents.roomId, fixture.roomId))
+        .orderBy(roomEvents.sequence);
+      publishedRecordRefs.push(...journalEvents.flatMap((event) =>
+        typeof event.recordId === "string" ? [event.recordId] : []
+      ));
+
+      expect(outcome).toMatchObject({
+        status: "completed",
+        metrics: { operations: 1, eventsWritten: 1 },
+      });
+      expect(prompts).toHaveLength(35);
+      expect(Array.from(prompts.at(-1)!).length).toBeLessThanOrEqual(80_000);
+      expect(prompts.at(-1)).not.toContain("E1 | fact |");
+      expect(prompts.at(-1)).toContain("E170 | fact |");
+      const dependencyRefs = (publishedDependencies ?? []).map((dependency) =>
+        dependency.kind === "source"
+          ? dependency.logicalSourceRef
+          : dependency.recordRef
+      );
+      expect(dependencyRefs).not.toContain(
+        journalEvents[0]!.id,
+      );
+      expect(dependencyRefs).toContain(
+        journalEvents[169]!.id,
+      );
+      expect(await readState(fixture.roomId)).toMatchObject({
+        lastProcessedMessageId: rebuildTargetMessageId,
+        rebuildGeneration: 1,
+        rebuildRequestedAt: null,
+        rebuildTargetMessageId: null,
+        leaseToken: null,
+        leaseExpiresAt: null,
+      });
+      const finalEvent = journalEvents.at(-1);
+      expect(finalEvent).toMatchObject({
+        sequence: 171,
+        sourceMessageIds: [allMessageIds[170]!],
+        projectionKind: "native",
+      });
+      expect(typeof finalEvent?.recordId).toBe("string");
+    } finally {
+      if (publishedRecordRefs.length > 0) {
+        await db.delete(reflectionRecordSemanticWork)
+          .where(inArray(
+            reflectionRecordSemanticWork.recordId,
+            publishedRecordRefs,
+          ));
+        await db.update(reflectionRecords)
+          .set({ disposition: "purged" })
+          .where(inArray(reflectionRecords.recordId, publishedRecordRefs));
+      }
       await cleanupFixture(fixture);
     }
   });

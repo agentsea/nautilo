@@ -6,6 +6,7 @@ import {
 } from "./constants";
 import type {
   StenographerEvidenceRow,
+  StenographerJournalEvent,
   StenographerPriorContextRow,
 } from "./types";
 
@@ -21,6 +22,8 @@ export const STENOGRAPHER_PRIOR_CONTEXT_HEADER =
   "[PRIOR CONTEXT — already processed; interpretation only; never cite P references]";
 export const STENOGRAPHER_NEW_EVIDENCE_HEADER =
   "[NEW EVIDENCE — only these M references may support new operations]";
+const JOURNAL_CONTEXT_PREFIX = "\n\n[Current journal state]\n";
+const JOURNAL_EVENTS_HEADER = "[Individually addressable current events]";
 
 export interface VisibleMessageReference {
   localReference: string;
@@ -31,6 +34,8 @@ export interface StenographerProjectedModelExposure {
   readonly currentRowPositions: readonly number[];
   readonly priorRowPositions: readonly number[];
   readonly journalContextIncluded: boolean;
+  readonly latestRollupIncluded: boolean;
+  readonly visibleEventReferences: readonly string[];
 }
 
 export type StenographerEvidenceProjection =
@@ -54,6 +59,12 @@ interface ProjectedRow extends StenographerEvidenceRow {
   originalPosition: number;
   localReference: string;
   rendered: string;
+}
+
+interface ProjectedJournalEvent {
+  localReference: string;
+  rendered: string;
+  codePoints: number;
 }
 
 function redactRawUuids(value: string): string {
@@ -113,13 +124,16 @@ function renderRows(
 }
 
 function renderPrompt(
-  fixedPrefix: string,
+  journalContext: string,
   priorRows: readonly ProjectedRow[],
   selectedPriorPositions: ReadonlySet<number>,
   newRows: readonly ProjectedRow[],
   selectedNewPositions: ReadonlySet<number>,
 ): string {
-  const sections = [fixedPrefix];
+  const sections = [STENOGRAPHER_EVIDENCE_HEADER];
+  if (journalContext.length > 0) {
+    sections[0] += `${JOURNAL_CONTEXT_PREFIX}${journalContext}`;
+  }
   if (priorRows.length > 0) {
     sections.push(
       renderRows(
@@ -139,6 +153,68 @@ function renderPrompt(
   return sections.join("\n\n");
 }
 
+function renderJournalContext(input: {
+  rawContext?: string;
+  latestRollup?: string | null;
+  visibleEvents?: readonly ProjectedJournalEvent[];
+  rawContextIncluded: boolean;
+  latestRollupIncluded: boolean;
+  selectedEventReferences: ReadonlySet<string>;
+}): string {
+  if (input.rawContext !== undefined) {
+    if (input.rawContext.length === 0) return "";
+    return input.rawContextIncluded
+      ? input.rawContext
+      : "[... current journal context omitted ...]";
+  }
+
+  const lines: string[] = [];
+  if (input.latestRollup !== undefined && input.latestRollup !== null) {
+    lines.push(
+      input.latestRollupIncluded
+        ? `[Cumulative journal rollup]\n${input.latestRollup}`
+        : "[Cumulative journal rollup omitted]",
+    );
+  }
+  const events = input.visibleEvents ?? [];
+  if (events.length > 0) {
+    lines.push(JOURNAL_EVENTS_HEADER);
+    const omitted = events.length - input.selectedEventReferences.size;
+    if (omitted > 0) {
+      lines.push(omittedJournalEventsMarker(omitted));
+    }
+    for (const event of events) {
+      if (!input.selectedEventReferences.has(event.localReference)) continue;
+      lines.push(event.rendered);
+    }
+  }
+  return lines.join("\n");
+}
+
+function omittedJournalEventsMarker(omitted: number): string {
+  return `[... ${omitted} current journal event${omitted === 1 ? "" : "s"} omitted ...]`;
+}
+
+function structuredJournalCodePoints(input: {
+  latestRollupBlockCodePoints: number;
+  eventCount: number;
+  selectedEventCount: number;
+  selectedEventCodePoints: number;
+}): number {
+  const omitted = input.eventCount - input.selectedEventCount;
+  const lineCodePoints =
+    input.latestRollupBlockCodePoints
+    + (input.eventCount === 0 ? 0 : countCodePoints(JOURNAL_EVENTS_HEADER))
+    + (omitted === 0 ? 0 : countCodePoints(omittedJournalEventsMarker(omitted)))
+    + input.selectedEventCodePoints;
+  const lineCount =
+    (input.latestRollupBlockCodePoints === 0 ? 0 : 1)
+    + (input.eventCount === 0 ? 0 : 1)
+    + (omitted === 0 ? 0 : 1)
+    + input.selectedEventCount;
+  return lineCodePoints + Math.max(0, lineCount - 1);
+}
+
 function distanceToNearestBoundary(
   position: number,
   boundaries: readonly number[],
@@ -151,7 +227,10 @@ function distanceToNearestBoundary(
 export function projectStenographerEvidence(input: {
   rows: readonly StenographerEvidenceRow[];
   priorRows?: readonly StenographerPriorContextRow[];
+  /** Legacy opaque context. Structured journal inputs should use the fields below. */
   journalContext?: string;
+  latestRollup?: string | null;
+  visibleEvents?: readonly StenographerJournalEvent[];
   inputMaxCodePoints?: number;
 }): StenographerEvidenceProjection {
   const inputMax = input.inputMaxCodePoints ?? STENOGRAPHER_INPUT_MAX_CHARS;
@@ -180,19 +259,66 @@ export function projectStenographerEvidence(input: {
       rendered: formatProjectedRow(row, `P${index + 1}`),
     }),
   );
+  const rawJournalContext = input.journalContext === undefined
+    ? undefined
+    : redactRawUuids(input.journalContext);
+  const projectedLatestRollup = input.latestRollup === undefined
+    || input.latestRollup === null
+    ? input.latestRollup
+    : redactRawUuids(input.latestRollup);
+  const projectedJournalEvents: ProjectedJournalEvent[] =
+    (input.visibleEvents ?? []).map((event) => {
+      const rendered = redactRawUuids(
+        `${event.localReference} | ${event.kind} | ${event.statement}`,
+      );
+      return {
+        localReference: event.localReference,
+        rendered,
+        codePoints: countCodePoints(rendered),
+      };
+    });
 
-  const journal = input.journalContext
-    ? `\n\n[Current journal state]\n${redactRawUuids(input.journalContext)}`
-    : "";
-  const fixedPrefix = `${STENOGRAPHER_EVIDENCE_HEADER}${journal}`;
+  if (
+    input.journalContext !== undefined
+    && (input.latestRollup !== undefined || input.visibleEvents !== undefined)
+  ) {
+    throw new TypeError(
+      "journalContext cannot be combined with structured journal inputs",
+    );
+  }
+  if (
+    input.visibleEvents !== undefined
+    && new Set(input.visibleEvents.map((event) => event.localReference)).size
+      !== input.visibleEvents.length
+  ) {
+    throw new TypeError("journal event references must be unique");
+  }
   const boundaryPositions = projectedRows
     .filter((row) => row.conversationalBoundary)
     .map((row) => row.originalPosition);
   const selected = new Set(boundaryPositions);
   const selectedPrior = new Set<number>();
+  let rawContextIncluded = false;
+  let latestRollupIncluded = false;
+  const selectedEventReferences = new Set<string>();
+
+  const journalContext = (): string => renderJournalContext({
+    ...(rawJournalContext === undefined
+      ? {}
+      : { rawContext: rawJournalContext }),
+    ...(projectedLatestRollup === undefined
+      ? {}
+      : { latestRollup: projectedLatestRollup }),
+    ...(input.visibleEvents === undefined
+      ? {}
+      : { visibleEvents: projectedJournalEvents }),
+    rawContextIncluded,
+    latestRollupIncluded,
+    selectedEventReferences,
+  });
 
   const requiredPrompt = renderPrompt(
-    fixedPrefix,
+    journalContext(),
     projectedPriorRows,
     selectedPrior,
     projectedRows,
@@ -207,6 +333,90 @@ export function projectStenographerEvidence(input: {
     };
   }
 
+  if (input.journalContext !== undefined && input.journalContext.length > 0) {
+    const previous = rawContextIncluded;
+    rawContextIncluded = true;
+    const candidatePrompt = renderPrompt(
+      journalContext(),
+      projectedPriorRows,
+      selectedPrior,
+      projectedRows,
+      selected,
+    );
+    if (countCodePoints(candidatePrompt) > inputMax) {
+      rawContextIncluded = previous;
+    }
+  }
+
+  if (input.latestRollup !== undefined && input.latestRollup !== null) {
+    latestRollupIncluded = true;
+    const candidatePrompt = renderPrompt(
+      journalContext(),
+      projectedPriorRows,
+      selectedPrior,
+      projectedRows,
+      selected,
+    );
+    if (countCodePoints(candidatePrompt) > inputMax) {
+      latestRollupIncluded = false;
+    }
+  }
+
+  if (projectedJournalEvents.length > 0) {
+    for (const event of projectedJournalEvents) {
+      selectedEventReferences.add(event.localReference);
+    }
+    const fullJournalPrompt = renderPrompt(
+      journalContext(),
+      projectedPriorRows,
+      selectedPrior,
+      projectedRows,
+      selected,
+    );
+    if (countCodePoints(fullJournalPrompt) > inputMax) {
+      selectedEventReferences.clear();
+      const emptyJournalPromptCodePoints = countCodePoints(renderPrompt(
+        "",
+        projectedPriorRows,
+        selectedPrior,
+        projectedRows,
+        selected,
+      ));
+      const latestRollupBlock = projectedLatestRollup === undefined
+        || projectedLatestRollup === null
+        ? null
+        : latestRollupIncluded
+        ? `[Cumulative journal rollup]\n${projectedLatestRollup}`
+        : "[Cumulative journal rollup omitted]";
+      const latestRollupBlockCodePoints = latestRollupBlock === null
+        ? 0
+        : countCodePoints(latestRollupBlock);
+      let selectedEventCodePoints = 0;
+      let selectedEventCount = 0;
+      for (let index = projectedJournalEvents.length - 1; index >= 0; index -= 1) {
+        const event = projectedJournalEvents[index]!;
+        const candidateEventCount = selectedEventCount + 1;
+        const candidateEventCodePoints =
+          selectedEventCodePoints + event.codePoints;
+        const journalCodePoints = structuredJournalCodePoints({
+          latestRollupBlockCodePoints,
+          eventCount: projectedJournalEvents.length,
+          selectedEventCount: candidateEventCount,
+          selectedEventCodePoints: candidateEventCodePoints,
+        });
+        const candidateCodePoints = emptyJournalPromptCodePoints
+          + countCodePoints(JOURNAL_CONTEXT_PREFIX)
+          + journalCodePoints;
+        if (candidateCodePoints > inputMax) break;
+        selectedEventReferences.add(event.localReference);
+        selectedEventCount = candidateEventCount;
+        selectedEventCodePoints = candidateEventCodePoints;
+      }
+    }
+  }
+
+  const selectedJournalContext = journalContext();
+
   const optionalRows = projectedRows
     .filter((row) => !row.conversationalBoundary)
     .sort(
@@ -220,7 +430,7 @@ export function projectStenographerEvidence(input: {
     const candidate = new Set(selected);
     candidate.add(row.originalPosition);
     const candidatePrompt = renderPrompt(
-      fixedPrefix,
+      selectedJournalContext,
       projectedPriorRows,
       selectedPrior,
       projectedRows,
@@ -235,7 +445,7 @@ export function projectStenographerEvidence(input: {
     const candidatePrior = new Set(selectedPrior);
     candidatePrior.add(row.originalPosition);
     const candidatePrompt = renderPrompt(
-      fixedPrefix,
+      selectedJournalContext,
       projectedPriorRows,
       candidatePrior,
       projectedRows,
@@ -247,12 +457,20 @@ export function projectStenographerEvidence(input: {
   }
 
   const prompt = renderPrompt(
-    fixedPrefix,
+    selectedJournalContext,
     projectedPriorRows,
     selectedPrior,
     projectedRows,
     selected,
   );
+  const promptCodePoints = countCodePoints(prompt);
+  if (promptCodePoints > inputMax) {
+    return {
+      ok: false,
+      errorCode: "input_too_large",
+      requiredCodePoints: promptCodePoints,
+    };
+  }
   const visibleReferences = projectedRows
     .filter((row) => selected.has(row.originalPosition))
     .map((row) => ({
@@ -263,7 +481,7 @@ export function projectStenographerEvidence(input: {
   return {
     ok: true,
     prompt,
-    codePoints: countCodePoints(prompt),
+    codePoints: promptCodePoints,
     visibleReferences,
     modelExposure: {
       currentRowPositions: projectedRows
@@ -273,7 +491,12 @@ export function projectStenographerEvidence(input: {
         .filter((row) => selectedPrior.has(row.originalPosition))
         .map((row) => row.originalPosition),
       journalContextIncluded: input.journalContext !== undefined
-        && input.journalContext.length > 0,
+        ? rawContextIncluded
+        : latestRollupIncluded || selectedEventReferences.size > 0,
+      latestRollupIncluded,
+      visibleEventReferences: (input.visibleEvents ?? [])
+        .filter((event) => selectedEventReferences.has(event.localReference))
+        .map((event) => event.localReference),
     },
     omittedEvidenceRowCount: projectedRows.length - visibleReferences.length,
     omittedToolRowCount: projectedRows.filter(
