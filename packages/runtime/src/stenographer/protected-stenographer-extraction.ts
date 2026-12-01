@@ -286,7 +286,7 @@ export async function runProtectedStenographerExtraction(
             ),
         ),
       };
-      const mappingContext = {
+      const allMappingContext = {
         roomId: input.work.roomId,
         fromMessageIdExclusive: input.work.fromMessageIdExclusive,
         throughMessageIdInclusive: input.work.throughMessageIdInclusive,
@@ -312,13 +312,32 @@ export async function runProtectedStenographerExtraction(
         );
         return;
       }
+      const visibleSources = new Set(
+        projection.visibleReferences.map(
+          (reference) => reference.localReference,
+        ),
+      );
+      const visibleEvents = new Set(
+        projection.modelExposure.visibleEventReferences,
+      );
+      const mappingContext = {
+        ...allMappingContext,
+        visibleSourceReferences:
+          allMappingContext.visibleSourceReferences.filter((source) =>
+            visibleSources.has(source.localReference)
+          ),
+        visibleEventReferences:
+          allMappingContext.visibleEventReferences.filter((event) =>
+            visibleEvents.has(event.localReference)
+          ),
+      };
       const modelExposure = {
         currentRowPositions: projection.modelExposure.currentRowPositions,
         priorRowPositions: projection.modelExposure.priorRowPositions,
-        latestRollupIncluded: snapshot.latestRollup !== null,
-        visibleEventReferences: snapshot.visibleEvents.map(
-          (event) => event.localReference,
-        ),
+        latestRollupIncluded:
+          projection.modelExposure.latestRollupIncluded,
+        visibleEventReferences:
+          projection.modelExposure.visibleEventReferences,
       };
       const modelExposureDependencies = snapshot.hasConversationalContent
         ? protectedExtractionModelExposureDependencies(

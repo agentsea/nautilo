@@ -99,13 +99,14 @@ export const MIGRATION_TREE_BASELINE = {
 // source values are fixed synthetic evidence. Three new warnings are fixed
 // literals without caught exceptions, identifiers, content, or provider data.
 // Journal scan continuation and two Memory capacity rechecks update only scheduling metadata.
+// Disabled source-owner holds persist only source coordinates and scheduling state.
 export const DATABASE_WRITER_BASELINE = {
-  "count": 1769,
+  "count": 1770,
   "insert": 556,
-  "update": 994,
+  "update": 995,
   "delete": 200,
   "unresolved": 19,
-  "sha256": "4585f8737b137042c41ca398baa6232019223e0442c73dc8ff027fb74792bb0d"
+  "sha256": "2b430e2828a4eb1f17b37df42f8ffe4d99584e9f04be1b7aad53acafb8118515"
 } as const;
 
 /**

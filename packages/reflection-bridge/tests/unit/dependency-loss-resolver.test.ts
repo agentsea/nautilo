@@ -135,6 +135,216 @@ describe("exact grounded dependency loss", () => {
     expect(rewrites).toBe(0);
   });
 
+  test("settles stable when its only structural source is exact but too large to return", async () => {
+    const reads: unknown[] = [];
+    let rewrites = 0;
+    const invalidations: unknown[] = [];
+    const resolver = new ExactGroundedDependencyLossResolver({
+      eligibility: {} as never,
+      repository: {} as never,
+      source: {
+        async readExact(value) {
+          reads.push(value);
+          return { status: "verified" as const, kind: "memory" as const };
+        },
+      },
+      invalidation: { async admit(value) { invalidations.push(value); } },
+      statements: {
+        async rewrite() {
+          rewrites += 1;
+          return { status: "unavailable" as const };
+        },
+      },
+    });
+
+    expect(await resolver.resolve({
+      ...input,
+      record: {
+        ...input.record,
+        semantic: {
+          ...input.record.semantic,
+          childRecordRefs: [],
+          modelExposureDependencies: [{
+            kind: "source",
+            sourceKind: dependency.sourceKind,
+            logicalSourceRef: dependency.logicalSourceRef,
+            observedRevision: dependency.observedRevision,
+            observedContentFingerprint: dependency.observedContentFingerprint,
+            terminalAuthorityLeafHandle: dependency.terminalAuthorityLeafHandle,
+          }],
+        },
+      },
+    })).toEqual({ status: "stable" });
+    expect(reads).toHaveLength(1);
+    expect(reads[0]).toMatchObject({
+      dependency,
+      evidenceBindingRef: input.binding.readBindingRef,
+      returnedBytesMaximum: 8_192,
+    });
+    expect(rewrites).toBe(0);
+    expect(invalidations).toEqual([]);
+  });
+
+  test("settles stable when its only historical exposure is exact but too large to return", async () => {
+    let rewrites = 0;
+    const resolver = new ExactGroundedDependencyLossResolver({
+      eligibility: {} as never,
+      repository: {} as never,
+      source: {
+        async readExact() {
+          return { status: "verified" as const, kind: "message" as const };
+        },
+      },
+      invalidation: { async admit() { throw new Error("unexpected invalidation"); } },
+      statements: {
+        async rewrite() {
+          rewrites += 1;
+          return { status: "unavailable" as const };
+        },
+      },
+    });
+
+    expect(await resolver.resolve({
+      ...input,
+      record: {
+        ...input.record,
+        semantic: {
+          ...input.record.semantic,
+          sourceDependencies: [],
+          childRecordRefs: [],
+          modelExposureDependencies: [{
+            kind: "source",
+            sourceKind: dependency.sourceKind,
+            logicalSourceRef: dependency.logicalSourceRef,
+            observedRevision: dependency.observedRevision,
+            observedContentFingerprint: dependency.observedContentFingerprint,
+            terminalAuthorityLeafHandle: dependency.terminalAuthorityLeafHandle,
+          }],
+        },
+      },
+    })).toEqual({ status: "stable" });
+    expect(rewrites).toBe(0);
+  });
+
+  test("omits an oversized exposure-only source from a mixed-loss rewrite", async () => {
+    const changedDependency = {
+      ...dependency,
+      logicalSourceRef: "memory:changed",
+    };
+    const oversizedExposure = {
+      kind: "source" as const,
+      sourceKind: "message",
+      logicalSourceRef: "message:42",
+      observedRevision: "2",
+      observedContentFingerprint: "sha256:oversized",
+      terminalAuthorityLeafHandle: "namespace:one",
+    };
+    let rewriteInput: unknown;
+    const invalidations: unknown[] = [];
+    const resolver = new ExactGroundedDependencyLossResolver({
+      eligibility: { async check() { return { status: "eligible" as const }; } } as never,
+      repository: {
+        async read() {
+          return {
+            status: "available" as const,
+            record: {
+              ...input.record,
+              recordRef: "record:remaining",
+              structuralHeight: 0,
+              semantic: {
+                ...input.record.semantic,
+                statement: "Exact renderable Record support.",
+                sourceDependencies: [],
+                childRecordRefs: [],
+              },
+            },
+          };
+        },
+      } as never,
+      source: {
+        async readExact({ dependency: current }) {
+          return current.logicalSourceRef === changedDependency.logicalSourceRef
+            ? { status: "changed" as const }
+            : { status: "verified" as const, kind: "message" as const };
+        },
+      },
+      invalidation: { async admit(value) { invalidations.push(value); } },
+      statements: {
+        async rewrite(value) {
+          rewriteInput = value;
+          return {
+            status: "available" as const,
+            statement: "Replacement uses only renderable current support.",
+            modelCalls: 1 as const,
+          };
+        },
+      },
+    });
+
+    expect(await resolver.resolve({
+      ...input,
+      record: {
+        ...input.record,
+        semantic: {
+          ...input.record.semantic,
+          sourceDependencies: [changedDependency],
+          modelExposureDependencies: [oversizedExposure],
+        },
+      },
+    })).toMatchObject({
+      status: "partial_loss",
+      remainingSourceDependencies: [],
+      remainingModelExposureDependencies: [{
+        kind: "record",
+        recordRef: "record:remaining",
+      }],
+    });
+    expect(rewriteInput).toMatchObject({
+      remainingSupportStatements: ["Exact renderable Record support."],
+      modelExposureDependencies: [{ kind: "record", recordRef: "record:remaining" }],
+    });
+    expect(JSON.stringify(rewriteInput)).not.toContain("message:42");
+    expect(invalidations).toEqual([{ dependency: changedDependency, reason: "changed" }]);
+  });
+
+  test("does not rewrite mixed loss from oversized structural source bytes", async () => {
+    const changedDependency = { ...dependency, logicalSourceRef: "memory:changed" };
+    let rewrites = 0;
+    const invalidations: unknown[] = [];
+    const resolver = new ExactGroundedDependencyLossResolver({
+      eligibility: {} as never,
+      repository: {} as never,
+      source: {
+        async readExact({ dependency: current }) {
+          return current.logicalSourceRef === dependency.logicalSourceRef
+            ? { status: "verified" as const, kind: "message" as const }
+            : { status: "changed" as const };
+        },
+      },
+      invalidation: { async admit(value) { invalidations.push(value); } },
+      statements: {
+        async rewrite() {
+          rewrites += 1;
+          return { status: "unavailable" as const };
+        },
+      },
+    });
+
+    expect(await resolver.resolve({
+      ...input,
+      record: {
+        ...input.record,
+        semantic: {
+          ...input.record.semantic,
+          sourceDependencies: [dependency, changedDependency],
+          childRecordRefs: [],
+        },
+      },
+    })).toEqual({ status: "unavailable" });
+    expect(rewrites).toBe(0);
+    expect(invalidations).toEqual([{ dependency: changedDependency, reason: "changed" }]);
+  });
+
   test("reopens declared inherited Memory and revalidates it before rewrite", async () => {
     const changedDependency = {
       ...dependency,

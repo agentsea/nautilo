@@ -99,20 +99,25 @@ function memoryActiveWork(status: MemoryAdminStatus): number {
 }
 
 export function summarizeStenographer(status: StenographerAdminStatus): RecoverySummary {
+  const held = status.disabledSourceOwnerRooms ?? 0;
+  const counts = held > 0
+    ? `${held.toLocaleString()} ${held === 1 ? "Room is" : "Rooms are"} waiting for a disabled source owner. Journal extraction resumes when source access is restored.`
+    : undefined;
   const staleAuthorizedSourceRooms = status.staleAuthorizedSourceRooms ?? 0;
   if (staleAuthorizedSourceRooms > 0) {
     return {
-      state: "needs_attention",
+      state: "needs_attention", ...(counts ? { counts } : {}),
       detail: `${staleAuthorizedSourceRooms.toLocaleString()} ${staleAuthorizedSourceRooms === 1 ? "Room needs" : "Rooms need"} a fresh Journal compaction check. The inputs or funding evidence changed. Use Recover all memory to authorize eligible inputs.`,
     };
   }
   const unknownOutcome = stenographerHasUnknownOutcome(status);
-  if (unknownOutcome) return { state: "needs_attention", detail: "A journal batch is held because the provider outcome is unknown." };
+  if (unknownOutcome) return { state: "needs_attention", ...(counts ? { counts } : {}), detail: "A journal batch is held because the provider outcome is unknown." };
   if (status.health === "degraded" || status.current.staleLeases > 0 || status.compaction.staleLeases > 0) {
-    return { state: "needs_attention", detail: "Recovery has unresolved failures or stale work. Stenographer details show the blocking stage and reason." };
+    return { state: "needs_attention", ...(counts ? { counts } : {}), detail: "Recovery has unresolved failures or stale work. Stenographer details show the blocking stage and reason." };
   }
   const active = stenographerActiveWork(status);
-  if (active > 0) return { state: "catching_up", detail: "Journal or compaction work is queued, retrying, or processing automatically." };
+  if (active > 0) return { state: "catching_up", ...(counts ? { counts } : {}), detail: "Journal or compaction work is queued, retrying, or processing automatically." };
+  if (counts) return { state: "waiting", detail: counts };
   if (status.current.eligibleRooms === 0 || status.current.accumulatingRooms > 0) {
     return { state: "waiting", detail: "Healthy and waiting for enough eligible conversation to process." };
   }
@@ -301,7 +306,7 @@ function OperatorMemoryRecoveryCard({ operatorId }: { operatorId: string | null 
         if (pendingReads.current.get(key) === controller) pendingReads.current.delete(key);
       }
     };
-    void read("stenographer", signal => apiClient.admin.stenographerStatus.get({ includeRecovery: true, includeRecoverySources: true, signal }), value => {
+    void read("stenographer", signal => apiClient.admin.stenographerStatus.get({ includeRecovery: true, includeRecoverySources: true, includeAuthorityHolds: true, signal }), value => {
       const work = observeStenographerActiveWork(value, heldStenographerObservation.current);
       heldStenographerObservation.current = work.observation;
       setSummaries(previous => ({ ...previous, stenographer: {

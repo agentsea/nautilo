@@ -4704,12 +4704,12 @@ export class NautiloApiClient {
       }),
     },
     stenographerStatus: {
-      get: async (options?: { includeRecovery?: boolean; includeRecoverySources?: boolean; signal?: AbortSignal }): Promise<StenographerAdminStatus> => {
+      get: async (options?: { includeRecovery?: boolean; includeRecoverySources?: boolean; includeAuthorityHolds?: boolean; signal?: AbortSignal }): Promise<StenographerAdminStatus> => {
         const includeRecoverySources = options?.includeRecovery === true
           && options.includeRecoverySources === true;
         return this.request<StenographerAdminStatus>({
           path: `/api/admin/stenographer-status${options?.includeRecovery
-            ? `?recovery=1${includeRecoverySources ? "&sources=1" : ""}`
+            ? `?recovery=1${includeRecoverySources ? "&sources=1" : ""}${options.includeAuthorityHolds ? "&holds=1" : ""}`
             : ""}`,
           schema: stenographerAdminStatusSchema,
           ...(options?.signal === undefined ? {} : { signal: options.signal }),

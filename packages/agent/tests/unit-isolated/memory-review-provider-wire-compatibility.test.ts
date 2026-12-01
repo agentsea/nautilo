@@ -4,6 +4,9 @@
  * production content.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { HumanMessage } from "@langchain/core/messages";
 import type { StructuredTool } from "@langchain/core/tools";
 import type { MemoryAccessEnvelope } from "@nautilo/trust";
@@ -82,8 +85,10 @@ const { invokeChatModelWithFallback } = await import("../../src/utils/chat-model
 
 const priorFetch = globalThis.fetch;
 const priorEnv = Object.fromEntries([
+  "NAUTILO_VENICE_MODELS_CACHE_PATH",
   "OPENAI_API_KEY", "VENICE_API_KEY", "SURPLUS_API_KEY", "NAUTILO_TEST_MODE",
 ].map((key) => [key, process.env[key]]));
+let catalogDirectory: string | undefined;
 let uninstallAttemptOwner: (() => void) | undefined;
 
 function responseUsage() {
@@ -261,6 +266,15 @@ beforeAll(async () => {
   process.env["VENICE_API_KEY"] = "synthetic-venice-key";
   process.env["SURPLUS_API_KEY"] = "synthetic-surplus-key";
   delete process.env["NAUTILO_TEST_MODE"];
+  // A background catalog refresh would consume the first scripted model response.
+  catalogDirectory = await mkdtemp(join(tmpdir(), "nautilo-review-catalog-"));
+  const catalogPath = join(catalogDirectory, "venice.json");
+  await writeFile(catalogPath, JSON.stringify({
+    fetchedAt: new Date().toISOString(),
+    complete: true,
+    models: { "minimax-m3-preview": { type: "text", capabilities: { tools: true, reasoning: true } } },
+  }));
+  process.env["NAUTILO_VENICE_MODELS_CACHE_PATH"] = catalogPath;
   await installSurplusCatalogFixture();
   uninstallAttemptOwner = installPersonalLlmAttemptOwner({
     ownerToken: "99999999-9999-4999-8999-999999999999",
@@ -285,7 +299,7 @@ beforeEach(() => {
 
 afterEach(() => { globalThis.fetch = priorFetch; });
 
-afterAll(() => {
+afterAll(async () => {
   globalThis.fetch = priorFetch;
   uninstallAttemptOwner?.();
   resetSurplusModelCatalog();
@@ -294,6 +308,7 @@ afterAll(() => {
     else process.env[key] = value;
   }
   mock.restore();
+  if (catalogDirectory) await rm(catalogDirectory, { recursive: true, force: true });
 });
 
 describe("Memory review provider wire compatibility", () => {

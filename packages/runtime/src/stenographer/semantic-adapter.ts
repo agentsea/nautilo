@@ -205,19 +205,40 @@ export async function runExtractionModel(input: {
   invoke: StenographerModelInvoker;
 }): Promise<ExtractionModelResult> {
   const prepared = extractionInputs(input.claim);
+  const projection = prepareStenographerExtractionEvidence(prepared.snapshot);
+  if (!projection.ok) {
+    return { ok: false, errorCode: "input_too_large", attempts: 0 };
+  }
+  const visibleSources = new Set(
+    projection.visibleReferences.map((reference) => reference.localReference),
+  );
+  const visibleEvents = new Set(
+    projection.modelExposure.visibleEventReferences,
+  );
+  const mappingContext: ProposalMappingContext = {
+    ...prepared.mappingContext,
+    visibleSourceReferences:
+      prepared.mappingContext.visibleSourceReferences.filter((source) =>
+        visibleSources.has(source.localReference)
+      ),
+    visibleEventReferences:
+      prepared.mappingContext.visibleEventReferences.filter((event) =>
+        visibleEvents.has(event.localReference)
+      ),
+  };
   const result = await runStenographerExtraction({
     snapshot: prepared.snapshot,
     invoke: input.invoke,
     allowOutputRepair: input.claim.manualModelRecoveryId === undefined,
     validateProposal: (proposal) => {
-      const mapped = mapStenographerProposal(proposal, prepared.mappingContext);
+      const mapped = mapStenographerProposal(proposal, mappingContext);
       return mapped.ok ? { ok: true } : mapped;
     },
   });
   if (!result.ok) return result;
   const mapped = mapStenographerProposal(
     result.proposal,
-    prepared.mappingContext,
+    mappingContext,
   );
   if (!mapped.ok) {
     return { ok: false, errorCode: "invalid_output", attempts: result.attempts };
@@ -348,6 +369,6 @@ export function extractionModelExposureDependencies(claim: ExtractionClaim): rea
   const { snapshot } = extractionInputs(claim);
   const projection = prepareStenographerExtractionEvidence(snapshot);
   if (!projection.ok || !snapshot.hasConversationalContent) return undefined;
-  return resolveExtractionModelExposure(claim, { ...projection.modelExposure, latestRollupIncluded: snapshot.latestRollup !== null, visibleEventReferences: snapshot.visibleEvents.map(event => event.localReference) });
+  return resolveExtractionModelExposure(claim, projection.modelExposure);
 }
 export function compactionModelExposureDependencies(claim: Pick<CompactionClaim, "plan" | "previousRollup">): readonly DurableModelExposureDependency[] | undefined { return resolveCompactionModelExposure(claim, claim.plan.modelExposure); }

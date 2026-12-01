@@ -296,6 +296,7 @@ implements GroundedDependencyLossPort {
     >();
     let lost = 0;
     let recomputeWithoutHistoricalExposure = false;
+    let hasUnrenderableSemanticSupport = false;
 
     const validateCurrentRecord = async (
       exposure: Extract<DurableModelExposureDependency, { kind: "record" }>,
@@ -540,6 +541,23 @@ implements GroundedDependencyLossPort {
         await this.ports.invalidation.admit({ dependency, reason: "changed" });
         return "lost";
       }
+      if (exact.status === "verified") {
+        // The source owner proved this exact coordinate is still intact without
+        // returning a body beyond the model-input bound. That is sufficient to
+        // settle an otherwise unchanged repair. A structural source cannot
+        // ground a replacement unless its content is actually presented; an
+        // exposure-only source is omitted if some independent loss requires a
+        // fresh replacement from the remaining renderable structural support.
+        if (semanticSupport) {
+          hasUnrenderableSemanticSupport = true;
+          exposureIdentities.add(identity);
+          if (!remainingSourceDependencies.some(
+            (source) => source.sourceKind === dependency.sourceKind
+              && source.logicalSourceRef === dependency.logicalSourceRef,
+          )) remainingSourceDependencies.push(dependency);
+        }
+        return "available";
+      }
       if (semanticSupport && !remainingSourceDependencies.some(
         (source) => source.sourceKind === dependency.sourceKind
           && source.logicalSourceRef === dependency.logicalSourceRef,
@@ -712,6 +730,7 @@ implements GroundedDependencyLossPort {
     ) return recomputeWithoutHistoricalExposure
       ? { status: "unavailable" }
       : { status: "total_loss" };
+    if (hasUnrenderableSemanticSupport) return { status: "unavailable" };
     for (const revalidate of evidenceRevalidations.values()) {
       input.signal?.throwIfAborted();
       if (!await revalidate(input.binding.invocationAudience)) {

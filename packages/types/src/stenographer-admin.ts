@@ -30,6 +30,7 @@ export const stenographerAdminStatusSchema = z
     health: z.enum(["healthy", "delayed", "degraded"]),
     unresolvedProviderOutcomes: nonNegativeInteger.optional(),
     staleAuthorizedSourceRooms: nonNegativeInteger.optional(),
+    disabledSourceOwnerRooms: nonNegativeInteger.optional(),
     current: z
       .object({
         eligibleRooms: nonNegativeInteger,

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   COMPACTION_CONTRACT,
+  countCodePoints,
   EXTRACTION_CONTRACT,
   planStenographerCompaction,
   projectStenographerEvidence,
@@ -135,6 +136,8 @@ describe("shared Stenographer extraction", () => {
       currentRowPositions: [0],
       priorRowPositions: [],
       journalContextIncluded: true,
+      latestRollupIncluded: false,
+      visibleEventReferences: [],
     });
     expect(projected.omittedEvidenceRowCount).toBe(1);
     expect(projected.omittedPriorContextRowCount).toBe(1);
@@ -188,7 +191,7 @@ describe("shared Stenographer extraction", () => {
       },
     });
     expect(result).toMatchObject({ ok: true, attempts: 2 });
-    expect(prompts[1]).toContain("invalid (source_cross_room)");
+    expect(prompts[1]).toContain("previous response was invalid");
     expect(signals).toEqual([controller.signal, controller.signal]);
   });
 
@@ -239,6 +242,60 @@ describe("shared Stenographer extraction", () => {
       caught = error;
     }
     expect(caught).toBe(failure);
+  });
+
+  test("bounds an oversized rebuild journal and rejects omitted event references", async () => {
+    const visibleEvents = Array.from({ length: 368 }, (_, index) => ({
+      localReference: `E${index + 1}`,
+      kind: "fact",
+      statement: `journal event ${index + 1}: ${"x".repeat(190)}`,
+      active: true,
+    }));
+    const oversizedSnapshot: StenographerExtractionSnapshot = {
+      priorRows: Array.from({ length: 10 }, (_, index) => ({
+        createdAt: new Date(`2026-08-01T11:${String(index).padStart(2, "0")}:00.000Z`),
+        role: "assistant",
+        displayLabel: "Agent: Ada",
+        text: `prior context ${index}`,
+      })),
+      rows: [{
+        createdAt: new Date("2026-08-01T12:00:00.000Z"),
+        role: "user",
+        displayLabel: "Human: Casey",
+        text: "A new fact that must advance the rebuild range.",
+        conversationalBoundary: true,
+      }],
+      latestRollup: "Current cumulative state.",
+      visibleEvents,
+      hasConversationalContent: true,
+    };
+    const prompts: string[] = [];
+    const result = await runStenographerExtraction({
+      snapshot: oversizedSnapshot,
+      invoke: (prompt) => {
+        prompts.push(prompt);
+        return Promise.resolve(JSON.stringify({
+          operations: prompts.length === 1
+            ? [{
+                op: "resolve",
+                eventSequence: "E1",
+                statement: "Attempt to target omitted context.",
+                sourceMessageIds: ["M1"],
+              }]
+            : [],
+        }));
+      },
+    });
+
+    expect(result).toMatchObject({ ok: true, attempts: 2 });
+    if (!result.ok) return;
+    expect(result.inputCodePoints).toBeLessThanOrEqual(80_000);
+    expect(countCodePoints(prompts[0]!)).toBeLessThanOrEqual(80_000);
+    expect(countCodePoints(prompts[1]!)).toBeLessThanOrEqual(80_000);
+    expect(prompts[0]).not.toContain("E1 | fact |");
+    expect(prompts[0]).toContain("E368 | fact |");
+    expect(result.modelExposure?.visibleEventReferences).not.toContain("E1");
+    expect(result.modelExposure?.visibleEventReferences).toContain("E368");
   });
 });
 

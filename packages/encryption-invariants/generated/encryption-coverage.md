@@ -52,13 +52,13 @@ Baseline debt blocks applicable release claims.
 | migrations | Current columns | 3380 |
 | migrations | Historical created tables | 263 |
 | migrations | Historical dropped tables | 21 |
-| database writers | Total | 1769 |
+| database writers | Total | 1770 |
 | database writers | Inserts | 556 |
-| database writers | Updates | 994 |
+| database writers | Updates | 995 |
 | database writers | Deletes | 200 |
 | database writers | Unresolved SQL | 19 |
 | database writers | Raw SQL | 176 |
-| database writers | Fingerprint | `4585f8737b137042c41ca398baa6232019223e0442c73dc8ff027fb74792bb0d` |
+| database writers | Fingerprint | `2b430e2828a4eb1f17b37df42f8ffe4d99584e9f04be1b7aad53acafb8118515` |
 | database writers | Audit errors | 0 |
 | DTO | Observations | 932 |
 | DTO | Declarations | 932 |
@@ -3007,7 +3007,7 @@ Baseline debt blocks applicable release claims.
 | `db.personal-memory-funding.journal-compaction-known-nonusable` | db | `public.room_journal_state.compaction_last_attempt_known_nonusable` | bounded_metadata | packages/runtime | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-personal-memory-funding-security.test.ts`<br>`packages/runtime/tests/unit/stenographer-repository-parameters.test.ts`<br>`packages/db/tests/unit/room-journal-funding-schema.test.ts` |
 | `db.main-2026-09-12.stenographer-authorization-wait.2` | db | `public.room_journal_state.extraction_authorization_wait_lane` | bounded_metadata | packages/lattice-bridge | not_applicable | `packages/db/tests/unit/room-journal-state.test.ts`<br>`packages/lattice-bridge/tests/unit/postgres-stenographer-authorization-wait.test.ts` |
 | `db.main-2026-09-12.stenographer-authorization-wait.3` | db | `public.room_journal_state.extraction_authorization_waiting_since` | bounded_metadata | packages/lattice-bridge | not_applicable | `packages/db/tests/unit/room-journal-state.test.ts`<br>`packages/lattice-bridge/tests/unit/postgres-stenographer-authorization-wait.test.ts` |
-| `db.manual-memory-recovery.journal-scan.1` | db | `public.room_journal_state.extraction_scan_progress` | bounded_metadata | packages/runtime | not_applicable | `packages/runtime/tests/unit/stenographer-repository-parameters.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.journal-scan.1` | db | `public.room_journal_state.extraction_scan_progress` | bounded_metadata | packages/runtime | not_applicable | `packages/runtime/tests/unit/stenographer-repository-parameters.test.ts`<br>`packages/runtime/tests/integration/m230-journal-rebuild.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.public.room-journal-state.rebuild-generation` | db | `public.room_journal_state.rebuild_generation` | bounded_metadata | packages/runtime | not_applicable | `packages/encryption-invariants/tests/integration/wave-4-security-decisions.test.ts` |
 | `db.public.room-journal-state.rebuild-requested-at` | db | `public.room_journal_state.rebuild_requested_at` | bounded_metadata | packages/runtime | not_applicable | `packages/encryption-invariants/tests/integration/wave-4-security-decisions.test.ts` |
 | `db.public.room-journal-state.rebuild-target-message-id` | db | `public.room_journal_state.rebuild_target_message_id` | bounded_metadata | packages/runtime | not_applicable | `packages/encryption-invariants/tests/integration/wave-4-security-decisions.test.ts` |
