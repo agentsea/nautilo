@@ -53,6 +53,7 @@
     "@langchain/openai": "1.4.5",
     "@modelcontextprotocol/sdk": "1.32.0",
     "body-parser": "2.4.0",
+    "cross-spawn": "7.1.0",
     "hono": "4.12.34",
     "jose": "6.2.3",
     "proxy-addr": "2.0.8",
