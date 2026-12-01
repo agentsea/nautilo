@@ -462,7 +462,9 @@ CrossRoomMemoryOpenPort, DeclaredInheritedMemorySourceReadPort {
       || (dependency.observedRevision ?? "0") !== String(row.contentRevision)
       || dependency.observedContentFingerprint !== this.ports.fingerprints.memory(row)
     ) return { status: "changed" };
-    if (bytes(row.content) > maximumBytes) return { status: "unavailable" };
+    if (bytes(row.content) > maximumBytes) {
+      return { status: "verified", kind: "memory" };
+    }
     return { status: "available", kind: "memory", content: row.content };
   }
 
@@ -484,7 +486,9 @@ CrossRoomMemoryOpenPort, DeclaredInheritedMemorySourceReadPort {
       dependency.observedRevision !== String(row.editRevision)
       || dependency.observedContentFingerprint !== reflectionMessageSourceFingerprint(row)
     ) return { status: "changed" };
-    if (bytes(row.content) > maximumBytes) return { status: "unavailable" };
+    if (bytes(row.content) > maximumBytes) {
+      return { status: "verified", kind: "message" };
+    }
     return { status: "available", kind: "message", content: row.content };
   }
 }

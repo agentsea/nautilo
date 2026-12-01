@@ -961,7 +961,9 @@ export async function createProductionReflectionMemoryRuntime(
                 returnedBytesMaximum: RECORD_SEARCH_POLICY_V1.returnedBytesMaximum,
                 ...(signal === undefined ? {} : { signal }),
               });
-              if (result.status === "available") return "current";
+              if (result.status === "available" || result.status === "verified") {
+                return "current";
+              }
               await invalidation.admit({
                 dependency,
                 reason: result.status === "changed" ? "changed" : "unavailable",

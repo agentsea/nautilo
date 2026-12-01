@@ -405,6 +405,49 @@ describe("selected Room-local Memory and Message source adapter", () => {
     })).toEqual({ status: "unavailable" });
   });
 
+  test("verifies an intact oversized Message without returning its body", async () => {
+    const content = "x".repeat(8_193);
+    const row = {
+      id: 42,
+      roomId: ROOM,
+      namespaceId: NAMESPACE,
+      content,
+      editRevision: 7,
+    } as const;
+    const dependency = {
+      sourceKind: "message",
+      logicalSourceRef: "message:42",
+      observedRevision: "7",
+      observedContentFingerprint: messageFingerprint(content, 7),
+      terminalAuthorityLeafHandle: NAMESPACE,
+      authorityBearing: true,
+    } as const;
+    const source = adapter({ ordinary: queries({ readMessage: async () => row }) });
+    expect(await source.readExact({
+      dependency,
+      evidenceBindingRef: BINDING,
+      returnedBytesMaximum: 8_192,
+    })).toEqual({ status: "verified", kind: "message" });
+    expect(await source.readExact({
+      dependency: { ...dependency, observedRevision: "6" },
+      evidenceBindingRef: BINDING,
+      returnedBytesMaximum: 8_192,
+    })).toEqual({ status: "changed" });
+    expect(await adapter({ ordinary: queries({
+      readMessage: async () => ({ ...row, content: `${content}changed` }),
+    }) }).readExact({
+      dependency,
+      evidenceBindingRef: BINDING,
+      returnedBytesMaximum: 8_192,
+    })).toEqual({ status: "changed" });
+    expect(await adapter({ ordinary: queries({ readMessage: async () => null }) })
+      .readExact({
+        dependency,
+        evidenceBindingRef: BINDING,
+        returnedBytesMaximum: 8_192,
+      })).toEqual({ status: "unavailable" });
+  });
+
   test("never falls back to ordinary bytes in selected protected mode", async () => {
     let ordinaryReads = 0;
     let protectedReads = 0;

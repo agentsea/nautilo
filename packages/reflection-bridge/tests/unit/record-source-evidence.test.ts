@@ -45,4 +45,18 @@ describe("exact Record source evidence", () => {
     })).toEqual({ status: "unavailable", reason: "source_changed" });
     expect(admitted).toEqual([{ dependency, reason: "changed" }]);
   });
+
+  test("reports capacity without invalidating an exact oversized source", async () => {
+    const admitted: unknown[] = [];
+    const reader = new ExactRecordSourceEvidenceReader({
+      source: { async readExact() { return { status: "verified", kind: "message" }; } },
+      invalidation: { async admit(input) { admitted.push(input); } },
+    });
+    expect(await reader.read({
+      sourceDependency: dependency,
+      evidenceBindingRef: "binding",
+      returnedBytesRemaining: 1_024,
+    })).toEqual({ status: "unavailable", reason: "capacity_exceeded" });
+    expect(admitted).toEqual([]);
+  });
 });
