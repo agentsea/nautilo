@@ -20,11 +20,19 @@ export type HtmlTextRun = {
 export type HtmlDeletableBlockKind = "paragraph" | "heading";
 export type HtmlTextRegion = { id: string; tagName: string; label: string; text: string; runs: HtmlTextRun[];
   deletableBlock?: { kind: HtmlDeletableBlockKind; startOffset: number; endOffset: number; wholeRegion: boolean } };
-export type HtmlTextModel = { source: string; regions: HtmlTextRegion[]; previewHtml: string; blockedReason?: string };
+export type HtmlElementTarget = { start: number; end: number; label: string };
+export type HtmlTextModel = { elements: Map<number, HtmlElementTarget>; source: string; regions: HtmlTextRegion[]; previewHtml: string; blockedReason?: string };
 export type HtmlTextEditResult = { ok: true; source: string; changedRunIds: string[] } | { ok: false; reason: string };
 
 const HTML_NAMESPACE = "http://www.w3.org/1999/xhtml" as HtmlElement["namespaceURI"];
 const BLOCK_TAGS = new Set(["p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "td", "th", "caption", "figcaption", "pre", "blockquote", "address", "div", "section", "article", "main", "aside", "header", "footer", "body", "dt", "dd"]);
+// Offer source-backed content units. Inline typography and individual SVG
+// drawing commands belong to their enclosing link, text block, or graphic.
+const ELEMENT_LABELS: Record<string, string> = {
+  a: "Link", figure: "Figure", svg: "Graphic", img: "Image", picture: "Picture", video: "Video", audio: "Audio",
+  div: "Group", aside: "Aside", section: "Section", article: "Article", ul: "List", ol: "List",
+  table: "Table", hr: "Divider", dl: "Description list",
+};
 const OMIT_TEXT = new Set(["head", "script", "style", "template", "noscript", "iframe", "object", "embed", "textarea", "select", "button", "input", "svg", "math", "xmp", "plaintext", "noembed", "noframes"]);
 const EMPTY_TEXT_BLOCKS = new Set(["p", "h1", "h2", "h3", "h4", "h5", "h6", "td", "th", "li", "caption", "figcaption", "dt", "dd", "pre", "blockquote", "address"]);
 const INLINE_BOUNDARIES = new Set(["br", "hr", "img", "picture", "video", "audio", "canvas"]);
@@ -245,6 +253,7 @@ export function buildHtmlTextModel(source: string, options: { previewCsp?: strin
     : ambiguous ? "This HTML has overlapping recovered text locations. Use Source to edit it without guessing which bytes to replace." : undefined;
   if (blockedReason) regions.length = 0;
   // Preview markers are authored by us, never accepted from the input HTML.
+  const elements = new Map<number, HtmlElementTarget>();
   const sanitize = (node: HtmlNode) => {
     if (!("childNodes" in node)) return;
     const children: DefaultTreeAdapterMap["childNode"][] = [];
@@ -259,6 +268,13 @@ export function buildHtmlTextModel(source: string, options: { previewCsp?: strin
         });
         if (["input", "button", "select", "textarea"].includes(child.tagName)) child.attrs.push({ name: "disabled", value: "" });
         if (child.sourceCodeLocation?.startTag) child.attrs.push({ name: "data-nautilo-html-source", value: String(child.sourceCodeLocation.startTag.startOffset) });
+        const location = child.sourceCodeLocation;
+        const label = Object.hasOwn(ELEMENT_LABELS, child.tagName) ? ELEMENT_LABELS[child.tagName] : LABELS[child.tagName];
+        if (!blockedReason && typeof label === "string" && location?.startTag &&
+          (location.endTag || ["img", "hr", "p", "li", "dt", "dd", "td", "th"].includes(child.tagName)) &&
+          location.endOffset >= location.startTag.endOffset) {
+          elements.set(location.startOffset, { start: location.startOffset, end: location.endOffset, label });
+        }
         sanitize(child);
         if (child.tagName === "form") {
           child.childNodes.forEach(grandchild => { grandchild.parentNode = node; children.push(grandchild); });
@@ -319,7 +335,7 @@ export function buildHtmlTextModel(source: string, options: { previewCsp?: strin
     trusted.forEach(node => { node.parentNode = head; });
     head.childNodes.unshift(...trusted);
   }
-  return { source, regions, previewHtml: serialize(tree), ...(blockedReason ? { blockedReason } : {}) };
+  return { source, elements, regions, previewHtml: serialize(tree), ...(blockedReason ? { blockedReason } : {}) };
 }
 
 /** Patch original text nodes; do not parse/serialize the entire document on save. */

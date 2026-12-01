@@ -7,6 +7,8 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Find text in the visual HTML editor, including labels in inline charts. Use Select element and the trash button to remove a link, figure, or enclosing group, with Undo.
+
 - Update process-spawning dependencies to the patched cross-spawn 7.1.0 release.
 
 - Delete a heading with the HTML text editor’s trash button and restore it with Undo.
