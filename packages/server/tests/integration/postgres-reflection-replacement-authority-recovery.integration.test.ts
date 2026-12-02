@@ -1,8 +1,17 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { expect, test } from "bun:test";
 import {
+  actors,
   getSharedDirectDb,
   createPostgresJsBridgeConnection,
+  eq,
+  namespaces,
+  reflectionRecordSemanticWork,
+  rooms,
+  serverAdmission,
+  sessionMessages,
+  sessions,
+  users,
 } from "@nautilo/db";
 import { bootstrapTestDbInstance } from "@nautilo/db/testing";
 import type {
@@ -28,6 +37,7 @@ import {
 import {
   createCanonicalRecordAccessAudience,
   createCanonicalSameRoomBindingPorts,
+  REFLECTION_SEMANTIC_RUNTIME_POLICY_V1,
 } from "@nautilo/runtime";
 
 test("a live parent cold-proves a large exact successor without reviving its quarantined job", async () => {
@@ -57,70 +67,78 @@ test("a live parent cold-proves a large exact successor without reviving its qua
   const recordState = new PostgresGroundedDependencyRecordState(handle);
   const createdRecordRefs: string[] = [];
   let ownerId: string | undefined;
+  let humanActorId: string | undefined;
   let accessRoomId: string | undefined;
   let namespaceId: string | undefined;
+  let sessionId: string | undefined;
+  let messageId: number | undefined;
 
   try {
-    const identity = await handle.transaction(async tx => {
-      const [owner] = await tx.query<{ id: string }>(
-        `INSERT INTO users (name, email, handle)
-         VALUES ('Replacement authority fixture', $1, $2)
-         RETURNING id`,
-        [`${prefix}@integration.test`, `replacement_${suffix.replaceAll("-", "").slice(0, 18)}`],
-      );
+    const identity = await db.transaction(async tx => {
+      const [owner] = await tx.insert(users).values({
+        name: "Replacement authority fixture",
+        email: `${prefix}@integration.test`,
+        handle: `replacement_${suffix.replaceAll("-", "").slice(0, 18)}`,
+      }).returning({ id: users.id });
       if (owner === undefined) throw new Error("fixture owner was not created");
-      const [actor] = await tx.query<{ id: string }>(
-        `INSERT INTO actors (owner_id, display_name, kind)
-         VALUES ($1, 'Replacement authority fixture', 'user')
-         RETURNING id`,
-        [owner.id],
-      );
+      const [actor] = await tx.insert(actors).values({
+        ownerId: owner.id,
+        displayName: "Replacement authority fixture",
+        kind: "user",
+      }).returning({ id: actors.id });
       if (actor === undefined) throw new Error("fixture actor was not created");
-      await tx.query(
-        `INSERT INTO server_admission (user_id, admitted)
-         VALUES ($1, true)
-         ON CONFLICT (user_id) DO UPDATE SET admitted = true`,
-        [owner.id],
-      );
+      await tx.insert(serverAdmission).values({
+        userId: owner.id,
+        admitted: true,
+      });
       const namespace = randomUUID();
       const room = randomUUID();
-      await tx.query(
-        `INSERT INTO namespaces (id, scope, label)
-         VALUES ($1, 'integration', $2)`,
-        [namespace, prefix],
-      );
-      await tx.query(
-        `INSERT INTO rooms (
-           id, owner_id, type, label, graph_thread_id, namespace_id,
-           human_actor_ids, kind
-         ) VALUES ($1, $2, 'shared', $3, $3, $4, $5::uuid[], 'access')`,
-        [room, owner.id, prefix, namespace, [actor.id]],
-      );
-      const sessionId = randomUUID();
-      await tx.query(
-        `INSERT INTO sessions (id, thread_id, owner_id, room_id, message_count)
-         VALUES ($1, $2, $3, $4, 1)`,
-        [sessionId, prefix, owner.id, room],
-      );
-      const [message] = await tx.query<{ id: number }>(
-        `INSERT INTO session_messages (
-           session_id, role, content, fingerprint, human_turn_id
-         ) VALUES ($1, 'user', $2, $3, $3)
-         RETURNING id`,
-        [sessionId, "Exact replacement source evidence.", prefix],
-      );
+      await tx.insert(namespaces).values({
+        id: namespace,
+        scope: "integration",
+        label: prefix,
+      });
+      await tx.insert(rooms).values({
+        id: room,
+        ownerId: owner.id,
+        type: "shared",
+        label: prefix,
+        graphThreadId: prefix,
+        namespaceId: namespace,
+        humanActorIds: [actor.id],
+        kind: "access",
+      });
+      const fixtureSessionId = randomUUID();
+      await tx.insert(sessions).values({
+        id: fixtureSessionId,
+        threadId: prefix,
+        ownerId: owner.id,
+        roomId: room,
+        messageCount: 1,
+      });
+      const [message] = await tx.insert(sessionMessages).values({
+        sessionId: fixtureSessionId,
+        role: "user",
+        content: "Exact replacement source evidence.",
+        fingerprint: prefix,
+        humanTurnId: prefix,
+      }).returning({ id: sessionMessages.id });
       if (message === undefined) throw new Error("fixture message was not created");
       return {
         ownerId: owner.id,
         humanActorId: actor.id,
         namespaceId: namespace,
         accessRoomId: room,
+        sessionId: fixtureSessionId,
         messageId: message.id,
       };
     }, { isolationLevel: "serializable" });
     ownerId = identity.ownerId;
+    humanActorId = identity.humanActorId;
     accessRoomId = identity.accessRoomId;
     namespaceId = identity.namespaceId;
+    sessionId = identity.sessionId;
+    messageId = identity.messageId;
     const binding = `journal:namespace:${identity.namespaceId}:ordinary:v1`;
     const envelope = (
       recordRef: string,
@@ -225,24 +243,31 @@ test("a live parent cold-proves a large exact successor without reviving its qua
     })).toBe("applied");
 
     const parentLease = randomUUID();
-    await handle.query(
-      `INSERT INTO reflection_record_semantic_work (
-         record_id, generation, completed_generation, change_reason, stage,
-         state, claim_generation, attempt_count, lease_token, lease_expires_at
-       ) VALUES ($1, 1, 0, 'dependency_lost', 'organization', 'claimed',
-                 1, 1, $2, now() + interval '10 minutes')`,
-      [parentRef, parentLease],
-    );
-    await handle.query(
-      `INSERT INTO reflection_record_semantic_work (
-         record_id, generation, completed_generation, change_reason, stage,
-         state, attempt_count, quarantine_round, failure_code, failure_detail,
-         recover_after
-       ) VALUES ($1, 8, 0, 'dependency_lost', 'organization', 'quarantined',
-                 8, 8, 'candidate_unavailable', 'candidate_selection_invalid',
-                 now() + interval '1 day')`,
-      [replacementRef],
-    );
+    await db.insert(reflectionRecordSemanticWork).values({
+      recordId: parentRef,
+      generation: 1,
+      completedGeneration: 0,
+      changeReason: "dependency_lost",
+      stage: "organization",
+      state: "claimed",
+      claimGeneration: 1,
+      attemptCount: 1,
+      leaseToken: parentLease,
+      leaseExpiresAt: new Date(Date.now() + 10 * 60_000),
+    });
+    await db.insert(reflectionRecordSemanticWork).values({
+      recordId: replacementRef,
+      generation: 8,
+      completedGeneration: 0,
+      changeReason: "dependency_lost",
+      stage: "organization",
+      state: "quarantined",
+      attemptCount: 8,
+      quarantineRound: 8,
+      failureCode: "candidate_unavailable",
+      failureDetail: "candidate_selection_invalid",
+      recoverAfter: new Date(Date.now() + 24 * 60 * 60_000),
+    });
     const parentClaim: DurableSleepClaim = {
       logicalObjectRef: parentRef,
       recordRef: parentRef,
@@ -338,7 +363,7 @@ test("a live parent cold-proves a large exact successor without reviving its qua
         claim: parentClaim,
         record: openedParent.record,
         binding: bindingValue,
-        maxVisitedRecords: 512,
+        maxVisitedRecords: REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.budget.hierarchy.maxVisitedRecords,
       });
       polls += 1;
       if (decision.status === "partial_loss") break;
@@ -355,20 +380,18 @@ test("a live parent cold-proves a large exact successor without reviving its qua
       recordLifecycle: "current",
       terminalAuthorityLeafHandles: [identity.namespaceId],
     });
-    const [quarantined] = await handle.query<{
-      generation: number;
-      state: string;
-      failure_detail: string;
-    }>(
-      `SELECT generation, state, failure_detail
-         FROM reflection_record_semantic_work
-        WHERE record_id = $1`,
-      [replacementRef],
-    );
+    const [quarantined] = await db.select({
+      generation: reflectionRecordSemanticWork.generation,
+      state: reflectionRecordSemanticWork.state,
+      failureDetail: reflectionRecordSemanticWork.failureDetail,
+    }).from(reflectionRecordSemanticWork).where(eq(
+      reflectionRecordSemanticWork.recordId,
+      replacementRef,
+    ));
     expect(quarantined).toEqual({
       generation: 8,
       state: "quarantined",
-      failure_detail: "candidate_selection_invalid",
+      failureDetail: "candidate_selection_invalid",
     });
 
     const invalidRetiredRef = `${prefix}:invalid-retired`;
@@ -383,14 +406,18 @@ test("a live parent cold-proves a large exact successor without reviving its qua
       { recordRef: invalidRetiredRef, relation: "resolves" },
     );
     const invalidLease = randomUUID();
-    await handle.query(
-      `INSERT INTO reflection_record_semantic_work (
-         record_id, generation, completed_generation, change_reason, stage,
-         state, claim_generation, attempt_count, lease_token, lease_expires_at
-       ) VALUES ($1, 1, 0, 'dependency_lost', 'organization', 'claimed',
-                 1, 1, $2, now() + interval '10 minutes')`,
-      [invalidParentRef, invalidLease],
-    );
+    await db.insert(reflectionRecordSemanticWork).values({
+      recordId: invalidParentRef,
+      generation: 1,
+      completedGeneration: 0,
+      changeReason: "dependency_lost",
+      stage: "organization",
+      state: "claimed",
+      claimGeneration: 1,
+      attemptCount: 1,
+      leaseToken: invalidLease,
+      leaseExpiresAt: new Date(Date.now() + 10 * 60_000),
+    });
     const invalidClaim: DurableSleepClaim = {
       ...parentClaim,
       logicalObjectRef: invalidParentRef,
@@ -434,7 +461,7 @@ test("a live parent cold-proves a large exact successor without reviving its qua
         claim: invalidClaim,
         record: invalidOpened.record,
         binding: bindingValue,
-        maxVisitedRecords: 512,
+        maxVisitedRecords: REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.budget.hierarchy.maxVisitedRecords,
       })).toEqual({ status: "unavailable" });
     }
     expect(invalidProviderCalls).toBe(0);
@@ -443,20 +470,26 @@ test("a live parent cold-proves a large exact successor without reviving its qua
     for (const recordRef of createdRecordRefs) {
       await repository.purge({ recordRef });
     }
-    await handle.query(
-      `DELETE FROM session_messages
-        WHERE session_id IN (SELECT id FROM sessions WHERE thread_id = $1)`,
-      [prefix],
-    );
-    await handle.query("DELETE FROM sessions WHERE thread_id = $1", [prefix]);
+    if (messageId !== undefined) {
+      await db.delete(sessionMessages).where(eq(sessionMessages.id, messageId));
+    }
+    if (sessionId !== undefined) {
+      await db.delete(sessions).where(eq(sessions.id, sessionId));
+    }
     if (accessRoomId !== undefined) {
-      await handle.query("DELETE FROM rooms WHERE id = $1", [accessRoomId]);
+      await db.delete(rooms).where(eq(rooms.id, accessRoomId));
     }
     if (namespaceId !== undefined) {
-      await handle.query("DELETE FROM namespaces WHERE id = $1", [namespaceId]);
+      await db.delete(namespaces).where(eq(namespaces.id, namespaceId));
     }
     if (ownerId !== undefined) {
-      await handle.query("DELETE FROM users WHERE id = $1", [ownerId]);
+      await db.delete(serverAdmission).where(eq(serverAdmission.userId, ownerId));
+    }
+    if (humanActorId !== undefined) {
+      await db.delete(actors).where(eq(actors.id, humanActorId));
+    }
+    if (ownerId !== undefined) {
+      await db.delete(users).where(eq(users.id, ownerId));
     }
   }
 }, 120_000);
