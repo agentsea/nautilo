@@ -98,6 +98,7 @@
     "react-markdown": "10.1.0",
     "react-router-dom": "7.18.2",
     "recharts": "^3.9.2",
+    "remark-breaks": "4.0.0",
     "remark-gfm": "4.0.1",
     "shiki": "4.0.2",
     "three": "0.183.2",
