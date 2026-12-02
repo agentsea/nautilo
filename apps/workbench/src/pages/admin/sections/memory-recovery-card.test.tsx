@@ -728,6 +728,13 @@ describe("MemoryRecoveryCard", () => {
     expect(summarizeStenographer({ ...stenographerFixture(), recentFailures: [{ stage: "extraction", errorCode: "provider_outcome_unknown", occurredAt: "2026-11-27T10:00:00.000Z", attemptCount: 1, modelId: "test:model" }] }).state).toBe("needs_attention");
     expect(summarizeMemory({ ...memoryFixture(), current: { ...memoryFixture().current, blocked: 1 }, recentFailures: [{ phase: "model", code: "provider_outcome_unknown", occurredAt: "2026-11-27T10:00:00.000Z", nextRetryAt: null, retryable: false }] }).state).toBe("needs_attention");
     expect(summarizeStenographer({ ...stenographerFixture(), unresolvedProviderOutcomes: 1 }).state).toBe("needs_attention");
+    const changed = summarizeStenographer({
+      ...stenographerFixture(),
+      unresolvedProviderOutcomes: 0,
+      changedInputHolds: 2,
+    });
+    expect(changed.state).toBe("needs_attention");
+    expect(changed.detail).toContain("2 Journal batches have changed model inputs");
     expect(summarizeReflection({ ...reflectionFixture(), unresolvedProviderOutcomes: 1 }).state).toBe("needs_attention");
     expect(summarizeMemory({ ...memoryFixture(), enabled: false }).state).toBe("paused");
     expect(summarizeReflection({ ...reflectionFixture(), scheduler: { ...reflectionFixture().scheduler, state: "pressure_paused", pauseReason: "repeated_failure" } }).state).toBe("paused");

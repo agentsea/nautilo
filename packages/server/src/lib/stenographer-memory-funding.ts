@@ -1,10 +1,11 @@
-import { acquireEncryptionConsumptionFence, acquireRoomWriteLock, and, eq, gt, inArray, isNull, resolveModelAttemptReplaySafety, roomJournalBatches,
+import { acquireEncryptionConsumptionFence, acquireRoomWriteLock, and, eq, gt, inArray, isNull, resolveFreshJournalAttemptReplaySafety, resolveModelAttemptReplaySafety, roomJournalBatches,
   roomJournalModelRecoveries, roomJournalState,
   sessionMessages, sessions, users, type DirectDatabase,
   type StenographerCompactionAcceptedPlan } from "@nautilo/db";
-import { MemoryProviderOutcomeUnknownError } from "@nautilo/agent";
-import { createRoomSideModelInvoker, extractionModelExposureDependencies, compactionModelExposureDependencies,
+import { getUsageContext, MemoryProviderOutcomeUnknownError } from "@nautilo/agent";
+import { createRoomSideModelInvoker, extractionInputDigest, extractionModelExposureDependencies, compactionModelExposureDependencies,
   resolveAcceptedOrdinaryCompactionCoordinates,
+  resolveCurrentOrdinaryExtractionCoordinates,
   StenographerInputAuthorityUnavailableError,
   type ExtractionClaim, type CompactionClaim, type AdmittedStenographerModel } from "@nautilo/runtime";
 import type { DurableModelExposureDependency, DurableRecordEnvelope } from "@nautilo/reflection/durable";
@@ -132,10 +133,11 @@ export function createStenographerMemoryFunding(input: Common) {
       : undefined;
     const manualRecoveryTarget = async (
       tx: Parameters<Parameters<DirectDatabase["transaction"]>[0]>[0],
-    ): Promise<string | null> => {
+    ): Promise<Readonly<{ targetModelId: string; freshServiceInputs: boolean }> | null> => {
       if (manualRecoveryId === undefined) return null;
       const [recovery] = await tx.select({
         targetModelId: roomJournalModelRecoveries.targetModelId,
+        freshServiceInputs: roomJournalModelRecoveries.freshServiceInputs,
       }).from(roomJournalModelRecoveries).where(and(
         eq(roomJournalModelRecoveries.id, manualRecoveryId),
         eq(roomJournalModelRecoveries.roomId, claim.roomId),
@@ -148,7 +150,7 @@ export function createStenographerMemoryFunding(input: Common) {
       if (!recovery) {
         throw new Error("Manual Journal recovery authorization changed");
       }
-      return recovery.targetModelId;
+      return recovery;
     };
     const assertManualServiceBinding = (
       value: MemoryOperationBinding,
@@ -168,7 +170,10 @@ export function createStenographerMemoryFunding(input: Common) {
       if (lease.length !== 1) throw new Error("Memory processing lease changed");
     };
     const bind = (
-      resolve: (legacyServiceModelId?: string) => Promise<MemoryOperationBinding>,
+      resolve: (
+        legacyServiceModelId?: string,
+        previousServiceBinding?: Extract<MemoryOperationBinding, { kind: "service" }>,
+      ) => Promise<MemoryOperationBinding>,
     ) => input.db.transaction(async tx => {
       const leases = await tx.select({ roomId: roomJournalState.roomId,
         accepted: roomJournalState.compactionAcceptedModelBinding,
@@ -179,8 +184,23 @@ export function createStenographerMemoryFunding(input: Common) {
         const rows = await tx.select({ accepted: roomJournalBatches.acceptedModelBinding }).from(roomJournalBatches)
           .where(and(eq(roomJournalBatches.id, operationKey), eq(roomJournalBatches.roomId, claim.roomId), eq(roomJournalBatches.status, "running"))).for("update").limit(2);
         if (rows.length !== 1) throw new Error("Memory extraction batch changed");
-        const targetModelId = await manualRecoveryTarget(tx);
+        const manualRecovery = await manualRecoveryTarget(tx);
+        const targetModelId = manualRecovery?.targetModelId ?? null;
         if (rows[0]!.accepted !== null) {
+          if (manualRecovery?.freshServiceInputs) {
+            const previous = assertManualServiceBinding(
+              parseMemoryOperationBinding(rows[0]!.accepted),
+              targetModelId,
+            );
+            if (previous.kind !== "service") {
+              throw new Error("Manual Journal recovery binding changed");
+            }
+            const accepted = await resolve(targetModelId!, previous);
+            assertManualServiceBinding(accepted, targetModelId);
+            await tx.update(roomJournalBatches).set({ acceptedModelBinding: accepted })
+              .where(eq(roomJournalBatches.id, operationKey));
+            return accepted;
+          }
           return assertManualServiceBinding(
             parseMemoryOperationBinding(rows[0]!.accepted),
             targetModelId,
@@ -196,15 +216,26 @@ export function createStenographerMemoryFunding(input: Common) {
       const acceptedPlan = "acceptedPlan" in claim
         ? claim.acceptedPlan
         : (() => { throw new TypeError("Memory compaction plan is invalid"); })();
-      const targetModelId = await manualRecoveryTarget(tx);
+      const manualRecovery = await manualRecoveryTarget(tx);
+      const targetModelId = manualRecovery?.targetModelId ?? null;
       if (leases[0]!.accepted !== null) {
         if (!sameCompactionPlan(leases[0]!.acceptedPlan, acceptedPlan)) {
           throw new Error("Memory compaction acceptance changed");
         }
-        return assertManualServiceBinding(
+        const previous = assertManualServiceBinding(
           parseMemoryOperationBinding(leases[0]!.accepted),
           targetModelId,
         );
+        if (!manualRecovery?.freshServiceInputs) return previous;
+        if (previous.kind !== "service") {
+          throw new Error("Manual Journal recovery binding changed");
+        }
+        const accepted = await resolve(targetModelId!, previous);
+        assertManualServiceBinding(accepted, targetModelId);
+        await tx.update(roomJournalState).set({
+          compactionAcceptedModelBinding: accepted,
+        }).where(currentLease());
+        return accepted;
       }
       if (leases[0]!.acceptedPlan !== null) {
         if (targetModelId === null
@@ -316,6 +347,7 @@ export function createStenographerMemoryFunding(input: Common) {
             id: roomJournalModelRecoveries.id,
             rebuildGeneration: roomJournalModelRecoveries.rebuildGeneration,
             authorizedInputDigest: roomJournalModelRecoveries.authorizedInputDigest,
+            authorizedAt: roomJournalModelRecoveries.authorizedAt,
             freshServiceInputs: roomJournalModelRecoveries.freshServiceInputs,
           }).from(roomJournalModelRecoveries).where(and(
             eq(roomJournalModelRecoveries.id, manualRecoveryId),
@@ -331,6 +363,7 @@ export function createStenographerMemoryFunding(input: Common) {
             || recovery.rebuildGeneration !== state.rebuildGeneration) {
             throw new Error("Manual Journal recovery authorization changed");
           }
+          const currentAttemptId = getUsageContext()?.trackedAttemptId;
           if (extraction) {
             const [batch] = await tx.select({
               accepted: roomJournalBatches.acceptedModelBinding,
@@ -346,20 +379,43 @@ export function createStenographerMemoryFunding(input: Common) {
               parseMemoryOperationBinding(batch.accepted),
               admitted.modelId,
             );
-            const currentEvidence = expectedDependencies?.length
+            const currentCoordinates = recovery.freshServiceInputs
+              ? await resolveCurrentOrdinaryExtractionCoordinates(tx, claim.roomId, operationKey)
+              : null;
+            const expectedEvidence = expectedDependencies?.length
               ? await input.classifyCurrentInputs?.(
                   tx,
                   expectedDependencies,
                   claim.roomId,
                 )
               : null;
-            if (currentEvidence === null || currentEvidence === undefined) {
-              // Extraction grants cannot carry replacement digests. Remove
-              // this unspent, source-invalid consent so an expired worker
-              // cannot reclaim it against the old batch prompt.
+            if (!recovery.freshServiceInputs
+              && (expectedEvidence === null || expectedEvidence === undefined)) {
+              // Legacy grants predate extraction digests. Delete only the
+              // exact unspent authorization; a new click must observe the
+              // replacement prompt instead of inheriting this consent.
               await tx.delete(roomJournalModelRecoveries).where(and(
                 eq(roomJournalModelRecoveries.id, manualRecoveryId),
                 eq(roomJournalModelRecoveries.claimLeaseToken, claim.leaseToken),
+                isNull(roomJournalModelRecoveries.spentAt),
+                isNull(roomJournalModelRecoveries.sourceChangedAt),
+              ));
+              return "source_changed" as const;
+            }
+            if (recovery.freshServiceInputs
+              && (expectedEvidence?.kind !== "service"
+                || !expectedDependencies?.length
+                || extractionInputDigest(operationKey, expectedDependencies) !== recovery.authorizedInputDigest
+                || currentCoordinates === null
+                || recovery.authorizedInputDigest === null
+                || currentCoordinates.inputDigest !== recovery.authorizedInputDigest
+              )) {
+              await tx.update(roomJournalModelRecoveries).set({
+                sourceChangedAt: now,
+                replacementInputDigest: currentCoordinates?.inputDigest
+                  ?? recovery.authorizedInputDigest,
+              }).where(and(
+                eq(roomJournalModelRecoveries.id, manualRecoveryId),
                 isNull(roomJournalModelRecoveries.spentAt),
                 isNull(roomJournalModelRecoveries.sourceChangedAt),
               ));
@@ -408,6 +464,38 @@ export function createStenographerMemoryFunding(input: Common) {
               return "source_changed" as const;
             }
           }
+          const replaySafety = await resolveFreshJournalAttemptReplaySafety({
+            roomId: claim.roomId,
+            operationId: operationKey,
+            callType: extraction ? "room_stenographer" : "room_event_compaction",
+            ...(recovery.freshServiceInputs
+              ? { occurredAtOrAfter: recovery.authorizedAt }
+              : { occurredAfter: recovery.authorizedAt }),
+            ...(currentAttemptId === undefined ? {} : {
+              excludeAttemptId: currentAttemptId,
+            }),
+          }, tx);
+          if (replaySafety.decision === "block_unknown") {
+            if (recovery.freshServiceInputs) {
+              await tx.update(roomJournalModelRecoveries).set({
+                sourceChangedAt: now,
+                replacementInputDigest: recovery.authorizedInputDigest,
+              }).where(and(
+                eq(roomJournalModelRecoveries.id, manualRecoveryId),
+                isNull(roomJournalModelRecoveries.spentAt),
+                isNull(roomJournalModelRecoveries.sourceChangedAt),
+              ));
+              return "source_changed" as const;
+            }
+            await tx.delete(roomJournalModelRecoveries).where(and(
+              eq(roomJournalModelRecoveries.id, manualRecoveryId),
+              eq(roomJournalModelRecoveries.claimLeaseToken, claim.leaseToken),
+              eq(roomJournalModelRecoveries.freshServiceInputs, false),
+              isNull(roomJournalModelRecoveries.spentAt),
+              isNull(roomJournalModelRecoveries.sourceChangedAt),
+            ));
+            return "provider_outcome_unknown" as const;
+          }
           // The recovery row lock may have been held while cancellation arrived.
           // Throwing here rolls the transaction back without consuming consent.
           signal?.throwIfAborted();
@@ -430,6 +518,9 @@ export function createStenographerMemoryFunding(input: Common) {
         }, { isolationLevel: "serializable" });
         if (outcome === "source_changed") {
           throw new StenographerInputAuthorityUnavailableError();
+        }
+        if (outcome === "provider_outcome_unknown") {
+          throw new MemoryProviderOutcomeUnknownError();
         }
       })();
       await recoveryDispatch;

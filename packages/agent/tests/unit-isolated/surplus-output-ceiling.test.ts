@@ -103,7 +103,9 @@ describe("Surplus output-ceiling attempt boundary", () => {
       hasDeliveredOutput: () => false,
       beforeProviderDispatch: async () => {
         expect(beginAttempt).toHaveBeenCalledTimes(1);
-        expect(getUsageContext()?.trackedAttemptId).toBeString();
+        const id = beginAttempt.mock.calls[0]?.[0].id;
+        expect(id).toBeString();
+        expect(getUsageContext()?.trackedAttemptId).toBe(id);
       },
       invokeModel: async () => {
         await observedResponse!({

@@ -2850,6 +2850,20 @@
       "when": 1796061637171,
       "tag": "0406_spooky_the_captain",
       "breakpoints": true
+    },
+    {
+      "idx": 407,
+      "version": "7",
+      "when": 1796226022127,
+      "tag": "0407_journal_extraction_recovery_inputs",
+      "breakpoints": true
+    },
+    {
+      "idx": 408,
+      "version": "7",
+      "when": 1796226436174,
+      "tag": "0408_journal_input_evidence_hold",
+      "breakpoints": true
     }
   ]
 }

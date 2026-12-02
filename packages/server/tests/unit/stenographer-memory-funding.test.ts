@@ -1,6 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { MemoryProviderOutcomeUnknownError, type CapabilityFundingSession } from "@nautilo/agent";
-import { roomJournalModelRecoveries, type DirectDatabase } from "@nautilo/db";
+import { llmUsageEvents, roomJournalModelRecoveries, type DirectDatabase } from "@nautilo/db";
 import type { DurableModelExposureDependency, DurableRecordEnvelope } from "@nautilo/reflection/durable";
 import { compactionModelExposureDependencies, createRoomSideModelInvoker, extractionModelExposureDependencies,
   type CompactionClaim, type ExtractionClaim } from "@nautilo/runtime";
@@ -136,10 +136,13 @@ function ordinaryExtractionDatabase(
             id: manualRecovery.id,
             rebuildGeneration: 0,
             authorizedInputDigest: null,
+            authorizedAt: new Date("2026-11-26T12:00:30.000Z"),
             freshServiceInputs: false,
           }]
       : keys.includes("targetModelId") && manualRecovery
         ? [{ targetModelId: manualRecovery.targetModelId }]
+      : keys.length === 1 && fields["id"] === llmUsageEvents.id
+        ? replayRows.map(row => ({ id: row["id"] }))
       : keys.length === 1 && keys[0] === "id" && manualRecovery
         ? [{ id: manualRecovery.id }]
       : keys.includes("attemptOutcome")
@@ -185,8 +188,14 @@ function ordinaryExtractionDatabase(
   const transaction = async <T>(run: (tx: {
     select: typeof select;
     update: typeof update;
+    delete: () => ReturnType<typeof update>;
     execute: () => Promise<unknown>;
-  }) => Promise<T>) => run({ select, update, execute: () => Promise.resolve([]) });
+  }) => Promise<T>) => run({
+    select,
+    update,
+    delete: () => update(roomJournalModelRecoveries),
+    execute: () => Promise.resolve([]),
+  });
   return {
     db: { select, update, transaction } as unknown as DirectDatabase,
     accepted: () => accepted,

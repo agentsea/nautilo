@@ -807,6 +807,7 @@ describe("stenographer postgres-js parameters", () => {
           claimLeaseToken: expiredLease,
         }],
         [], [], // selected Journal context
+        [], // no receipt newer than the recovery observation
         [{ binding: accepted }],
         [],
       ]);

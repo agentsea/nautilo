@@ -2,7 +2,8 @@ import { createHmac } from "node:crypto";
 import type { CapabilityFundingSession, ForegroundChatFundingSession } from "@nautilo/agent";
 import { DurableSleepOrganizationUnavailableError, type OrganizerEvidenceBudget } from "@nautilo/reflection";
 import type { DurableModelExposureDependency } from "@nautilo/reflection/durable";
-import { classifyPersonalMemoryEvidence, assertSamePersonalMemoryEvidence, PersonalMemoryEvidenceChangedError,
+import { classifyPersonalMemoryEvidence, assertSamePersonalMemoryEvidence,
+  MemoryOperationInputCommitmentChangedError, PersonalMemoryEvidenceChangedError,
   type PersonalMemoryEvidencePort } from "@nautilo/reflection-bridge/server";
 import { parseMemoryOperationBinding, type MemoryCapabilityRole, type MemoryOperationBinding } from "@nautilo/types";
 import { createCapabilityFundingSession } from "./capability-funding";
@@ -28,6 +29,23 @@ export interface OpenMemoryOperationInput {
   readonly assertCurrent: () => Promise<void>;
   readonly resolveServiceModel: () => string;
   readonly openHumanSession?: (humanUserId: string, recheck: () => Promise<void>) => CapabilityFundingSession;
+}
+
+export function personalMemoryOperationInputCommitment(input: Readonly<{
+  commitmentKey: Uint8Array;
+  operationKey: string;
+  role: MemoryOperationBinding["role"];
+  dependencies: readonly DurableModelExposureDependency[] | undefined;
+}>): string {
+  if (input.commitmentKey.byteLength < 32) {
+    throw new TypeError("Memory commitment key is unavailable");
+  }
+  return `hmac-sha256:${createHmac("sha256", input.commitmentKey).update(JSON.stringify([
+    "nautilo/memory-operation-input/v1",
+    input.operationKey,
+    input.role,
+    input.dependencies ?? null,
+  ])).digest("base64url")}`;
 }
 export interface AdmittedMemoryOperation {
   readonly binding: MemoryOperationBinding;
@@ -143,9 +161,12 @@ export async function openMemoryOperation(input: OpenMemoryOperationInput): Prom
   };
   const initial = await classify(dependencies);
   const commitment = (current: readonly DurableModelExposureDependency[] | undefined): string =>
-    `hmac-sha256:${createHmac("sha256", input.commitmentKey).update(JSON.stringify([
-      "nautilo/memory-operation-input/v1", input.operationKey, input.role, current ?? null,
-    ])).digest("base64url")}`;
+    personalMemoryOperationInputCommitment({
+      commitmentKey: input.commitmentKey,
+      operationKey: input.operationKey,
+      role: input.role,
+      dependencies: current,
+    });
   const inputCommitment = commitment(dependencies);
   const openSession = input.openHumanSession ?? createCapabilityFundingSession;
   let manualServiceRecovery = false;
@@ -154,7 +175,9 @@ export async function openMemoryOperation(input: OpenMemoryOperationInput): Prom
     await input.assertCurrent();
     const current = await input.dependencies();
     try {
-      if (commitment(current) !== inputCommitment) throw new PersonalMemoryEvidenceChangedError();
+      if (commitment(current) !== inputCommitment) {
+        throw new MemoryOperationInputCommitmentChangedError();
+      }
       const payer = await classify(current);
       assertSamePersonalMemoryEvidence(initial, payer);
       if (reboundServiceOperation && (!current?.length || payer.kind !== "service")) {
@@ -162,6 +185,7 @@ export async function openMemoryOperation(input: OpenMemoryOperationInput): Prom
       }
     } catch (error) {
       if (manualServiceRecovery && error instanceof PersonalMemoryEvidenceChangedError) {
+        if (error instanceof MemoryOperationInputCommitmentChangedError) throw error;
         throw new MemoryReviewRecoveryEvidenceChangedError();
       }
       throw error;
@@ -188,10 +212,15 @@ export async function openMemoryOperation(input: OpenMemoryOperationInput): Prom
       humanUserId: initial.humanUserId, preferenceRevision: selection.preferenceRevision,
       funding: admitted.binding, inputCommitment };
   }));
-  if (binding.role !== input.role
-    || (binding.inputCommitment !== inputCommitment
-      && (input.bindingScope !== "claim_family" || resolverEvaluated))
-    || (binding.kind === "human" && (initial.kind !== "human" || initial.humanUserId !== binding.humanUserId))) {
+  if (binding.role !== input.role) {
+    throw new PersonalMemoryEvidenceChangedError();
+  }
+  if (binding.inputCommitment !== inputCommitment
+    && (input.bindingScope !== "claim_family" || resolverEvaluated)) {
+    throw new MemoryOperationInputCommitmentChangedError();
+  }
+  if (binding.kind === "human"
+    && (initial.kind !== "human" || initial.humanUserId !== binding.humanUserId)) {
     throw new PersonalMemoryEvidenceChangedError();
   }
   // A previously accepted service operation remains service even if a later

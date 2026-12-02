@@ -66,6 +66,7 @@ import { setWorkspaceArtifactCreatedSink } from "@nautilo/agent";
 import { getCurrentProtectedMemoryEvidence } from "./lib/protected-memory-model-evidence";
 import {
   memoryOperationBatchCompatibilityKey,
+  personalMemoryOperationInputCommitment,
   withReflectionFundingEvidence,
   openMemoryOperation,
   ordinaryHistoricalMemoryEvidenceReaders,
@@ -2741,6 +2742,13 @@ export async function createApp(options?: CreateAppOptions) {
         if (exact !== input.modelId) throw new Error("Pinned Stenographer model is unavailable");
         return { state: "assessed", ...await requestManualJournalRecovery({
           ...input,
+          commitCurrentInputs: (operationKey, dependencies) =>
+            personalMemoryOperationInputCommitment({
+              commitmentKey: getReflectionCommitmentKey(),
+              operationKey,
+              role: "memorySummarization",
+              dependencies,
+            }),
           admitsFreshServiceInputs: async (tx, dependencies, roomId) =>
             (await classifyTransactionalJournalInputs(
               tx,

@@ -25,7 +25,7 @@ import { reflectionRecords } from "./reflection-records";
 import { rooms } from "./rooms";
 
 const JOURNAL_ERROR_CODES = sql.raw(
-  "'provider', 'provider_outcome_unknown', 'input_authority_unavailable', 'timeout', 'invalid_output', 'input_too_large', 'lease_lost', 'persistence', 'unknown'",
+  "'provider', 'provider_outcome_unknown', 'input_authority_unavailable', 'input_evidence_changed', 'timeout', 'invalid_output', 'input_too_large', 'lease_lost', 'persistence', 'unknown'",
 );
 
 export const ROOM_JOURNAL_CRYPTO_PUBLICATION_LIMITS = Object.freeze({
@@ -509,11 +509,11 @@ export const roomJournalModelRecoveries = pgTable(
       "room_journal_model_recovery_source_change",
       sql`(${table.sourceChangedAt} IS NULL) = (${table.replacementInputDigest} IS NULL)
         AND (${table.replacementInputDigest} IS NULL OR (
-          ${table.workKind} = 'compaction' AND ${table.spentAt} IS NULL
+          ${table.spentAt} IS NULL
           AND ${table.replacementInputDigest} ~ '^[0-9a-f]{64}$'
         ))
         AND (${table.authorizedInputDigest} IS NULL OR (
-          ${table.workKind} = 'compaction' AND ${table.authorizedInputDigest} ~ '^[0-9a-f]{64}$'
+          ${table.authorizedInputDigest} ~ '^[0-9a-f]{64}$'
         ))`,
     ),
     check(
