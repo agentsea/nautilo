@@ -44,21 +44,21 @@ Baseline debt blocks applicable release claims.
 | schema | Tables | 247 |
 | schema | Views | 1 |
 | schema | Columns | 3386 |
-| migrations | Files | 407 |
-| migrations | Snapshots | 378 |
-| migrations | Tail index | 406 |
-| migrations | Tree fingerprint | `54bdd170dc5ae8a01948990258d10c76c673dda661f06ef1f20648e2f2cbae57` |
+| migrations | Files | 409 |
+| migrations | Snapshots | 380 |
+| migrations | Tail index | 408 |
+| migrations | Tree fingerprint | `e19baf7da2a224436d16a40295f1a24d15c578eb759194f16ae5e0c83134e90d` |
 | migrations | Current tables | 247 |
 | migrations | Current columns | 3380 |
 | migrations | Historical created tables | 263 |
 | migrations | Historical dropped tables | 21 |
-| database writers | Total | 1770 |
+| database writers | Total | 1786 |
 | database writers | Inserts | 556 |
-| database writers | Updates | 995 |
-| database writers | Deletes | 200 |
+| database writers | Updates | 1008 |
+| database writers | Deletes | 203 |
 | database writers | Unresolved SQL | 19 |
 | database writers | Raw SQL | 176 |
-| database writers | Fingerprint | `2b430e2828a4eb1f17b37df42f8ffe4d99584e9f04be1b7aad53acafb8118515` |
+| database writers | Fingerprint | `fa175aa18f2612e135a80a7be8002a418e2b5160e8d123e97d6b439a1bd56291` |
 | database writers | Audit errors | 0 |
 | DTO | Observations | 932 |
 | DTO | Declarations | 932 |

@@ -23,11 +23,12 @@ export const SOURCE_ALARM_BASELINE = {
 // Memory source fingerprint and invalidation time follow in 0403. The focused
 // migration inventory pins those exact generated SQL and snapshot bytes and
 // proves the earlier schema/snapshot tree remains byte-identical without a DB.
+// Journal recovery widens the extraction digest and failure-code constraints.
 export const MIGRATION_TREE_BASELINE = {
-  "migrations": 407,
-  "snapshots": 378,
-  "tip": 406,
-  "sha256": "54bdd170dc5ae8a01948990258d10c76c673dda661f06ef1f20648e2f2cbae57"
+  "migrations": 409,
+  "snapshots": 380,
+  "tip": 408,
+  "sha256": "e19baf7da2a224436d16a40295f1a24d15c578eb759194f16ae5e0c83134e90d"
 } as const;
 
 /**
@@ -100,13 +101,14 @@ export const MIGRATION_TREE_BASELINE = {
 // literals without caught exceptions, identifiers, content, or provider data.
 // Journal scan continuation and two Memory capacity rechecks update only scheduling metadata.
 // Disabled source-owner holds persist only source coordinates and scheduling state.
+// Journal recovery writes claim, binding and consent metadata under the Room lock.
 export const DATABASE_WRITER_BASELINE = {
-  "count": 1770,
+  "count": 1786,
   "insert": 556,
-  "update": 995,
-  "delete": 200,
+  "update": 1008,
+  "delete": 203,
   "unresolved": 19,
-  "sha256": "2b430e2828a4eb1f17b37df42f8ffe4d99584e9f04be1b7aad53acafb8118515"
+  "sha256": "fa175aa18f2612e135a80a7be8002a418e2b5160e8d123e97d6b439a1bd56291"
 } as const;
 
 /**
