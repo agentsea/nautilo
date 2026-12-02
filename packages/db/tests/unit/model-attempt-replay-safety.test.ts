@@ -7,6 +7,7 @@ import {
   hasOnlyRefusedServiceAttempts,
   hasSettledServiceMemoryReview,
   resolveFreshCompactionAttemptReplaySafety,
+  resolveFreshJournalAttemptReplaySafety,
   resolveModelAttemptReplaySafety,
   type ModelAttemptReplayIdentity,
 } from "../../src/queries/model-attempt-replay-safety";
@@ -85,6 +86,24 @@ describe("model attempt replay safety", () => {
     }
     expect(boundaryError).toBeInstanceOf(TypeError);
     expect((boundaryError as Error).message).toContain("replay boundary is ambiguous");
+  });
+
+  test("fresh extraction checks only the exact Stenographer wire", async () => {
+    const input = {
+      roomId: "11111111-1111-4111-8111-111111111111",
+      operationId: "batch:changed-input",
+      callType: "room_stenographer" as const,
+      occurredAfter: new Date("2026-11-27T10:00:00.000Z"),
+      excludeAttemptId: "current-prewire-attempt",
+    };
+    const blocked = queryDb([row("unknown")]);
+    expect(await resolveFreshJournalAttemptReplaySafety(input, blocked.db))
+      .toMatchObject({ decision: "block_unknown" });
+    const query = blocked.query();
+    expect(query.params).toContain("room_stenographer");
+    expect(query.params).toContain(input.operationId);
+    expect(query.params).toContain(input.excludeAttemptId);
+    expect(query.params).toContain(input.occurredAfter.toISOString());
   });
 
   test("allows work with no prior wire and verified pre-service refusals", () => {

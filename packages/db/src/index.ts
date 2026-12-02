@@ -966,6 +966,7 @@ export {
   hasOnlyRefusedServiceAttempts,
   KNOWN_NONUSABLE_MEMORY_REVIEW_FAILURES,
   resolveFreshCompactionAttemptReplaySafety,
+  resolveFreshJournalAttemptReplaySafety,
   resolveModelAttemptReplaySafety,
   type ModelAttemptReplayIdentity,
   type ModelAttemptReplaySafety,

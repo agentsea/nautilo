@@ -280,7 +280,10 @@ export async function runPersonalLlmAttempt<T>(input: {
     }
     if (input.beforeProviderDispatch) {
       authorizationGuardEntered = true;
-      await input.beforeProviderDispatch();
+      await runWithUsageContext(
+        { ...context, trackedAttemptId: id },
+        input.beforeProviderDispatch,
+      );
     }
     invocationEntered = true;
     const result = await runWithUsageContext({ ...context, trackedAttemptId: id,

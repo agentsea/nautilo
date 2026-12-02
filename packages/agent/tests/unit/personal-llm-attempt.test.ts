@@ -259,6 +259,33 @@ describe("personal direct attempt terminal classification", () => {
 
 
 describe("explicit nonpersonal Memory model attempts", () => {
+  for (const providerRoute of ["openai", "venice"] as const) {
+    test(`${providerRoute} exposes only its exact pre-dispatch ledger attempt`, async () => {
+      const begun: BeginServiceLlmAttemptInput[] = [];
+      const settled: SettlePersonalLlmAttemptInput[] = [];
+      const ordinary = harness();
+      await runWithUsageContext({
+        callType: "room_stenographer",
+        funding: { kind: "service", providerRoute },
+      }, () => runPersonalLlmAttempt({
+        modelId: providerRoute === "openai"
+          ? modelId
+          : "venice:openai-gpt-56-luna",
+        endpoint: "/v1/chat/completions",
+        beforeProviderDispatch: async () => {
+          expect(begun).toHaveLength(1);
+          expect(getUsageContext()?.trackedAttemptId).toBe(begun[0]!.id);
+        },
+        invoke: async () => "complete",
+      }, {
+        ...ordinary.deps,
+        beginService: async row => { begun.push(row); },
+        settleService: async row => { settled.push(row); },
+      }));
+      expect(settled).toHaveLength(1);
+      expect(settled[0]?.attemptId).toBe(begun[0]?.id);
+    });
+  }
   for (const kind of ["server", "service"] as const) {
     test(`${kind} review has one durable unknown-cost row even when successful usage is absent`, async () => {
       const begun: BeginServiceLlmAttemptInput[] = [];

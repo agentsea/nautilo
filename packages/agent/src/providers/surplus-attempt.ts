@@ -9,7 +9,7 @@ import {
   type SettleSurplusLlmAttemptInput,
 } from "@nautilo/db";
 import { warn } from "@nautilo/logger";
-import { getUsageContext, normalizeUsageRoomId, type UsageFundingProvenance } from "../usage/usage-context";
+import { getUsageContext, normalizeUsageRoomId, runWithUsageContext, type UsageFundingProvenance } from "../usage/usage-context";
 import { modelRouteProvider } from "./model-route";
 import type { QualifiedSurplusChatRoute } from "./surplus-route";
 import { invalidateSurplusModelCatalog } from "./surplus-catalog";
@@ -471,7 +471,12 @@ export async function invokeSurplusChatAttempt(input: SurplusChatAttemptInput): 
     }
     if (input.beforeProviderDispatch) {
       authorizationGuardEntered = true;
-      await input.beforeProviderDispatch();
+      await (context === undefined
+        ? input.beforeProviderDispatch()
+        : runWithUsageContext(
+            { ...context, trackedAttemptId: attemptId },
+            input.beforeProviderDispatch,
+          ));
     }
     invocationEntered = true;
     const response = await input.invokeModel(

@@ -208,16 +208,36 @@ export async function resolveFreshCompactionAttemptReplaySafety(
   }>,
   db: ModelAttemptReplayDb,
 ): Promise<ModelAttemptReplaySafety> {
+  return resolveFreshJournalAttemptReplaySafety({
+    ...input,
+    callType: "room_event_compaction",
+  }, db);
+}
+
+export async function resolveFreshJournalAttemptReplaySafety(
+  input: Readonly<{
+    roomId: string;
+    operationId: string;
+    callType: "room_stenographer" | "room_event_compaction";
+    occurredAfter?: Date;
+    occurredAtOrAfter?: Date;
+    excludeAttemptId?: string;
+  }>,
+  db: ModelAttemptReplayDb,
+): Promise<ModelAttemptReplaySafety> {
   if (input.occurredAfter !== undefined
     && input.occurredAtOrAfter !== undefined) {
-    throw new TypeError("Fresh compaction replay boundary is ambiguous");
+    throw new TypeError("Fresh Journal replay boundary is ambiguous");
   }
   const [blocking] = await db.select({
     id: llmUsageEvents.id,
   }).from(llmUsageEvents).where(and(
     eq(llmUsageEvents.roomId, input.roomId),
-    eq(llmUsageEvents.callType, "room_event_compaction"),
+    eq(llmUsageEvents.callType, input.callType),
     eq(sql<string>`${llmUsageEvents.metadata}->>'operationId'`, input.operationId),
+    input.excludeAttemptId === undefined
+      ? undefined
+      : ne(llmUsageEvents.id, input.excludeAttemptId),
     input.occurredAfter === undefined
       ? undefined
       : gt(llmUsageEvents.occurredAt, input.occurredAfter),
