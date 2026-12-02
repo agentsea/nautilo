@@ -7,6 +7,9 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Update the server and Relay WebSocket client to ws 8.23.0 and keep nested
+  production WebSocket dependencies on the same patched release.
+
 - Reflection can verify an intact oversized Room message or Memory entry without
   sending its body to a model. Journal rebuilds can advance when older events
   fill the prompt. Stenographer shows when extraction is waiting for a disabled

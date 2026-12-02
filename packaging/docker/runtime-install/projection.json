@@ -232,6 +232,11 @@
     },
     {
       "kind": "runtime-only-override",
+      "name": "ws",
+      "reason": "Keep every production WebSocket dependency on the supported patched 8.23.0 release, including nested Engine.IO clients, without changing older major versions outside the server closure."
+    },
+    {
+      "kind": "runtime-only-override",
       "name": "zod",
       "reason": "Use patched Zod 4.6.7 across the packaged production closure, with password-policy and image-processing compatibility tests; retain the separate Logto development CLI's Zod 3 API outside that closure."
     }
