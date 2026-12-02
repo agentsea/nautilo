@@ -167,6 +167,7 @@ compact where every listed member shares the same version and license.
 | [Lexical](https://github.com/facebook/lexical) packages via [MDXEditor](https://github.com/mdx-editor/editor) | 0.35.0 / 4.0.4 | Meta / MDXEditor | MIT / MIT | Workbench Markdown and HTML text editors. |
 | [parse5](https://github.com/inikulin/parse5) | 8.0.1 | parse5 contributors | MIT | Workbench HTML text source mapping and inert edit previews. |
 | [assistant-ui](https://github.com/assistant-ui/assistant-ui) packages | core 0.2.20; React/Markdown 0.14.5–0.14.26; React Lexical 0.2.4 | assistant-ui | MIT | Workbench. |
+| [remark-breaks](https://github.com/remarkjs/remark-breaks) / [mdast-util-newline-to-break](https://github.com/syntax-tree/mdast-util-newline-to-break) | 4.0.0 / 2.0.0 | unified collective | MIT | Workbench human message rendering. |
 | [Shiki](https://github.com/shikijs/shiki) engine, languages, and themes | 4.0.2 | Shiki | MIT | Workbench syntax highlighting. |
 | [xterm.js](https://github.com/xtermjs/xterm.js) / [TanStack Virtual](https://github.com/TanStack/virtual) | 6.0.0 + fit 0.11.0 / 3.13.24 | xterm.js / TanStack | MIT / MIT | Workbench. |
 | [Three.js](https://github.com/mrdoob/three.js) / [video.js](https://github.com/videojs/video.js) | 0.183.2 / 8.23.9 | three.js / Video.js | MIT / Apache-2.0 | Workbench media/UI. |

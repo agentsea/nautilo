@@ -7,6 +7,9 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Show single line breaks in messages people send on Desktop and in the browser,
+  while keeping Markdown formatting.
+
 - Update the server and Relay WebSocket client to ws 8.23.0 and keep nested
   production WebSocket dependencies on the same patched release.
 

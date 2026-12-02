@@ -1,5 +1,6 @@
 import { forwardRef, type HTMLAttributes } from "react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
+import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 import { formatUserAttachmentDisplay } from "../lib/user-attachment-display";
 
@@ -19,7 +20,7 @@ export function UserText() {
       <MarkdownTextPrimitive
         preprocess={formatUserAttachmentDisplay}
         containerComponent={MarkdownTextContainer}
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[remarkGfm, remarkBreaks]}
         smooth={false}
         components={{
           a: ({ children, ...props }) => (
