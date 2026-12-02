@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import {
-  createDirectDb,
+  getSharedDirectDb,
   createPostgresJsBridgeConnection,
 } from "@nautilo/db";
 import { bootstrapTestDbInstance } from "@nautilo/db/testing";
@@ -30,18 +30,9 @@ import {
   createCanonicalSameRoomBindingPorts,
 } from "@nautilo/runtime";
 
-let db: ReturnType<typeof createDirectDb>;
-
-beforeAll(() => {
-  bootstrapTestDbInstance();
-  db = createDirectDb(6);
-});
-
-afterAll(async () => {
-  await db?.end();
-});
-
 test("a live parent cold-proves a large exact successor without reviving its quarantined job", async () => {
+  bootstrapTestDbInstance();
+  const db = getSharedDirectDb();
   const suffix = randomUUID();
   const prefix = `replacement-authority-${suffix}`;
   const handle = await verifyRecordProductPostgresHandle(
