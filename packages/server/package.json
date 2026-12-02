@@ -71,7 +71,7 @@
     "fflate": "^0.8.3",
     "pino": "10.3.1",
     "sharp": "0.35.5",
-    "ws": "8.21.2",
+    "ws": "8.23.0",
     "zod": "4.6.7",
     "@nautilo/event-feed": "workspace:*",
     "jose": "6.2.3"

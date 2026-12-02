@@ -177,7 +177,7 @@ compact where every listed member shares the same version and license.
 | [Mozilla Readability](https://github.com/mozilla/readability) / [Turndown](https://github.com/mixmark-io/turndown) | 0.6.0 / 7.2.4 | Mozilla / mixmark-io | Apache-2.0 / MIT | Desktop content extraction. |
 | [linkedom](https://github.com/WebReflection/linkedom) / [diff](https://github.com/kpdecker/jsdiff) | 0.18.12–0.18.13 / 9.0.0 | WebReflection / kpdecker | ISC / BSD-3-Clause | Desktop and server. |
 | [file-type](https://github.com/sindresorhus/file-type) / [fflate](https://github.com/101arrowz/fflate) / [dotenv](https://github.com/motdotla/dotenv) | 22.0.1 / 0.8.3 / 16.6.1 | Sindre Sorhus / 101arrowz / motdotla | MIT / MIT / BSD-2-Clause | Server runtime. |
-| [ws](https://github.com/websockets/ws) / [pino](https://github.com/pinojs/pino) / [cron-parser](https://github.com/harrisiirak/cron-parser) | 8.21.2 / 10.3.1 / 5.5.0 | websockets / pinojs / harrisiiirak | MIT / MIT / MIT | Desktop and server. |
+| [ws](https://github.com/websockets/ws) / [pino](https://github.com/pinojs/pino) / [cron-parser](https://github.com/harrisiirak/cron-parser) | 8.21.2 and 8.23.0 / 10.3.1 / 5.5.0 | websockets / pinojs / harrisiiirak | MIT / MIT / MIT | Desktop and server; server production WebSocket dependencies use 8.23.0. |
 
 The lockfiles additionally record every transitive package required by the
 listed dependencies (including platform-specific optional packages). They are
