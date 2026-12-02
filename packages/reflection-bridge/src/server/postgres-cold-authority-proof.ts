@@ -51,6 +51,31 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
   }
 
   async run(claim: DurableSleepClaim, visit: (cells: ColdProofCells) => Promise<ColdProofResult>): Promise<ColdProofResult> {
+    return this.#run(claim, {
+      recordRef: claim.recordRef,
+      processingGeneration: claim.generation,
+    }, visit, false);
+  }
+
+  runExactReplacement(
+    owner: DurableSleepClaim,
+    target: Readonly<{ recordRef: string; processingGeneration: number }>,
+    visit: (cells: ColdProofCells) => Promise<ColdProofResult>,
+  ): Promise<ColdProofResult> {
+    if (
+      target.recordRef.trim().length === 0
+      || !Number.isSafeInteger(target.processingGeneration)
+      || target.processingGeneration < 1
+    ) return Promise.resolve("unavailable");
+    return this.#run(owner, target, visit, true);
+  }
+
+  async #run(
+    claim: DurableSleepClaim,
+    target: Readonly<{ recordRef: string; processingGeneration: number }>,
+    visit: (cells: ColdProofCells) => Promise<ColdProofResult>,
+    delegated: boolean,
+  ): Promise<ColdProofResult> {
     const { handle, selection, key, commitments, sourceFingerprints } = this.options;
     if (selection.selectedRepresentation !== "ordinary" || claim.logicalObjectRef !== claim.recordRef) return "unavailable";
     const scope = and(eq(table.rootRecordId, claim.recordRef), eq(table.generation, claim.generation));
@@ -79,7 +104,8 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
           value: table.sealedValue, expires: sql<number>`extract(epoch from ${table.expiresAt}) * 1000`.as("expires"),
         }).from(table).where(manifest));
         const domain = JSON.stringify(["ordinary-cold-authority-v1", claim.recordRef, claim.generation, claim.stage,
-          claim.changeReason, selection.migrationGeneration, policy.revision, policy.mode, policy.shadow_behavior, owner.grant]);
+          claim.changeReason, selection.migrationGeneration, policy.revision, policy.mode, policy.shadow_behavior, owner.grant,
+          ...(delegated ? ["exact-replacement", target.recordRef, target.processingGeneration] : [])]);
         const open = (bytes: Uint8Array, binding: string): unknown => {
           try {
             const opened: unknown = JSON.parse(commitments.openSealedCheckpoint(bytes));
@@ -228,7 +254,19 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
           async accessVisible(access) {
             return (await readColdProofRooms(tx, [access.accessNamespaceId])).get(access.accessNamespaceId)?.id === access.accessRoomId;
           },
-          observe: ref => evidence.observe(ref),
+          async observe(ref) {
+            const observed = await evidence.observe(ref);
+            if (
+              delegated
+              && observed !== null
+              && ref === target.recordRef
+              && (
+                observed.lifecycle !== "current"
+                || observed.generation !== target.processingGeneration
+              )
+            ) return null;
+            return observed;
+          },
           async source(source) {
             // Recheck the source-owned namespace on this snapshot before
             // opening its body, even if a prior slice sealed the same leaf.
