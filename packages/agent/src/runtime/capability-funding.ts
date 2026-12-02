@@ -60,6 +60,8 @@ export interface CapabilityFundingSession {
     readonly prior?: DurableServiceFundingBinding;
   }): Promise<AdmittedCapabilityMedia>;
   openService(provider: PaidServiceProvider, prior?: TaskFundingBinding): Promise<AdmittedCapabilityService>;
+  /** Foreground inline search and extraction only. Task admission uses openService. */
+  openInlineTavily?(): Promise<AdmittedCapabilityService>;
 }
 
 const scope = new AsyncLocalStorage<CapabilityFundingSession>();

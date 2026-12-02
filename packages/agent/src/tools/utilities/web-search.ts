@@ -875,7 +875,7 @@ function capabilityServiceAttemptRunner(
   operation: "search" | "extract",
 ) {
   return async <T>(callback: (input: { apiKey: string; recordProviderCost: ProviderCostRecorder }) => Promise<T>): Promise<T> => {
-    const service = await capability.openService("tavily");
+    const service = await (capability.openInlineTavily?.() ?? capability.openService("tavily"));
     return service.runAttempt(async ({ apiKey, usageFunding }) => {
       const attemptRecorder = await beginToolProviderCostAttempt(context,
         { provider: "tavily", operation, usageFunding });

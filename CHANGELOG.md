@@ -7,6 +7,9 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Allow inline web search and webpage extraction in eligible ChatGPT
+  subscription conversations using separately authorized Tavily credentials.
+
 - Reflection can verify an intact oversized Room message or Memory entry without
   sending its body to a model. Journal rebuilds can advance when older events
   fill the prompt. Stenographer shows when extraction is waiting for a disabled
