@@ -480,13 +480,13 @@ describe("Surplus definitive refusal fallback", () => {
               outcome: "cancelled",
               costState: "actual",
               actualCostUsd: 0,
-              failureCode: "cancelled",
+              failureCode: "pre_wire_cancelled",
             }
           : {
               outcome: "failed",
               costState: "actual",
               actualCostUsd: 0,
-              failureCode: "authorization_changed",
+              failureCode: "pre_wire_authorization_changed",
             });
       }
       expect(providerInvokes).toBe(0);
@@ -498,6 +498,57 @@ describe("Surplus definitive refusal fallback", () => {
       beginSpy.mockRestore();
     }
   });
+
+  test.each(["guard rejected", "aborted during admission", "aborted during guard"] as const)(
+    "settles an unsent Surplus attempt when %s",
+    async (failure) => {
+      const abort = new AbortController();
+      const reason = new Error(failure);
+      const begin = spyOn(db, "beginSurplusLlmAttempt").mockImplementation(async () => {
+        if (failure === "aborted during admission") abort.abort(reason);
+      });
+      const settle = spyOn(db, "settleSurplusLlmAttempt").mockResolvedValue(undefined);
+      let guards = 0;
+      let invokes = 0;
+      try {
+        const thrown = await invokeSurplusChatAttempt({
+          route: OPENAI_REASONING_ROUTE,
+          apiKey: "synthetic-key",
+          messages: [new HumanMessage("synthetic")],
+          tools: [],
+          config: { signal: abort.signal },
+          maxOutputTokens: 32,
+          funding: { kind: "service", providerRoute: "surplus" },
+          hasDeliveredOutput: () => false,
+          beforeProviderDispatch: async () => {
+            guards++;
+            if (failure === "guard rejected") throw reason;
+            abort.abort(reason);
+          },
+          invokeModel: async () => {
+            invokes++;
+            throw new Error("unexpected Surplus dispatch");
+          },
+        }).then(() => null, (error: unknown) => error);
+
+        expect(thrown).toBe(reason);
+        expect(invokes).toBe(0);
+        expect(guards).toBe(failure === "aborted during admission" ? 0 : 1);
+        expect(settle).toHaveBeenCalledTimes(1);
+        expect(settle.mock.calls[0]?.[0]).toMatchObject({
+          outcome: failure === "guard rejected" ? "failed" : "cancelled",
+          costState: "actual",
+          actualCostUsd: 0,
+          failureCode: failure === "guard rejected" ? "pre_wire_authorization_changed" : "pre_wire_cancelled",
+        });
+        expect(settle.mock.calls[0]?.[0]).not.toHaveProperty("providerRequestId");
+      } finally {
+        settle.mockRestore();
+        begin.mockRestore();
+      }
+    },
+  );
+
 });
 
 class CaptureLLMEnd extends BaseCallbackHandler {

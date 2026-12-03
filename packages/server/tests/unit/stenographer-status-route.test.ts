@@ -187,7 +187,10 @@ describe("GET /api/admin/stenographer-status", () => {
     const { app: recoveryApp } = buildApp({
       queryStatus: async input => ({
         ...statusFixture(),
-        ...(input.includeRecovery ? { unresolvedProviderOutcomes: 1 } : {}),
+        ...(input.includeRecovery ? {
+          unresolvedProviderOutcomes: 1,
+          changedInputHolds: 2,
+        } : {}),
       }),
     });
     const response = await recoveryApp.inject({
@@ -195,7 +198,10 @@ describe("GET /api/admin/stenographer-status", () => {
       headers: { "x-test-user": AUTHORIZED },
     });
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toMatchObject({ unresolvedProviderOutcomes: 1 });
+    expect(response.json()).toMatchObject({
+      unresolvedProviderOutcomes: 1,
+      changedInputHolds: 2,
+    });
   });
 
   test("exposes stale recovery sources only with both recovery opt-ins", async () => {

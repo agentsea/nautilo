@@ -259,6 +259,76 @@ describe("personal direct attempt terminal classification", () => {
 
 
 describe("explicit nonpersonal Memory model attempts", () => {
+  for (const providerRoute of ["openai", "venice"] as const) {
+    test(`${providerRoute} exposes only its exact pre-dispatch ledger attempt`, async () => {
+      const begun: BeginServiceLlmAttemptInput[] = [];
+      const settled: SettlePersonalLlmAttemptInput[] = [];
+      const ordinary = harness();
+      await runWithUsageContext({
+        callType: "room_stenographer",
+        funding: { kind: "service", providerRoute },
+      }, () => runPersonalLlmAttempt({
+        modelId: providerRoute === "openai"
+          ? modelId
+          : "venice:openai-gpt-56-luna",
+        endpoint: "/v1/chat/completions",
+        beforeProviderDispatch: async () => {
+          expect(begun).toHaveLength(1);
+          expect(getUsageContext()?.trackedAttemptId).toBe(begun[0]!.id);
+        },
+        invoke: async () => "complete",
+      }, {
+        ...ordinary.deps,
+        beginService: async row => { begun.push(row); },
+        settleService: async row => { settled.push(row); },
+      }));
+      expect(settled).toHaveLength(1);
+      expect(settled[0]?.attemptId).toBe(begun[0]?.id);
+    });
+    test.each(["guard rejected", "aborted during admission", "aborted during guard"] as const)(
+      `${providerRoute} records an unsent Journal attempt when %s`,
+      async (failure) => {
+        const settled: SettlePersonalLlmAttemptInput[] = [];
+        const ordinary = harness();
+        const abort = new AbortController();
+        const reason = new Error(failure);
+        let guards = 0;
+        let invokes = 0;
+        const thrown = await runWithUsageContext({
+          callType: "room_stenographer",
+          funding: { kind: "service", providerRoute },
+        }, () => runPersonalLlmAttempt({
+          modelId: providerRoute === "openai" ? modelId : "venice:openai-gpt-56-luna",
+          endpoint: "/v1/chat/completions",
+          signal: abort.signal,
+          beforeProviderDispatch: async () => {
+            guards++;
+            if (failure === "guard rejected") throw reason;
+            abort.abort(reason);
+          },
+          invoke: async () => { invokes++; },
+        }, {
+          ...ordinary.deps,
+          beginService: async () => {
+            if (failure === "aborted during admission") abort.abort(reason);
+          },
+          settleService: async row => { settled.push(row); },
+        })).then(() => null, (error: unknown) => error);
+
+        expect(thrown).toBe(reason);
+        expect(invokes).toBe(0);
+        expect(guards).toBe(failure === "aborted during admission" ? 0 : 1);
+        expect(settled).toHaveLength(1);
+        expect(settled[0]).toMatchObject({
+          outcome: failure === "guard rejected" ? "failed" : "cancelled",
+          costState: "actual",
+          actualCostUsd: 0,
+          failureCode: failure === "guard rejected" ? "pre_wire_authorization_changed" : "pre_wire_cancelled",
+        });
+        expect(settled[0]).not.toHaveProperty("providerRequestId");
+      },
+    );
+  }
   for (const kind of ["server", "service"] as const) {
     test(`${kind} review has one durable unknown-cost row even when successful usage is absent`, async () => {
       const begun: BeginServiceLlmAttemptInput[] = [];
@@ -347,7 +417,7 @@ describe("Soul service direct attempts", () => {
       outcome: "failed",
       costState: "actual",
       actualCostUsd: 0,
-      failureCode: "authorization_changed",
+      failureCode: "pre_wire_authorization_changed",
     });
   });
 
@@ -383,7 +453,7 @@ describe("Soul service direct attempts", () => {
         outcome: "failed",
         costState: "actual",
         actualCostUsd: 0,
-        failureCode: "authorization_changed",
+        failureCode: "pre_wire_authorization_changed",
       });
     },
   );
@@ -414,7 +484,7 @@ describe("Soul service direct attempts", () => {
       outcome: "cancelled",
       costState: "actual",
       actualCostUsd: 0,
-      failureCode: "cancelled",
+      failureCode: "pre_wire_cancelled",
     });
   });
 

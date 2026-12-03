@@ -74,6 +74,156 @@ extends InMemoryAuthorityProjectionStore {
 }
 
 describe("durable semantic readiness", () => {
+  test("resumes exact replacement cold proof under the parent lease without touching child work", async () => {
+    const calls: unknown[] = [];
+    let attempt = 0;
+    const readiness = new DurableRecordSemanticReadiness({
+      coldProof: {
+        async run() { throw new Error("replacement used the child claim path"); },
+        async runExactReplacement(owner, target) {
+          calls.push({ owner, target });
+          attempt += 1;
+          return attempt === 1 ? "progress" : "installed";
+        },
+      },
+      commitments: { roomAnchor: () => ROOM_COMMITMENT },
+      repository: {
+        async read() {
+          return {
+            status: "available" as const,
+            record: {
+              ...record,
+              recordRef: "record:replacement",
+              processingGeneration: 7,
+            },
+          };
+        },
+      } as never,
+      bindings: {
+        async resolveWork() {
+          return {
+            readBindingRef: "read:replacement",
+            invocationAudience: {
+              humanRefs: ["human:one"],
+              includesPublicBoundary: false,
+            },
+          };
+        },
+      } as never,
+      eligibility: {} as never,
+      authorityProjections: {
+        async isImmediatelyBlocked() { return null; },
+        async readCurrent() { return null; },
+      } as never,
+      authorityReconciliation: {
+        selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
+      } as never,
+      embedding: {} as never,
+      searchProjections: {} as never,
+      historicalRepairRetryAt: () => 1_234,
+    });
+    const target = { recordRef: "record:replacement", processingGeneration: 7 };
+    expect(await readiness.ensureExactReplacementAuthority(claim, target)).toEqual({
+      status: "waiting",
+      retryAt: 1_234,
+    });
+    expect(await readiness.ensureExactReplacementAuthority(claim, target)).toEqual({
+      status: "ready",
+    });
+    expect(calls).toEqual([
+      { owner: claim, target },
+      { owner: claim, target },
+    ]);
+  });
+
+  test("fails closed before delegated proof for blocked or protected replacements", async () => {
+    let proofCalls = 0;
+    const value = (representation: "ordinary" | "protected", blocked: boolean) =>
+      new DurableRecordSemanticReadiness({
+        coldProof: {
+          async run() { return "unavailable" as const; },
+          async runExactReplacement() {
+            proofCalls += 1;
+            return "installed" as const;
+          },
+        },
+        commitments: { roomAnchor: () => ROOM_COMMITMENT },
+        repository: {} as never,
+        bindings: {} as never,
+        eligibility: {} as never,
+        authorityProjections: {
+          async isImmediatelyBlocked() { return blocked ? "blocked" as const : null; },
+          async readCurrent() { return null; },
+        } as never,
+        authorityReconciliation: { selection: { selectedRepresentation: representation } } as never,
+        embedding: {} as never,
+        searchProjections: {} as never,
+      });
+    const target = { recordRef: "record:replacement", processingGeneration: 1 };
+    expect(await value("ordinary", true).ensureExactReplacementAuthority(claim, target))
+      .toEqual({ status: "unavailable", failureCode: "authority_unavailable" });
+    expect(await value("protected", false).ensureExactReplacementAuthority(claim, target))
+      .toEqual({ status: "unavailable", failureCode: "authority_unavailable" });
+    expect(proofCalls).toBe(0);
+  });
+
+  test("does not accept a current projection for a changed replacement generation", async () => {
+    let projectionReads = 0;
+    let proofCalls = 0;
+    const readiness = new DurableRecordSemanticReadiness({
+      coldProof: {
+        async run() { return "unavailable" as const; },
+        async runExactReplacement() {
+          proofCalls += 1;
+          return "installed" as const;
+        },
+      },
+      commitments: { roomAnchor: () => ROOM_COMMITMENT },
+      repository: {
+        async read() {
+          return {
+            status: "available" as const,
+            record: {
+              ...record,
+              recordRef: "record:replacement",
+              processingGeneration: 8,
+            },
+          };
+        },
+      } as never,
+      bindings: {
+        async resolveWork() {
+          return {
+            readBindingRef: "read:replacement",
+            invocationAudience: {
+              humanRefs: ["human:one"],
+              includesPublicBoundary: false,
+            },
+          };
+        },
+      } as never,
+      eligibility: {} as never,
+      authorityProjections: {
+        async isImmediatelyBlocked() { return null; },
+        async readCurrent() {
+          projectionReads += 1;
+          return { processingState: "current" };
+        },
+      } as never,
+      authorityReconciliation: {
+        selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
+      } as never,
+      embedding: {} as never,
+      searchProjections: {} as never,
+    });
+    expect(await readiness.ensureExactReplacementAuthority(claim, {
+      recordRef: "record:replacement",
+      processingGeneration: 7,
+    })).toEqual({ status: "unavailable", failureCode: "authority_unavailable" });
+    expect(projectionReads).toBe(0);
+    expect(proofCalls).toBe(0);
+  });
+
   test("does not bypass a held or deferred dirty reconciliation when no lease is claimable", async () => {
     let sourceResolutions = 0;
     const readiness = new DurableRecordSemanticReadiness({

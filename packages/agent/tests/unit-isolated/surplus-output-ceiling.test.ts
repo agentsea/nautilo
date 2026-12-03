@@ -47,6 +47,7 @@ mock.module("../../src/providers/surplus-catalog", () => ({
 }));
 
 const { invokeSurplusChatAttempt } = await import("../../src/providers/surplus-attempt");
+const { getUsageContext, runWithUsageContext } = await import("../../src/usage/usage-context");
 
 const MAX_OUTPUT_TOKENS = 131_072;
 const ROUTE = {
@@ -84,6 +85,40 @@ function completedResponse(completionTokens: number): AIMessage {
 }
 
 describe("Surplus output-ceiling attempt boundary", () => {
+  test("exposes the exact current ledger attempt to the final dispatch fence", async () => {
+    const response = completedResponse(5);
+    await runWithUsageContext({
+      callType: "room_stenographer",
+      roomId: "11111111-1111-4111-8111-111111111111",
+      metadata: { operationId: "batch:current-attempt" },
+    }, () => invokeSurplusChatAttempt({
+      route: ROUTE,
+      apiKey: "synthetic-surplus-key",
+      providerMode: "any",
+      messages: [new HumanMessage("Complete the probe")],
+      tools: [],
+      config: {},
+      maxOutputTokens: MAX_OUTPUT_TOKENS,
+      funding: { kind: "service", providerRoute: "surplus" },
+      hasDeliveredOutput: () => false,
+      beforeProviderDispatch: async () => {
+        expect(beginAttempt).toHaveBeenCalledTimes(1);
+        const id = getUsageContext()?.trackedAttemptId;
+        expect(id).toBeString();
+        expect(beginAttempt.mock.calls[0]?.[0]).toMatchObject({ id });
+      },
+      invokeModel: async () => {
+        await observedResponse!({
+          requestId: "request-current-attempt",
+          providerFamily: "openai",
+          marketplaceAttempts: 1,
+          truncated: false,
+        }, 200);
+        return response;
+      },
+    }));
+  });
+
   test("threads the production output cap through final validation and settles one completed attempt", async () => {
     let inferenceCalls = 0;
     const response = completedResponse(5);

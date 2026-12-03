@@ -1041,6 +1041,25 @@ export async function createProductionReflectionMemoryRuntime(
       profileSoul: createHmacProfileSoulFingerprint(input.commitmentKey),
     },
   });
+  const readinessPorts = {
+    commitments: searchCommitments,
+    repository,
+    bindings: bindings.semantic,
+    eligibility,
+    authorityProjections,
+    authorityReconciliation,
+    embedding,
+    searchProjections,
+    historicalRepairRetryAt: () =>
+      Date.now() + REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.scanIntervalMilliseconds,
+    ...(input.selection.selectedRepresentation === "ordinary"
+      ? { missingTerminalDependencies: semanticWork }
+      : {}),
+  } as const;
+  const readiness = new DurableRecordSemanticReadiness({
+    ...readinessPorts,
+    coldProof,
+  });
   const semantic = new SameRoomDurableSemanticComposition({
     organizerCheckpoints,
     resolveOrganizerBatchFamily: async ({ claim, modelExposureDependencies }) => {
@@ -1086,22 +1105,7 @@ export async function createProductionReflectionMemoryRuntime(
       observe: (observation) => { log("[reflection] background attempt closed", { ...observation }); },
     }),
     repository,
-    readiness: new DurableRecordSemanticReadiness({
-      coldProof,
-      commitments: searchCommitments,
-      repository,
-      bindings: bindings.semantic,
-      eligibility,
-      authorityProjections,
-      authorityReconciliation,
-      embedding,
-      searchProjections,
-      historicalRepairRetryAt: () =>
-        Date.now() + REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.scanIntervalMilliseconds,
-      ...(input.selection.selectedRepresentation === "ordinary"
-        ? { missingTerminalDependencies: semanticWork }
-        : {}),
-    }),
+    readiness,
     bindings: bindings.semantic,
     organizerNeighbors,
     memories: sources,
@@ -1135,6 +1139,26 @@ export async function createProductionReflectionMemoryRuntime(
           repository,
           recordBindings: publicationBindings,
           eligibility,
+          ...(input.selection.selectedRepresentation === "ordinary"
+            ? {
+                replacementAuthority: {
+                  async ensureCurrentAuthority({
+                    recordRef,
+                    processingGeneration,
+                    signal,
+                  }) {
+                    const result = await readiness.ensureExactReplacementAuthority(
+                      lossInput.claim,
+                      { recordRef, processingGeneration },
+                      signal,
+                    );
+                    return result.status === "waiting"
+                      ? { status: "waiting", retryAt: result.retryAt }
+                      : { status: result.status };
+                  },
+                },
+              }
+            : {}),
           source: sources,
           ...(input.selection.selectedRepresentation === "ordinary"
             ? { inheritedMemorySource: sources }

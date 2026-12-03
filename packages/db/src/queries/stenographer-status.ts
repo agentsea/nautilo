@@ -19,6 +19,7 @@ interface CurrentRow {
   due_rooms: number | string;
   stale_leases: number | string;
   unresolved_provider_outcomes: number | string;
+  changed_input_holds: number | string;
   manual_invalid_output_holds: number | string;
   oldest_overdue_ms: number | string;
   maximum_failure_count: number | string;
@@ -428,6 +429,10 @@ export async function queryStenographerAdminStatus(
         )::integer
           AS unresolved_provider_outcomes,
         COUNT(*) FILTER (
+          WHERE last_extraction_error_code = 'input_evidence_changed'
+            AND extraction_failure_count > 0
+        )::integer AS changed_input_holds,
+        COUNT(*) FILTER (
           WHERE last_extraction_error_code = 'invalid_output'
             AND extraction_failure_count > 0
             AND EXISTS (
@@ -470,6 +475,7 @@ export async function queryStenographerAdminStatus(
     due_rooms: 0,
     stale_leases: 0,
     unresolved_provider_outcomes: 0,
+    changed_input_holds: 0,
     manual_invalid_output_holds: 0,
     oldest_overdue_ms: 0,
     maximum_failure_count: 0,
@@ -616,6 +622,7 @@ export async function queryStenographerAdminStatus(
 
   const extractionDegraded =
     n(current.unresolved_provider_outcomes) > 0 ||
+    n(current.changed_input_holds) > 0 ||
     n(current.manual_invalid_output_holds) > 0 ||
     n(current.stale_leases) > 0 ||
     n(current.maximum_failure_count) >= 3 ||
@@ -647,6 +654,7 @@ export async function queryStenographerAdminStatus(
           ? "delayed"
           : "healthy",
     ...(input.includeRecovery === true ? { unresolvedProviderOutcomes: n(current.unresolved_provider_outcomes) + n(journalCompaction.unresolved_provider_outcomes) } : {}),
+    ...(input.includeRecovery === true ? { changedInputHolds: n(current.changed_input_holds) } : {}),
     ...(input.includeAuthorityHolds === true ? { disabledSourceOwnerRooms: n(current.disabled_source_owner_rooms) } : {}),
     ...(input.includeRecovery === true && input.includeRecoverySources === true
       ? { staleAuthorizedSourceRooms: n(journalCompaction.stale_authorized_source_rooms) }

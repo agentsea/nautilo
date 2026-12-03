@@ -270,17 +270,19 @@ export async function runPersonalLlmAttempt<T>(input: {
       await settle(outcome, initialSettlementSucceeded);
     }
   };
-  let authorizationGuardEntered = false;
   let invocationEntered = false;
   try {
+    input.signal?.throwIfAborted();
     if (input.assertStillAuthorized) {
-      authorizationGuardEntered = true;
       await input.assertStillAuthorized();
       input.signal?.throwIfAborted();
     }
     if (input.beforeProviderDispatch) {
-      authorizationGuardEntered = true;
-      await input.beforeProviderDispatch();
+      await runWithUsageContext(
+        { ...context, trackedAttemptId: id },
+        input.beforeProviderDispatch,
+      );
+      input.signal?.throwIfAborted();
     }
     invocationEntered = true;
     const result = await runWithUsageContext({ ...context, trackedAttemptId: id,
@@ -299,9 +301,9 @@ export async function runPersonalLlmAttempt<T>(input: {
     await finish("succeeded");
     return result;
   } catch (error) {
-    if (authorizationGuardEntered && !invocationEntered) {
+    if (!invocationEntered) {
       const cancelled = input.signal?.aborted === true;
-      terminalFailureCode = cancelled ? "cancelled" : "authorization_changed";
+      terminalFailureCode = cancelled ? "pre_wire_cancelled" : "pre_wire_authorization_changed";
       await finish(cancelled ? "cancelled" : "failed", true);
       throw error;
     }

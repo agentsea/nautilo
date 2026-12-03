@@ -7,6 +7,17 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Reflection can rebuild missing access evidence for a replacement record before
+  retrying the organizer that depends on it. Recovery checks the current audience
+  before using the record.
+
+- Stenographer pauses a Journal extraction when its previously accepted inputs
+  no longer match. Recover can authorize one service-funded attempt for the
+  current inputs after a source edit or a previously oversized extraction.
+  Journal recovery rechecks access and approval before a provider fallback.
+  A provider receipt that arrives after approval pauses the affected attempt
+  before another call can be sent.
+
 - Show single line breaks in messages people send on Desktop and in the browser,
   while keeping Markdown formatting.
 

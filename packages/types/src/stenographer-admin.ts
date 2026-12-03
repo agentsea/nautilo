@@ -4,6 +4,7 @@ export const stenographerErrorCodeSchema = z.enum([
   "provider",
   "provider_outcome_unknown",
   "input_authority_unavailable",
+  "input_evidence_changed",
   "timeout",
   "invalid_output",
   "input_too_large",
@@ -29,6 +30,7 @@ export const stenographerAdminStatusSchema = z
       .strict(),
     health: z.enum(["healthy", "delayed", "degraded"]),
     unresolvedProviderOutcomes: nonNegativeInteger.optional(),
+    changedInputHolds: nonNegativeInteger.optional(),
     staleAuthorizedSourceRooms: nonNegativeInteger.optional(),
     disabledSourceOwnerRooms: nonNegativeInteger.optional(),
     current: z

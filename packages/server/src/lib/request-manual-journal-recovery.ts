@@ -20,7 +20,7 @@ import {
   roomJournalState,
   roomMembers,
   rooms,
-  resolveFreshCompactionAttemptReplaySafety,
+  resolveFreshJournalAttemptReplaySafety,
   sql,
   users,
   type DirectDatabase,
@@ -28,6 +28,7 @@ import {
 import type { DurableModelExposureDependency } from "@nautilo/reflection/durable";
 import {
   resolveAcceptedOrdinaryCompactionCoordinates,
+  resolveCurrentOrdinaryExtractionCoordinates,
   resolveCurrentOrdinaryCompactionCoordinates,
 } from "@nautilo/runtime";
 import { isUuidString } from "@nautilo/trust";
@@ -44,6 +45,10 @@ export interface ManualJournalRecoveryInput {
     dependencies: readonly DurableModelExposureDependency[],
     roomId: string,
   ) => Promise<boolean>;
+  readonly commitCurrentInputs?: (
+    operationKey: string,
+    dependencies: readonly DurableModelExposureDependency[] | undefined,
+  ) => string;
   readonly page?: Readonly<{
     readonly after: string | null;
     readonly limit: number;
@@ -252,7 +257,7 @@ async function queueCandidate(
 
     let binding: ReturnType<typeof serviceBinding>;
     let acceptedBindingWasNull = false;
-    let failureCode: "provider_outcome_unknown" | "invalid_output";
+    let failureCode: "provider_outcome_unknown" | "input_evidence_changed" | "invalid_output" | "unknown";
     let failureAt: Date | null;
     let failureModelId: string | null;
     if (candidate.workKind === "extraction") {
@@ -283,7 +288,9 @@ async function queueCandidate(
         && batch.lastErrorAt?.getTime() === batch.startedAt.getTime();
       if (!batch || batch.status !== "failed"
         || (batch.errorCode !== "provider_outcome_unknown"
-          && batch.errorCode !== "invalid_output")
+          && batch.errorCode !== "input_evidence_changed"
+          && batch.errorCode !== "invalid_output"
+          && batch.errorCode !== "unknown")
         || batch.attemptCount !== candidate.observedAttempt
         || (batch.lastErrorAttempt !== candidate.observedAttempt
           && !legacyPredispatchUnknown)
@@ -338,6 +345,17 @@ async function queueCandidate(
         && (state.rebuildTargetMessageId === null || batch.lane !== "live")) {
         return "held";
       }
+      const coordinates = await resolveCurrentOrdinaryExtractionCoordinates(
+        tx,
+        candidate.roomId,
+        candidate.workId,
+      );
+      if (coordinates === null
+        || coordinates.rebuildGeneration !== candidate.rebuildGeneration) {
+        return "held";
+      }
+      inputDigest = coordinates.inputDigest;
+      dependencies = coordinates.dependencies;
     } else {
       const plan = state.compactionPlan;
       if (state.rebuildRequestedAt !== null
@@ -409,12 +427,41 @@ async function queueCandidate(
     const [prior] = await tx.select().from(grants)
       .where(and(sameFailure, eq(grants.workId, candidate.workId)))
       .limit(1).for("update", { of: grants });
+    const currentInputCommitment = dependencies?.length
+      ? input.commitCurrentInputs?.(candidate.workId, dependencies)
+      : undefined;
+    const [changed] = inputDigest === undefined ? [] : await tx.select().from(grants)
+      .where(and(
+        sameFailure,
+        candidate.workKind === "extraction"
+          ? eq(grants.workId, candidate.workId)
+          : undefined,
+        isNotNull(grants.sourceChangedAt),
+        isNull(grants.spentAt),
+      ))
+      .orderBy(desc(grants.sourceChangedAt), asc(grants.id))
+      .limit(1).for("update", { of: grants });
+    const firstTimeExtractionInputRebind = candidate.workKind === "extraction"
+      && changed === undefined
+      && binding !== null
+      && currentInputCommitment !== undefined
+      && (failureCode === "input_evidence_changed" || (
+        // Only the old empty-input commitment identifies this pre-wire
+        // failure among the retired worker's untyped errors.
+        failureCode === "unknown"
+        && binding.inputCommitment !== currentInputCommitment
+        && binding.inputCommitment === input.commitCurrentInputs?.(candidate.workId, undefined)
+      ));
+    const pendingFresh = prior?.freshServiceInputs === true
+      && prior.spentAt === null && prior.sourceChangedAt === null;
+    if (pendingFresh && prior.authorizedInputDigest !== inputDigest) return "held";
     let freshServiceInputs = false;
-    if (inputDigest !== undefined && acceptedBindingWasNull && failureCode === "provider_outcome_unknown") {
-      const [changed] = await tx.select().from(grants)
-        .where(and(sameFailure, isNotNull(grants.sourceChangedAt), isNull(grants.spentAt)))
-        .orderBy(desc(grants.sourceChangedAt), asc(grants.id))
-        .limit(1).for("update", { of: grants });
+    if (inputDigest !== undefined
+      && (failureCode === "provider_outcome_unknown"
+        || failureCode === "input_evidence_changed"
+        || failureCode === "unknown")
+      && (firstTimeExtractionInputRebind
+        || pendingFresh || changed !== undefined)) {
       if (changed?.sourceChangedAt) {
         // A replayed receipt cannot authorize inputs first observed after that click.
         if (changed.sourceChangedAt >= input.observedThrough) return "held";
@@ -423,12 +470,30 @@ async function queueCandidate(
             .where(eq(grants.id, changed.id));
           return "held";
         }
-        const replaySafety = await resolveFreshCompactionAttemptReplaySafety({
+        const replaySafety = await resolveFreshJournalAttemptReplaySafety({
           roomId: candidate.roomId,
           operationId: candidate.workId,
-          // Old rows for the original failed operation have already been proved
-          // service-funded. Any newer wire may belong to the changed inputs.
-          ...(legacyServiceAttempt ? { occurredAfter: failureAt } : {}),
+          callType: candidate.workKind === "extraction"
+            ? "room_stenographer" : "room_event_compaction",
+          // Claim and spend fence every receipt newer than the original
+          // click. Once that grant is retired, this observation is the next
+          // authorization boundary; only a still-newer receipt blocks it.
+          occurredAfter: changed.sourceChangedAt,
+        }, tx);
+        if (replaySafety.decision === "block_unknown"
+          || !dependencies?.length
+          || !await input.admitsFreshServiceInputs?.(
+            tx,
+            dependencies,
+            candidate.roomId,
+          )) return "held";
+        freshServiceInputs = true;
+      } else {
+        const replaySafety = await resolveFreshJournalAttemptReplaySafety({
+          roomId: candidate.roomId,
+          operationId: candidate.workId,
+          callType: candidate.workKind === "extraction" ? "room_stenographer" : "room_event_compaction",
+          ...(pendingFresh ? { occurredAtOrAfter: prior.authorizedAt } : {}),
         }, tx);
         if (replaySafety.decision === "block_unknown"
           || !dependencies?.length
@@ -440,7 +505,40 @@ async function queueCandidate(
         freshServiceInputs = true;
       }
     }
+    if ((failureCode === "input_evidence_changed" || failureCode === "unknown")
+      && !freshServiceInputs) {
+      return "held";
+    }
     if (!canonicalServiceAttempt && !legacyServiceAttempt && !freshServiceInputs) return "held";
+
+    // A deployment may receive the operator click before the ordinary retry
+    // has translated the legacy catch-all failure. The exact null-commitment
+    // proof above establishes that this was the same pre-wire input drift;
+    // relabel it under the Room lock so the normal claim path consumes the
+    // fresh grant instead of racing another automatic retry.
+    if (candidate.workKind === "extraction"
+      && failureCode === "unknown"
+      && freshServiceInputs) {
+      await tx.update(roomJournalBatches).set({
+        errorCode: "input_evidence_changed",
+      }).where(and(
+        eq(roomJournalBatches.id, candidate.workId),
+        eq(roomJournalBatches.roomId, candidate.roomId),
+        eq(roomJournalBatches.status, "failed"),
+        eq(roomJournalBatches.errorCode, "unknown"),
+        eq(roomJournalBatches.attemptCount, candidate.observedAttempt),
+        eq(roomJournalBatches.lastErrorAt, candidate.observedFailureAt),
+      ));
+      await tx.update(roomJournalState).set({
+        lastExtractionErrorCode: "input_evidence_changed",
+        extractionRetryAfter: null,
+        updatedAt: input.now,
+      }).where(and(
+        eq(roomJournalState.roomId, candidate.roomId),
+        eq(roomJournalState.lastExtractionErrorCode, "unknown"),
+        eq(roomJournalState.lastExtractionErrorAt, candidate.observedFailureAt),
+      ));
+    }
 
     const classification = classifyManualJournalRecoveryRequest({
       failureAt,
@@ -452,6 +550,12 @@ async function queueCandidate(
     if (classification !== "queue") {
       return classification === "duplicate" ? "duplicate" : "held";
     }
+    if (!freshServiceInputs && (await resolveFreshJournalAttemptReplaySafety({
+      roomId: candidate.roomId,
+      operationId: candidate.workId,
+      callType: candidate.workKind === "extraction" ? "room_stenographer" : "room_event_compaction",
+      occurredAfter: input.observedThrough,
+    }, tx)).decision === "block_unknown") return "held";
     const authorization = {
       observedThrough: input.observedThrough,
       authorizedAt: input.observedThrough,
@@ -528,6 +632,8 @@ export async function requestManualJournalRecovery(
       eq(roomJournalBatches.status, "failed"),
       or(
         eq(roomJournalBatches.errorCode, "provider_outcome_unknown"),
+        eq(roomJournalBatches.errorCode, "input_evidence_changed"),
+        eq(roomJournalBatches.errorCode, "unknown"),
         and(
           eq(roomJournalBatches.errorCode, "invalid_output"),
           exists(spentExtractionRecovery),

@@ -310,6 +310,7 @@ export interface CrossRoomOrganizerPartitionPort {
 export type GroundedDependencyLossDecision =
   | { readonly status: "stable" }
   | { readonly status: "invalid_model_output" }
+  | Readonly<{ status: "waiting"; retryAt: number }>
   | Readonly<{
       status: "unavailable";
       evidence?: Readonly<{
@@ -851,6 +852,7 @@ implements DurableSleepSemanticPort {
     if (loss.status === "invalid_model_output") {
       return { status: "unavailable", failureCode: "invalid_model_output" };
     }
+    if (loss.status === "waiting") return loss;
     if (loss.status === "unavailable") {
       return {
         status: "unavailable",
