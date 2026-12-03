@@ -7,6 +7,8 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- After joining approval, signing in to Workbench resumes unfinished profile and PIN setup, including in a fresh browser without the original invitation link.
+
 - Reflection can rebuild missing access evidence for a replacement record before
   retrying the organizer that depends on it. Recovery checks the current audience
   before using the record.
