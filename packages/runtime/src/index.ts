@@ -821,6 +821,9 @@ export type { AdmittedStenographerModel } from "./stenographer/ordinary-stenogra
 export {
   resolveAcceptedOrdinaryCompactionCoordinates,
   resolveCurrentOrdinaryCompactionCoordinates,
+  retireDigestBoundExtractionGrant,
+  retireDigestBoundCompactionGrant,
+  retireLegacyExtractionGrantForLateReceipt,
   type ExtractionClaim,
   type CompactionClaim,
 } from "./stenographer/repository";

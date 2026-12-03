@@ -430,15 +430,6 @@ async function queueCandidate(
     const currentInputCommitment = dependencies?.length
       ? input.commitCurrentInputs?.(candidate.workId, dependencies)
       : undefined;
-    const legacyNullInputCommitment = input.commitCurrentInputs?.(
-      candidate.workId,
-      undefined,
-    );
-    const acceptedInputsChanged = binding !== null
-      && currentInputCommitment !== undefined
-      && legacyNullInputCommitment !== undefined
-      && binding.inputCommitment === legacyNullInputCommitment
-      && binding.inputCommitment !== currentInputCommitment;
     const [changed] = inputDigest === undefined ? [] : await tx.select().from(grants)
       .where(and(
         sameFailure,
@@ -451,17 +442,26 @@ async function queueCandidate(
       .orderBy(desc(grants.sourceChangedAt), asc(grants.id))
       .limit(1).for("update", { of: grants });
     const firstTimeExtractionInputRebind = candidate.workKind === "extraction"
-      && (failureCode === "input_evidence_changed" || failureCode === "unknown")
-      && acceptedInputsChanged
-      && changed === undefined;
+      && changed === undefined
+      && binding !== null
+      && currentInputCommitment !== undefined
+      && (failureCode === "input_evidence_changed" || (
+        // Only the old empty-input commitment identifies this pre-wire
+        // failure among the retired worker's untyped errors.
+        failureCode === "unknown"
+        && binding.inputCommitment !== currentInputCommitment
+        && binding.inputCommitment === input.commitCurrentInputs?.(candidate.workId, undefined)
+      ));
+    const pendingFresh = prior?.freshServiceInputs === true
+      && prior.spentAt === null && prior.sourceChangedAt === null;
+    if (pendingFresh && prior.authorizedInputDigest !== inputDigest) return "held";
     let freshServiceInputs = false;
     if (inputDigest !== undefined
       && (failureCode === "provider_outcome_unknown"
         || failureCode === "input_evidence_changed"
         || failureCode === "unknown")
       && (firstTimeExtractionInputRebind
-        || changed?.freshServiceInputs === true
-        || candidate.workKind === "compaction" && changed !== undefined)) {
+        || pendingFresh || changed !== undefined)) {
       if (changed?.sourceChangedAt) {
         // A replayed receipt cannot authorize inputs first observed after that click.
         if (changed.sourceChangedAt >= input.observedThrough) return "held";
@@ -492,7 +492,8 @@ async function queueCandidate(
         const replaySafety = await resolveFreshJournalAttemptReplaySafety({
           roomId: candidate.roomId,
           operationId: candidate.workId,
-          callType: "room_stenographer",
+          callType: candidate.workKind === "extraction" ? "room_stenographer" : "room_event_compaction",
+          ...(pendingFresh ? { occurredAtOrAfter: prior.authorizedAt } : {}),
         }, tx);
         if (replaySafety.decision === "block_unknown"
           || !dependencies?.length
@@ -549,6 +550,12 @@ async function queueCandidate(
     if (classification !== "queue") {
       return classification === "duplicate" ? "duplicate" : "held";
     }
+    if (!freshServiceInputs && (await resolveFreshJournalAttemptReplaySafety({
+      roomId: candidate.roomId,
+      operationId: candidate.workId,
+      callType: candidate.workKind === "extraction" ? "room_stenographer" : "room_event_compaction",
+      occurredAfter: input.observedThrough,
+    }, tx)).decision === "block_unknown") return "held";
     const authorization = {
       observedThrough: input.observedThrough,
       authorizedAt: input.observedThrough,

@@ -1,11 +1,12 @@
-import { acquireEncryptionConsumptionFence, acquireRoomWriteLock, and, eq, gt, inArray, isNull, resolveFreshJournalAttemptReplaySafety, resolveModelAttemptReplaySafety, roomJournalBatches,
+import { acquireEncryptionConsumptionFence, acquireRoomWriteLock, and, eq, gt, hasSettledJournalPreServiceRefusal, inArray, isNull, resolveFreshJournalAttemptReplaySafety, resolveModelAttemptReplaySafety, roomJournalBatches,
   roomJournalModelRecoveries, roomJournalState,
   sessionMessages, sessions, users, type DirectDatabase,
   type StenographerCompactionAcceptedPlan } from "@nautilo/db";
 import { getUsageContext, MemoryProviderOutcomeUnknownError } from "@nautilo/agent";
 import { createRoomSideModelInvoker, extractionInputDigest, extractionModelExposureDependencies, compactionModelExposureDependencies,
   resolveAcceptedOrdinaryCompactionCoordinates,
-  resolveCurrentOrdinaryExtractionCoordinates,
+  resolveCurrentOrdinaryExtractionCoordinates, retireDigestBoundExtractionGrant, retireDigestBoundCompactionGrant,
+  retireLegacyExtractionGrantForLateReceipt,
   StenographerInputAuthorityUnavailableError,
   type ExtractionClaim, type CompactionClaim, type AdmittedStenographerModel } from "@nautilo/runtime";
 import type { DurableModelExposureDependency, DurableRecordEnvelope } from "@nautilo/reflection/durable";
@@ -314,10 +315,14 @@ export function createStenographerMemoryFunding(input: Common) {
         throw new MemoryProviderOutcomeUnknownError();
       }
     }
-    let recoveryDispatch: Promise<void> | undefined;
-    const beforeProviderDispatch = manualRecoveryId === undefined ? undefined : async (signal?: AbortSignal) => {
-      signal?.throwIfAborted();
-      recoveryDispatch ??= (async () => {
+    const createRecoveryGuard = (recoveryId: string) => {
+      // Only sibling transports for this invocation may share a spend, and only
+      // after the exact preceding transport has settled a pre-service refusal.
+      let previous: { attemptId: string | undefined; spentAt: Date } | undefined;
+      return async (signal?: AbortSignal) => {
+        signal?.throwIfAborted();
+        const currentAttemptId = getUsageContext()?.trackedAttemptId;
+        const prior = previous;
         const outcome = await input.db.transaction(async tx => {
           if ((await acquireEncryptionConsumptionFence(tx)).mode !== "plaintext_only") {
             throw new Error("Manual Journal recovery data mode changed");
@@ -350,20 +355,38 @@ export function createStenographerMemoryFunding(input: Common) {
             authorizedAt: roomJournalModelRecoveries.authorizedAt,
             freshServiceInputs: roomJournalModelRecoveries.freshServiceInputs,
           }).from(roomJournalModelRecoveries).where(and(
-            eq(roomJournalModelRecoveries.id, manualRecoveryId),
+            eq(roomJournalModelRecoveries.id, recoveryId),
             eq(roomJournalModelRecoveries.roomId, claim.roomId),
             eq(roomJournalModelRecoveries.workKind, stage),
             eq(roomJournalModelRecoveries.workId, operationKey),
             eq(roomJournalModelRecoveries.claimLeaseToken, claim.leaseToken),
             eq(roomJournalModelRecoveries.targetModelId, admitted.modelId),
-            isNull(roomJournalModelRecoveries.spentAt),
+            prior ? eq(roomJournalModelRecoveries.spentAt, prior.spentAt) : isNull(roomJournalModelRecoveries.spentAt),
             isNull(roomJournalModelRecoveries.sourceChangedAt),
           )).limit(1).for("update", { of: roomJournalModelRecoveries });
           if (!recovery
             || recovery.rebuildGeneration !== state.rebuildGeneration) {
             throw new Error("Manual Journal recovery authorization changed");
           }
-          const currentAttemptId = getUsageContext()?.trackedAttemptId;
+          if (prior && (!currentAttemptId || !prior.attemptId
+            || currentAttemptId === prior.attemptId
+            || !await hasSettledJournalPreServiceRefusal({
+              roomId: claim.roomId,
+              operationId: operationKey,
+              callType: extraction ? "room_stenographer" : "room_event_compaction",
+              attemptId: prior.attemptId,
+            }, tx))) throw new MemoryProviderOutcomeUnknownError();
+          const retireChangedInputs = async (replacementDigest?: string | null) => {
+            if (prior) return;
+            const retired = extraction
+              ? await retireDigestBoundExtractionGrant(tx, {
+                  roomId: claim.roomId, batchId: operationKey, leaseToken: claim.leaseToken,
+                }, recoveryId, now, replacementDigest)
+              : await retireDigestBoundCompactionGrant(tx, {
+                  roomId: claim.roomId, modelOperationId: operationKey, leaseToken: claim.leaseToken,
+                }, recoveryId, now, replacementDigest);
+            if (!retired) throw new Error("Manual Journal recovery authorization changed");
+          };
           if (extraction) {
             const [batch] = await tx.select({
               accepted: roomJournalBatches.acceptedModelBinding,
@@ -379,7 +402,7 @@ export function createStenographerMemoryFunding(input: Common) {
               parseMemoryOperationBinding(batch.accepted),
               admitted.modelId,
             );
-            const currentCoordinates = recovery.freshServiceInputs
+            const currentCoordinates = recovery.authorizedInputDigest !== null || prior
               ? await resolveCurrentOrdinaryExtractionCoordinates(tx, claim.roomId, operationKey)
               : null;
             const expectedEvidence = expectedDependencies?.length
@@ -389,33 +412,25 @@ export function createStenographerMemoryFunding(input: Common) {
                   claim.roomId,
                 )
               : null;
-            if (!recovery.freshServiceInputs
-              && (expectedEvidence === null || expectedEvidence === undefined)) {
-              // Legacy grants predate extraction digests. Delete only the
-              // exact unspent authorization; a new click must observe the
-              // replacement prompt instead of inheriting this consent.
-              await tx.delete(roomJournalModelRecoveries).where(and(
-                eq(roomJournalModelRecoveries.id, manualRecoveryId),
-                eq(roomJournalModelRecoveries.claimLeaseToken, claim.leaseToken),
-                isNull(roomJournalModelRecoveries.spentAt),
-                isNull(roomJournalModelRecoveries.sourceChangedAt),
-              ));
+            if (prior && (!expectedDependencies?.length || !currentCoordinates
+              || currentCoordinates.inputDigest !== extractionInputDigest(operationKey, expectedDependencies))) {
               return "source_changed" as const;
             }
-            if (recovery.freshServiceInputs
-              && (expectedEvidence?.kind !== "service"
-                || !expectedDependencies?.length
-                || extractionInputDigest(operationKey, expectedDependencies) !== recovery.authorizedInputDigest
-                || currentCoordinates === null
-                || recovery.authorizedInputDigest === null
-                || currentCoordinates.inputDigest !== recovery.authorizedInputDigest
-              )) {
-              await tx.update(roomJournalModelRecoveries).set({
-                sourceChangedAt: now,
-                replacementInputDigest: currentCoordinates?.inputDigest
-                  ?? recovery.authorizedInputDigest,
-              }).where(and(
-                eq(roomJournalModelRecoveries.id, manualRecoveryId),
+            if (recovery.authorizedInputDigest !== null) {
+              const claimDigest = expectedDependencies?.length
+                ? extractionInputDigest(operationKey, expectedDependencies) : null;
+              if (claimDigest !== recovery.authorizedInputDigest
+                || currentCoordinates?.inputDigest !== recovery.authorizedInputDigest
+                || !expectedEvidence
+                || (recovery.freshServiceInputs && expectedEvidence.kind !== "service")) {
+                await retireChangedInputs(currentCoordinates?.inputDigest);
+                return "source_changed" as const;
+              }
+            } else if (recovery.freshServiceInputs || !expectedEvidence) {
+              // Rows written before extraction digests cannot authorize a different prompt.
+              await tx.delete(roomJournalModelRecoveries).where(and(
+                eq(roomJournalModelRecoveries.id, recoveryId),
+                eq(roomJournalModelRecoveries.claimLeaseToken, claim.leaseToken),
                 isNull(roomJournalModelRecoveries.spentAt),
                 isNull(roomJournalModelRecoveries.sourceChangedAt),
               ));
@@ -451,16 +466,7 @@ export function createStenographerMemoryFunding(input: Common) {
               || recovery.authorizedInputDigest === null
               || coordinates.inputDigest !== recovery.authorizedInputDigest
               || !payerCurrent) {
-              if (currentDigest !== null) {
-                await tx.update(roomJournalModelRecoveries).set({
-                  sourceChangedAt: now,
-                  replacementInputDigest: currentDigest,
-                }).where(and(
-                  eq(roomJournalModelRecoveries.id, manualRecoveryId),
-                  isNull(roomJournalModelRecoveries.spentAt),
-                  isNull(roomJournalModelRecoveries.sourceChangedAt),
-                ));
-              }
+              if (recovery.authorizedInputDigest !== null) await retireChangedInputs(currentDigest);
               return "source_changed" as const;
             }
           }
@@ -476,19 +482,19 @@ export function createStenographerMemoryFunding(input: Common) {
             }),
           }, tx);
           if (replaySafety.decision === "block_unknown") {
+            if (prior) return "provider_outcome_unknown" as const;
             if (recovery.freshServiceInputs) {
-              await tx.update(roomJournalModelRecoveries).set({
-                sourceChangedAt: now,
-                replacementInputDigest: recovery.authorizedInputDigest,
-              }).where(and(
-                eq(roomJournalModelRecoveries.id, manualRecoveryId),
-                isNull(roomJournalModelRecoveries.spentAt),
-                isNull(roomJournalModelRecoveries.sourceChangedAt),
-              ));
+              await retireChangedInputs(recovery.authorizedInputDigest);
               return "source_changed" as const;
             }
+            if (extraction) {
+              if (!await retireLegacyExtractionGrantForLateReceipt(tx, {
+                roomId: claim.roomId, batchId: operationKey, leaseToken: claim.leaseToken,
+              }, recoveryId, now)) throw new Error("Extraction recovery authorization changed");
+              return "provider_outcome_unknown" as const;
+            }
             await tx.delete(roomJournalModelRecoveries).where(and(
-              eq(roomJournalModelRecoveries.id, manualRecoveryId),
+              eq(roomJournalModelRecoveries.id, recoveryId),
               eq(roomJournalModelRecoveries.claimLeaseToken, claim.leaseToken),
               eq(roomJournalModelRecoveries.freshServiceInputs, false),
               isNull(roomJournalModelRecoveries.spentAt),
@@ -503,10 +509,11 @@ export function createStenographerMemoryFunding(input: Common) {
           if (state.leaseExpiresAt <= spendAt) {
             throw new Error("Memory processing lease changed");
           }
+          if (prior) return prior.spentAt;
           const spent = await tx.update(roomJournalModelRecoveries).set({
             spentAt: spendAt,
           }).where(and(
-            eq(roomJournalModelRecoveries.id, manualRecoveryId),
+            eq(roomJournalModelRecoveries.id, recoveryId),
             isNull(roomJournalModelRecoveries.spentAt),
             isNull(roomJournalModelRecoveries.sourceChangedAt),
           )).returning({ id: roomJournalModelRecoveries.id });
@@ -514,7 +521,7 @@ export function createStenographerMemoryFunding(input: Common) {
           // Cancellation during the UPDATE still aborts this transaction before
           // COMMIT; there is deliberately no cancellation check after COMMIT.
           signal?.throwIfAborted();
-          return "spent" as const;
+          return spendAt;
         }, { isolationLevel: "serializable" });
         if (outcome === "source_changed") {
           throw new StenographerInputAuthorityUnavailableError();
@@ -522,26 +529,30 @@ export function createStenographerMemoryFunding(input: Common) {
         if (outcome === "provider_outcome_unknown") {
           throw new MemoryProviderOutcomeUnknownError();
         }
-      })();
-      await recoveryDispatch;
+        previous = { attemptId: currentAttemptId, spentAt: outcome };
+      };
     };
-    const invoke = (input.createInvoker ?? createRoomSideModelInvoker)({ modelId: admitted.modelId,
-      ...(admitted.humanUserId === null ? {} : { userId: admitted.humanUserId }),
-      roomId: claim.roomId, laneKey: `room:${claim.roomId}:${stage}`, operationId: operationKey,
-      callType: stage === "extraction" ? "room_stenographer" : "room_event_compaction",
-      invocationPolicy: {
-        modelFallbackMode: "none",
-        sameModelRetryMode: "none",
-      },
-      ...(!protectedEvidence ? { allowUnpinnedSurplusRetry: true as const } : {}),
-      ...(admitted.fundingSession === undefined ? {} : {
-        fundingSession: protectedEvidence
-          ? admitted.fundingSession
-          : Object.freeze({ ...admitted.fundingSession, allowUnpinnedSurplusRetry: true as const }),
-      }),
-      ...(beforeProviderDispatch === undefined ? {} : { beforeProviderDispatch }),
-      assertCurrent: () => admitted.assertCurrent(),
-    });
+    const createInvoker = (beforeProviderDispatch?: (signal?: AbortSignal) => Promise<void>) =>
+      (input.createInvoker ?? createRoomSideModelInvoker)({ modelId: admitted.modelId,
+        ...(admitted.humanUserId === null ? {} : { userId: admitted.humanUserId }),
+        roomId: claim.roomId, laneKey: `room:${claim.roomId}:${stage}`, operationId: operationKey,
+        callType: stage === "extraction" ? "room_stenographer" : "room_event_compaction",
+        invocationPolicy: {
+          modelFallbackMode: "none",
+          sameModelRetryMode: "none",
+        },
+        ...(!protectedEvidence ? { allowUnpinnedSurplusRetry: true as const } : {}),
+        ...(admitted.fundingSession === undefined ? {} : {
+          fundingSession: protectedEvidence
+            ? admitted.fundingSession
+            : Object.freeze({ ...admitted.fundingSession, allowUnpinnedSurplusRetry: true as const }),
+        }),
+        ...(beforeProviderDispatch === undefined ? {} : { beforeProviderDispatch }),
+        assertCurrent: () => admitted.assertCurrent(),
+      });
+    const invoke: AdmittedStenographerModel["invoke"] = manualRecoveryId === undefined
+      ? createInvoker()
+      : (prompt, signal) => createInvoker(createRecoveryGuard(manualRecoveryId))(prompt, signal);
     return {
       modelId: admitted.modelId,
       assertCurrent: () => admitted.assertCurrent(),

@@ -1898,7 +1898,7 @@ export async function tryClaimRoom(
         await holdUnavailableExtractionSource(tx, roomId, now);
         return null;
       }
-      if (manualRecovery?.freshServiceInputs) {
+      if (manualRecovery && (manualRecovery.freshServiceInputs || manualRecovery.authorizedInputDigest !== null)) {
         const workId = state.replay_batch_id;
         const dependencies = extractionModelExposureDependencies({
           batchId: workId!,
@@ -1919,14 +1919,15 @@ export async function tryClaimRoom(
           ? extractionInputDigest(workId, dependencies)
           : null;
         if (digest === null || digest !== manualRecovery.authorizedInputDigest) {
-          await tx.update(roomJournalModelRecoveries).set({
-            sourceChangedAt: now,
-            replacementInputDigest: digest ?? manualRecovery.authorizedInputDigest,
-          }).where(and(
-            eq(roomJournalModelRecoveries.id, manualRecovery.id),
-            isNull(roomJournalModelRecoveries.spentAt),
-            isNull(roomJournalModelRecoveries.sourceChangedAt),
-          ));
+          if (!(await retireDigestBoundExtractionGrant(
+            tx,
+            { roomId, batchId: workId!, leaseToken: state.lease_token },
+            manualRecovery.id,
+            now,
+            digest,
+          ))) {
+            throw new Error("Fresh extraction recovery authorization changed");
+          }
           return null;
         }
       }
@@ -1946,7 +1947,7 @@ export async function tryClaimRoom(
             leaseToken: state.lease_token,
           };
           const retired = manualRecovery.freshServiceInputs
-            ? await retireFreshExtractionGrant(
+            ? await retireDigestBoundExtractionGrant(
                 tx, claimCoordinate, manualRecovery.id, now,
               )
             : await retireLegacyExtractionGrantForLateReceipt(
@@ -2960,40 +2961,61 @@ function retryDelayMs(failureCount: number): number {
 }
 
 /** The caller owns the Room and state row locks for this exact reservation. */
-async function retireFreshCompactionGrant(tx: JournalExecutor, roomId: string, recoveryId: string, now: Date): Promise<boolean> {
+export async function retireDigestBoundCompactionGrant(
+  tx: JournalExecutor,
+  claim: { roomId: string; modelOperationId: string; leaseToken: string | null },
+  recoveryId: string,
+  now: Date,
+  replacementInputDigest: string | null = null,
+): Promise<boolean> {
   const grant = roomJournalModelRecoveries;
-  const [retired] = await tx.update(roomJournalModelRecoveries).set({
-    sourceChangedAt: now, replacementInputDigest: grant.authorizedInputDigest,
-  }).where(and(eq(grant.id, recoveryId), eq(grant.roomId, roomId), eq(grant.workKind, "compaction"),
-    eq(grant.freshServiceInputs, true), isNotNull(grant.authorizedInputDigest),
-    isNull(grant.spentAt), isNull(grant.sourceChangedAt),
-  )).returning({ token: grant.claimLeaseToken });
-  if (!retired) return false;
+  // Funding may have already recorded a replacement before the worker failed.
+  const [recovery] = await tx.update(grant).set({
+    sourceChangedAt: sql`COALESCE(${grant.sourceChangedAt}, ${sql.param(now, grant.sourceChangedAt)})`,
+    replacementInputDigest: sql`COALESCE(${grant.replacementInputDigest}, ${replacementInputDigest}, ${grant.authorizedInputDigest})`,
+  }).where(and(
+    eq(grant.id, recoveryId),
+    eq(grant.roomId, claim.roomId),
+    eq(grant.workKind, "compaction"),
+    eq(grant.workId, claim.modelOperationId),
+    claim.leaseToken === null
+      ? isNull(grant.claimLeaseToken)
+      : eq(grant.claimLeaseToken, claim.leaseToken),
+    isNotNull(grant.authorizedInputDigest),
+    isNull(grant.spentAt),
+  )).returning({ id: grant.id });
+  if (!recovery) return false;
   const [released] = await tx.update(roomJournalState).set({
-    compactionAcceptedPlan: null, compactionAcceptedModelBinding: null,
-    compactionLeaseToken: null, compactionLeaseExpiresAt: null, compactionRetryAfter: null, updatedAt: now,
-  }).where(and(eq(roomJournalState.roomId, roomId), retired.token === null
-    ? isNull(roomJournalState.compactionLeaseToken)
-    : eq(roomJournalState.compactionLeaseToken, retired.token))).returning({ roomId: roomJournalState.roomId });
+    compactionAcceptedPlan: null,
+    compactionAcceptedModelBinding: null,
+    compactionLeaseToken: null,
+    compactionLeaseExpiresAt: null,
+    compactionRetryAfter: null,
+    updatedAt: now,
+  }).where(and(
+    eq(roomJournalState.roomId, claim.roomId),
+    claim.leaseToken === null
+      ? isNull(roomJournalState.compactionLeaseToken)
+      : eq(roomJournalState.compactionLeaseToken, claim.leaseToken),
+  )).returning({ roomId: roomJournalState.roomId });
   if (!released) throw new Error("Compaction recovery lease changed");
   return true;
 }
 
-async function retireFreshExtractionGrant(
+export async function retireDigestBoundExtractionGrant(
   tx: JournalExecutor,
   claim: Pick<ExtractionClaim, "roomId" | "batchId"> & { leaseToken: string | null },
   recoveryId: string,
   now: Date,
+  replacementInputDigest: string | null = null,
 ): Promise<boolean> {
   const grant = roomJournalModelRecoveries;
-  const [recovery] = await tx.select({
-    id: grant.id,
-    observedAttempt: grant.observedAttempt,
-    observedFailureAt: grant.observedFailureAt,
-    targetModelId: grant.targetModelId,
-    authorizedInputDigest: grant.authorizedInputDigest,
-    sourceChangedAt: grant.sourceChangedAt,
-  }).from(grant).where(and(
+  const [recovery] = await tx.update(grant).set({
+    sourceChangedAt: sql`COALESCE(${grant.sourceChangedAt}, ${sql.param(now, grant.sourceChangedAt)})`,
+    replacementInputDigest: sql`COALESCE(${grant.replacementInputDigest}, ${replacementInputDigest}, ${grant.authorizedInputDigest})`,
+    claimLeaseToken: null,
+    claimedAt: null,
+  }).where(and(
     eq(grant.id, recoveryId),
     eq(grant.roomId, claim.roomId),
     eq(grant.workKind, "extraction"),
@@ -3001,22 +3023,14 @@ async function retireFreshExtractionGrant(
     claim.leaseToken === null
       ? isNull(grant.claimLeaseToken)
       : eq(grant.claimLeaseToken, claim.leaseToken),
-    eq(grant.freshServiceInputs, true),
     isNotNull(grant.authorizedInputDigest),
     isNull(grant.spentAt),
-  )).limit(1).for("update", { of: grant });
+  )).returning({
+    observedAttempt: grant.observedAttempt,
+    observedFailureAt: grant.observedFailureAt,
+    targetModelId: grant.targetModelId,
+  });
   if (!recovery) return false;
-  if (recovery.sourceChangedAt === null) {
-    const changed = await tx.update(grant).set({
-      sourceChangedAt: now,
-      replacementInputDigest: recovery.authorizedInputDigest,
-    }).where(and(
-      eq(grant.id, recovery.id),
-      isNull(grant.sourceChangedAt),
-      isNull(grant.spentAt),
-    )).returning({ id: grant.id });
-    if (changed.length !== 1) return false;
-  }
   const restored = await tx.update(roomJournalBatches).set({
     status: "failed",
     errorCode: "input_evidence_changed",
@@ -3051,7 +3065,7 @@ async function retireFreshExtractionGrant(
 /** A receipt observed after a legacy recovery click consumes that click. The
  * original binding remains eligible for a later explicit reauthorization,
  * but this exact grant and any reclaimed lease are retired before a wire. */
-async function retireLegacyExtractionGrantForLateReceipt(
+export async function retireLegacyExtractionGrantForLateReceipt(
   tx: JournalExecutor,
   claim: Pick<ExtractionClaim, "roomId" | "batchId"> & { leaseToken: string | null },
   recoveryId: string,
@@ -3060,8 +3074,6 @@ async function retireLegacyExtractionGrantForLateReceipt(
   const grant = roomJournalModelRecoveries;
   const [recovery] = await tx.select({
     observedAttempt: grant.observedAttempt,
-    observedFailureAt: grant.observedFailureAt,
-    targetModelId: grant.targetModelId,
   }).from(grant).where(and(
     eq(grant.id, recoveryId),
     eq(grant.roomId, claim.roomId),
@@ -3081,19 +3093,26 @@ async function retireLegacyExtractionGrantForLateReceipt(
     isNull(grant.sourceChangedAt),
   )).returning({ id: grant.id });
   if (removed.length !== 1) return false;
-  const restored = await tx.update(roomJournalBatches).set({
-    status: "failed",
-    errorCode: "provider_outcome_unknown",
-    attemptCount: recovery.observedAttempt,
-    startedAt: recovery.observedFailureAt,
-    lastErrorAt: recovery.observedFailureAt,
-    lastErrorAttempt: recovery.observedAttempt,
-    lastErrorModelId: recovery.targetModelId,
-  }).where(and(
-    eq(roomJournalBatches.id, claim.batchId),
-    eq(roomJournalBatches.roomId, claim.roomId),
-  )).returning({ id: roomJournalBatches.id });
-  if (restored.length !== 1) throw new Error("Extraction recovery batch changed");
+  if (claim.leaseToken !== null) {
+    // Claiming overwrote the start time and retargeted the accepted binding.
+    // The failed model survives on the batch even though its start does not.
+    const restored = await tx.update(roomJournalBatches).set({
+      status: "failed",
+      errorCode: "provider_outcome_unknown",
+      attemptCount: recovery.observedAttempt,
+      startedAt: null,
+      acceptedModelBinding: sql`jsonb_set(
+        ${roomJournalBatches.acceptedModelBinding},
+        '{modelId}',
+        to_jsonb(${roomJournalBatches.lastErrorModelId})
+      )`,
+    }).where(and(
+      eq(roomJournalBatches.id, claim.batchId),
+      eq(roomJournalBatches.roomId, claim.roomId),
+      eq(roomJournalBatches.status, "running"),
+    )).returning({ id: roomJournalBatches.id });
+    if (restored.length !== 1) throw new Error("Extraction recovery batch changed");
+  }
   const released = await tx.update(roomJournalState).set({
     leaseToken: null,
     leaseExpiresAt: null,
@@ -3185,7 +3204,7 @@ export async function failExtraction(input: {
         || input.errorCode === "input_authority_unavailable")
       && input.claim.requiresCurrentServicePayer
       && input.claim.manualModelRecoveryId
-      && await retireFreshExtractionGrant(
+      && await retireDigestBoundExtractionGrant(
         tx,
         input.claim,
         input.claim.manualModelRecoveryId,
@@ -3604,9 +3623,9 @@ export async function tryClaimCompactionRoom(
         }, tx);
       if (recoveryReplaySafety?.decision === "block_unknown") {
         if (manualRecovery!.freshServiceInputs) {
-          if (!(await retireFreshCompactionGrant(
+          if (!(await retireDigestBoundCompactionGrant(
             tx,
-            roomId,
+            { roomId, modelOperationId, leaseToken: state.compaction_lease_token },
             manualRecovery!.id,
             now,
           ))) {
@@ -4265,11 +4284,13 @@ export async function failCompaction(input: {
     const current = rows[0];
     const failureCount = asNumber(current.compaction_failure_count) + 1;
     if (
-      input.errorCode === "input_authority_unavailable" && input.claim.requiresCurrentServicePayer
+      (input.errorCode === "input_authority_unavailable"
+        || input.errorCode === "input_evidence_changed")
+      && input.claim.requiresCurrentServicePayer
       && input.claim.manualModelRecoveryId &&
-      (await retireFreshCompactionGrant(
+      (await retireDigestBoundCompactionGrant(
         tx,
-        input.claim.roomId,
+        input.claim,
         input.claim.manualModelRecoveryId,
         now,
       ))

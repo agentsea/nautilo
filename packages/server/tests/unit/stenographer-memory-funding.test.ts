@@ -611,7 +611,6 @@ describe("ordinary Stenographer Memory funding", () => {
       extractionModelExposureDependencies(claim),
     );
     expect(admitted.modelId).toBe(recovery.targetModelId);
-    expect(guard).toBeFunction();
     expect(state.updates.some((update) => "spentAt" in update)).toBe(false);
     expect(providerCalls).toBe(0);
 
@@ -619,7 +618,8 @@ describe("ordinary Stenographer Memory funding", () => {
     expect(ambiguous).toBeInstanceOf(MemoryProviderOutcomeUnknownError);
     expect(state.updates.filter((update) => "spentAt" in update)).toHaveLength(1);
     expect(providerCalls).toBe(1);
-    await guard!();
+    const repeated = await guard!().catch((error: unknown) => error);
+    expect(repeated).toBeInstanceOf(MemoryProviderOutcomeUnknownError);
     expect(state.updates.filter((update) => "spentAt" in update)).toHaveLength(1);
   });
 
@@ -635,7 +635,6 @@ describe("ordinary Stenographer Memory funding", () => {
       manualModelRecoveryId: recovery.id,
       manualRecoveryModelId: recovery.targetModelId,
     };
-    let guard: ((signal?: AbortSignal) => Promise<void>) | undefined;
     const admitted = await createStenographerMemoryFunding({
       db: state.db,
       ports: {
@@ -654,14 +653,14 @@ describe("ordinary Stenographer Memory funding", () => {
       resolveServiceModel: () => "openai:other-model",
       assertAvailable: () => Promise.resolve(),
       classifyCurrentInputs: async () => ({ kind: "human", humanUserId: HUMAN }),
-      createInvoker: (options) => {
-        guard = options.beforeProviderDispatch;
-        return async () => "unreachable";
+      createInvoker: (options) => async (_prompt, signal) => {
+        await options.beforeProviderDispatch?.(signal);
+        return "unreachable";
       },
     }).admitExtractionModel(claim, extractionModelExposureDependencies(claim));
 
     const cancellation = new AbortController();
-    const spending = guard!(cancellation.signal).catch((error: unknown) => error);
+    const spending = admitted.invoke("prompt", cancellation.signal).catch((error: unknown) => error);
     await Promise.resolve();
     cancellation.abort(new Error("cancelled while waiting for recovery lock"));
     lock.resolve();
