@@ -141,6 +141,7 @@ export interface AuthAPI {
   viewer: AuthViewer;
   groups: GroupChip[];
   resumableEnrollment: ConfirmedEnrollment | null;
+  recheckResumableEnrollment: () => Promise<void>;
   /** Refresh the authoritative Nautilo viewer after an identity or membership mutation. */
   refreshViewer: () => Promise<void>;
   /** Latch an externally-issued credential through AuthProvider ownership. */
@@ -503,7 +504,7 @@ function useAuthValue(): AuthAPI {
     return () => apiClient.setActionCapabilityDenialHandler(null);
   }, []);
 
-  const { viewer, groups, resumableEnrollment, refreshViewer } = useViewerAuth({
+  const { viewer, groups, resumableEnrollment, recheckResumableEnrollment, refreshViewer } = useViewerAuth({
     enabled: desktopSessionActive,
     getAndLatchAccessToken,
     signOut: session.signOut,
@@ -522,7 +523,8 @@ function useAuthValue(): AuthAPI {
       session: authSession,
       viewer,
       groups,
-      resumableEnrollment,
+      resumableEnrollment: resumableEnrollment?.credentialGeneration === credentialGeneration ? resumableEnrollment : null,
+      recheckResumableEnrollment,
       refreshViewer,
       latchAccessToken,
       credentialGeneration,
@@ -533,6 +535,7 @@ function useAuthValue(): AuthAPI {
       viewer,
       groups,
       resumableEnrollment,
+      recheckResumableEnrollment,
       refreshViewer,
       latchAccessToken,
       credentialGeneration,
@@ -621,6 +624,7 @@ function useViewerAuth({
   viewer: AuthViewer;
   groups: GroupChip[];
   resumableEnrollment: ConfirmedEnrollment | null;
+  recheckResumableEnrollment: () => Promise<void>;
   refreshViewer: () => Promise<void>;
 } {
   // ISSUE-D145 / Stack 19 — Hydrate from `persisted-viewer-cache` so a hard
@@ -646,6 +650,7 @@ function useViewerAuth({
   const [groups, setGroups] = useState<GroupChip[]>([]);
   const [resumableEnrollment, setResumableEnrollment] = useState<ConfirmedEnrollment | null>(null);
   const confirmedEnrollmentCredential = useRef<number | null>(null);
+  const enrollmentLookupGeneration = useRef(0);
   const staleSignOutTriggered = useRef(false);
   const passwordRecoveryCompletionInFlight = useRef(false);
   const checkViewerInflightRef = useRef<Promise<void> | null>(null);
@@ -764,11 +769,16 @@ function useViewerAuth({
         // Keep a confirmed enrollment attached while this bearer waits for
         // profile completion. A concurrent whoami read may predate the commit.
         if (confirmedEnrollmentCredential.current === credential) return;
+        const lookupGeneration = enrollmentLookupGeneration.current;
         const enrollment = await apiClient.getResumableEnrollment(token).catch((error: unknown) => {
           if (error instanceof ApiError && error.status === 401) return null;
           throw error;
         });
-        if (!mountedRef.current || !enabledRef.current || apiClient.getCredentialGeneration() !== credential) return;
+        if (
+          !mountedRef.current || !enabledRef.current ||
+          apiClient.getCredentialGeneration() !== credential ||
+          enrollmentLookupGeneration.current !== lookupGeneration
+        ) return;
         if (isOnInviteRedeemPath()) return;
         setResumableEnrollment(enrollment && { ...enrollment, credentialGeneration: credential });
         if (enrollment) {
@@ -940,7 +950,15 @@ function useViewerAuth({
     };
   }, [checkViewer]);
 
-  return { viewer, groups, resumableEnrollment, refreshViewer: checkViewer };
+  const recheckResumableEnrollment = useCallback(async () => {
+    enrollmentLookupGeneration.current += 1;
+    confirmedEnrollmentCredential.current = null;
+    setResumableEnrollment(null);
+    await checkViewerInflightRef.current;
+    await checkViewer();
+  }, [checkViewer]);
+
+  return { viewer, groups, resumableEnrollment, recheckResumableEnrollment, refreshViewer: checkViewer };
 }
 
 function useBrowserLogtoSession(): AuthSession {

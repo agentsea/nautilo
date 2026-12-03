@@ -83,8 +83,7 @@ describe("approved enrollment resume HTTP boundary", () => {
         inviteId,
         newUserId: "human",
         landingRoomId: "room",
-        ts: expect.any(String) as unknown,
-        ip: expect.any(String) as unknown,
+        ip: "127.0.0.1",
         userAgent: "enrollment-route-test",
       });
     } finally { await app.close(); }

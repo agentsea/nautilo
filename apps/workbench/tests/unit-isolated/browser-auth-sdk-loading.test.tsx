@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { Window } from "happy-dom";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { fireEvent } from "@testing-library/react";
-import type { ResumableEnrollment } from "@nautilo/api-client/browser";
+import { ApiError, type ResumableEnrollment } from "@nautilo/api-client/browser";
 
 import type { AuthAPI } from "../../src/hooks/use-auth";
 
@@ -478,4 +478,72 @@ test("profile submission rechecks enrollment ownership after acquiring a differe
 
   await waitFor(() => expect(findEnrollment).toHaveBeenCalledWith("bob-bearer"));
   expect(finishEnrollment).not.toHaveBeenCalled();
+});
+
+test.each(["withdrawn", "replaced"] as const)("a %s enrollment is rediscovered after a definitive completion denial", async (change) => {
+  viewerAdmitted = false;
+  findEnrollment.mockResolvedValue({ inviteId: "old-invite", handle: "alice" });
+  finishEnrollment.mockImplementationOnce(async () => {
+    findEnrollment.mockResolvedValue(change === "withdrawn" ? null : { inviteId: "new-invite", handle: "alice" });
+    throw new ApiError(404, "not_found");
+  });
+  const host = await renderProvider(true);
+  await waitFor(() => expect(host.textContent).toContain("Finish your profile"));
+
+  await submitEnrollmentProfile(host);
+
+  await waitFor(() => {
+    expect(observedAuth?.resumableEnrollment?.inviteId ?? null).toBe(change === "withdrawn" ? null : "new-invite");
+  });
+  expect(findEnrollment).toHaveBeenCalledTimes(2);
+  expect(finishEnrollment).toHaveBeenCalledTimes(1);
+
+  if (change === "withdrawn") {
+    expect(host.querySelector("form")).toBeNull();
+  } else {
+    expect(host.querySelector<HTMLInputElement>("#invite-display-name")?.value).toBe("");
+    await submitEnrollmentProfile(host);
+    expect(finishEnrollment).toHaveBeenLastCalledWith(BEARER, {
+      inviteId: "new-invite",
+      displayName: "Alice",
+      pin: "847291",
+    });
+  }
+});
+
+test("a previous account's profile is hidden during discovery for a different bearer", async () => {
+  viewerAdmitted = false;
+  findEnrollment.mockResolvedValue({ inviteId: "shared-invite", handle: "alice" });
+  const host = await renderProvider(true);
+  await waitFor(() => expect(host.textContent).toContain("Signed in as alice."));
+
+  let releaseLookup!: (candidate: ResumableEnrollment) => void;
+  findEnrollment.mockImplementation(() => new Promise((resolve) => {
+    releaseLookup = resolve;
+  }));
+  sdkBearer = "bob-bearer";
+  await act(async () => { void observedAuth?.refreshViewer(); });
+  await waitFor(() => expect(findEnrollment).toHaveBeenCalledWith("bob-bearer"));
+  expect(host.textContent).not.toContain("Signed in as alice.");
+  expect(host.querySelector("form")).toBeNull();
+
+  await act(async () => { releaseLookup({ inviteId: "shared-invite", handle: "bob" }); });
+  await waitFor(() => expect(host.textContent).toContain("Signed in as bob."));
+});
+
+test("a transient completion failure leaves the confirmed profile available to retry", async () => {
+  viewerAdmitted = false;
+  findEnrollment.mockResolvedValue({ inviteId: "approved-invite", handle: "alice" });
+  finishEnrollment.mockRejectedValueOnce(new ApiError(503, "unavailable"));
+  const host = await renderProvider(true);
+  await waitFor(() => expect(host.textContent).toContain("Finish your profile"));
+
+  await submitEnrollmentProfile(host);
+  await waitFor(() => expect(host.querySelector('[role="alert"]')?.textContent).toContain("Please try again"));
+
+  expect(findEnrollment).toHaveBeenCalledTimes(1);
+  expect(host.querySelector<HTMLInputElement>("#invite-display-name")?.value).toBe("Alice");
+  await act(async () => { fireEvent.submit(host.querySelector("form")!); });
+  expect(finishEnrollment).toHaveBeenCalledTimes(2);
+  expect(host.textContent).toContain("one-time-recovery-code");
 });
