@@ -426,7 +426,7 @@ export async function invokeSurplusChatAttempt(input: SurplusChatAttemptInput): 
   let receipt: SurplusWireReceipt | undefined;
   let responseStatus: number | undefined;
   let terminalUsage: ReturnType<typeof readSurplusResponseUsage> | undefined;
-  let authorizationGuardEntered = false;
+  let dispatchChecksEntered = false;
   let invocationEntered = false;
   let receiptAttached = false;
   const onResponse = async (next: SurplusWireReceipt, status: number) => {
@@ -464,19 +464,20 @@ export async function invokeSurplusChatAttempt(input: SurplusChatAttemptInput): 
     });
     const bound = input.tools.length > 0 ? model.bindTools?.([...input.tools], input.toolBindingOptions) : model;
     if (!bound) throw new Error("The selected Surplus route cannot bind tools.");
+    dispatchChecksEntered = true;
+    input.config.signal?.throwIfAborted();
     if (input.assertStillAuthorized) {
-      authorizationGuardEntered = true;
       await input.assertStillAuthorized();
       input.config.signal?.throwIfAborted();
     }
     if (input.beforeProviderDispatch) {
-      authorizationGuardEntered = true;
       await (context === undefined
         ? input.beforeProviderDispatch()
         : runWithUsageContext(
             { ...context, trackedAttemptId: attemptId },
             input.beforeProviderDispatch,
           ));
+      input.config.signal?.throwIfAborted();
     }
     invocationEntered = true;
     const response = await input.invokeModel(
@@ -516,13 +517,13 @@ export async function invokeSurplusChatAttempt(input: SurplusChatAttemptInput): 
     };
   } catch (error) {
     const cancelled = input.config.signal?.aborted === true;
-    const guardRejectedBeforeInvocation = authorizationGuardEntered && !invocationEntered;
-    const disposition = guardRejectedBeforeInvocation
+    const stoppedBeforeInvocation = dispatchChecksEntered && !invocationEntered;
+    const disposition = stoppedBeforeInvocation
       ? {
           outcome: cancelled ? "cancelled" as const : "failed" as const,
           costState: "actual" as const,
           actualCostUsd: 0,
-          failureCode: cancelled ? "cancelled" as const : "authorization_changed" as const,
+          failureCode: cancelled ? "pre_wire_cancelled" as const : "pre_wire_authorization_changed" as const,
           directFallback: false,
         }
       : classifySurplusFailedAttempt({
@@ -582,7 +583,7 @@ export async function invokeSurplusChatAttempt(input: SurplusChatAttemptInput): 
     } catch {
       warn("[nautilo/surplus] attempt settlement failed", { failureCode: "attempt_settlement_failed" });
     }
-    if (guardRejectedBeforeInvocation) throw error;
+    if (stoppedBeforeInvocation) throw error;
     if (cancelled) throw input.config.signal?.reason ?? error;
     if (disposition.directFallback
       && (input.directFallbackPolicy !== "pre_service_only" || disposition.outcome === "failed")) {

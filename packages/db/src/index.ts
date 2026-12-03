@@ -964,6 +964,7 @@ export {
   classifyModelAttemptReplaySafety,
   hasSettledServiceMemoryReview,
   hasOnlyRefusedServiceAttempts,
+  hasSettledJournalPreServiceRefusal,
   KNOWN_NONUSABLE_MEMORY_REVIEW_FAILURES,
   resolveFreshCompactionAttemptReplaySafety,
   resolveFreshJournalAttemptReplaySafety,
