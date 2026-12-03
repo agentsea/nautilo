@@ -22,6 +22,7 @@ import { WorkspaceArtifactsProvider } from "./artifacts/workspace-artifacts-prov
 import { DrawerProvider } from "./modes/rooms/thread-drawer/drawer-state.tsx";
 import { useDeepLink } from "./hooks/use-deep-link";
 import { InviteRedeem } from "./routes/invite-redeem";
+import { EnrollmentResumeGate } from "./routes/enrollment-resume-gate";
 import { PublicJoinEntry } from "./routes/public-join-entry";
 import { OwnerClaimRedeem } from "./routes/owner-claim-redeem";
 import type { OwnerClaimRouteBootstrap } from "./lib/owner-claim-entry";
@@ -162,6 +163,7 @@ function AppShell() {
   // again" + "Reload window" affordances, and the app stays alive.
   return (
     <AppErrorBoundary label="app-root">
+      <EnrollmentResumeGate>
       <FirstRunGate>
       <AuthGate>
         <EncryptionReadinessProvider>
@@ -216,6 +218,7 @@ function AppShell() {
         </EncryptionReadinessProvider>
       </AuthGate>
       </FirstRunGate>
+      </EnrollmentResumeGate>
     </AppErrorBoundary>
   );
 }
