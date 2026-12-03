@@ -102,13 +102,16 @@ export const MIGRATION_TREE_BASELINE = {
 // Journal scan continuation and two Memory capacity rechecks update only scheduling metadata.
 // Disabled source-owner holds persist only source coordinates and scheduling state.
 // Journal recovery writes claim, binding and consent metadata under the Room lock.
+// Claim and dispatch share the digest-bound extraction and compaction grant
+// retirement writers. The final dispatch guard moves the spend update and
+// two deletes into its per-invocation closure.
 export const DATABASE_WRITER_BASELINE = {
-  "count": 1786,
+  "count": 1782,
   "insert": 556,
-  "update": 1008,
+  "update": 1004,
   "delete": 203,
   "unresolved": 19,
-  "sha256": "fa175aa18f2612e135a80a7be8002a418e2b5160e8d123e97d6b439a1bd56291"
+  "sha256": "46cc6cf23c91a2b34690a8dc51ff8863388844845bf85ddab8d42c2fba46a6af"
 } as const;
 
 /**

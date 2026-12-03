@@ -52,13 +52,13 @@ Baseline debt blocks applicable release claims.
 | migrations | Current columns | 3380 |
 | migrations | Historical created tables | 263 |
 | migrations | Historical dropped tables | 21 |
-| database writers | Total | 1786 |
+| database writers | Total | 1782 |
 | database writers | Inserts | 556 |
-| database writers | Updates | 1008 |
+| database writers | Updates | 1004 |
 | database writers | Deletes | 203 |
 | database writers | Unresolved SQL | 19 |
 | database writers | Raw SQL | 176 |
-| database writers | Fingerprint | `fa175aa18f2612e135a80a7be8002a418e2b5160e8d123e97d6b439a1bd56291` |
+| database writers | Fingerprint | `46cc6cf23c91a2b34690a8dc51ff8863388844845bf85ddab8d42c2fba46a6af` |
 | database writers | Audit errors | 0 |
 | DTO | Observations | 932 |
 | DTO | Declarations | 932 |
