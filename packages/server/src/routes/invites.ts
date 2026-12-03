@@ -38,6 +38,7 @@ import { HANDLE_RE } from "@nautilo/types";
 import { refreshRoomSubscriptionsForUser } from "../realtime/ws-publisher";
 import { writeSecurityAuditEvent } from "../lib/security-audit-log";
 import type { SecurityAuditEvent } from "../lib/security-audit-log";
+import { enrollmentResumeRoutes } from "./enrollment-resume";
 import {
   redeemInviteAtomically,
   completeInviteProfile,
@@ -284,6 +285,8 @@ export function invitesRoutes(app: FastifyInstance, opts: InvitesRoutesOpts): vo
   const auditEvent = (request: FastifyRequest, event: SecurityAuditEvent): boolean => {
     return audit(opts.securityAuditLogPath, request, event);
   };
+
+  enrollmentResumeRoutes(app, { onHumanRoomJoined: opts.onHumanRoomJoined, audit: auditEvent });
 
   app.get("/api/invites/invitable-agents", async (request, reply) => {
     const userId = request.sessionUserId;
