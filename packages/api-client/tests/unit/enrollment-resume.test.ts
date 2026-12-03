@@ -27,6 +27,22 @@ test("concurrent enrollment lookups use each caller's verified session", async (
   expect(authorizations.sort()).toEqual(["Bearer applicant", "Bearer other"]);
 });
 
+test("a bound applicant denied ordinary server access can still look up enrollment", async () => {
+  const applicant = new NautiloApiClient("https://server.example");
+  applicant.setToken("applicant");
+  globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer applicant");
+    if (url === "https://server.example/api/auth/whoami") {
+      return Response.json({ error: "server_access_withdrawn" }, { status: 403 });
+    }
+    expect(url).toBe("https://server.example/api/enrollment/resume");
+    return Response.json({ inviteId, handle: "applicant" });
+  }) as unknown as typeof fetch;
+
+  expect((await applicant.whoami()).sessionUserId).toBeNull();
+  expect(await applicant.getResumableEnrollment("applicant")).toEqual({ inviteId, handle: "applicant" });
+});
+
 test("lookup preserves service errors so a transient failure can be retried", async () => {
   globalThis.fetch = (async () => Response.json({}, { status: 503 })) as unknown as typeof fetch;
   const error: unknown = await client.getResumableEnrollment("applicant").catch((reason: unknown) => reason);
