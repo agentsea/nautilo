@@ -805,6 +805,9 @@ describe("stenographer postgres-js parameters", () => {
           id: recoveryId,
           targetModelId: recoveryModel,
           claimLeaseToken: expiredLease,
+          freshServiceInputs: false,
+          authorizedInputDigest: null,
+          authorizedAt: NOW,
         }],
         [], [], // selected Journal context
         [], // no receipt newer than the recovery observation
