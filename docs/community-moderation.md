@@ -14,8 +14,9 @@ the existing profile/PIN setup. Review requests in **Moderation → Joining requ
 with **Approve** or **Decline**. Search names, handles, or joining messages.
 The list scrolls inside a bounded panel; **Previous** and **Next** replace the
 page. Search covers pending requests beyond the displayed page.
-Approval belongs to that account and Invite;
-another account cannot inherit it by using the same link.
+An approved applicant can sign in to Workbench with the same account to finish
+their profile and PIN, even in a fresh browser after losing the invitation link.
+Approval belongs to that account and Invite.
 
 Use **Pause new joins** during an incident. Existing members retain access.
 Disabling moderation controls preserves bans, the pause, and required

@@ -46,7 +46,7 @@ describe("actual repository coverage inventory", () => {
       surface: "db",
       locator: "public.session_messages",
     }]);
-    expect(inventory.dto).toHaveLength(932);
+    expect(inventory.dto).toHaveLength(934);
     expect(inventory.source.observations).toHaveLength(67);
     expect(inventory.source.alarms.length).toBeGreaterThan(2_000);
     expect(inventory.source.alarmReviews.errors).toEqual([]);

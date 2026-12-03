@@ -1,3 +1,4 @@
+import { REVIEWED_ENROLLMENT_RESUME_DTO_DECLARATIONS } from "./reviewed-enrollment-resume";
 import { CHATGPT_PLAN_DTO_DECLARATIONS } from "./reviewed-chatgpt-plan-coverage";
 import { reviewedMemoryReviewDtoReplacements } from "./reviewed-memory-review-recovery";
 import { reviewedManualRecoveryDtoReplacements } from "./reviewed-manual-memory-recovery";
@@ -6239,6 +6240,7 @@ const PRE_MAIN_2026_10_13_DTO_DECLARATIONS: readonly DtoDeclaration[] = [
     !SUPERSEDED_TASK_PROTECTION_DTO_LOCATORS.has(entry.locator)
   ),
   ...REVIEWED_PUBLIC_JOIN_AVAILABILITY_DTO_DECLARATIONS,
+  ...REVIEWED_ENROLLMENT_RESUME_DTO_DECLARATIONS,
   ...REVIEWED_TASK_PROTECTION_DTO_DECLARATIONS,
 ];
 

@@ -28,8 +28,10 @@ import {
   type WhoamiResponse,
 } from "@nautilo/types";
 import {
+  ApiError,
   pickHighestRoleSlug,
   type ConditionalReadResult,
+  type ResumableEnrollment,
 } from "@nautilo/api-client/browser";
 import { apiClient } from "../lib/api";
 import { desktopAPI, isDesktop, type DesktopAuthIssue } from "../lib/desktop";
@@ -132,10 +134,14 @@ export interface AuthViewer {
   handle: string | null;
 }
 
+type ConfirmedEnrollment = ResumableEnrollment & { credentialGeneration: number };
+
 export interface AuthAPI {
   session: AuthSession;
   viewer: AuthViewer;
   groups: GroupChip[];
+  resumableEnrollment: ConfirmedEnrollment | null;
+  recheckResumableEnrollment: () => Promise<void>;
   /** Refresh the authoritative Nautilo viewer after an identity or membership mutation. */
   refreshViewer: () => Promise<void>;
   /** Latch an externally-issued credential through AuthProvider ownership. */
@@ -498,7 +504,7 @@ function useAuthValue(): AuthAPI {
     return () => apiClient.setActionCapabilityDenialHandler(null);
   }, []);
 
-  const { viewer, groups, refreshViewer } = useViewerAuth({
+  const { viewer, groups, resumableEnrollment, recheckResumableEnrollment, refreshViewer } = useViewerAuth({
     enabled: desktopSessionActive,
     getAndLatchAccessToken,
     signOut: session.signOut,
@@ -517,6 +523,8 @@ function useAuthValue(): AuthAPI {
       session: authSession,
       viewer,
       groups,
+      resumableEnrollment: resumableEnrollment?.credentialGeneration === credentialGeneration ? resumableEnrollment : null,
+      recheckResumableEnrollment,
       refreshViewer,
       latchAccessToken,
       credentialGeneration,
@@ -526,6 +534,8 @@ function useAuthValue(): AuthAPI {
       authSession,
       viewer,
       groups,
+      resumableEnrollment,
+      recheckResumableEnrollment,
       refreshViewer,
       latchAccessToken,
       credentialGeneration,
@@ -613,6 +623,8 @@ function useViewerAuth({
 }: UseViewerAuthOptions): {
   viewer: AuthViewer;
   groups: GroupChip[];
+  resumableEnrollment: ConfirmedEnrollment | null;
+  recheckResumableEnrollment: () => Promise<void>;
   refreshViewer: () => Promise<void>;
 } {
   // ISSUE-D145 / Stack 19 — Hydrate from `persisted-viewer-cache` so a hard
@@ -636,6 +648,9 @@ function useViewerAuth({
     };
   });
   const [groups, setGroups] = useState<GroupChip[]>([]);
+  const [resumableEnrollment, setResumableEnrollment] = useState<ConfirmedEnrollment | null>(null);
+  const confirmedEnrollmentCredential = useRef<number | null>(null);
+  const enrollmentLookupGeneration = useRef(0);
   const staleSignOutTriggered = useRef(false);
   const passwordRecoveryCompletionInFlight = useRef(false);
   const checkViewerInflightRef = useRef<Promise<void> | null>(null);
@@ -665,6 +680,7 @@ function useViewerAuth({
     const token = await getAndLatchAccessToken();
     if (!enabledRef.current) return;
     if (!token) {
+      confirmedEnrollmentCredential.current = null;
       // No bearer. Two scenarios converge here, distinguishable ONLY by
       // whether the persisted viewer cache is populated:
       //
@@ -703,6 +719,7 @@ function useViewerAuth({
       if (mountedRef.current) {
         setViewer(nextViewer);
         setGroups([]);
+        setResumableEnrollment(null);
       }
       applyViewerIdentity(null, null);
       return;
@@ -717,46 +734,60 @@ function useViewerAuth({
     // flips to the real role on the next checkViewer tick after the
     // wizard navigates away from /invite or /redeem.
     if (isOnInviteRedeemPath()) {
+      confirmedEnrollmentCredential.current = null;
       whoamiCacheRef.current = { body: null, etag: null };
       if (mountedRef.current) {
         setViewer(GUEST_VIEWER);
         setGroups([]);
+        setResumableEnrollment(null);
       }
       applyViewerIdentity(null, null);
       return;
     }
 
     try {
+      const credential = apiClient.getCredentialGeneration();
       const data = (await readWhoamiWithMemoryCache(
         whoamiCacheRef.current,
         (options) => apiClient.whoamiConditional(options),
       )) as Partial<WhoamiResponse>;
+      if (!mountedRef.current || !enabledRef.current || apiClient.getCredentialGeneration() !== credential) return;
       const action = runComputeStaleBearerSignOutAction({
         nonEmptyToken: true,
         whoami: data,
         staleSignOutAlreadyTriggered: staleSignOutTriggered.current,
       });
-      staleSignOutTriggered.current = action.nextStaleSignOutTriggered;
       if (action.shouldSignOut) {
-        // M106 — DO NOT auto-signOut while the renderer is on the
-        // invite-redeem wizard. Between Logto sign-in completion and
-        // the wizard's `bind-logto-user` call, the user has a valid
-        // Logto JWT but is NOT yet linked to a Nautilo user — so
-        // /api/auth/whoami legitimately returns `actorRole: "guest"`
-        // with `sessionUserId: null`. That's exactly the shape the
-        // stale-bearer heuristic treats as "force sign-out", which
-        // races the wizard and wipes its tokens mid-flow. Skip the
-        // sign-out (still hold the guest viewer) and let the wizard's
-        // bind step run; the next checkViewer poll will see the
-        // linked user and the viewer flips to its real role.
+        // A bound enrollment still has guest-shaped whoami until setup
+        // publishes admission. Resolve it before treating the bearer as stale.
+        setViewer(GUEST_VIEWER);
+        setGroups([]);
+        applyViewerIdentity(null, null);
         if (isOnInviteRedeemPath()) {
-          if (mountedRef.current) {
-            setViewer(GUEST_VIEWER);
-            setGroups([]);
-          }
-          applyViewerIdentity(null, null);
           return;
         }
+        // Keep a confirmed enrollment attached while this bearer waits for
+        // profile completion. A concurrent whoami read may predate the commit.
+        if (confirmedEnrollmentCredential.current === credential) return;
+        const lookupGeneration = enrollmentLookupGeneration.current;
+        const enrollment = await apiClient.getResumableEnrollment(token).catch((error: unknown) => {
+          if (error instanceof ApiError && error.status === 401) return null;
+          throw error;
+        });
+        if (
+          !mountedRef.current || !enabledRef.current ||
+          apiClient.getCredentialGeneration() !== credential ||
+          enrollmentLookupGeneration.current !== lookupGeneration
+        ) return;
+        if (isOnInviteRedeemPath()) return;
+        setResumableEnrollment(enrollment && { ...enrollment, credentialGeneration: credential });
+        if (enrollment) {
+          confirmedEnrollmentCredential.current = credential;
+          whoamiCacheRef.current = { body: null, etag: null };
+          clearLastKnownViewer();
+          return;
+        }
+        staleSignOutTriggered.current = action.nextStaleSignOutTriggered;
         // M097 stale-bearer recovery: server resolved whoami with the
         // guest-shape on a non-empty bearer (Logto rotated keys, etc.).
         // D145 / Stack 19 Phase 1.7 — clear the cache so the next mount
@@ -773,6 +804,8 @@ function useViewerAuth({
         applyViewerIdentity(null, null);
         return;
       }
+      staleSignOutTriggered.current = action.nextStaleSignOutTriggered;
+      confirmedEnrollmentCredential.current = null;
       const groupsList = data.groups ?? [];
       // D420 — `whoami.highestRole` is authoritative when it is a
       // recognized ViewerRole; otherwise fall back to the existing
@@ -813,6 +846,7 @@ function useViewerAuth({
       if (mountedRef.current) {
         setViewer(next);
         setGroups(groupsList);
+        setResumableEnrollment(null);
       }
       applyViewerIdentity(next.sessionUserId, data.instanceId ?? null);
       const passwordRecoveryProof = readPasswordRecoveryCompletionPending();
@@ -916,7 +950,15 @@ function useViewerAuth({
     };
   }, [checkViewer]);
 
-  return { viewer, groups, refreshViewer: checkViewer };
+  const recheckResumableEnrollment = useCallback(async () => {
+    enrollmentLookupGeneration.current += 1;
+    confirmedEnrollmentCredential.current = null;
+    setResumableEnrollment(null);
+    await checkViewerInflightRef.current;
+    await checkViewer();
+  }, [checkViewer]);
+
+  return { viewer, groups, resumableEnrollment, recheckResumableEnrollment, refreshViewer: checkViewer };
 }
 
 function useBrowserLogtoSession(): AuthSession {

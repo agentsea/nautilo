@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import type { InvitePreview as ApiInvitePreview } from "@nautilo/api-client/browser";
 import { ApiError } from "@nautilo/api-client/browser";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useParams } from "react-router-dom";
 import { apiClient } from "../lib/api";
 import {
   clearSession,
@@ -12,7 +12,7 @@ import {
 import { useAuth } from "../hooks/use-auth";
 import { Button, FieldRow, TextInput } from "../pages/settings/ui";
 import { PreAuthShell } from "../components/pre-auth-shell";
-import { roomPath } from "./room-route";
+import { EnrollmentProfile, EnrollmentRecoveryCodes, humanizeApiError, type EnrollmentProfileInput } from "./enrollment-profile";
 import { EnrollmentReviewGate } from "./enrollment-review-gate";
 import { HANDLE_RE, HANDLE_INVALID_MESSAGE, normalizeHandle } from "@nautilo/types";
 
@@ -35,38 +35,6 @@ function mapApiPreview(pv: ApiInvitePreview): InvitePreview {
       .map((s) => (typeof s === "string" ? s.trim() : ""))
       .find((s) => s.length > 0) ?? null;
   return { kind, displayName };
-}
-
-export function humanizeApiError(err: unknown, fallback: string): string {
-  if (err instanceof ApiError) {
-    const messages: Record<string, string> = {
-      revoked: "This invite has been revoked. Ask for a new link.",
-      expired: "This invite has expired. Ask for a new link.",
-      used_up: "This invite has no uses left. Ask for a new link.",
-      already_completed: "This invite has already been completed.",
-      claim_reserved:
-        "This owner claim is already linked to another sign-in. Sign out and use the account that started it, or ask an administrator to replace the claim.",
-      not_bound: "Your sign-up is not linked to this invite. Start again from the invite link.",
-      logto_subject_already_bound:
-        "This sign-in already belongs to another Nautilo account. Sign out and use the account created for this invite.",
-      target_room_unavailable:
-        "The Room selected for this invite is no longer available. Ask an administrator to update the invite.",
-      landing_room_unavailable:
-        "Nautilo could not find a Room for you. Ask an administrator to create or select one.",
-      invite_target_unavailable:
-        "The access group selected for this invite is no longer available. Ask an administrator for a new invite.",
-      handle_taken: "That handle is already in use. Choose another one.",
-      enrollment_paused: "New joins are paused. Please check back later.",
-      join_message_required: "Please provide a short message explaining why you want to join.",
-      enrollment_review_required: "Your joining request must be approved before you can enter.",
-      enrollment_rejected: "Your joining request was declined. Contact the community administrators if you believe this was a mistake.",
-    };
-    if (messages[err.message]) return messages[err.message];
-    if (err.status === 429) return "Too many attempts. Please wait a moment and try again.";
-    if (err.status >= 500) return "Something went wrong on our side. Please try again later.";
-    if (err.message) return err.message;
-  }
-  return fallback;
 }
 
 function humanizePrepareSignupError(err: unknown): string {
@@ -106,8 +74,6 @@ type WizardState =
   | { kind: "completing" }
   | { kind: "success"; recoveryCodes: string[]; landingRoomId: string | null }
   | { kind: "error"; message: string };
-
-const PIN_RE = /^\d{6,8}$/;
 
 interface RedeemHandoff {
   readonly token: string;
@@ -169,7 +135,6 @@ function Card({
 
 export function InviteRedeem() {
   const { token: ordinaryTokenParam } = useParams<{ token: string }>();
-  const navigate = useNavigate();
   const auth = useAuth();
   // Keep the bind callback stable across normal auth-provider renders while
   // always reading its current bearer getter when the callback actually runs.
@@ -185,10 +150,6 @@ export function InviteRedeem() {
   // profile step.
   const [handle, setHandle] = useState("");
   const [previewError, setPreviewError] = useState("");
-  const [displayName, setDisplayName] = useState("");
-  const [pin, setPin] = useState("");
-  const [pin2, setPin2] = useState("");
-  const [profileErrors, setProfileErrors] = useState<Record<string, string>>({});
   const suppressPreviewBootstrap = useRef(false);
 
   useEffect(() => {
@@ -381,22 +342,8 @@ export function InviteRedeem() {
     }
   }
 
-  function validateProfile(): boolean {
-    const next: Record<string, string> = {};
-    const dn = displayName.trim();
-    if (dn.length < 1) next.displayName = "Display name is required.";
-    // M107: handle is no longer collected in the profile step — it was
-    // pinned at bind time. Validate displayName + pin only.
-    if (!PIN_RE.test(pin)) next.pin = "PIN must be 6–8 digits.";
-    if (pin !== pin2) next.pin2 = "PINs do not match.";
-    setProfileErrors(next);
-    return Object.keys(next).length === 0;
-  }
-
-  async function onProfileSubmit(e: React.FormEvent) {
-    e.preventDefault();
+  async function onProfileSubmit(input: EnrollmentProfileInput) {
     if (!validToken(tokenParam)) return;
-    if (!validateProfile()) return;
     const token = tokenParam;
     setState({ kind: "completing" });
     suppressPreviewBootstrap.current = true;
@@ -412,10 +359,7 @@ export function InviteRedeem() {
         });
         return;
       }
-      const result = await apiClient.completeInviteProfile(token, {
-        displayName: displayName.trim(),
-        pin,
-      });
+      const result = await apiClient.completeInviteProfile(token, input);
       handoff.clear();
       // Completion publishes Group/Room membership transactionally. Refresh
       // whoami before presenting navigation so the Workbench shell cannot
@@ -533,52 +477,7 @@ export function InviteRedeem() {
   if (state.kind === "profile") {
     return (
       <EnrollmentReviewGate key={tokenParam} token={tokenParam!}>
-      <PreAuthShell title="Finish your profile" scrim="page">
-        <form
-          className="text-left"
-          onSubmit={(e) => { void onProfileSubmit(e); }}
-        >
-          <p className="text-xs text-foreground-muted">
-            Signed in as <span className="font-mono text-foreground">{handle}</span>.
-            Choose how you'll appear and set a PIN.
-          </p>
-          <div className="mt-4 border-t border-border">
-            <FieldRow label="Display name" htmlFor="invite-display-name" hint={profileErrors.displayName}>
-              <TextInput
-                id="invite-display-name"
-                value={displayName}
-                onChange={setDisplayName}
-                autoComplete="name"
-              />
-            </FieldRow>
-            <FieldRow label="New PIN" htmlFor="invite-pin" hint={profileErrors.pin}>
-              <TextInput
-                id="invite-pin"
-                type="password"
-                value={pin}
-                onChange={setPin}
-                autoComplete="new-password"
-                inputMode="numeric"
-              />
-            </FieldRow>
-            <FieldRow label="Confirm PIN" htmlFor="invite-pin2" hint={profileErrors.pin2}>
-              <TextInput
-                id="invite-pin2"
-                type="password"
-                value={pin2}
-                onChange={setPin2}
-                autoComplete="new-password"
-                inputMode="numeric"
-              />
-            </FieldRow>
-          </div>
-          <div className="mt-6 flex justify-end">
-            <Button type="submit" variant="primary">
-              Complete setup
-            </Button>
-          </div>
-        </form>
-      </PreAuthShell>
+        <EnrollmentProfile handle={handle} onSubmit={(input) => { void onProfileSubmit(input); }} />
       </EnrollmentReviewGate>
     );
   }
@@ -589,25 +488,10 @@ export function InviteRedeem() {
 
   if (state.kind === "success") {
     return (
-      <Card title="Welcome to Nautilo!">
-        <p className="rounded-md border border-[var(--warning)]/40 bg-[var(--warning)]/10 px-3 py-2 text-xs text-foreground">
-          Save these recovery codes somewhere safe. They're shown only once.
-        </p>
-        <pre className="overflow-x-auto rounded-md border border-border bg-background-element p-3 font-mono text-xs text-foreground">
-          {state.recoveryCodes.join("\n")}
-        </pre>
-        <Button
-          variant="primary"
-          onClick={() => {
-            void navigate(
-              state.landingRoomId ? roomPath(state.landingRoomId) : "/",
-              { replace: true },
-            );
-          }}
-        >
-          Continue
-        </Button>
-      </Card>
+      <EnrollmentRecoveryCodes
+        recoveryCodes={state.recoveryCodes}
+        landingRoomId={state.landingRoomId}
+      />
     );
   }
 

@@ -222,6 +222,7 @@ export type {
   PrepareLogtoSignupResponse,
   BindLogtoUserResponse,
   CompleteInviteProfileResponse,
+  ResumableEnrollment,
   MemoryMode,
   MemoryActionAuthority,
   MemoryAccessEntry,

@@ -2,9 +2,10 @@
 // November 30. The full daemon environment, unresolved credential transport,
 // and OfficeCLI scratch payloads remain explicit release-blocking alarm debt
 // in the review manifest.
+// Enrollment resume adds two fixed-string observer warnings.
 export const SOURCE_ALARM_BASELINE = {
-  "count": 3370,
-  "sha256": "76f78e1c85033c48a09e27f89d938ac032849e3338d5166db784a35d5c3fc089"
+  "count": 3372,
+  "sha256": "bc0fc3c59d9e5468997a159f05806860325b21e1303b76ca91adcfc7e008fe90"
 } as const;
 
 // The complete immutable migration tree includes the reviewed protected-Task
@@ -105,13 +106,14 @@ export const MIGRATION_TREE_BASELINE = {
 // Claim and dispatch share the digest-bound extraction and compaction grant
 // retirement writers. The final dispatch guard moves the spend update and
 // two deletes into its per-invocation closure.
+// Invite completion reuses the same 12 writers under the shared completion function.
 export const DATABASE_WRITER_BASELINE = {
   "count": 1782,
   "insert": 556,
   "update": 1004,
   "delete": 203,
   "unresolved": 19,
-  "sha256": "46cc6cf23c91a2b34690a8dc51ff8863388844845bf85ddab8d42c2fba46a6af"
+  "sha256": "b45b26c761ea556cff4bce0daa105d40977c223e7d585f1ded29d824e1a9ead1"
 } as const;
 
 /**
