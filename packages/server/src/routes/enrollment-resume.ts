@@ -19,6 +19,12 @@ const completionBody = z.object({
 
 type ResumeAuditEvent = Extract<SecurityAuditEvent, { kind: "invite_enrollment_resumed" }>;
 
+type ResumeAuthentication =
+  | { subject: string }
+  | { status: 401; body: { error: "missing_bearer" } }
+  | { status: 401; body: { error: "invalid_token" } }
+  | { status: 429; body: { error: "rate_limited" } };
+
 export function enrollmentResumeRoutes(
   app: FastifyInstance,
   opts: RedeemInviteSplitDeps & {
@@ -33,58 +39,62 @@ export function enrollmentResumeRoutes(
   },
 ): void {
   // Applicants have an OIDC identity before they have a Nautilo session.
-  app.route({
-    method: ["GET", "POST"],
-    url: "/api/enrollment/resume",
-    exposeHeadRoute: false,
-    async handler(request, reply) {
-      reply.header("cache-control", "no-store");
-      if (!deps.rateLimit(request.ip)) return reply.code(429).send({ error: "rate_limited" });
-      const bearer = request.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
-      if (!bearer) return reply.code(401).send({ error: "missing_bearer" });
-      let subject: string;
-      try {
-        subject = (await deps.verify(bearer)).sub;
-        if (!subject) return reply.code(401).send({ error: "invalid_token" });
-      } catch {
-        return reply.code(401).send({ error: "invalid_token" });
-      }
+  async function authenticate(request: FastifyRequest): Promise<ResumeAuthentication> {
+    if (!deps.rateLimit(request.ip)) return { status: 429, body: { error: "rate_limited" } };
+    const bearer = request.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
+    if (!bearer) return { status: 401, body: { error: "missing_bearer" } };
+    try {
+      const { sub } = await deps.verify(bearer);
+      if (sub) return { subject: sub };
+    } catch {
+      // The verifier rejects untrusted, expired, and wrong-audience tokens.
+    }
+    return { status: 401, body: { error: "invalid_token" } };
+  }
 
-      if (request.method === "GET") {
-        const candidate = await deps.lookup(subject, opts.db);
-        if (!candidate) return reply.code(404).send({ error: "not_found" });
-        return reply.send({ inviteId: candidate.inviteId, handle: candidate.handle });
-      }
+  app.get("/api/enrollment/resume", { exposeHeadRoute: false }, async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    const auth = await authenticate(request);
+    if ("body" in auth) return reply.code(auth.status).send(auth.body);
 
-      const parsed = completionBody.safeParse(request.body);
-      if (!parsed.success) return reply.code(400).send({ error: "invalid_request", code: "invalid_request" });
-      const { inviteId, displayName, pin } = parsed.data;
-      const result = await deps.complete(inviteId, subject, { displayName, pin }, opts);
-      if (!result.ok) {
-        return reply.code(result.httpStatus).send({ error: result.error, code: result.code });
-      }
+    const candidate = await deps.lookup(auth.subject, opts.db);
+    if (!candidate) return reply.code(404).send({ error: "not_found" });
+    return reply.send({ inviteId: candidate.inviteId, handle: candidate.handle });
+  });
 
-      // Post-commit observers must preserve the one-time recovery-code response.
-      try {
-        opts.audit?.(request, {
-          kind: "invite_enrollment_resumed",
-          actorId: result.newActorId,
-          inviteId,
-          newUserId: result.newUserId,
-          landingRoomId: result.landingRoomId,
-          ts: new Date().toISOString(),
-          ip: request.ip,
-          userAgent: request.headers["user-agent"],
-        });
-      } catch {
-        warn("[enrollment-resume] failed to write completion audit");
-      }
-      try {
-        await deps.refresh(result.newUserId, result.newActorId);
-      } catch {
-        warn("[enrollment-resume] failed to refresh Room subscriptions");
-      }
-      return reply.send({ ok: true, recoveryCodes: result.recoveryCodes, landingRoomId: result.landingRoomId });
-    },
+  app.post<{ Body: z.input<typeof completionBody> }>("/api/enrollment/resume", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    const auth = await authenticate(request);
+    if ("body" in auth) return reply.code(auth.status).send(auth.body);
+
+    const parsed = completionBody.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: "invalid_request", code: "invalid_request" });
+    const { inviteId, displayName, pin } = parsed.data;
+    const result = await deps.complete(inviteId, auth.subject, { displayName, pin }, opts);
+    if (result.ok === false) {
+      return reply.code(result.httpStatus).send({ error: result.error, code: result.code });
+    }
+
+    // Post-commit observers must preserve the one-time recovery-code response.
+    try {
+      opts.audit?.(request, {
+        kind: "invite_enrollment_resumed",
+        actorId: result.newActorId,
+        inviteId,
+        newUserId: result.newUserId,
+        landingRoomId: result.landingRoomId,
+        ts: new Date().toISOString(),
+        ip: request.ip,
+        userAgent: request.headers["user-agent"],
+      });
+    } catch {
+      warn("[enrollment-resume] failed to write completion audit");
+    }
+    try {
+      await deps.refresh(result.newUserId, result.newActorId);
+    } catch {
+      warn("[enrollment-resume] failed to refresh Room subscriptions");
+    }
+    return reply.send({ ok: true, recoveryCodes: result.recoveryCodes, landingRoomId: result.landingRoomId });
   });
 }
