@@ -8,7 +8,7 @@ import {
   groups, groupMembers, memoryReviewTurns, memoryReviewReceipts, memoryReviewModelRecoveries,
   memoryReviewEffectDeliveries, llmUsageEvents, messageDeletionReceipts, MEMORY_REVIEW_AUTHOR_DELETED,
   admitMemoryReviewSourceInTx, markMemoryReviewTurnInTx, queryMemoryReviewStatus, retryFailedMemoryReviews,
-  getSharedDirectDb, and, desc, eq, inArray, sql,
+  getSharedDirectDb, and, desc, eq, inArray, isNull, sql,
 } from "@nautilo/db";
 import { bootstrapTestDbInstance } from "@nautilo/db/testing";
 import {
@@ -112,6 +112,53 @@ async function admit(turnId: string, content = "Synthetic Memory review evidence
 }
 
 describe("M319 durable Memory processing on PostgreSQL", () => {
+  test("lease renewal extends a whole live Memory prefix and rolls back when any member has expired", async () => {
+    const first = randomUUID();
+    const second = randomUUID();
+    const firstId = await admit(first);
+    const secondId = await admit(second);
+    const claim = await repo.claimNext({ now: new Date() });
+    if (!claim || claim.turnIds.length !== 2) throw new Error("expected a two-turn Memory claim");
+    const lease = async () => (await db.select({ expires: memoryReviewTurns.leaseUntil }).from(memoryReviewTurns)
+      .where(eq(memoryReviewTurns.id, claim.turnIds[0]!)))[0]!.expires!.getTime();
+    try {
+      const short = new Date(Date.now() + 20_000);
+      await db.update(memoryReviewTurns).set({ leaseUntil: short }).where(inArray(memoryReviewTurns.id, claim.turnIds));
+      await repo.renew(claim);
+      expect(await lease()).toBeGreaterThan(short.getTime());
+      await db.update(memoryReviewTurns).set({ leaseUntil: short }).where(eq(memoryReviewTurns.id, claim.turnIds[0]!));
+      await db.update(memoryReviewTurns).set({ leaseUntil: new Date(Date.now() - 1_000) })
+        .where(eq(memoryReviewTurns.id, claim.turnIds[1]!));
+      expect(await repo.renew(claim).then(() => null, (error: unknown) => (error as Error).message)).toBe("lease_lost");
+      expect(await lease()).toBe(short.getTime());
+
+      await db.update(memoryReviewTurns).set({ leaseUntil: short }).where(inArray(memoryReviewTurns.id, claim.turnIds));
+      let waiting: Promise<unknown> | undefined;
+      const expiry = await db.transaction(async (tx) => {
+        await tx.select({ id: memoryReviewTurns.id }).from(memoryReviewTurns)
+          .where(inArray(memoryReviewTurns.id, claim.turnIds)).for("update");
+        waiting = repo.renew(claim).then(() => null, (error: unknown) => error);
+        for (let probe = 0; ; probe++) {
+          const [waiter] = await tx.execute<{ blocked: boolean }>(sql`
+            SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))) AS blocked`);
+          if (waiter?.blocked) break;
+          if (probe === 100) throw new Error("Memory renewal did not wait on the locked prefix");
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        // Set the deadline after the contender started its transaction, but
+        // before it can lock these rows. A transaction-start clock would revive it.
+        const rows = await tx.update(memoryReviewTurns).set({ leaseUntil: sql`statement_timestamp()` })
+          .where(inArray(memoryReviewTurns.id, claim.turnIds)).returning({ expires: memoryReviewTurns.leaseUntil });
+        return rows[0]!.expires!.getTime();
+      });
+      expect(await waiting).toBeInstanceOf(Error);
+      expect(await lease()).toBe(expiry);
+    } finally {
+      await db.delete(memoryReviewTurns).where(inArray(memoryReviewTurns.id, claim.turnIds));
+      await db.delete(sessionMessages).where(inArray(sessionMessages.id, [firstId, secondId]));
+    }
+  });
+
   test("replayed admission counts once, concurrent claims have one winner, and no-change publishes receipt plus coverage", async () => {
     const resumedTurnId = randomUUID();
     await admit(resumedTurnId); await admit(randomUUID());
@@ -1108,7 +1155,7 @@ describe("M319 durable Memory processing on PostgreSQL", () => {
           effects: [effect(secondOperationId, randomUUID())], durationMs: 0,
           createdAt: new Date(now.getTime() + 1) },
       ]);
-      const deliveryPolicy = { ...policy, leaseMs: 60, retryMs: 5, retentionBatchSize: 10 };
+      const deliveryPolicy = { ...policy, retryMs: 5, retentionBatchSize: 10 };
       const firstWorker = new PostgresMemoryReviewRepository(deliveryPolicy, getSharedDirectDb());
       await firstWorker.drainEffects({ now });
       for (let attempt = 0; attempt < 100; attempt++) {
@@ -1123,7 +1170,16 @@ describe("M319 durable Memory processing on PostgreSQL", () => {
       expect(audits).toContain(secondOperationId);
 
       await firstWorker.stopEffects(1);
-      const recoveryNow = new Date(Date.now() + 250);
+      // Simulate this stopped worker's expired lease. Both replacements use
+      // the live clock, including while they compete with the audit renewal.
+      const abandoned = await db.update(memoryReviewEffectDeliveries).set({
+        leaseUntil: sql`statement_timestamp() - interval '1 second'`,
+      }).where(and(
+        eq(memoryReviewEffectDeliveries.receiptId, firstReceiptId),
+        isNull(memoryReviewEffectDeliveries.deliveredAt),
+      )).returning({ id: memoryReviewEffectDeliveries.id });
+      expect(abandoned).toHaveLength(1);
+      const recoveryNow = new Date();
       const recoveryA = new PostgresMemoryReviewRepository(deliveryPolicy, getSharedDirectDb());
       const recoveryB = new PostgresMemoryReviewRepository(deliveryPolicy, getSharedDirectDb());
       await Promise.all([
@@ -1142,7 +1198,7 @@ describe("M319 durable Memory processing on PostgreSQL", () => {
       expect(recovered?.attemptCount).toBe(2);
       expect(audits.filter((id) => id === firstOperationId)).toHaveLength(1);
       hang.resolve();
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      await firstWorker.stopEffects(2_000);
       expect(audits.filter((id) => id === firstOperationId)).toHaveLength(1);
       expect([...semantic].filter((id) => id.endsWith(firstOperationId))).toHaveLength(1);
       await Promise.all([recoveryA.stopEffects(100), recoveryB.stopEffects(100)]);

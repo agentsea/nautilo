@@ -1161,13 +1161,23 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
   }
 
   async renew(claim: MemoryReviewClaim): Promise<void> {
-    const leaseUntil = new Date(Date.now() + this.policy.leaseMs);
-    const rows = await this.db.update(memoryReviewTurns).set({ leaseUntil }).where(and(
-      inArray(memoryReviewTurns.id, claim.turnIds), eq(memoryReviewTurns.attemptId, claim.attemptId),
-      isNull(memoryReviewTurns.receiptId), sql`${memoryReviewTurns.leaseUntil} > now()`,
-    )).returning({ id: memoryReviewTurns.id });
-    if (rows.length !== claim.turnIds.length) throw new Error("lease_lost");
-    claim.leaseUntil = leaseUntil;
+    const ids = [...claim.turnIds];
+    claim.leaseUntil = await this.db.transaction(async (tx) => {
+      // Lock the whole prefix first. A lock wait must not let transaction-start
+      // time resurrect a lease that expired before this renewal acquired it.
+      const livePrefix = and(inArray(memoryReviewTurns.id, ids),
+        eq(memoryReviewTurns.attemptId, claim.attemptId), isNull(memoryReviewTurns.receiptId));
+      const locked = await tx.select({ id: memoryReviewTurns.id }).from(memoryReviewTurns)
+        .where(livePrefix).orderBy(asc(memoryReviewTurns.firstMessageId), asc(memoryReviewTurns.id)).for("update");
+      if (locked.length !== ids.length) throw new Error("lease_lost");
+      const rows = await tx.update(memoryReviewTurns).set({
+        leaseUntil: sql`statement_timestamp() + ${this.policy.leaseMs} * interval '1 millisecond'`,
+      }).where(and(
+        livePrefix, sql`${memoryReviewTurns.leaseUntil} > statement_timestamp()`,
+      )).returning({ leaseUntil: memoryReviewTurns.leaseUntil });
+      if (!rows[0]?.leaseUntil || rows.length !== ids.length) throw new Error("lease_lost");
+      return rows[0].leaseUntil;
+    });
   }
 
   async load(claim: MemoryReviewClaim) {
