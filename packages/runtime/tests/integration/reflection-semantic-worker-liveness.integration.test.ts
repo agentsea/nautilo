@@ -11,6 +11,7 @@ import {
 } from "@nautilo/reflection";
 import {
   PostgresSemanticWorkStore,
+  PostgresColdAuthorityProof,
   PostgresCrossRoomOrganizerStore,
   createHmacAuthorityProjectionCheckpointPort,
   createHmacRecordSemanticCommitmentPort,
@@ -1751,4 +1752,38 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       );
     }
   }, 15_000);
+
+  test("an idle cold-proof sweep can use the expiry index as a range scan", async () => {
+    if (connectionString === undefined) throw new Error("missing integration database URL");
+    process.env["DB_DIRECT_CONNECTION"] = connectionString;
+    await withIsolatedRecordProductTransaction(async ({ handle, executor }) => {
+      // Real indexes and an analyzed population of live proofs reproduce an
+      // empty sweep without relying on timing or another suite's fixtures.
+      await executor.query("CREATE TEMP TABLE reflection_record_cold_proof_cells (LIKE public.reflection_record_cold_proof_cells INCLUDING INDEXES) ON COMMIT DROP");
+      await executor.query(`INSERT INTO pg_temp.reflection_record_cold_proof_cells
+        (root_record_id,generation,kind,cell_key,sealed_value,expires_at)
+        SELECT i::text,1,'state','manifest',decode('00','hex'),now()+interval '1 day'
+        FROM generate_series(1,4096) i`);
+      await executor.query("ANALYZE pg_temp.reflection_record_cold_proof_cells");
+      const lines: string[] = [];
+      const planning = await verifyRecordProductPostgresHandle({
+        transaction: handle.transaction.bind(handle),
+        async query<Row extends RecordProductPostgresRow>(statement: string, parameters?: readonly RecordProductPostgresScalar[]) {
+          if (!statement.includes("DELETE FROM reflection_record_cold_proof_cells")) return executor.query<Row>(statement, parameters);
+          const plan = await executor.query(`EXPLAIN (COSTS OFF) ${statement}`, parameters);
+          lines.push(...plan.map(row => String(row["QUERY PLAN"])));
+          return [];
+        },
+      });
+      const key = new Uint8Array(32).fill(17);
+      const store = new PostgresColdAuthorityProof({
+        handle: planning, key, selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
+        commitments: createHmacAuthorityProjectionCheckpointPort(key),
+        sourceFingerprints: { memory: () => { throw new Error("unexpected source read"); },
+          profileSoul: () => { throw new Error("unexpected source read"); } },
+      });
+      await store.sweepExpired(4);
+      expect(lines.join("\n")).toMatch(/Index Cond:.*expires_at\s*<=/);
+    });
+  });
 });

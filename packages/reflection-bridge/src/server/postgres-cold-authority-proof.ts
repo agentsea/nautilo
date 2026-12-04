@@ -41,7 +41,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
     if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError("Invalid cold proof sweep limit");
     await this.options.handle.query(`WITH expired AS MATERIALIZED (
       SELECT m.root_record_id,m.generation FROM reflection_record_cold_proof_cells m
-      WHERE m.kind='state' AND m.cell_key='manifest' AND m.expires_at<=clock_timestamp()
+      WHERE m.kind='state' AND m.cell_key='manifest' AND m.expires_at<=statement_timestamp()
       ORDER BY m.expires_at,m.root_record_id,m.generation LIMIT 1 FOR UPDATE SKIP LOCKED
     ), victims AS MATERIALIZED (
       SELECT c.ctid FROM reflection_record_cold_proof_cells c JOIN expired e USING(root_record_id,generation)
