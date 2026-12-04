@@ -254,6 +254,7 @@ export async function queryStenographerAdminStatus(
           ${heldLane("live")} AS current_lane_hold,
           ${heldLane("historical")} AS historical_lane_hold,
           rjs.last_processed_message_id,
+          rjs.last_processed_at,
           rjs.lease_token,
           rjs.lease_expires_at,
           rjs.extraction_retry_after,
@@ -396,6 +397,7 @@ export async function queryStenographerAdminStatus(
           COALESCE(cs.conversation_count_capped, 0) AS conversation_count_capped,
           ss.newest_source_at,
           cs.fifth_at,
+          er.last_processed_at,
           er.lease_token,
           er.lease_expires_at,
           er.extraction_retry_after,
@@ -459,8 +461,12 @@ export async function queryStenographerAdminStatus(
             AND NOT parked_authority_lease
         )::integer AS stale_leases,
         COALESCE(MAX(
-          CASE WHEN category = 'due'
-            THEN EXTRACT(EPOCH FROM (${now} - due_at)) * 1000
+          CASE
+            WHEN category = 'due' AND rebuild_requested_at IS NOT NULL THEN
+              GREATEST(0, EXTRACT(EPOCH FROM (
+                ${now} - GREATEST(due_at, rebuild_requested_at, last_processed_at)
+              )) * 1000)
+            WHEN category = 'due' THEN EXTRACT(EPOCH FROM (${now} - due_at)) * 1000
             ELSE 0
           END
         ), 0)::bigint AS oldest_overdue_ms,

@@ -251,6 +251,39 @@ async function initializeFixtureJournal(fixture: Fixture): Promise<void> {
 }
 
 describe("M230 Room-journal rebuild (live Postgres)", () => {
+  test("a historical rebuild reports time since cursor progress and detects a stalled cursor", async () => {
+    const fixture = await makeFixture("rebuild-progress-health");
+    try {
+      await initializeFixtureJournal(fixture);
+      const [remaining] = await db.insert(sessionMessages).values({
+        sessionId: fixture.sessionId, role: "user", content: "next old message",
+        fingerprint: `fp:v1:human:${randomUUID()}`, createdAt: SECOND_MESSAGE_TIME,
+      }).returning({ id: sessionMessages.id });
+      const status = (now: Date) => queryStenographerAdminStatus({ now, since: BASE, until: now }, db);
+      const live = await status(REBUILD_TIME);
+      expect(live.current.oldestOverdueMs).toBeGreaterThan(5 * 60_000);
+      await db.update(roomJournalState).set({
+        rebuildRequestedAt: REBUILD_TIME, rebuildTargetMessageId: remaining!.id,
+      }).where(eq(roomJournalState.roomId, fixture.roomId));
+      expect((await status(REBUILD_TIME)).current.oldestOverdueMs).toBe(0);
+
+      const progressed = new Date(REBUILD_TIME.getTime() + 10 * 60_000);
+      await db.update(roomJournalState).set({
+        lastProcessedMessageId: fixture.messageId, lastProcessedAt: progressed,
+      }).where(eq(roomJournalState.roomId, fixture.roomId));
+      const active = await status(new Date(progressed.getTime() + 1_000));
+      expect(active.current.dueRooms).toBeGreaterThan(0);
+      expect(active.current.oldestOverdueMs).toBe(1_000);
+      expect(active.health).toBe("delayed");
+
+      const stalled = await status(new Date(progressed.getTime() + 5 * 60_000));
+      expect(stalled.current.oldestOverdueMs).toBe(5 * 60_000);
+      expect(stalled.health).toBe("degraded");
+    } finally {
+      await cleanupFixture(fixture);
+    }
+  });
+
   test("compaction becomes overdue only while its Room can run it outside a rebuild", async () => {
     const fixture = await makeFixture("rebuild-compaction-status");
     try {
