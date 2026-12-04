@@ -83,7 +83,7 @@ describe("durable semantic readiness", () => {
         async runExactReplacement(owner, target) {
           calls.push({ owner, target });
           attempt += 1;
-          return attempt === 1 ? "progress" : "installed";
+          return (["progress", "waiting", "changed", "installed"] as const)[attempt - 1]!;
         },
       },
       commitments: { roomAnchor: () => ROOM_COMMITMENT },
@@ -125,15 +125,16 @@ describe("durable semantic readiness", () => {
     const target = { recordRef: "record:replacement", processingGeneration: 7 };
     expect(await readiness.ensureExactReplacementAuthority(claim, target)).toEqual({
       status: "waiting",
-      retryAt: 1_234,
+      retryAt: "after_checkpoint",
     });
-    expect(await readiness.ensureExactReplacementAuthority(claim, target)).toEqual({
-      status: "ready",
-    });
-    expect(calls).toEqual([
-      { owner: claim, target },
-      { owner: claim, target },
-    ]);
+    for (let i = 0; i < 2; i++) {
+      expect(await readiness.ensureExactReplacementAuthority(claim, target)).toEqual({
+        status: "waiting",
+        retryAt: 1_234,
+      });
+    }
+    expect(await readiness.ensureExactReplacementAuthority(claim, target)).toEqual({ status: "ready" });
+    expect(calls).toEqual(Array.from({ length: 4 }, () => ({ owner: claim, target })));
   });
 
   test.each(["missing", "installed", "revoked", "denied audience", "protected"] as const)(
@@ -160,7 +161,7 @@ describe("durable semantic readiness", () => {
       const result = await readiness.ensureHistoricalJournalInput(claim, 8, "retired");
       if (scenario === "missing" || scenario === "installed") {
         expect(calls).toEqual([{ owner: claim, target: { recordRef: claim.recordRef, processingGeneration: 8 } }]);
-        expect(result).toEqual({ status: "waiting", retryAt: 321 });
+        expect(result).toEqual({ status: "waiting", retryAt: scenario === "installed" ? 321 : "after_checkpoint" });
       } else {
         expect(calls).toEqual([]);
         expect(result).toEqual({ status: "unavailable", failureCode: "authority_unavailable" });

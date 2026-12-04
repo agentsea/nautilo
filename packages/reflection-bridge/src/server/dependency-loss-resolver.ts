@@ -2,6 +2,7 @@ import type {
   DurableModelExposureDependency,
   DurableRecordEnvelope,
   DurableSourceDependency,
+  DurableSleepReadinessResult,
 } from "@nautilo/reflection/durable";
 import type { EffectiveAudienceAlternative } from "@nautilo/reflection/authority";
 
@@ -91,7 +92,7 @@ export interface ExactReplacementAuthorityReadinessPort {
     signal?: AbortSignal;
   }>): Promise<
     | Readonly<{ status: "ready" | "unavailable" }>
-    | Readonly<{ status: "waiting"; retryAt: number }>
+    | Extract<DurableSleepReadinessResult, { status: "waiting" }>
   >;
   ensureCurrentAuthority(input: Readonly<{
     recordRef: string;
@@ -99,7 +100,7 @@ export interface ExactReplacementAuthorityReadinessPort {
     signal?: AbortSignal;
   }>): Promise<
     | Readonly<{ status: "ready" | "unavailable" }>
-    | Readonly<{ status: "waiting"; retryAt: number }>
+    | Extract<DurableSleepReadinessResult, { status: "waiting" }>
   >;
 }
 

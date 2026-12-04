@@ -325,10 +325,9 @@ export interface DurableSleepWorkPort {
 export type DurableSleepReadinessResult =
   | { readonly status: "ready" }
   | {
-      /** Current authority/key material is expected to become available later. */
       readonly status: "waiting";
-      /** Absolute epoch milliseconds; the durable work store owns eligibility. */
-      readonly retryAt: number;
+      /** Epoch milliseconds for an external wait, or a committed proof cursor ready for the next lease. */
+      readonly retryAt: number | "after_checkpoint";
     }
   | {
       readonly status: "unavailable";
@@ -402,12 +401,7 @@ export type DurableSleepOrganizerViewResult =
 
 export type DurableDependencyLossResolutionResult =
   | { readonly status: "not_applicable" }
-  | {
-      /** Current authority/key material is expected to become available later. */
-      readonly status: "waiting";
-      /** Absolute epoch milliseconds; the durable work store owns eligibility. */
-      readonly retryAt: number;
-    }
+  | Extract<DurableSleepReadinessResult, { status: "waiting" }>
   | {
       readonly status: "unavailable";
       readonly failureCode: DurableSleepFailureCode;
@@ -884,19 +878,19 @@ function requireClaim(claim: DurableSleepClaim): void {
 const MAXIMUM_DATE_EPOCH_MILLISECONDS = 8_640_000_000_000_000;
 
 function requireReadinessWaitingRetryAt(
-  readiness: Readonly<{ retryAt: number }>,
+  retryAt: number,
   currentTime: number,
 ): number {
   if (
-    !Number.isSafeInteger(readiness.retryAt)
-    || readiness.retryAt <= currentTime
-    || readiness.retryAt > MAXIMUM_DATE_EPOCH_MILLISECONDS
+    !Number.isSafeInteger(retryAt)
+    || retryAt <= currentTime
+    || retryAt > MAXIMUM_DATE_EPOCH_MILLISECONDS
   ) {
     throw new RangeError(
       "durable Sleep readiness retryAt must be a future bounded timestamp",
     );
   }
-  return readiness.retryAt;
+  return retryAt;
 }
 
 function viewFitsWorstCaseOperation(
@@ -1254,7 +1248,7 @@ export async function runDurableHierarchySleep(input: {
     nextAttemptAt?: number,
     waitingReason: DurableSleepWaitingReason = "capacity",
     retryAfterSchedulerDelay = false,
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     const result = await input.work.pause({
       claim,
       ...(nextAttemptAt === undefined ? {} : { nextAttemptAt }),
@@ -1264,6 +1258,7 @@ export async function runDurableHierarchySleep(input: {
     if (result.status === "accepted") paused += 1;
     else if (result.status === "superseded") superseded += 1;
     else leaseLost += 1;
+    return result.status === "accepted";
   };
   const completeTerminalClaim = async (
     claim: DurableSleepClaim,
@@ -1873,6 +1868,18 @@ export async function runDurableHierarchySleep(input: {
       break;
     }
     attemptedClaims.add(attemptCoordinate);
+    const yieldReadiness = async (
+      readiness: Extract<DurableSleepReadinessResult, { status: "waiting" }>,
+      reason: DurableSleepWaitingReason,
+    ) => {
+      if (readiness.retryAt === "after_checkpoint") {
+        // Only a committed proof cursor with a released lease may revisit this
+        // coordinate in this poll. The queue, elapsed and claim budgets still apply.
+        if (await pauseClaim(claim, undefined, reason)) attemptedClaims.delete(attemptCoordinate);
+      } else {
+        await pauseClaim(claim, requireReadinessWaitingRetryAt(readiness.retryAt, now()), reason);
+      }
+    };
 
     let attempt: DurableSleepOrganizationAttempt | undefined;
     let attemptOutcome: DurableSleepOrganizationOutcome = "failed";
@@ -1952,11 +1959,7 @@ export async function runDurableHierarchySleep(input: {
           continue;
         }
         if (authority.status === "waiting") {
-          await pauseClaim(
-            claim,
-            requireReadinessWaitingRetryAt(authority, now()),
-            "authority",
-          );
+          await yieldReadiness(authority, "authority");
           continue;
         }
         if (authority.status !== "ready") {
@@ -2001,11 +2004,7 @@ export async function runDurableHierarchySleep(input: {
           continue;
         }
         if (projection.status === "waiting") {
-          await pauseClaim(
-            claim,
-            requireReadinessWaitingRetryAt(projection, now()),
-            "search_projection",
-          );
+          await yieldReadiness(projection, "search_projection");
           continue;
         }
         if (projection.status !== "ready") {
@@ -2060,11 +2059,7 @@ export async function runDurableHierarchySleep(input: {
         }
         if (resolution.status === "waiting") {
           attemptOutcome = "unavailable";
-          await pauseClaim(
-            claim,
-            requireReadinessWaitingRetryAt(resolution, now()),
-            "authority",
-          );
+          await yieldReadiness(resolution, "authority");
           continue;
         }
         if (resolution.status === "not_applicable") {
@@ -2074,7 +2069,7 @@ export async function runDurableHierarchySleep(input: {
           const readiness = await input.semantic.ensureAuthority(claim, input.signal);
           if (readiness.status === "waiting") {
             attemptOutcome = "unavailable";
-            await pauseClaim(claim, requireReadinessWaitingRetryAt(readiness, now()), "authority");
+            await yieldReadiness(readiness, "authority");
             continue;
           }
           if (readiness.status === "unavailable") {
@@ -2153,7 +2148,7 @@ export async function runDurableHierarchySleep(input: {
                   (failureDetails[settlement.failureDetail] ?? 0) + 1;
                 await pauseClaim(
                   claim,
-                  requireReadinessWaitingRetryAt(loaded, now()),
+                  requireReadinessWaitingRetryAt(loaded.retryAt, now()),
                   "authority",
                 );
               } else if (loaded.status === "no_change") {
@@ -2225,7 +2220,7 @@ export async function runDurableHierarchySleep(input: {
         attemptOutcome = "unavailable";
         await pauseClaim(
           claim,
-          requireReadinessWaitingRetryAt(loaded, now()),
+          requireReadinessWaitingRetryAt(loaded.retryAt, now()),
           "authority",
         );
         continue;

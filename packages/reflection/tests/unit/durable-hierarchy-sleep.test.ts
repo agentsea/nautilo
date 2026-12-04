@@ -254,6 +254,63 @@ describe("durable hierarchy Sleep state machine", () => {
     ));
   });
 
+  test.each(["authority_projection", "organization"] as const)(
+    "resumes committed %s proof slices fairly within the claim budget and delays a genuine wait",
+    async (stage) => {
+      const reasons = stage === "organization" ? "dependency_lost" : "created";
+      const queue = ["a", "healthy", "locked", "b"].map(id => claim(id, stage, 1, reasons));
+      const { port } = workHarness(queue, []);
+      const order: string[] = [];
+      const delayed: number[] = [];
+      port.pause = async ({ claim: owner, nextAttemptAt }) => {
+        if (nextAttemptAt === undefined) queue.push(owner);
+        else delayed.push(nextAttemptAt);
+        return { status: "accepted" };
+      };
+      const advance = (owner: DurableSleepClaim) => {
+        order.push(owner.recordRef);
+        if (owner.recordRef === "healthy") return { status: "ready" } as const;
+        return {
+          status: "waiting",
+          retryAt: owner.recordRef === "locked" ? 16_000 : "after_checkpoint",
+        } as const;
+      };
+      const semantic = semanticHarness([]);
+      semantic.ensureAuthority = async owner => advance(owner);
+      semantic.resolveDependencyLoss = async ({ claim: owner }) => {
+        const result = advance(owner);
+        return result.status === "waiting" ? result : {
+          status: "applied", outcome: "total_sunset", replayed: false,
+          changedRecord: owner,
+          usage: { modelCalls: 0, visitedRecords: 0, createdRecords: 0, traversalWork: 0 },
+        };
+      };
+      const result = await runDurableHierarchySleep({
+        work: port, semantic, budget: { hierarchy: hierarchyBudget, maxWorkItems: 8 }, now: () => 1_000,
+      });
+      expect(order).toEqual(["a", "healthy", "locked", "b", "a", "b", "a", "b"]);
+      expect(delayed).toEqual([16_000]);
+      expect(result.claimed).toBe(8);
+      expect(result.usage.modelCalls).toBe(0);
+      expect(result.failures).toEqual({});
+    },
+  );
+
+  test("a lost proof lease cannot bypass the guard against repeating an unproductive claim", async () => {
+    const owner = claim("owner");
+    const { port } = workHarness([owner, owner, owner], []);
+    port.pause = async () => ({ status: "lease_lost" });
+    let visits = 0;
+    const semantic = semanticHarness([]);
+    semantic.ensureAuthority = async () => {
+      visits++;
+      return { status: "waiting", retryAt: "after_checkpoint" };
+    };
+    const result = await runDurableHierarchySleep({ work: port, semantic, budget: { hierarchy: hierarchyBudget, maxWorkItems: 8 } });
+    expect(visits).toBe(1);
+    expect(result).toMatchObject({ claimed: 2, leaseLost: 2, budgetExhausted: true });
+  });
+
   test("does not treat unknown or malformed waiting readiness as ready", async () => {
     for (const readiness of [
       { status: "waiting", retryAt: Number.NaN },

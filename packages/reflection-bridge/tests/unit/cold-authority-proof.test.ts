@@ -52,12 +52,28 @@ function fixture(nodes: ColdProofObservation[]) {
   const finish = async (budget = 256) => {
     for (let i = 0; i < nodes.length * 8 + 30; i++) {
       const result = await poll(budget);
-      if (result !== "progress") return result;
+      if (result !== "progress" && result !== "waiting") return result;
     }
     throw new Error("Cold proof did not converge");
   };
-  return { poll, finish, graph, opened, installed, revoke: () => { leafAudience = { ...audience, humanRefs: [] }; } };
+  return { poll, finish, graph, opened, installed, cells, services, revoke: () => { leafAudience = { ...audience, humanRefs: [] }; } };
 }
+test("only productive proof steps permit another immediate slice", async () => {
+  const proof = fixture([node("root")]);
+  expect(await proof.poll(0)).toBe("waiting");
+  expect(await proof.poll(1)).toBe("progress");
+  proof.services.materialize = async () => null;
+  expect(await proof.poll()).toBe("waiting");
+  expect(await proof.poll()).toBe("waiting");
+  proof.services.materialize = async () => access;
+  // The access Room must first become visible in a new transaction.
+  expect(await proof.poll()).toBe("waiting");
+  proof.cells.install = async () => "busy";
+  expect(await proof.poll()).toBe("waiting");
+  expect(await proof.poll()).toBe("waiting");
+  expect(proof.installed.size).toBe(0);
+});
+
 for (const total of [255, 256, 257, 300]) {
   test(`cold proof resumes ${total} distinct records without reopening completed nodes`, async () => {
     const leaves = Array.from({ length: total - 1 }, (_, i) => node(String(i)));
@@ -124,7 +140,7 @@ test("a current historical projection cannot conceal missing original source evi
 test("final installation rejects a changed source or record before any partial proof escapes", async () => {
   for (const change of ["access", "record"]) {
     const f = fixture([node("root")]);
-    expect(await f.poll()).toBe("progress");
+    expect(await f.poll()).toBe("waiting");
     if (change === "record") f.graph.set("root", node("root", { stamp: "changed" }));
     else f.revoke();
     expect(await f.finish()).toBe("changed");
@@ -149,7 +165,7 @@ test("repeated historical scopes reuse exact exposure-only closures under one pr
   // A full walk of the eighty outgoing edges in every historic scope would
   // require more than nineteen hundred steps before any installation.
   let outcome;
-  for (let i = 0; i < 32 && (outcome === undefined || outcome === "progress"); i++) outcome = await state.poll(32);
+  for (let i = 0; i < 32 && (outcome === undefined || outcome === "progress" || outcome === "waiting"); i++) outcome = await state.poll(32);
   expect(outcome).toBe("installed");
   expect(state.installed.get("root")).toEqual(["leaf"]);
   expect(state.opened.size).toBe(graph.length);
@@ -183,7 +199,7 @@ test("retired projection audience and sealed original records are rechecked afte
   for (const cause of ["record", "leaf"] as const) {
     const f = fixture(graph);
     // First visit checkpoints just before the final installer.
-    expect(await f.poll()).toBe("progress");
+    expect(await f.poll()).toBe("waiting");
     if (cause === "record") f.graph.set("shared", node("shared", { stamp: "changed" }));
     else f.revoke();
     expect(await f.finish()).toBe("changed");

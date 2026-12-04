@@ -131,7 +131,7 @@ implements DurableSemanticReadinessPort {
       ? proof.runExactReplacement!(owner, target, visit)
       : proof.run(owner, visit);
     let result = await advance();
-    if (result === "progress" && requestedAudience) {
+    if (result === "waiting" && requestedAudience) {
       // The access-Room resolver uses the same connection pool as the proof.
       // Release the proof transaction first. The next visit checks the lease,
       // every recorded authority coordinate, and the exact resolved audience.
@@ -145,6 +145,7 @@ implements DurableSemanticReadinessPort {
         ?.repairMissingTerminalStructuralDependency(repair);
     }
     if (result === "installed") return { status: "ready" };
+    if (result === "progress") return { status: "waiting", retryAt: "after_checkpoint" };
     if (result !== "unavailable" && this.ports.historicalRepairRetryAt) {
       return { status: "waiting", retryAt: this.ports.historicalRepairRetryAt() };
     }

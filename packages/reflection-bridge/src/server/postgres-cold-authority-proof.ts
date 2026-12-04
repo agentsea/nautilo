@@ -91,7 +91,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
           ${work.manualRecoverySpentAt},${work.projectionRefreshOnly},${work.ordinaryFallbackReason}
         )::text,'UTF8')),'hex')`.as("grant") }).from(work).where(live);
         const [owner] = await executeTypedRecordProductQuery(tx, query.for("update", { skipLocked: true }));
-        if (!owner) return "progress";
+        if (!owner) return "waiting";
         const [policy] = await executeTypedRecordProductQuery(tx, db.select({
           mode: encryptionTransitionPolicy.mode, shadowBehavior: encryptionTransitionPolicy.shadowBehavior,
           revision: encryptionTransitionPolicy.revision,
@@ -358,7 +358,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
           if (!(error instanceof InvalidColdProofCell)) throw error;
           result = "changed" as const;
         }
-        if (result === "progress") {
+        if (result === "progress" || result === "waiting") {
           await flush();
           await writePage([{kind: "state", cellKey: "manifest", sealedValue: seal(domain, [epoch, expectedInventory.toString("hex")])}]);
         } else await executeTypedRecordProductQuery(tx, db.delete(table).where(scope));
@@ -366,7 +366,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
         return result;
       }, { isolationLevel: "serializable" });
     } catch (error) {
-      if (error instanceof LostClaim || transactionConflict(error)) return "progress";
+      if (error instanceof LostClaim || transactionConflict(error)) return "waiting";
       throw error;
     }
   }

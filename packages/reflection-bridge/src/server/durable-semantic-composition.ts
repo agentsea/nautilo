@@ -311,7 +311,7 @@ export type GroundedDependencyLossDecision =
   | { readonly status: "journal_repair_required" }
   | { readonly status: "stable" }
   | { readonly status: "invalid_model_output" }
-  | Readonly<{ status: "waiting"; retryAt: number }>
+  | Extract<DurableSleepReadinessResult, { status: "waiting" }>
   | Readonly<{
       status: "unavailable";
       evidence?: Readonly<{

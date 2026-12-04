@@ -54,7 +54,7 @@ export interface ColdProofStore {
     visit: (cells: ColdProofCells) => Promise<ColdProofResult>,
   ): Promise<ColdProofResult>;
 }
-export type ColdProofResult = "installed" | "progress" | "unavailable" | "changed";
+export type ColdProofResult = "installed" | "progress" | "waiting" | "unavailable" | "changed";
 
 export interface ColdProofServices {
   materialize(humans: readonly string[]): Promise<MaterializedAccessAudience | null>;
@@ -134,9 +134,9 @@ export async function advanceColdAuthorityProof(
     state = { main: initialScope(root), history: null, refresh: null, observations: 0, leaves: 0, sources: 0 };
     await cells.set("frame", frameKey(state.main), initialFrame(root));
   }
-  const save = async (): Promise<ColdProofResult> => {
+  const save = async (result: "progress" | "waiting"): Promise<ColdProofResult> => {
     await cells.set("state", "cursor", state);
-    return "progress";
+    return result;
   };
   const read = async (ref: string) => {
     const existing = await cells.get<ColdProofObservation>("observation", ref);
@@ -257,21 +257,21 @@ export async function advanceColdAuthorityProof(
       }
       if (!frame.access) {
         const access = await services.materialize(frame.audience.humanRefs);
-        if (!access) return save();
+        if (!access) return save("waiting");
         frame.access = access;
         await cells.set("frame", id, frame);
         // A newly materialized exact-access Room must be visible to the
         // following serializable installation transaction.
-        if (!await cells.accessVisible(frame.access)) return save();
+        if (!await cells.accessVisible(frame.access)) return save("waiting");
       }
       const install = await cells.install({ recordRef: scope.root, handles: node.declared,
         observations: state.observations, leaves: state.leaves, sources: state.sources, audience: frame.audience, access: frame.access });
-      if (install === "busy") return save();
+      if (install === "busy") return save("waiting");
       if (install !== "installed") return install;
       if (state.history === null) return "installed";
       state.history = null;
       state.refresh = scope.root;
-      return save();
+      return save("progress");
     }
     const child = await read(target);
     if (child === null) return "unavailable";
@@ -340,5 +340,5 @@ export async function advanceColdAuthorityProof(
       await cells.set("frame", frameKey(scope), initialFrame(target));
     }
   }
-  return save();
+  return save(maxSteps > 0 ? "progress" : "waiting");
 }

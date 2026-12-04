@@ -177,10 +177,18 @@ export async function assertColdAuthorityProof(input: {
 
   const scratch = await publish("scratch", [refs[298]!]);
   const scratchClaim = await lease(scratch);
-  assert.equal((await readiness().ensureAuthority({...scratchClaim, leaseToken:randomUUID()})).status, "waiting");
+  const assertDelayed = (result: Awaited<ReturnType<DurableRecordSemanticReadiness["ensureAuthority"]>>) => {
+    assert.equal(result.status, "waiting");
+    assert.equal(typeof result.retryAt, "number");
+  };
+  assertDelayed(await readiness().ensureAuthority({...scratchClaim, leaseToken:randomUUID()}));
+  await handle.transaction(async tx => {
+    await tx.query("SELECT record_id FROM reflection_record_semantic_work WHERE record_id=$1 FOR UPDATE", [scratch]);
+    assertDelayed(await readiness().ensureAuthority(scratchClaim));
+  }, { isolationLevel: "read committed" });
   const count = async () => Number((await handle.query("SELECT count(*)::int n FROM reflection_record_cold_proof_cells WHERE root_record_id=$1", [scratch]))[0]!['n']);
   assert.equal(await count(), 0);
-  assert.equal((await readiness().ensureAuthority(scratchClaim)).status, "waiting");
+  assert.deepEqual(await readiness().ensureAuthority(scratchClaim), { status: "waiting", retryAt: "after_checkpoint" });
   const original = await count();
   assert.ok(original > 10);
   await handle.query("UPDATE reflection_record_cold_proof_cells SET expires_at=now()-interval '1 day' WHERE root_record_id=$1 AND cell_key<>'manifest'", [scratch]);
@@ -193,7 +201,7 @@ export async function assertColdAuthorityProof(input: {
   assert.equal(await count(), original-4, "idle GC must respect the page size");
   assert.equal((await readiness().ensureAuthority(scratchClaim)).status, "waiting");
   await handle.query("UPDATE reflection_record_cold_proof_cells SET sealed_value=set_byte(sealed_value,15,get_byte(sealed_value,15)#1) WHERE root_record_id=$1 AND cell_key='manifest'",[scratch]);
-  assert.equal((await readiness().ensureAuthority(scratchClaim)).status, "waiting");
+  assertDelayed(await readiness().ensureAuthority(scratchClaim));
   assert.equal(await count(), 0);
   assert.equal(await projections.readCurrent(scratch), null);
 
