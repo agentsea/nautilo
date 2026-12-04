@@ -1357,6 +1357,8 @@ async function invokeScopedChatModelWithFallback(
           log(`[nautilo/agent] Attempting model: ${currentModelId}`);
           const model = await createUniversalModel(currentModelId, {
             maxTokens,
+            // A transport retry after dispatch can duplicate a charge under the same durable attempt.
+            ...(invokeOptions?.sameModelRetryMode === "none" ? { maxRetries: 0 } : {}),
             // Foreground attempts are supervised above. `null` deliberately
             // suppresses the provider wrapper's unrelated 120s default; an
             // explicit caller absolute remains owned by the supervisor.
