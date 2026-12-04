@@ -19,7 +19,7 @@ Baseline debt blocks applicable release claims.
 
 | Surface | Observed | Classified | Reviewed debt links | Baseline debt |
 |---|---:|---:|---:|---:|
-| db | 3814 | 3220 | 126 | 767 |
+| db | 3830 | 3236 | 126 | 767 |
 | file | 20 | 4 | 2 | 14 |
 | wire | 1487 | 432 | 322 | 733 |
 | cache | 7 | 0 | 0 | 7 |
@@ -34,31 +34,31 @@ Baseline debt blocks applicable release claims.
 | Scanner | Metric | Value |
 |---|---|---:|
 | source | Semantic declarations | 67 |
-| source | Alarms | 3372 |
-| source | Alarm fingerprint | `bc0fc3c59d9e5468997a159f05806860325b21e1303b76ca91adcfc7e008fe90` |
+| source | Alarms | 3373 |
+| source | Alarm fingerprint | `ea314f46bb5a1efed4324f368e7c659e0c32b05f53cae08b683301fc92962bd9` |
 | source | Alarm baseline debt | 2041 |
-| source | Reviewed alarm exclusions | 496 |
+| source | Reviewed alarm exclusions | 497 |
 | source | Unmapped alarms | 0 |
 | source | Scan exclusions | 16 |
-| schema | Objects | 248 |
-| schema | Tables | 247 |
+| schema | Objects | 249 |
+| schema | Tables | 248 |
 | schema | Views | 1 |
-| schema | Columns | 3386 |
-| migrations | Files | 409 |
-| migrations | Snapshots | 380 |
-| migrations | Tail index | 408 |
-| migrations | Tree fingerprint | `e19baf7da2a224436d16a40295f1a24d15c578eb759194f16ae5e0c83134e90d` |
-| migrations | Current tables | 247 |
-| migrations | Current columns | 3380 |
-| migrations | Historical created tables | 263 |
+| schema | Columns | 3400 |
+| migrations | Files | 410 |
+| migrations | Snapshots | 381 |
+| migrations | Tail index | 409 |
+| migrations | Tree fingerprint | `0df454ad44a2157dcdbd906b094625f704edcf774b0772e77977dd41fa88ee96` |
+| migrations | Current tables | 248 |
+| migrations | Current columns | 3394 |
+| migrations | Historical created tables | 264 |
 | migrations | Historical dropped tables | 21 |
-| database writers | Total | 1782 |
-| database writers | Inserts | 556 |
-| database writers | Updates | 1004 |
+| database writers | Total | 1786 |
+| database writers | Inserts | 557 |
+| database writers | Updates | 1007 |
 | database writers | Deletes | 203 |
 | database writers | Unresolved SQL | 19 |
-| database writers | Raw SQL | 176 |
-| database writers | Fingerprint | `b45b26c761ea556cff4bce0daa105d40977c223e7d585f1ded29d824e1a9ead1` |
+| database writers | Raw SQL | 177 |
+| database writers | Fingerprint | `7d79853e0f500f7613c825faced964714514ee3b1a15a68e1e14da12bac73c6b` |
 | database writers | Audit errors | 0 |
 | DTO | Observations | 934 |
 | DTO | Declarations | 934 |
@@ -91,7 +91,7 @@ Baseline debt blocks applicable release claims.
 | protected | 275 |
 | server_encrypted | 2 |
 | server_readable | 15 |
-| bounded_metadata | 3246 |
+| bounded_metadata | 3262 |
 | public | 19 |
 | operator_secret | 55 |
 | device_local | 27 |
@@ -406,7 +406,7 @@ Baseline debt blocks applicable release claims.
 | `db.main-2026-09-12.reflection-initial-closure-writer.1` | db | `packages/reflection-bridge/src/server/postgres-authority-store.ts#installInitialAuthorityClosureWithinTransaction:raw_sql:insert:public.reflection_record_authority_closure:1` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/reflection-bridge/tests/unit/authority-reconciliation.test.ts`<br>`packages/reflection-bridge/tests/unit/postgres-authority-receipts.test.ts` |
 | `db.main-2026-09-12.reflection-initial-projection-writer.1` | db | `packages/reflection-bridge/src/server/postgres-authority-store.ts#installInitialAuthorityClosureWithinTransaction:raw_sql:insert:public.reflection_record_authority_projections:1` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/reflection-bridge/tests/unit/authority-reconciliation.test.ts`<br>`packages/reflection-bridge/tests/unit/postgres-authority-receipts.test.ts` |
 | `db.main-2026-08-13-late-merge.packages-reflection-bridge-src-server-postgres-authority-store-ts-recordprotectedcryptocomplete-raw-sql-insert-public-reflection-record-authority-reconciliations-1` | db | `packages/reflection-bridge/src/server/postgres-authority-store.ts#recordProtectedCryptoComplete:raw_sql:insert:public.reflection_record_authority_reconciliations:1` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/reflection-bridge/tests/unit/authority-reconciliation.test.ts` |
-| `db.manual-memory-recovery.operational-writer.1` | db | `packages/reflection-bridge/src/server/postgres-cold-authority-proof.ts#sweepExpired:raw_sql:delete:public.reflection_record_cold_proof_cells:1` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.operational-writer.2` | db | `packages/reflection-bridge/src/server/postgres-cold-authority-proof.ts#sweepExpired:raw_sql:delete:public.reflection_record_cold_proof_cells:1` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.main-2026-08-14-m267.packages-reflection-bridge-src-server-postgres-ordinary-stenographer-publisher-ts-completebatchandcursor-raw-sql-update-public-room-journal-batches-1` | db | `packages/reflection-bridge/src/server/postgres-ordinary-stenographer-publisher.ts##completeBatchAndCursor:raw_sql:update:public.room_journal_batches:1` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/reflection-bridge/tests/unit/postgres-ordinary-stenographer-publisher.test.ts` |
 | `db.main-2026-08-14-m267.packages-reflection-bridge-src-server-postgres-ordinary-stenographer-publisher-ts-completebatchandcursor-raw-sql-update-public-room-journal-state-1` | db | `packages/reflection-bridge/src/server/postgres-ordinary-stenographer-publisher.ts##completeBatchAndCursor:raw_sql:update:public.room_journal_state:1` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/reflection-bridge/tests/unit/postgres-ordinary-stenographer-publisher.test.ts` |
 | `db.main-2026-08-14-m267.packages-reflection-bridge-src-server-postgres-ordinary-stenographer-publisher-ts-ensurelegacypredecessornative-raw-sql-insert-public-room-journal-record-cutover-1` | db | `packages/reflection-bridge/src/server/postgres-ordinary-stenographer-publisher.ts##ensureLegacyPredecessorNative:raw_sql:insert:public.room_journal_record_cutover:1` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/reflection-bridge/tests/unit/postgres-ordinary-stenographer-publisher.test.ts` |
@@ -465,7 +465,7 @@ Baseline debt blocks applicable release claims.
 | `db.main-2026-08-14-m267.packages-reflection-bridge-src-server-protected-stenographer-record-attachment-ts-attachprotectedstenographerrecordswithintransaction-raw-sql-insert-public-room-journal-record-cutover-1` | db | `packages/reflection-bridge/src/server/protected-stenographer-record-attachment.ts#attachProtectedStenographerRecordsWithinTransaction:raw_sql:insert:public.room_journal_record_cutover:1` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/reflection-bridge/tests/unit/protected-stenographer-record-attachment.test.ts` |
 | `db.main-2026-08-14-m267.packages-reflection-bridge-src-server-protected-stenographer-record-attachment-ts-attachprotectedstenographerrecordswithintransaction-raw-sql-update-public-reflection-records-1` | db | `packages/reflection-bridge/src/server/protected-stenographer-record-attachment.ts#attachProtectedStenographerRecordsWithinTransaction:raw_sql:update:public.reflection_records:1` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/reflection-bridge/tests/unit/protected-stenographer-record-attachment.test.ts` |
 | `db.main-2026-08-14-m267.packages-reflection-bridge-src-server-protected-stenographer-record-attachment-ts-attachprotectedstenographerrecordswithintransaction-raw-sql-update-public-room-events-1` | db | `packages/reflection-bridge/src/server/protected-stenographer-record-attachment.ts#attachProtectedStenographerRecordsWithinTransaction:raw_sql:update:public.room_events:1` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/reflection-bridge/tests/unit/protected-stenographer-record-attachment.test.ts` |
-| `db.manual-memory-recovery.operational-writer.2` | db | `packages/runtime/src/memory-review/repository.ts#drainEffects:raw_sql:update:public.memory_review_effect_deliveries:1` | bounded_metadata | packages/runtime | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.operational-writer.3` | db | `packages/runtime/src/memory-review/repository.ts#drainEffects:raw_sql:update:public.memory_review_effect_deliveries:1` | bounded_metadata | packages/runtime | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `main.2026-09-05.landing.metadata.100` | db | `packages/runtime/src/memory-review/repository.ts#prune:raw_sql:delete:public.memory_review_receipts:1` | bounded_metadata | packages/runtime | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-09-05-landing-security.test.ts`<br>`packages/db/tests/unit/memory-review-status.test.ts`<br>`packages/runtime/tests/unit/memory-review-repository.test.ts` |
 | `main.2026-09-05.landing.metadata.101` | db | `packages/runtime/src/memory-review/repository.ts#prune:raw_sql:delete:public.memory_review_turns:1` | bounded_metadata | packages/runtime | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-09-05-landing-security.test.ts`<br>`packages/db/tests/unit/memory-review-status.test.ts`<br>`packages/runtime/tests/unit/memory-review-repository.test.ts` |
 | `db.wave10.runtime-writer-01` | db | `packages/runtime/src/protected-execution/background-authorization/postgres-repository.ts##appendProcessorSignerEvidence:raw_sql:insert:public.processor_crypto_signer_authorizations:1` | bounded_metadata | packages/runtime | not_applicable | `packages/runtime/tests/unit/postgres-background-authorization-repository.test.ts` |
@@ -509,6 +509,7 @@ Baseline debt blocks applicable release claims.
 | `db.m230-journal-rebuild.clear-dirty-state` | db | `packages/runtime/src/stenographer/repository.ts#prepareNextJournalRebuild:raw_sql:update:public.room_journal_state:2` | bounded_metadata | packages/runtime | not_applicable | `packages/encryption-invariants/tests/integration/wave-4-security-decisions.test.ts` |
 | `db.recovery-row-lock.1` | db | `packages/runtime/src/stenographer/repository.ts#prepareNextJournalRebuild:raw_sql:update:unresolved.nowait:1` | bounded_metadata | packages/runtime | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-recovery-row-locks.test.ts` |
 | `db.recovery-row-lock.2` | db | `packages/runtime/src/stenographer/repository.ts#prepareNextJournalRebuild:raw_sql:update:unresolved.nowait:2` | bounded_metadata | packages/runtime | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-recovery-row-locks.test.ts` |
+| `db.manual-memory-recovery.operational-writer.1` | db | `packages/runtime/src/stenographer/repository.ts#renewStenographerProviderLease:raw_sql:update:public.room_journal_state:1` | bounded_metadata | packages/runtime | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.recovery-row-lock.3` | db | `packages/runtime/src/stenographer/repository.ts#tryClaimCompactionRoom:raw_sql:update:unresolved.nowait:1` | bounded_metadata | packages/runtime | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-recovery-row-locks.test.ts` |
 | `db.recovery-row-lock.4` | db | `packages/runtime/src/stenographer/repository.ts#tryClaimRoom:raw_sql:update:unresolved.nowait:1` | bounded_metadata | packages/runtime | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-recovery-row-locks.test.ts` |
 | `db.main-2026-08-20.bounded-packages-server-src-lib-user-account-deletion-ts-deletelocaluseraccount-raw-sql-delete-public-media-generations-1` | db | `packages/server/src/lib/user-account-deletion.ts#deleteLocalUserAccount:raw_sql:delete:public.media_generations:1` | bounded_metadata | packages/server | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-08-20-security.test.ts` |
@@ -2757,6 +2758,21 @@ Baseline debt blocks applicable release claims.
 | `db.main-2026-08-15.reflection-work-public-reflection-record-dependency-change-repairs-created-at` | db | `public.reflection_record_dependency_change_repairs.created_at` | bounded_metadata | packages/db | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-08-15-security.test.ts`<br>`packages/db/tests/unit/reflection-record-schema.test.ts`<br>`packages/encryption-invariants/tests/integration/migration-inventory.test.ts`<br>`packages/reflection-bridge/tests/unit/postgres-semantic-work-store.test.ts` |
 | `db.main-2026-08-15.reflection-work-public-reflection-record-dependency-change-repairs-updated-at` | db | `public.reflection_record_dependency_change_repairs.updated_at` | bounded_metadata | packages/db | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-08-15-security.test.ts`<br>`packages/db/tests/unit/reflection-record-schema.test.ts`<br>`packages/encryption-invariants/tests/integration/migration-inventory.test.ts`<br>`packages/reflection-bridge/tests/unit/postgres-semantic-work-store.test.ts` |
 | `db.main-2026-08-15.reflection-work-public-reflection-record-dependency-change-repairs` | db | `public.reflection_record_dependency_change_repairs` | bounded_metadata | packages/db | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-08-15-security.test.ts`<br>`packages/db/tests/unit/reflection-record-schema.test.ts`<br>`packages/encryption-invariants/tests/integration/migration-inventory.test.ts`<br>`packages/reflection-bridge/tests/unit/postgres-semantic-work-store.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.fresh-assessment.15` | db | `public.reflection_record_fresh_assessments.authorized_at` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.fresh-assessment.13` | db | `public.reflection_record_fresh_assessments.authorized_by` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.fresh-assessment.5` | db | `public.reflection_record_fresh_assessments.fresh_generation` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.fresh-assessment.9` | db | `public.reflection_record_fresh_assessments.observed_family` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.fresh-assessment.14` | db | `public.reflection_record_fresh_assessments.observed_through` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.fresh-assessment.6` | db | `public.reflection_record_fresh_assessments.original_binding` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.fresh-assessment.11` | db | `public.reflection_record_fresh_assessments.original_charge` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.fresh-assessment.8` | db | `public.reflection_record_fresh_assessments.original_reason` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.fresh-assessment.7` | db | `public.reflection_record_fresh_assessments.original_state` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.fresh-assessment.3` | db | `public.reflection_record_fresh_assessments.record_id` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.fresh-assessment.2` | db | `public.reflection_record_fresh_assessments.recovery_id` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.fresh-assessment.12` | db | `public.reflection_record_fresh_assessments.source_fingerprint` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.fresh-assessment.4` | db | `public.reflection_record_fresh_assessments.source_generation` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.fresh-assessment.10` | db | `public.reflection_record_fresh_assessments.usage_event_id` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.fresh-assessment.1` | db | `public.reflection_record_fresh_assessments` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.main-2026-08-13-merged.public-reflection-record-payload-representation-heads-current-representation-generation` | db | `public.reflection_record_payload_representation_heads.current_representation_generation` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/unit/reflection-record-schema.test.ts`<br>`packages/db/tests/unit/migration-0159-m257-reflection-records.test.ts` |
 | `db.main-2026-08-13-merged.public-reflection-record-payload-representation-heads-record-id` | db | `public.reflection_record_payload_representation_heads.record_id` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/unit/reflection-record-schema.test.ts`<br>`packages/db/tests/unit/migration-0159-m257-reflection-records.test.ts` |
 | `db.main-2026-08-13-merged.public-reflection-record-payload-representation-heads-representation` | db | `public.reflection_record_payload_representation_heads.representation` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/unit/reflection-record-schema.test.ts`<br>`packages/db/tests/unit/migration-0159-m257-reflection-records.test.ts` |

@@ -112,9 +112,9 @@ describe("manual Memory recovery encryption review", () => {
   });
 
   test("classifies only the exact new operational metadata surfaces", () => {
-    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(93);
-    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(93);
-    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(95);
+    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(109);
+    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(109);
+    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(111);
 
     for (const entry of REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE) {
       expect(validateCoverageEntry(entry)).toEqual({ ok: true });
@@ -213,7 +213,10 @@ describe("manual Memory recovery encryption review", () => {
         continue;
       }
       if (declaration.locator.endsWith("reflection-status")) {
-        expect(declaration.structuralSignatures).toContain("request.query:{recovery?:string}");
+        expect(declaration.structuralSignatures).toContain("request.query:{assessment?:string;recovery?:string;retired?:string}");
+        expect(declaration.structuralSignatures?.join("\n")).toContain(
+          "assessmentReasons?:{disabledSourceOwner:number;incompleteSourceExposure:number;limited:boolean;requiresOrganizer:number;staleAfterDependencyLoss?:number}",
+        );
         expect(declaration.structuralSignatures?.join("\n")).toContain(
           'phase?:"authority"|"candidate"|"model"|"organization"|"projection"|"publication"|"unknown"',
         );

@@ -53,8 +53,8 @@ export const REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS:
     observationId: "wire.http.request.response.get.api.admin.reflection.status.eqtoyg",
     locator: "http:request_response:GET /api/admin/reflection-status",
     structuralSignatures: [
-      "request.query:{recovery?:string}",
-      "response.body:{current:{backlog:number;checkpointed:number;claimed:number;complete:number;currentParentViolations:number;deferred:number;due:number;maximumAttempts:number;maximumRecoveryRound:number;oldestOverdueMs:number;quarantined:number;recoveryEligible:number;staleLeases:number;totalRecords:number};currentFailures:{attemptCount:number;cause?:\"access_unavailable\"|\"capacity\"|\"invalid_output\"|\"missing_proof\"|\"missing_source\"|\"provider_unavailable\"|\"stale_input\"|\"storage_unavailable\"|\"timeout\"|\"unknown\";errorCode:\"authority_unavailable\"|\"candidate_unavailable\"|\"embedding_unavailable\"|\"invalid_model_output\"|\"projection_unavailable\"|\"publication_unavailable\"|\"record_unavailable\"|\"retry_exhausted\"|\"unexpected_failure\";occurredAt:string;phase?:\"authority\"|\"candidate\"|\"model\"|\"organization\"|\"projection\"|\"publication\"|\"unknown\";stage:\"authority_projection\"|\"organization\"|\"search_projection\"}[];generatedAt:string;health:\"degraded\"|\"delayed\"|\"healthy\";last24h:{completedWork:number;syntheticParentsCreated:number};lastCompletedAt?:string;nextRecoveryAt?:string;projections:{availableRecords:number;current:number;incompatible:number;pending:number};protectedAuthority?:{current:{awaitingEligibleDeviceAndKeys:string;awaitingRecipient:string;readyOrRunning:string;reconciliationPending:string;retirementPending:string;terminalOrStale:string;verifiedAuthority:string};dtoVersion:1;last24h:{terminalOrStale:string;verifiedAuthority:string};scope:\"authority_maintenance_only\"};providerSucceededResultMissing?:number;quarantinedByReason?:{capacity?:number;invalidSelection:number;missingAuthority:number;stalePlan?:number;unavailableSource?:number;unknown?:number};resumedFromSavedProposal?:number;scheduler:{amplification:\"normal\"|\"pressure\"|\"watch\";backlog:{oldestAgeMs:number;size:number};lastPoll?:{authorityElapsedMs:number;candidateElapsedMs:number;candidatesOpened:number;capacityOutcomes:number;claims:number;crossRoomCompletions:number;crossRoomPlans:number;databaseWork:number;deterministicNoChanges:number;elapsedMs:number;modelCalls:number;modelElapsedMs:number;modelFailures:number;noEffectiveAudience:number;protectedExecutionUnavailable:number;publicationElapsedMs:number;sameRoomCompletions:number;sameRoomPlans:number;searchProjectionElapsedMs:number;stalePlans:number;unsupportedAuthorityShapes:number};latency:{crossRoom:{candidate:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};endToEnd:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};model:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};publication:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};queue:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number}};sameRoom:{candidate:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};endToEnd:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};model:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};publication:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};queue:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number}}};nextEligiblePollAt?:string;pauseReason?:\"backlog_growth\"|\"elapsed_budget\"|\"recursive_amplification\"|\"repeated_failure\";recoveryIntervalMs:number;state:\"cooldown\"|\"disabled\"|\"pressure_paused\"|\"running\";window:{admitted:number;completed:number;created:number;polls:number}};stages:{authorityProjection:number;organization:number;searchProjection:number};unresolvedProviderOutcomes?:number;window:{since:string;until:string}}",
+      "request.query:{assessment?:string;recovery?:string;retired?:string}",
+      "response.body:{assessmentReasons?:{disabledSourceOwner:number;incompleteSourceExposure:number;limited:boolean;requiresOrganizer:number;staleAfterDependencyLoss?:number};current:{backlog:number;checkpointed:number;claimed:number;complete:number;currentParentViolations:number;deferred:number;due:number;maximumAttempts:number;maximumRecoveryRound:number;oldestOverdueMs:number;quarantined:number;recoveryEligible:number;staleLeases:number;totalRecords:number};currentFailures:{attemptCount:number;cause?:\"access_unavailable\"|\"capacity\"|\"invalid_output\"|\"missing_proof\"|\"missing_source\"|\"provider_unavailable\"|\"stale_input\"|\"storage_unavailable\"|\"timeout\"|\"unknown\";errorCode:\"authority_unavailable\"|\"candidate_unavailable\"|\"embedding_unavailable\"|\"invalid_model_output\"|\"projection_unavailable\"|\"publication_unavailable\"|\"record_unavailable\"|\"retry_exhausted\"|\"unexpected_failure\";occurredAt:string;phase?:\"authority\"|\"candidate\"|\"model\"|\"organization\"|\"projection\"|\"publication\"|\"unknown\";stage:\"authority_projection\"|\"organization\"|\"search_projection\"}[];generatedAt:string;health:\"degraded\"|\"delayed\"|\"healthy\";last24h:{completedWork:number;syntheticParentsCreated:number};lastCompletedAt?:string;nextRecoveryAt?:string;projections:{availableRecords:number;current:number;incompatible:number;pending:number};protectedAuthority?:{current:{awaitingEligibleDeviceAndKeys:string;awaitingRecipient:string;readyOrRunning:string;reconciliationPending:string;retirementPending:string;terminalOrStale:string;verifiedAuthority:string};dtoVersion:1;last24h:{terminalOrStale:string;verifiedAuthority:string};scope:\"authority_maintenance_only\"};providerSucceededResultMissing?:number;quarantinedByReason?:{capacity?:number;invalidSelection:number;missingAuthority:number;stalePlan?:number;unavailableSource?:number;unknown?:number};resumedFromSavedProposal?:number;retiredProviderOutcomes?:number;scheduler:{amplification:\"normal\"|\"pressure\"|\"watch\";backlog:{oldestAgeMs:number;size:number};lastPoll?:{authorityElapsedMs:number;candidateElapsedMs:number;candidatesOpened:number;capacityOutcomes:number;claims:number;crossRoomCompletions:number;crossRoomPlans:number;databaseWork:number;deterministicNoChanges:number;elapsedMs:number;modelCalls:number;modelElapsedMs:number;modelFailures:number;noEffectiveAudience:number;protectedExecutionUnavailable:number;publicationElapsedMs:number;sameRoomCompletions:number;sameRoomPlans:number;searchProjectionElapsedMs:number;stalePlans:number;unsupportedAuthorityShapes:number};latency:{crossRoom:{candidate:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};endToEnd:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};model:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};publication:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};queue:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number}};sameRoom:{candidate:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};endToEnd:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};model:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};publication:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};queue:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number}}};nextEligiblePollAt?:string;pauseReason?:\"backlog_growth\"|\"elapsed_budget\"|\"recursive_amplification\"|\"repeated_failure\";recoveryIntervalMs:number;state:\"cooldown\"|\"disabled\"|\"pressure_paused\"|\"running\";window:{admitted:number;completed:number;created:number;polls:number}};stages:{authorityProjection:number;organization:number;searchProjection:number};unresolvedProviderOutcomes?:number;window:{since:string;until:string}}",
       "response.body:{error:string}",
     ],
     arbitraryPayloads: [],
@@ -116,6 +116,12 @@ const JOURNAL_FIELDS = [
   "work_kind",
 ] as const;
 
+const ASSESSMENT_TABLE = "public.reflection_record_fresh_assessments";
+const ASSESSMENT_FIELDS = [
+  "recovery_id", "record_id", "source_generation", "fresh_generation", "original_binding",
+  "original_state", "original_reason", "observed_family", "usage_event_id", "original_charge",
+  "source_fingerprint", "authorized_by", "observed_through", "authorized_at",
+] as const;
 const REFLECTION_TABLE = "public.reflection_record_semantic_work";
 const DEFERRED_TABLE = "public.memory_recovery_deferred_items";
 const DEFERRED_FIELDS = ["request_id", "processor", "candidate", "after", "retry_at"] as const;
@@ -187,6 +193,12 @@ const SYNTHETIC_INTEGRATION_METADATA_ALLOWLIST = new Map<string, readonly string
 ]);
 
 const RECOVERY_METADATA_DATABASE_WRITERS = [
+  {
+    locator: "packages/runtime/src/stenographer/repository.ts#renewStenographerProviderLease:raw_sql:update:public.room_journal_state:1",
+    owner: "packages/runtime",
+    allowlist: ["lease_expires_at", "compaction_lease_expires_at"],
+    reason: "The ordinary Journal provider call renews only its own unexpired extraction or compaction lease deadline.",
+  },
   {
     locator:
       "packages/reflection-bridge/src/server/postgres-cold-authority-proof.ts#sweepExpired:raw_sql:delete:public.reflection_record_cold_proof_cells:1",
@@ -286,6 +298,18 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
       plaintextReason: writer.reason,
     }),
   ),
+  ...metadataEntries({
+    id: "db.manual-memory-recovery.fresh-assessment",
+    table: ASSESSMENT_TABLE,
+    fields: ASSESSMENT_FIELDS,
+    owner: "packages/reflection-bridge",
+    readers: ["packages/reflection-bridge/src/server/fresh-reflection-assessment-claim.ts"],
+    writers: ["packages/reflection-bridge/src/server/postgres-semantic-work-store.ts"],
+    retention: "Immutable evidence survives later Record generations and source deletion for the life of the database.",
+    tests: ["packages/server/tests/integration/manual-reflection-recovery.integration.test.ts"],
+    reason: "The receipt records one approved Record and generation, up to eight observed Record identities and terminal dispositions, the original service binding and input commitment, the settled operation and request identifiers, provider route, model, exact charge and settlement time, a current source and audience equality digest, and the new authorization coordinates. The digest can expose equality to a holder of the inputs.",
+    includeTable: true,
+  }),
   ...metadataEntries({
     id: "run",
     table: RUN_TABLE,
@@ -531,6 +555,8 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
 ];
 
 export const MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS = [
+  ASSESSMENT_TABLE,
+  ...ASSESSMENT_FIELDS.map(field => `${ASSESSMENT_TABLE}.${field}`),
   RUN_TABLE,
   ...RUN_FIELDS.map((field) => `${RUN_TABLE}.${field}`),
   JOURNAL_TABLE,

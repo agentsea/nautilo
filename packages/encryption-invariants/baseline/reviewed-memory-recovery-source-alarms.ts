@@ -59,4 +59,11 @@ export const REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS:
     exclusionId: "exclusion.memory-recovery.reflection-diagnostics-warning",
     reason: "The supplemental Reflection query reports a fixed failure code. The logger receives no exception, wire evidence, or product content.",
   },
+  {
+    locator: "packages/server/src/routes/reflection-status.ts#log_emitter:a90c23f4818770fe:4",
+    owner: "packages/server",
+    closure: "reviewed_exclusion",
+    exclusionId: "exclusion.memory-recovery.reflection-assessment-reasons-warning",
+    reason: "The optional assessment diagnosis emits a fixed failure literal and code. Its logger receives no count, source metadata, user identity, exception or provider response.",
+  },
 ] as const;
