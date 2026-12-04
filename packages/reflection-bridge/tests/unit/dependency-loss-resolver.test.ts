@@ -231,6 +231,50 @@ describe("exact grounded dependency loss", () => {
     if (scenario === "installed" || scenario === "still denied") expect(checks).toBe(2);
   });
 
+  test.each(["restored", "denied", "successor changed", "generation changed", "source deleted"] as const)(
+    "reopens historical Journal evidence after its owner proof when %s", async (outcome) => {
+      const exposure = { kind: "record" as const, recordRef: "prior",
+        observedProcessingGeneration: 1, terminalAuthorityLeafHandles: ["namespace:one"] };
+      const message = { ...dependency, sourceKind: "message", logicalSourceRef: "message:1" };
+      const journal = { ...input, record: { ...input.record, structuralHeight: 0, semantic: {
+        ...input.record.semantic, producer: { producerRef: "stenographer", policyVersion: "v1" },
+        observedLogicalObjectRef: input.record.recordRef, sourceOwnedKind: "journal_event:fact",
+        sourceDependencies: [message], modelExposureDependencies: [exposure], childRecordRefs: [],
+      } } };
+      let resumed = false;
+      const resolver = new ExactGroundedDependencyLossResolver({
+        repository: {
+          async read() { return { status: "available", record: { ...input.record,
+            recordRef: exposure.recordRef, lifecycle: "resolved",
+            processingGeneration: resumed && outcome === "generation changed" ? 3 : 2 } }; },
+          async readSuccessors() { return { status: "available", page: { items: [{
+            predecessorRecordRef: exposure.recordRef, successorRecordRef: input.record.recordRef,
+            relation: resumed && outcome === "successor changed" ? "supersedes" : "resolves",
+          }] } }; },
+        } as never,
+        eligibility: { async check() {
+          return { status: resumed && outcome !== "denied" ? "eligible" : "unavailable" };
+        } } as never,
+        replacementAuthority: {
+          async ensureCurrentAuthority() { throw new Error("Retired input cannot own a replacement proof"); },
+          async ensureHistoricalJournalInput(request) {
+            expect(request).toEqual({ ownerProcessingGeneration: 1, historicalRecordRef: exposure.recordRef });
+            return resumed ? { status: "unavailable" } : { status: "waiting", retryAt: 123 };
+          },
+        },
+        source: { async readExact() { return resumed && outcome === "source deleted"
+          ? { status: "changed" } : { status: "available", kind: "message", content: "Current message." }; } },
+        invalidation: { async admit() {} },
+        statements: { async rewrite() { throw new Error("Journal proof must never invoke the Organizer"); } },
+      });
+      expect(await resolver.resolve(journal)).toEqual({ status: "waiting", retryAt: 123 });
+      resumed = true;
+      const result = await resolver.resolve(journal);
+      expect(result.status).toBe(outcome === "restored" ? "stable"
+        : outcome === "denied" || outcome === "source deleted" ? "journal_repair_required" : "unavailable");
+    },
+  );
+
   test("withholds a changed source and rewrites only from remaining support", async () => {
     let rewriteInput: unknown;
     const invalidations: unknown[] = [];

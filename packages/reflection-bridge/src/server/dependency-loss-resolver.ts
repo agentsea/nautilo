@@ -84,6 +84,15 @@ export interface DeclaredInheritedMemorySourceReadPort {
  * that projection; an unavailable result never grants read authority.
  */
 export interface ExactReplacementAuthorityReadinessPort {
+  /** Prove an exact retired exposure only by traversing the current Journal owner. */
+  ensureHistoricalJournalInput?(input: Readonly<{
+    ownerProcessingGeneration: number;
+    historicalRecordRef: string;
+    signal?: AbortSignal;
+  }>): Promise<
+    | Readonly<{ status: "ready" | "unavailable" }>
+    | Readonly<{ status: "waiting"; retryAt: number }>
+  >;
   ensureCurrentAuthority(input: Readonly<{
     recordRef: string;
     processingGeneration: number;
@@ -776,7 +785,23 @@ implements GroundedDependencyLossPort {
         // organization work is waiting on access projections. Use the live
         // claim to advance only this exact ordinary input, then check its
         // generation, payload and audience again before retaining it.
-        if (!journalLeaf || input.record.lifecycle !== "current" || historical
+        if (historical) {
+          const authority = this.ports.replacementAuthority;
+          if (!currentNativeEvent || input.record.recordRef !== input.claim.recordRef
+            || authority?.ensureHistoricalJournalInput === undefined) {
+            return "excluded";
+          }
+          const proof = await authority.ensureHistoricalJournalInput({
+            ownerProcessingGeneration: input.record.processingGeneration,
+            historicalRecordRef: exposure.recordRef,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+          });
+          // Resume with fresh bindings, generation, successor and audience checks.
+          // Even a successful proof is not authorization to consume a retired body.
+          if (proof.status === "waiting") return proof;
+          return "excluded";
+        }
+        if (!journalLeaf || input.record.lifecycle !== "current"
           || this.ports.replacementAuthority === undefined) return "excluded";
         const readiness = await ensureReplacementAuthority(opened.record);
         if (readiness.status === "waiting") return readiness;

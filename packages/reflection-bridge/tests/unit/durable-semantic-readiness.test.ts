@@ -136,6 +136,38 @@ describe("durable semantic readiness", () => {
     ]);
   });
 
+  test.each(["missing", "installed", "revoked", "denied audience", "protected"] as const)(
+    "roots historical Journal proof at its current owner for %s authority", async (scenario) => {
+      const calls: unknown[] = [];
+      const readiness = new DurableRecordSemanticReadiness({
+        coldProof: {
+          async run() { throw new Error("Expected an exact generation fence"); },
+          async runExactReplacement(owner, target) {
+            calls.push({ owner, target }); return scenario === "installed" ? "installed" : "progress";
+          },
+        },
+        authorityProjections: {
+          async isImmediatelyBlocked() { return scenario === "revoked" ? "revoked" : null; },
+          async readCurrent() { return scenario === "denied audience" ? { processingState: "current" } : null; },
+        } as never,
+        authorityReconciliation: { selection: {
+          selectedRepresentation: scenario === "protected" ? "protected" : "ordinary",
+        } } as never,
+        commitments: { roomAnchor: () => ROOM_COMMITMENT }, repository: {} as never,
+        bindings: {} as never, eligibility: {} as never, embedding: {} as never, searchProjections: {} as never,
+        historicalRepairRetryAt: () => 321,
+      });
+      const result = await readiness.ensureHistoricalJournalInput(claim, 8, "retired");
+      if (scenario === "missing" || scenario === "installed") {
+        expect(calls).toEqual([{ owner: claim, target: { recordRef: claim.recordRef, processingGeneration: 8 } }]);
+        expect(result).toEqual({ status: "waiting", retryAt: 321 });
+      } else {
+        expect(calls).toEqual([]);
+        expect(result).toEqual({ status: "unavailable", failureCode: "authority_unavailable" });
+      }
+    },
+  );
+
   test("fails closed before delegated proof for blocked or protected replacements", async () => {
     let proofCalls = 0;
     const value = (representation: "ordinary" | "protected", blocked: boolean) =>

@@ -201,6 +201,31 @@ implements DurableSemanticReadinessPort {
     return this.#advanceColdAuthority(owner, target, true, signal);
   }
 
+  async ensureHistoricalJournalInput(
+    owner: DurableSleepClaim,
+    ownerProcessingGeneration: number,
+    historicalRecordRef: string,
+    signal?: AbortSignal,
+  ): Promise<DurableSleepReadinessResult> {
+    if (this.ports.authorityReconciliation.selection.selectedRepresentation !== "ordinary"
+      || this.ports.historicalRepairRetryAt === undefined
+      || owner.recordRef === historicalRecordRef) return unavailable("authority_unavailable");
+    const projections = this.ports.authorityProjections;
+    if (await projections.isImmediatelyBlocked({ recordRef: historicalRecordRef }) !== null) {
+      return unavailable("authority_unavailable");
+    }
+    const existing = await projections.readCurrent(historicalRecordRef);
+    if (existing !== null) return unavailable("authority_unavailable");
+    const proof = await this.#advanceColdAuthority(owner, {
+      recordRef: owner.recordRef, processingGeneration: ownerProcessingGeneration,
+    }, true, signal);
+    // Successful installation requires the worker to reopen and authorize the
+    // exact retired input from scratch under the current invocation audience.
+    return proof.status === "ready"
+      ? { status: "waiting", retryAt: this.ports.historicalRepairRetryAt() }
+      : proof;
+  }
+
   async ensureAuthority(
     claim: DurableSleepClaim,
     signal?: AbortSignal,

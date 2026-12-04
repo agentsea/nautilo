@@ -1142,6 +1142,14 @@ export async function createProductionReflectionMemoryRuntime(
           ...(input.selection.selectedRepresentation === "ordinary"
             ? {
                 replacementAuthority: {
+                  async ensureHistoricalJournalInput({ ownerProcessingGeneration, historicalRecordRef, signal }) {
+                    const result = await readiness.ensureHistoricalJournalInput(
+                      lossInput.claim, ownerProcessingGeneration, historicalRecordRef, signal,
+                    );
+                    return result.status === "waiting"
+                      ? { status: "waiting", retryAt: result.retryAt }
+                      : { status: result.status };
+                  },
                   async ensureCurrentAuthority({
                     recordRef,
                     processingGeneration,
