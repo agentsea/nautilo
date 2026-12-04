@@ -45,6 +45,10 @@ function stenographerHasUnknownOutcome(status: StenographerAdminStatus): boolean
     : status.unresolvedProviderOutcomes > 0;
 }
 
+function stenographerHasHeldRecovery(status: StenographerAdminStatus): boolean {
+  return stenographerHasUnknownOutcome(status) || (status.changedInputHolds ?? 0) > 0;
+}
+
 function observeStenographerActiveWork(
   status: StenographerAdminStatus,
   previous: HeldStenographerObservation | null,
@@ -56,7 +60,7 @@ function observeStenographerActiveWork(
   const potentiallyHeld = status.current.dueRooms + status.current.rebuildingRooms
     + status.current.historicalPendingRooms + status.compaction.awaitingRooms;
   if (potentiallyHeld === 0) return { active: false, observation: null };
-  if (!stenographerHasUnknownOutcome(status)) return { active: true, observation: null };
+  if (!stenographerHasHeldRecovery(status)) return { active: true, observation: null };
 
   const signature = [
     status.current.eligibleRooms,
@@ -68,6 +72,7 @@ function observeStenographerActiveWork(
     status.compaction.awaitingRooms,
     status.compaction.lastCompletedAt,
     status.unresolvedProviderOutcomes ?? "legacy",
+    status.changedInputHolds ?? "legacy",
   ].join(":");
   const observation = {
     signature,
@@ -111,6 +116,8 @@ export function summarizeStenographer(status: StenographerAdminStatus): Recovery
     };
   }
   const unknownOutcome = stenographerHasUnknownOutcome(status);
+  const changedInputs = status.changedInputHolds ?? 0;
+  if (changedInputs > 0) return { state: "needs_attention", ...(counts ? { counts } : {}), detail: `${changedInputs.toLocaleString()} ${changedInputs === 1 ? "Journal batch has" : "Journal batches have"} changed model inputs. Use Recover all memory to authorize eligible current inputs.` };
   if (unknownOutcome) return { state: "needs_attention", ...(counts ? { counts } : {}), detail: "A journal batch is held because the provider outcome is unknown." };
   if (status.health === "degraded" || status.current.staleLeases > 0 || status.compaction.staleLeases > 0) {
     return { state: "needs_attention", ...(counts ? { counts } : {}), detail: "Recovery has unresolved failures or stale work. Stenographer details show the blocking stage and reason." };

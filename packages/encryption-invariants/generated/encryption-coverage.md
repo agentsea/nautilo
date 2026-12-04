@@ -21,7 +21,7 @@ Baseline debt blocks applicable release claims.
 |---|---:|---:|---:|---:|
 | db | 3814 | 3220 | 126 | 767 |
 | file | 20 | 4 | 2 | 14 |
-| wire | 1485 | 430 | 322 | 733 |
+| wire | 1487 | 432 | 322 | 733 |
 | cache | 7 | 0 | 0 | 7 |
 | processor | 22 | 7 | 3 | 12 |
 | log | 5 | 0 | 0 | 5 |
@@ -34,34 +34,34 @@ Baseline debt blocks applicable release claims.
 | Scanner | Metric | Value |
 |---|---|---:|
 | source | Semantic declarations | 67 |
-| source | Alarms | 3370 |
-| source | Alarm fingerprint | `76f78e1c85033c48a09e27f89d938ac032849e3338d5166db784a35d5c3fc089` |
+| source | Alarms | 3372 |
+| source | Alarm fingerprint | `bc0fc3c59d9e5468997a159f05806860325b21e1303b76ca91adcfc7e008fe90` |
 | source | Alarm baseline debt | 2041 |
-| source | Reviewed alarm exclusions | 494 |
+| source | Reviewed alarm exclusions | 496 |
 | source | Unmapped alarms | 0 |
 | source | Scan exclusions | 16 |
 | schema | Objects | 248 |
 | schema | Tables | 247 |
 | schema | Views | 1 |
 | schema | Columns | 3386 |
-| migrations | Files | 407 |
-| migrations | Snapshots | 378 |
-| migrations | Tail index | 406 |
-| migrations | Tree fingerprint | `54bdd170dc5ae8a01948990258d10c76c673dda661f06ef1f20648e2f2cbae57` |
+| migrations | Files | 409 |
+| migrations | Snapshots | 380 |
+| migrations | Tail index | 408 |
+| migrations | Tree fingerprint | `e19baf7da2a224436d16a40295f1a24d15c578eb759194f16ae5e0c83134e90d` |
 | migrations | Current tables | 247 |
 | migrations | Current columns | 3380 |
 | migrations | Historical created tables | 263 |
 | migrations | Historical dropped tables | 21 |
-| database writers | Total | 1770 |
+| database writers | Total | 1782 |
 | database writers | Inserts | 556 |
-| database writers | Updates | 995 |
-| database writers | Deletes | 200 |
+| database writers | Updates | 1004 |
+| database writers | Deletes | 203 |
 | database writers | Unresolved SQL | 19 |
 | database writers | Raw SQL | 176 |
-| database writers | Fingerprint | `2b430e2828a4eb1f17b37df42f8ffe4d99584e9f04be1b7aad53acafb8118515` |
+| database writers | Fingerprint | `b45b26c761ea556cff4bce0daa105d40977c223e7d585f1ded29d824e1a9ead1` |
 | database writers | Audit errors | 0 |
-| DTO | Observations | 932 |
-| DTO | Declarations | 932 |
+| DTO | Observations | 934 |
+| DTO | Declarations | 934 |
 | DTO | Arbitrary payload leaves | 549 |
 | DTO | Audit errors | 0 |
 | activation | Reachable references | 0 |
@@ -90,7 +90,7 @@ Baseline debt blocks applicable release claims.
 |---|---:|
 | protected | 275 |
 | server_encrypted | 2 |
-| server_readable | 13 |
+| server_readable | 15 |
 | bounded_metadata | 3246 |
 | public | 19 |
 | operator_secret | 55 |
@@ -3426,6 +3426,7 @@ Baseline debt blocks applicable release claims.
 | `wire.m308.personal-encryption-coverage.closed-leaf-2` | wire | `http:request_response:GET /api/encryption/coverage/me#response.body.families[6]` | bounded_metadata | packages/server | not_applicable | `packages/api-client/tests/unit/personal-encryption-coverage-contract.test.ts`<br>`packages/server/tests/unit/personal-encryption-coverage-route.test.ts`<br>`apps/workbench/src/pages/settings/sections/personal-encryption-coverage-card.test.tsx` |
 | `wire.m308.personal-encryption-coverage.closed-leaf-3` | wire | `http:request_response:GET /api/encryption/coverage/me#response.body.families[]` | bounded_metadata | packages/server | not_applicable | `packages/api-client/tests/unit/personal-encryption-coverage-contract.test.ts`<br>`packages/server/tests/unit/personal-encryption-coverage-route.test.ts`<br>`apps/workbench/src/pages/settings/sections/personal-encryption-coverage-card.test.tsx` |
 | `wire.m308.personal-encryption-coverage` | wire | `http:request_response:GET /api/encryption/coverage/me` | bounded_metadata | packages/server | not_applicable | `packages/api-client/tests/unit/personal-encryption-coverage-contract.test.ts`<br>`packages/server/tests/unit/personal-encryption-coverage-route.test.ts`<br>`apps/workbench/src/pages/settings/sections/personal-encryption-coverage-card.test.tsx` |
+| `admission.server-readable.enrollment-resume-lookup` | wire | `http:request_response:GET /api/enrollment/resume` | server_readable | packages/server | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-enrollment-resume.test.ts`<br>`packages/server/tests/unit/enrollment-resume-route.test.ts`<br>`packages/server/tests/integration/resume-approved-enrollment.integration.test.ts` |
 | `wire.main-2026-09-12.event-feed-list-query` | wire | `http:request_response:GET /api/event-feed#request.query` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/unit-isolated/event-feed-routes.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-main-2026-09-12-wire-security.test.ts` |
 | `wire.main-2026-09-12.event-feed-actor-id` | wire | `http:request_response:GET /api/event-feed#response.body.events[].actorId` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/unit-isolated/event-feed-routes.test.ts`<br>`packages/types/tests/unit/event-feed.test.ts` |
 | `wire.main-2026-09-12.event-feed-actor-kind` | wire | `http:request_response:GET /api/event-feed#response.body.events[].actorKind` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/unit-isolated/event-feed-routes.test.ts`<br>`packages/types/tests/unit/event-feed.test.ts` |
@@ -3537,6 +3538,7 @@ Baseline debt blocks applicable release claims.
 | `wire.main-2026-09-12.content-access-prepare-input-2` | wire | `http:request_response:POST /api/content-access/prepare#request.query` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/unit-isolated/content-access-routes.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-main-2026-09-12-wire-security.test.ts` |
 | `wire.m303.http-request-response-post-api-crypto-device-admission-challenge` | wire | `http:request_response:POST /api/crypto-device-admission/challenge` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/unit/device-admission-route.test.ts`<br>`packages/lattice-bridge/src/device/device-admission.test.ts` |
 | `wire.m303.http-request-response-post-api-crypto-device-admission-proof` | wire | `http:request_response:POST /api/crypto-device-admission/proof` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/unit/device-admission-route.test.ts`<br>`packages/lattice-bridge/src/device/device-admission.test.ts` |
+| `admission.server-readable.enrollment-resume-completion` | wire | `http:request_response:POST /api/enrollment/resume` | server_readable | packages/server | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-enrollment-resume.test.ts`<br>`packages/server/tests/unit/enrollment-resume-route.test.ts`<br>`packages/server/tests/integration/resume-approved-enrollment.integration.test.ts` |
 | `wire.main-2026-09-12.event-feed-state-2` | wire | `http:request_response:POST /api/event-feed/mark-all-read` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/unit-isolated/event-feed-routes.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-main-2026-09-12-wire-security.test.ts` |
 | `admission.moderation.server-readable.enrollment-review-write-route` | wire | `http:request_response:POST /api/invites/:token/enrollment-review` | server_readable | packages/server | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-admission-moderation-coverage.test.ts`<br>`packages/server/tests/unit-isolated/enrollment-review-routes.test.ts`<br>`packages/trust/tests/integration/enrollment-review.integration.test.ts` |
 | `wire.m305.domain-key-source-backlog` | wire | `http:request_response:POST /api/live-shadow/domain-key/source/pending` | bounded_metadata | packages/server | not_applicable | `packages/lattice-bridge/tests/unit/domain-key-authority-client.test.ts` |
@@ -3775,11 +3777,13 @@ The server can read the data at these exact boundaries under the stated access r
 | `public.moderation_actions.private_note` | A currently authorized moderator may submit the note with an action; server moderation coordination may read it, while public receipts and redacted audit projections do not disclose it. | The private note is intentionally server-readable staff context attached to a moderation decision and is explicitly outside the product's encryption guarantee. | blocks_whole_product_claim | `packages/trust/tests/integration/moderation.integration.test.ts` |
 | `public.moderation_actions.reason` | A currently authorized moderator may submit a reason, and a caller with current moderation-view authority may see it in the active restriction projection for the affected person. | The reason is Human-authored moderation context that the server must return to authorized moderators while they inspect and manage an active restriction. | blocks_whole_product_claim | `packages/trust/tests/integration/moderation.integration.test.ts` |
 | `public.moderation_actions` | Only an authenticated caller with current scoped moderation authority may create or read a user-facing receipt; trusted recovery workers may read committed rows solely to finish their already-authorized effects. | The server requires the committed action record to enforce restrictions, provide idempotent receipts, and recover audit, convergence, notification, and message-cleanup effects. | blocks_whole_product_claim | `packages/server/tests/unit-isolated/moderation-routes.test.ts`<br>`packages/trust/tests/integration/moderation.integration.test.ts` |
+| `http:request_response:GET /api/enrollment/resume` | A verified server-issued Logto bearer can locate only the subject's one eligible approved unfinished server-invite binding. | The applicant needs their bound handle to identify the profile and their Invite row ID to address completion. The row ID has no bearer authority. The response carries no shared Invite token, PIN, or recovery codes. | blocks_whole_product_claim | `packages/server/tests/unit/enrollment-resume-route.test.ts`<br>`packages/server/tests/integration/resume-approved-enrollment.integration.test.ts` |
 | `http:request_response:GET /api/invites/:id/share` | The route requires an authenticated inviter with Invite-creation authority and ownership of the Invite, or an authenticated Invite manager with manage-all authority. | The authorized recovery route must return the stored invitation code and redeem URL so the inviter can share an existing Invite again. | blocks_whole_product_claim | `packages/server/tests/unit-isolated/invite-share-route.test.ts`<br>`packages/server/tests/integration/recoverable-invites.integration.test.ts` |
 | `http:request_response:GET /api/invites/:token/enrollment-review` | The route requires a verified OIDC bearer, and the trust owner returns a review only when that subject matches the Human on the exact durable Invite redemption binding. | A pending applicant must be able to resume and observe their own enrollment-review state and previously submitted message. | blocks_whole_product_claim | `packages/server/tests/unit-isolated/enrollment-review-routes.test.ts`<br>`packages/trust/tests/integration/enrollment-review.integration.test.ts` |
 | `http:request_response:GET /api/moderation/enrollment` | The route requires an authenticated delegated moderation grant, and the trust owner independently requires the canonical enrollment-management capability before returning pending requests. | Enrollment managers must read applicant messages and review state to decide pending admission requests. | blocks_whole_product_claim | `packages/server/tests/unit-isolated/moderation-routes.test.ts`<br>`packages/trust/tests/integration/enrollment-review.integration.test.ts` |
 | `http:request_response:GET /api/moderation/person` | The route requires an authenticated delegated moderation grant, and the trust owner requires current moderation-view authority before projecting the person and active restriction reasons. | Authorized moderators need the active restriction reason and target state to inspect a person and safely select a subsequent action. | blocks_whole_product_claim | `packages/server/tests/unit-isolated/moderation-routes.test.ts`<br>`packages/trust/tests/integration/moderation.integration.test.ts` |
 | `http:request_response:GET /join` | This route is intentionally public, but it emits a code only when an administrator has selected that exact ordinary Invite and both enrollment and Invite eligibility remain open. | The public joining shortcut must place the administrator-selected invitation code in the same-origin client redirect so an unauthenticated visitor can begin enrollment. | blocks_whole_product_claim | `packages/server/tests/unit-isolated/public-join-route.test.ts` |
+| `http:request_response:POST /api/enrollment/resume` | A verified server-issued Logto bearer must own the sole eligible approved redemption named by Invite row ID. Completion rechecks admission and enrollment policy in the publication transaction. | The server reads the submitted PIN to validate its format and hash a new PIN credential where required. It returns new recoveryCodes only to the same completing applicant for later account recovery. The audit entry records identifiers and request metadata only. | blocks_whole_product_claim | `packages/server/tests/unit/enrollment-resume-route.test.ts`<br>`packages/server/tests/integration/resume-approved-enrollment.integration.test.ts` |
 | `http:request_response:POST /api/invites/:token/enrollment-review` | The route accepts a message only from a verified OIDC bearer, and the trust owner writes it only when that subject matches the Human on the exact durable Invite redemption binding. | The server must read and normalize the applicant's Human-authored message before persisting it for authorized enrollment review. | blocks_whole_product_claim | `packages/server/tests/unit-isolated/enrollment-review-routes.test.ts`<br>`packages/trust/tests/integration/enrollment-review.integration.test.ts` |
 | `http:request_response:POST /api/moderation/actions#request.body` | An authenticated caller with a delegated moderation grant may submit the body, after which canonical command validation and current scoped moderation authority decide whether it may be retained. | Canonical moderation validation must read the action, target, reason, private note, expiry, and replay identity before the server can reject or commit the request. | blocks_whole_product_claim | `packages/server/tests/unit-isolated/moderation-routes.test.ts`<br>`packages/trust/tests/integration/moderation.integration.test.ts` |
 | `http:request_response:POST /api/moderation/actions` | The route requires an authenticated delegated moderation grant, and the coordinator enforces the exact current action, target, scope, and replay authority before committing a command. | The server must read the complete moderation command, including Human-authored context, to authorize and atomically apply the requested restriction or lift. | blocks_whole_product_claim | `packages/server/tests/unit-isolated/moderation-routes.test.ts`<br>`packages/trust/tests/integration/moderation.integration.test.ts` |

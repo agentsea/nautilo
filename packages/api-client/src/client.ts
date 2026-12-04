@@ -2430,12 +2430,29 @@ export interface CompleteInviteProfileResponse {
   landingRoomId: string | null;
 }
 
+const resumableEnrollmentSchema = z.object({
+  inviteId: z.string().uuid(),
+  handle: z.string().min(1),
+});
+export type ResumableEnrollment = z.infer<typeof resumableEnrollmentSchema>;
+
 const bindLogtoUserResponseSchema: z.ZodType<BindLogtoUserResponse> = z.object({
   ok: z.literal(true),
   actorId: z.string(),
   userId: z.string(),
   requiresProfileCompletion: z.literal(true),
 });
+
+const inviteProfileCompletionErrors: StatusErrorMap = {
+  400: (body) => ownerClaimServerError(400, body, "invalid_profile"),
+  401: (body) => ownerClaimServerError(401, body, "authentication_required"),
+  403: (body) => ownerClaimServerError(403, body, "enrollment_review_required"),
+  404: (body) => ownerClaimServerError(404, body, "not_found"),
+  409: (body) => ownerClaimServerError(409, body, "not_bound"),
+  410: (body) => ownerClaimServerError(410, body, "used_up"),
+  429: (body) => ownerClaimServerError(429, body, "rate_limited"),
+  500: (body) => ownerClaimServerError(500, body, "profile_completion_failed"),
+};
 
 const completeInviteProfileResponseSchema: z.ZodType<CompleteInviteProfileResponse> = z.object({
   ok: z.literal(true),
@@ -12567,16 +12584,7 @@ export class NautiloApiClient {
       path: `/api/invites/${enc}/complete-profile`,
       body: input,
       defaultErrorPrefix: "POST /api/invites/:token/complete-profile",
-      statusErrors: {
-        400: (body) => ownerClaimServerError(400, body, "invalid_profile"),
-        401: (body) => ownerClaimServerError(401, body, "authentication_required"),
-        403: (body) => ownerClaimServerError(403, body, "enrollment_review_required"),
-        404: (body) => ownerClaimServerError(404, body, "not_found"),
-        409: (body) => ownerClaimServerError(409, body, "not_bound"),
-        410: (body) => ownerClaimServerError(410, body, "used_up"),
-        429: (body) => ownerClaimServerError(429, body, "rate_limited"),
-        500: (body) => ownerClaimServerError(500, body, "profile_completion_failed"),
-      },
+      statusErrors: inviteProfileCompletionErrors,
     });
     const codes = Array.isArray(body.recoveryCodes)
       ? body.recoveryCodes.filter((x): x is string => typeof x === "string")
@@ -12586,6 +12594,37 @@ export class NautiloApiClient {
         ? null
         : String(body.landingRoomId);
     return { ok: true, recoveryCodes: codes, landingRoomId: landing };
+  }
+
+  async getResumableEnrollment(accessToken: string): Promise<ResumableEnrollment | null> {
+    try {
+      return await this.request({
+        path: "/api/enrollment/resume",
+        auth: "none",
+        headers: { Authorization: `Bearer ${accessToken}` },
+        // Explicit bearers may belong to different people on the same client.
+        singleFlight: false,
+        schema: resumableEnrollmentSchema,
+      });
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return null;
+      throw error;
+    }
+  }
+
+  async completeResumedEnrollment(
+    accessToken: string,
+    input: { inviteId: string; displayName: string; pin: string },
+  ): Promise<CompleteInviteProfileResponse> {
+    return this.request({
+      method: "POST",
+      path: "/api/enrollment/resume",
+      auth: "none",
+      headers: { Authorization: `Bearer ${accessToken}` },
+      body: input,
+      schema: completeInviteProfileResponseSchema,
+      statusErrors: inviteProfileCompletionErrors,
+    });
   }
 
   /** Body-only counterpart for hosted first-owner profile completion. */

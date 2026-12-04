@@ -1,4 +1,4 @@
-import { and, eq, gt, gte, inArray, isNotNull, isNull, lte, ne, notExists, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, gt, gte, inArray, isNotNull, isNull, lte, ne, not, notExists, notInArray, or, sql } from "drizzle-orm";
 import { QueryBuilder } from "drizzle-orm/pg-core";
 import { getSharedDirectDb, type DirectDatabase } from "../config/direct-database";
 import { llmUsageEvents } from "../schema/llm-usage";
@@ -75,6 +75,52 @@ const SAFE_PRE_SERVICE_FAILURE_CODES = [
   "pre_service_refusal",
 ] as const;
 
+function settledZeroCostServiceAttempt() {
+  return and(
+    eq(llmUsageEvents.costState, "actual"),
+    eq(llmUsageEvents.actualCostUsd, "0"),
+    inArray(llmUsageEvents.fundingKind, ["service", "server"]),
+    isNull(llmUsageEvents.payerHumanId),
+    isNull(llmUsageEvents.recoveryState),
+  );
+}
+
+function settledJournalPreServiceRefusal() {
+  return and(
+    eq(llmUsageEvents.attemptOutcome, "failed"),
+    inArray(llmUsageEvents.failureCode, [...SAFE_PRE_SERVICE_FAILURE_CODES]),
+    settledZeroCostServiceAttempt(),
+  );
+}
+
+function knownUnsentJournalAttempt() {
+  return and(
+    settledZeroCostServiceAttempt(),
+    isNotNull(llmUsageEvents.settledAt),
+    isNull(llmUsageEvents.providerRequestId),
+    isNull(llmUsageEvents.servingProvider),
+    isNull(llmUsageEvents.credentialId),
+    isNull(llmUsageEvents.credentialRevision),
+    eq(llmUsageEvents.estimatedCostUsd, "0"),
+    eq(llmUsageEvents.inputTokens, 0),
+    eq(llmUsageEvents.outputTokens, 0),
+    eq(llmUsageEvents.totalTokens, 0),
+    eq(llmUsageEvents.reasoningTokens, 0),
+    eq(llmUsageEvents.cachedInputTokens, 0),
+    or(
+      and(
+        eq(llmUsageEvents.attemptOutcome, "cancelled"),
+        eq(llmUsageEvents.failureCode, "pre_wire_cancelled"),
+      ),
+      and(
+        eq(llmUsageEvents.attemptOutcome, "failed"),
+        // Older agents used this code only for a rejected pre-dispatch guard.
+        inArray(llmUsageEvents.failureCode, ["pre_wire_authorization_changed", "authorization_changed"]),
+      ),
+    ),
+  );
+}
+
 function isSafePreServiceFailure(row: AttemptRow): boolean {
   return row.attemptOutcome === "failed"
     && typeof row.failureCode === "string"
@@ -130,8 +176,8 @@ export async function hasOnlyRefusedServiceAttempts(
 /**
  * Pure classification for a job-owned operation. A durable funding binding is
  * not wire evidence. Once a matching wire row exists, only a verified
- * provider refusal can authorize another call; a canonical job owner may also
- * declare that its retained model result was unusable.
+ * provider refusal can authorize another call by default. A canonical job
+ * owner may also declare that its retained model result was unusable.
  */
 export function classifyModelAttemptReplaySafety(
   rows: readonly AttemptRow[],
@@ -156,6 +202,7 @@ export async function resolveModelAttemptReplaySafety(
   // observation, every non-refusal wire outcome remains non-replayable.
   const knownNonusableResult = options.knownNonusableResult === true
     && identity.kind === "operation" && callType !== "image_assistance";
+  const isJournal = callType === "room_stenographer" || callType === "room_event_compaction";
   const unsafeFailedAttempt = and(
     eq(llmUsageEvents.attemptOutcome, "failed"),
     or(
@@ -191,14 +238,35 @@ export async function resolveModelAttemptReplaySafety(
     .from(llmUsageEvents)
     .where(and(
       matchingAttempts(identity),
+      isJournal ? not(sql`coalesce(${knownUnsentJournalAttempt()}, false)`) : undefined,
       blockingAttempt,
     ))
     .limit(1);
   return classifyModelAttemptReplaySafety(rows, { knownNonusableResult });
 }
 
-/** A changed-input grant may ignore only a positively settled, zero-cost
- * authorization refusal. Every other receipt is evidence of a possible wire. */
+/** Require a positive refusal for the exact prior attempt, not an empty history. */
+export async function hasSettledJournalPreServiceRefusal(
+  input: Readonly<{
+    roomId: string;
+    operationId: string;
+    callType: "room_stenographer" | "room_event_compaction";
+    attemptId: string;
+  }>,
+  db: ModelAttemptReplayDb,
+): Promise<boolean> {
+  const [refusal] = await db.select({ id: llmUsageEvents.id })
+    .from(llmUsageEvents)
+    .where(and(
+      matchingAttempts({ kind: "operation", ...input }),
+      eq(llmUsageEvents.id, input.attemptId),
+      isNotNull(llmUsageEvents.settledAt),
+      settledJournalPreServiceRefusal(),
+    )).limit(1);
+  return refusal !== undefined;
+}
+
+/** A changed-input grant may ignore settled zero-cost refusals and proven unsent attempts. */
 export async function resolveFreshCompactionAttemptReplaySafety(
   input: Readonly<{
     roomId: string;
@@ -208,36 +276,46 @@ export async function resolveFreshCompactionAttemptReplaySafety(
   }>,
   db: ModelAttemptReplayDb,
 ): Promise<ModelAttemptReplaySafety> {
+  return resolveFreshJournalAttemptReplaySafety({
+    ...input,
+    callType: "room_event_compaction",
+  }, db);
+}
+
+export async function resolveFreshJournalAttemptReplaySafety(
+  input: Readonly<{
+    roomId: string;
+    operationId: string;
+    callType: "room_stenographer" | "room_event_compaction";
+    occurredAfter?: Date;
+    occurredAtOrAfter?: Date;
+    excludeAttemptId?: string;
+  }>,
+  db: ModelAttemptReplayDb,
+): Promise<ModelAttemptReplaySafety> {
   if (input.occurredAfter !== undefined
     && input.occurredAtOrAfter !== undefined) {
-    throw new TypeError("Fresh compaction replay boundary is ambiguous");
+    throw new TypeError("Fresh Journal replay boundary is ambiguous");
   }
   const [blocking] = await db.select({
     id: llmUsageEvents.id,
   }).from(llmUsageEvents).where(and(
     eq(llmUsageEvents.roomId, input.roomId),
-    eq(llmUsageEvents.callType, "room_event_compaction"),
+    eq(llmUsageEvents.callType, input.callType),
     eq(sql<string>`${llmUsageEvents.metadata}->>'operationId'`, input.operationId),
+    input.excludeAttemptId === undefined
+      ? undefined
+      : ne(llmUsageEvents.id, input.excludeAttemptId),
     input.occurredAfter === undefined
       ? undefined
       : gt(llmUsageEvents.occurredAt, input.occurredAfter),
     input.occurredAtOrAfter === undefined
       ? undefined
       : gte(llmUsageEvents.occurredAt, input.occurredAtOrAfter),
-    or(
-      isNull(llmUsageEvents.attemptOutcome),
-      ne(llmUsageEvents.attemptOutcome, "failed"),
-      isNull(llmUsageEvents.failureCode),
-      notInArray(llmUsageEvents.failureCode, [...SAFE_PRE_SERVICE_FAILURE_CODES]),
-      isNull(llmUsageEvents.costState),
-      ne(llmUsageEvents.costState, "actual"),
-      isNull(llmUsageEvents.actualCostUsd),
-      ne(llmUsageEvents.actualCostUsd, "0"),
-      isNull(llmUsageEvents.fundingKind),
-      notInArray(llmUsageEvents.fundingKind, ["service", "server"]),
-      isNotNull(llmUsageEvents.payerHumanId),
-      isNotNull(llmUsageEvents.recoveryState),
-    ),
+    not(sql`coalesce(${or(
+      knownUnsentJournalAttempt(),
+      settledJournalPreServiceRefusal(),
+    )}, false)`),
   )).limit(1);
   return blocking === undefined
     ? { decision: "allow" }

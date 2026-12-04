@@ -43,6 +43,16 @@ export interface ColdProofCells {
 }
 export interface ColdProofStore {
   run(claim: DurableSleepClaim, visit: (cells: ColdProofCells) => Promise<ColdProofResult>): Promise<ColdProofResult>;
+  /**
+   * Resume a proof for an exact canonical replacement under another live
+   * Reflection claim. The owner is the durable fence; the target is sealed
+   * into the proof domain and never acquires or mutates its own work lease.
+   */
+  runExactReplacement?(
+    owner: DurableSleepClaim,
+    target: Readonly<{ recordRef: string; processingGeneration: number }>,
+    visit: (cells: ColdProofCells) => Promise<ColdProofResult>,
+  ): Promise<ColdProofResult>;
 }
 export type ColdProofResult = "installed" | "progress" | "unavailable" | "changed";
 

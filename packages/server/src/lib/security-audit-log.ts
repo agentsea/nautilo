@@ -849,6 +849,8 @@ export type SecurityAuditEvent =
   | StandingApprovalRevokedAuditEvent
   | InviteMintedAuditEvent
   | InviteRedeemedAuditEvent
+  | (CommonAuditFields & { readonly kind: "invite_enrollment_resumed"; readonly inviteId: string;
+      readonly landingRoomId: string; readonly newUserId: string })
   | InviteRevokedAuditEvent
   | InviteRedeemFailedAuditEvent
   | InviteRedeemCleanupFailedAuditEvent

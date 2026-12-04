@@ -1040,6 +1040,164 @@ describe("exact grounded dependency loss", () => {
     }]);
   });
 
+  test.each([
+    ["recovers", "ready", "partial_loss", 1],
+    ["waits", "waiting", "waiting", 0],
+    ["fails closed", "unavailable", "unavailable", 0],
+  ] as const)(
+    "%s when a unique current replacement initially lacks authority",
+    async (_label, recovery, expectedStatus, expectedModelCalls) => {
+      let authorityCurrent = false;
+      let recoveryCalls = 0;
+      let modelCalls = 0;
+      const currentRecord = (recordRef: string) => ({
+        ...input.record,
+        recordRef,
+        lifecycle: "current" as const,
+        structuralHeight: 0,
+        semantic: {
+          ...input.record.semantic,
+          statement: `${recordRef} remains exact support.`,
+          sourceDependencies: [],
+          childRecordRefs: [],
+          modelExposureDependencies: [],
+        },
+      });
+      const resolver = new ExactGroundedDependencyLossResolver({
+        eligibility: {
+          async check({ recordRef }: { recordRef: string }) {
+            return recordRef === "record:replacement" && !authorityCurrent
+              ? { status: "unavailable" as const, reason: "not_eligible" as const }
+              : { status: "eligible" as const };
+          },
+        } as never,
+        replacementAuthority: {
+          async ensureCurrentAuthority(value) {
+            recoveryCalls += 1;
+            expect(value).toMatchObject({
+              recordRef: "record:replacement",
+              processingGeneration: 1,
+            });
+            if (recovery === "ready") authorityCurrent = true;
+            return recovery === "waiting"
+              ? { status: "waiting" as const, retryAt: 1_234 }
+              : { status: recovery };
+          },
+        },
+        recordBindings: {
+          async read(recordRef) {
+            return {
+              originPublicationBindingRef: `binding:${recordRef}`,
+              currentAccessBindingRefs: [`binding:${recordRef}`],
+              representationGeneration: 1,
+              authorityProjectionGeneration: authorityCurrent ? 1 : null,
+            };
+          },
+        },
+        recordState: {
+          async readState(recordRef) {
+            return {
+              status: "available" as const,
+              lifecycle: recordRef === "record:retired"
+                ? "resolved" as const
+                : "current" as const,
+              processingGeneration: recordRef === "record:retired" ? 2 : 1,
+              disposition: "available" as const,
+            };
+          },
+          async readSuccessors({ recordRef }) {
+            return {
+              status: "available" as const,
+              successorRecordRefs: recordRef === "record:retired"
+                ? ["record:replacement"]
+                : [],
+              complete: true,
+            };
+          },
+        },
+        repository: {
+          async read({ recordRef }: { recordRef: string }) {
+            return { status: "available" as const, record: currentRecord(recordRef) };
+          },
+        } as never,
+        source: {} as never,
+        invalidation: { async admit() {} },
+        statements: {
+          async rewrite() {
+            modelCalls += 1;
+            return {
+              status: "available" as const,
+              statement: "The exact replacement remains.",
+              modelCalls: 1 as const,
+            };
+          },
+        },
+      });
+
+      const result = await resolver.resolve({
+        ...input,
+        record: {
+          ...input.record,
+          semantic: {
+            ...input.record.semantic,
+            sourceDependencies: [],
+            childRecordRefs: ["record:current", "record:retired"],
+            modelExposureDependencies: [],
+          },
+        },
+      });
+      expect(result.status).toBe(expectedStatus);
+      expect(recoveryCalls).toBe(1);
+      expect(modelCalls).toBe(expectedModelCalls);
+    },
+  );
+
+  test("never repairs or invokes a provider without a current replacement access proof", async () => {
+    let repairs = 0;
+    let modelCalls = 0;
+    const resolver = new ExactGroundedDependencyLossResolver({
+      eligibility: {} as never,
+      replacementAuthority: {
+        async ensureCurrentAuthority() {
+          repairs += 1;
+          return { status: "ready" };
+        },
+      },
+      recordBindings: { async read() { return null; } },
+      recordState: {
+        async readState(recordRef) {
+          return {
+            status: "available" as const,
+            lifecycle: recordRef === "record:retired" ? "resolved" as const : "current" as const,
+            processingGeneration: 1,
+            disposition: "available" as const,
+          };
+        },
+        async readSuccessors() {
+          return { status: "available" as const, successorRecordRefs: ["record:replacement"], complete: true };
+        },
+      },
+      repository: { async read() { throw new Error("missing access proof opened bytes"); } } as never,
+      source: {} as never,
+      invalidation: { async admit() {} },
+      statements: {
+        async rewrite() {
+          modelCalls += 1;
+          return { status: "unavailable" as const };
+        },
+      },
+    });
+    expect(await resolver.resolve({
+      ...input,
+      record: {
+        ...input.record,
+        semantic: { ...input.record.semantic, sourceDependencies: [], childRecordRefs: ["record:retired"] },
+      },
+    })).toEqual({ status: "unavailable" });
+    expect(repairs).toBe(0);
+    expect(modelCalls).toBe(0);
+  });
+
   test("reports a bounded six-Record successor-normalized metadata cycle without opening its payloads", async () => {
     let rewrites = 0;
     let metadataCalls = 0;

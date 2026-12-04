@@ -33,7 +33,11 @@ import type {
 } from "./durable-semantic-composition";
 import type { RecordSearchCommitmentPort } from "./record-search-composition";
 
-import { advanceColdAuthorityProof, type ColdProofStore } from "./cold-authority-proof";
+import {
+  advanceColdAuthorityProof,
+  type ColdProofCells,
+  type ColdProofStore,
+} from "./cold-authority-proof";
 export { PostgresColdAuthorityProof } from "./postgres-cold-authority-proof";
 
 const AUTHORITY_WORK_MAXIMUM = 256;
@@ -92,6 +96,110 @@ implements DurableSemanticReadinessPort {
     missingTerminalDependencies?: MissingTerminalStructuralDependencyRepairPort;
     historicalRepairRetryAt?: () => number;
   }>) {}
+
+  async #advanceColdAuthority(
+    owner: DurableSleepClaim,
+    target: Readonly<{ recordRef: string; processingGeneration: number }>,
+    delegated: boolean,
+    signal?: AbortSignal,
+  ): Promise<DurableSleepReadinessResult> {
+    const proof = this.ports.coldProof;
+    if (proof === undefined) return unavailable("authority_unavailable");
+    if (delegated && proof.runExactReplacement === undefined) {
+      return unavailable("authority_unavailable");
+    }
+    const repairs: Parameters<MissingTerminalStructuralDependencyRepairPort["repairMissingTerminalStructuralDependency"]>[0][] = [];
+    let requestedAudience: readonly string[] | undefined;
+    let access: MaterializedAccessAudience | undefined;
+    const visit = (cells: ColdProofCells) => advanceColdAuthorityProof(
+      target.recordRef, cells, {
+        materialize: humans => {
+          const currentAccess = access;
+          if (currentAccess && humans.length === currentAccess.humanRefs.length
+            && humans.every((id, index) => id === currentAccess.humanRefs[index])) return Promise.resolve(currentAccess);
+          requestedAudience = humans;
+          return Promise.resolve(null);
+        },
+        repairSunset: (parent, child) => {
+          repairs.push({parentRecordRef: parent.recordRef, parentProcessingGeneration: parent.generation,
+            childRecordRef: child.recordRef, childProcessingGeneration: child.generation});
+          return Promise.resolve();
+        },
+      }, AUTHORITY_WORK_MAXIMUM, signal,
+    );
+    const advance = () => delegated
+      ? proof.runExactReplacement!(owner, target, visit)
+      : proof.run(owner, visit);
+    let result = await advance();
+    if (result === "progress" && requestedAudience) {
+      // The access-Room resolver uses the same connection pool as the proof.
+      // Release the proof transaction first. The next visit checks the lease,
+      // every recorded authority coordinate, and the exact resolved audience.
+      signal?.throwIfAborted();
+      access = await this.ports.authorityReconciliation.accessAudiences
+        .resolveOrCreateExact(requestedAudience);
+      result = await advance();
+    }
+    for (const repair of repairs) {
+      await this.ports.missingTerminalDependencies
+        ?.repairMissingTerminalStructuralDependency(repair);
+    }
+    if (result === "installed") return { status: "ready" };
+    if (result !== "unavailable" && this.ports.historicalRepairRetryAt) {
+      return { status: "waiting", retryAt: this.ports.historicalRepairRetryAt() };
+    }
+    return unavailable("authority_unavailable");
+  }
+
+  /**
+   * Recover one exact current successor under the live parent repair's durable
+   * fence. Its own semantic-work row is deliberately not claimed or changed.
+   */
+  async ensureExactReplacementAuthority(
+    owner: DurableSleepClaim,
+    target: Readonly<{ recordRef: string; processingGeneration: number }>,
+    signal?: AbortSignal,
+  ): Promise<DurableSleepReadinessResult> {
+    if (
+      this.ports.authorityReconciliation.selection.selectedRepresentation
+        !== "ordinary"
+    ) return unavailable("authority_unavailable");
+    const blocked = await this.ports.authorityProjections.isImmediatelyBlocked({
+      recordRef: target.recordRef,
+    });
+    if (blocked !== null) return unavailable("authority_unavailable");
+    const work = await this.ports.bindings.resolveWork(target.recordRef);
+    if (work === null) return unavailable("authority_unavailable");
+    const opened = await this.ports.repository.read({
+      recordRef: target.recordRef,
+      readBindingRef: work.readBindingRef,
+    });
+    if (
+      opened.status !== "available"
+      || opened.record.recordRef !== target.recordRef
+      || opened.record.lifecycle !== "current"
+      || opened.record.processingGeneration !== target.processingGeneration
+    ) return unavailable("authority_unavailable");
+    const current = await this.ports.authorityProjections.readCurrent(
+      target.recordRef,
+    );
+    if (
+      current !== null
+      && current.processingState === "current"
+      && current.recordDisposition === "available"
+      && current.recordLifecycle === "current"
+    ) return { status: "ready" };
+    if (
+      current !== null
+      && (
+        current.processingState === "unavailable"
+        || current.processingState === "purged"
+        || current.recordDisposition !== "available"
+        || current.recordLifecycle !== "current"
+      )
+    ) return unavailable("authority_unavailable");
+    return this.#advanceColdAuthority(owner, target, true, signal);
+  }
 
   async ensureAuthority(
     claim: DurableSleepClaim,
@@ -177,39 +285,10 @@ implements DurableSemanticReadinessPort {
       return unavailable("authority_unavailable");
     }
     if (existing === null && this.ports.coldProof) {
-      const repairs: Parameters<MissingTerminalStructuralDependencyRepairPort["repairMissingTerminalStructuralDependency"]>[0][] = [];
-      const proof = this.ports.coldProof;
-      let requestedAudience: readonly string[] | undefined;
-      const advance = (access?: MaterializedAccessAudience) => proof.run(claim, cells => advanceColdAuthorityProof(
-        claim.recordRef, cells, {
-          materialize: humans => {
-            if (access && humans.length === access.humanRefs.length
-              && humans.every((id, index) => id === access.humanRefs[index])) return Promise.resolve(access);
-            requestedAudience = humans;
-            return Promise.resolve(null);
-          },
-          repairSunset: (parent, child) => {
-            repairs.push({parentRecordRef: parent.recordRef, parentProcessingGeneration: parent.generation,
-              childRecordRef: child.recordRef, childProcessingGeneration: child.generation});
-            return Promise.resolve();
-          },
-        }, AUTHORITY_WORK_MAXIMUM, signal,
-      ));
-      let result = await advance();
-      if (result === "progress" && requestedAudience) {
-        // The access-Room resolver uses the same connection pool as the proof.
-        // Release the proof transaction first. The next visit checks the lease,
-        // every recorded authority coordinate, and the exact resolved audience.
-        signal?.throwIfAborted();
-        const access = await this.ports.authorityReconciliation.accessAudiences.resolveOrCreateExact(requestedAudience);
-        result = await advance(access);
-      }
-      for (const repair of repairs) await this.ports.missingTerminalDependencies?.repairMissingTerminalStructuralDependency(repair);
-      if (result === "installed") return { status: "ready" };
-      if (result !== "unavailable" && this.ports.historicalRepairRetryAt) {
-        return { status: "waiting", retryAt: this.ports.historicalRepairRetryAt() };
-      }
-      return unavailable("authority_unavailable");
+      return this.#advanceColdAuthority(claim, {
+        recordRef: claim.recordRef,
+        processingGeneration: claim.generation,
+      }, false, signal);
     }
     if (existing === null) {
       const expectedExposureGenerations = new Map<string, number>();

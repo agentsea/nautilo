@@ -87,6 +87,7 @@ run_gate() {
     encryption-server-access)
       run_cmd encryption-invite-share-access bun test packages/server/tests/unit-isolated/invite-share-route.test.ts
       run_cmd encryption-enrollment-access bun test packages/server/tests/unit-isolated/enrollment-review-routes.test.ts
+      run_cmd encryption-enrollment-resume-access bun test packages/server/tests/unit/enrollment-resume-route.test.ts
       run_cmd encryption-public-join-access bun test packages/server/tests/unit-isolated/public-join-route.test.ts
       run_cmd encryption-public-join-eligibility bun test packages/server/tests/unit-isolated/public-join-eligibility.test.ts
       run_cmd encryption-moderation-access bun test packages/server/tests/unit-isolated/moderation-routes.test.ts

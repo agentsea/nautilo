@@ -553,6 +553,8 @@ describe("migration inventory", () => {
       { path: "0404_volatile_zarek.sql", sha256: "2f1ad58822fa6f074847fcfb4bae82e94a696aba0129d81913b76591b9fca5c9" },
       { path: "0405_opposite_wildside.sql", sha256: "c5ddecc3fccad46b2c116121685ceff17177920a3c73b1608384b781db988dff" },
       { path: "0406_spooky_the_captain.sql", sha256: "5c557fcd02130d87c7f5083dc9242d72055f8aaf9f58774688c935b2b77fb21e" },
+      { path: "0407_journal_extraction_recovery_inputs.sql", sha256: "caabba2a07efaa757abcec4477aa67d4862c088076d44f81e52ce01f81b1c430" },
+      { path: "0408_journal_input_evidence_hold.sql", sha256: "476b9baaa170277c5317178812df683ad483478e82e37e890fbd1f7d771161d4" },
     ]);
 
     const comparison = compareSchemaAndMigrationInventory(

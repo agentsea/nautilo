@@ -39,6 +39,32 @@ function renderUserMessage(text: string) {
 afterEach(cleanup);
 
 describe("UserText", () => {
+  test("renders a single newline as a visible break within a paragraph", async () => {
+    const view = renderUserMessage("First line\nSecond line");
+
+    await waitFor(() => {
+      const lineBreak = view.container.querySelector("p > br");
+      expect(lineBreak?.previousSibling?.textContent).toBe("First line");
+      expect(lineBreak?.parentElement?.lastChild?.textContent).toBe("Second line");
+    });
+  });
+
+  test("renders consecutive Markdown table rows as a table", async () => {
+    const view = renderUserMessage("| Item | Status |\n| --- | --- |\n| Draft | Ready |");
+    const table = await waitFor(() => view.getByRole("table"));
+
+    expect(table.querySelectorAll("tr")).toHaveLength(2);
+    expect(table.querySelector("td")?.textContent).toBe("Draft");
+  });
+
+  test("preserves the contents of fenced code", async () => {
+    const view = renderUserMessage("```\nfirst\nsecond\n```");
+
+    await waitFor(() => {
+      expect(view.container.querySelector("pre code")?.textContent).toBe("first\nsecond\n");
+    });
+  });
+
   test("renders a bare HTTPS URL as a link opened outside the current window", async () => {
     const url = "https://example.com/project/specs/plan.md";
     const view = renderUserMessage(`New spec: ${url}`);

@@ -1,3 +1,4 @@
+import { REVIEWED_ENROLLMENT_RESUME_SOURCE_ALARMS } from "../../baseline/reviewed-enrollment-resume";
 import { REVIEWED_PAID_SERVICE_FUNDING_SOURCE_ALARMS, SUPERSEDED_PAID_SERVICE_FUNDING_SOURCE_ALARM_LOCATORS } from "../../baseline/reviewed-paid-service-funding-source-alarms";
 import { CHATGPT_PLAN_SOURCE_ALARMS } from "../../baseline/reviewed-chatgpt-plan-coverage";
 import { MINDSWAPPER_CREDENTIAL_SOURCE_ALARMS } from "../../baseline/reviewed-mindswapper-credential-boundaries";
@@ -433,7 +434,8 @@ describe("source alarm review closure", () => {
       .filter((review) =>
         !SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS.has(review.locator)
       )
-      .concat(REVIEWED_MAIN_2026_11_30_SOURCE_ALARMS));
+      .concat(REVIEWED_MAIN_2026_11_30_SOURCE_ALARMS)
+      .concat(REVIEWED_ENROLLMENT_RESUME_SOURCE_ALARMS));
   });
 
   test("maps every exact baseline alarm to owned, release-blocking closure", () => {

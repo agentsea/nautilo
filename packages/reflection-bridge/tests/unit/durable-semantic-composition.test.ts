@@ -269,6 +269,56 @@ describe("same-Room durable semantic composition", () => {
     });
   });
 
+  test("preserves replacement-authority progress as durable waiting", async () => {
+    const predecessor = record("record:changed", "A parent awaiting replacement authority.");
+    const composition = new SameRoomDurableSemanticComposition({
+      repository: {
+        read: () => Promise.resolve({ status: "available", record: predecessor }),
+      } as never,
+      readiness: {} as never,
+      bindings: {
+        resolveWork: () => Promise.resolve({
+          readBindingRef: "read:parent",
+          invocationAudience: {
+            humanRefs: ["human:a"],
+            includesPublicBoundary: false,
+          },
+        }),
+        resolve: () => Promise.resolve({
+          status: "available",
+          binding: {
+            roomAnchorRef: "room:one",
+            invocationAudience: {
+              humanRefs: ["human:a"],
+              includesPublicBoundary: false,
+            },
+            readBindingRef: "read:parent",
+            searchBindingRef: "search:parent",
+            publicationBindingRef: "publish:parent",
+          },
+        }),
+      },
+      organizerNeighbors: {} as never,
+      memories: {} as never,
+      model: {} as never,
+      dependencyLoss: {
+        resolve: () => Promise.resolve({ status: "waiting", retryAt: 1_234 }),
+      },
+      proposals: {} as never,
+    });
+    expect(await composition.resolveDependencyLoss({
+      claim: { ...claim, changeReason: "dependency_lost" },
+      idempotencyKey: "sleep-dependency-loss:record:changed:waiting",
+      budget: {
+        maxModelCalls: 2,
+        maxVisitedRecords: 16,
+        maxCreatedRecords: 1,
+        maxTraversalWork: 32,
+        maxStatementCharacters: 800,
+      },
+    })).toEqual({ status: "waiting", retryAt: 1_234 });
+  });
+
   test("plans the exact same-Room authored-source evidence used by dependency repair", async () => {
     const predecessor = {
       ...record("record:changed", "A parent with authored support."),

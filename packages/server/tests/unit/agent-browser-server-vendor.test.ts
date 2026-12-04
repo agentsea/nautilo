@@ -6,7 +6,7 @@ const repoRoot = resolve(import.meta.dir, "../../../..");
 const manifestPath = join(repoRoot, "packages/server/vendor/agent-browser/manifest.json");
 const vendorScriptPath = join(repoRoot, "dev/scripts/vendor-agent-browser.ts");
 
-test("D568 server agent-browser manifest pins official v0.35.2 desktop and Linux artifacts", () => {
+test("server agent-browser manifest pins official v0.35.2 desktop and Linux artifacts", () => {
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
     "agent-browser": {
       version: string;
@@ -52,7 +52,7 @@ test("D568 server agent-browser manifest pins official v0.35.2 desktop and Linux
   });
 });
 
-test("D568 server vendor path is explicit, checksum-verified, and not Desktop vendoring", () => {
+test("server vendor path is explicit, checksum-verified, and not Desktop vendoring", () => {
   const script = readFileSync(vendorScriptPath, "utf8");
   const rootPackage = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as { scripts: Record<string, string> };
   const dockerignore = readFileSync(join(repoRoot, ".dockerignore"), "utf8");
@@ -70,7 +70,7 @@ test("D568 server vendor path is explicit, checksum-verified, and not Desktop ve
   expect(nativeProbe).toContain('"--version"');
 });
 
-test("D568 production image retains the WebSocket client used by Browser Use CDP discovery", () => {
+test("production image retains the patched WebSocket client used by Browser Use CDP discovery", () => {
   const sourcePackage = JSON.parse(readFileSync(join(repoRoot, "packages/server/package.json"), "utf8")) as {
     dependencies: Record<string, string>;
     devDependencies?: Record<string, string>;
@@ -80,7 +80,7 @@ test("D568 production image retains the WebSocket client used by Browser Use CDP
     "utf8",
   )) as { dependencies: Record<string, string> };
 
-  expect(sourcePackage.dependencies["ws"]).toBe("8.21.2");
+  expect(sourcePackage.dependencies["ws"]).toBe("8.23.0");
   expect(sourcePackage.devDependencies?.["ws"]).toBeUndefined();
   expect(runtimePackage.dependencies["ws"]).toBe(sourcePackage.dependencies["ws"]);
 });
