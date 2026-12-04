@@ -769,6 +769,18 @@ describe("MemoryRecoveryCard", () => {
     expect(summarizeReflection({ ...status, assessmentReasons: { ...reason, limited: false } }).detail).not.toContain("at least");
   });
 
+  test("shows due and checkpointed work alongside an unrelated Reflection quarantine", async () => {
+    const status = reflectionFixture();
+    getReflection.mockImplementation(async () => ({
+      ...status,
+      current: { ...status.current, due: 13, claimed: 1, checkpointed: 1048, deferred: 9, quarantined: 3 },
+    }));
+    const view = show();
+    await waitFor(() => expect(view.getByText(
+      `13 queued · 1 processing · ${(1048).toLocaleString()} at a saved checkpoint · 9 deferred · 3 quarantined · 0 completed in 24h`,
+    )).toBeTruthy());
+  });
+
   test("retains the canonical Reflection hold count when its detailed evidence is unavailable", async () => {
     getReflection.mockImplementation(async () => ({ ...reflectionFixture(), unresolvedProviderOutcomes: 3 }));
     const view = show();
