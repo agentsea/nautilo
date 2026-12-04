@@ -1,5 +1,5 @@
 import { planJournalCompaction, validateCompactionOutput } from "./compaction";
-import { countCodePoints, STENOGRAPHER_INPUT_MAX_CHARS } from "./constants";
+import { countCodePoints, EVENT_ROLLUP_MAX_CHARS, STENOGRAPHER_INPUT_MAX_CHARS } from "./constants";
 import { projectStenographerEvidence } from "./evidence-projection";
 import { validateStenographerOutputWithRepair } from "./output-validation";
 import type {
@@ -129,7 +129,7 @@ export async function runStenographerExtraction(input: {
 
 function parseCompactionResponse(response: string):
   | { ok: true; content: string }
-  | { ok: false } {
+  | { ok: false; oversizedCodePoints?: number } {
   try {
     const parsed = JSON.parse(response) as unknown;
     if (
@@ -141,11 +141,11 @@ function parseCompactionResponse(response: string):
     ) {
       return { ok: false };
     }
-    const validated = validateCompactionOutput(
-      (parsed as { content: string }).content,
-    );
-    return validated.ok
-      ? { ok: true, content: validated.content }
+    const content = (parsed as { content: string }).content;
+    const validated = validateCompactionOutput(content);
+    if (validated.ok) return { ok: true, content: validated.content };
+    return validated.reason === "too_large"
+      ? { ok: false, oversizedCodePoints: countCodePoints(content.trim()) }
       : { ok: false };
   } catch {
     return { ok: false };
@@ -181,9 +181,12 @@ export async function runStenographerCompaction(input: {
   if (input.allowOutputRepair === false) {
     return { ok: false, errorCode: "invalid_output", attempts: 1 };
   }
+  const repair = first.oversizedCodePoints === undefined
+    ? "Your previous response was invalid. Return corrected JSON only."
+    : `Your previous summary contained ${first.oversizedCodePoints} Unicode code points. Aim for ${Math.floor(EVENT_ROLLUP_MAX_CHARS / 2)}. Combine related events into short statements and prioritize outstanding decisions and commitments. Return corrected JSON only.`;
   const second = parseCompactionResponse(
     await input.invoke(
-      `${COMPACTION_CONTRACT}\n\nYour previous response was invalid. Return corrected JSON only.\n\n${input.prompt}`,
+      `${COMPACTION_CONTRACT}\n\n${repair}\n\n${input.prompt}`,
       input.signal,
     ),
   );

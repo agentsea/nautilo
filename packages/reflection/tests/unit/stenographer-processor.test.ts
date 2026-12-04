@@ -341,6 +341,34 @@ describe("shared Stenographer extraction", () => {
 });
 
 describe("shared Stenographer compaction", () => {
+  test("repairs an oversized rollup using its code-point count and the original evidence", async () => {
+    const evidence = "[Older effective events to absorb, oldest first]\nE1 | fact | fixture";
+    const oversized = JSON.stringify({ content: "🪐".repeat(19_455) });
+    const prompts: string[] = [];
+    const result = await runStenographerCompaction({
+      prompt: evidence,
+      invoke: async prompt => {
+        prompts.push(prompt);
+        return prompts.length === 1 ? oversized : '{"content":"Concise supported fact."}';
+      },
+    });
+    expect(result).toMatchObject({ ok: true, attempts: 2, content: "Concise supported fact." });
+    expect(prompts[1]).toContain("19455 Unicode code points");
+    expect(prompts[1]).toContain("6000");
+    expect(prompts[1]!.endsWith(evidence)).toBe(true);
+    expect(prompts[1]).not.toContain("🪐");
+  });
+
+  test.each([true, false])("rejects an oversized rollup without truncation when repair is %s", async repair => {
+    let calls = 0;
+    const result = await runStenographerCompaction({
+      prompt: "fixture", allowOutputRepair: repair,
+      invoke: async () => { calls++; return JSON.stringify({ content: "🪐".repeat(12_001) }); },
+    });
+    expect(calls).toBe(repair ? 2 : 1);
+    expect(result).toEqual({ ok: false, errorCode: "invalid_output", attempts: calls });
+  });
+
   test("records malformed output without requesting a second call", async () => {
     let calls = 0;
     const result = await runStenographerCompaction({
