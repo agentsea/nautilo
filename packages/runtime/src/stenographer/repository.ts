@@ -3227,8 +3227,7 @@ export async function failExtraction(input: {
       ? input.claim.lane ?? "live"
       : "rebuild" as const;
     if ((input.errorCode === "input_evidence_changed"
-        || input.errorCode === "input_authority_unavailable")
-      && input.claim.requiresCurrentServicePayer
+        || (input.errorCode === "input_authority_unavailable" && input.claim.requiresCurrentServicePayer))
       && input.claim.manualModelRecoveryId
       && await retireDigestBoundExtractionGrant(
         tx,

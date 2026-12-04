@@ -2242,6 +2242,36 @@ describe("manual Journal recovery on PostgreSQL", () => {
     );
   });
 
+  test("retires unspent exact-replay approval when the accepted evidence no longer fits the projection", async () => {
+    const f = await fixture("legacy-extraction-changed-projection");
+    const { claim } = await authorizeExtractionRecovery(f);
+    const dependencies = extractionModelExposureDependencies(claim);
+    if (!dependencies?.length) throw new Error("expected exposed source evidence");
+    // The old worker accepted a different set of visible rows. The later
+    // operator approved the current rows, but did not reauthorize a changed input.
+    await db.update(roomJournalBatches).set({
+      acceptedModelBinding: sql`jsonb_set(${roomJournalBatches.acceptedModelBinding}, '{inputCommitment}',
+        to_jsonb(${personalMemoryOperationInputCommitment({ commitmentKey: COMMITMENT_KEY, operationKey: claim.batchId, role: "memorySummarization", dependencies: undefined })}::text))`,
+    }).where(eq(roomJournalBatches.id, claim.batchId));
+    let calls = 0;
+    const worker = createOrdinaryStenographerIntentAdapter({
+      ...funding(() => async () => { calls++; return '{"operations":[]}'; }, f.userId),
+      db, claimExtraction: async () => claim,
+      publishExtraction: async () => { throw new Error("stale approval must not publish"); },
+    });
+    const operation = await worker.prepareExtraction({
+      roomId: f.roomId, lane: "live", modelId: RECOVERY_MODEL, now: new Date(), signal: new AbortController().signal,
+    });
+    expect(await operation.publish({ revalidationToken: 1 })).toMatchObject({ status: "failed" });
+    expect(calls).toBe(0);
+    const [retired] = await db.select().from(roomJournalModelRecoveries)
+      .where(eq(roomJournalModelRecoveries.id, claim.manualModelRecoveryId!));
+    expect(retired).toMatchObject({ freshServiceInputs: false, spentAt: null, claimLeaseToken: null });
+    expect(retired?.sourceChangedAt).toBeInstanceOf(Date);
+    expect(await tryClaimRoom(db, f.roomId, new Date())).toBeNull();
+    await neutralizeSyntheticFreshExtractionHold(f.roomId, claim.batchId);
+  });
+
   test("lets a legacy extraction grant cover its observed receipt", async () => {
     const covered = await fixture("legacy-extraction-observed-receipt");
     const coveredRecovery = await authorizeExtractionRecovery(covered);
