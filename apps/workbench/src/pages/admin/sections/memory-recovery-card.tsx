@@ -177,7 +177,7 @@ function reflectionHealth(status: ReflectionAdminStatus): RecoverySummary {
         : null,
     ].filter((value): value is string => value !== null).join(". ");
     const paidAction = succeededWithoutResult > 0
-      ? " Recover all memory checks whether each unfinished record can be assessed again from its current sources. A new assessment can incur another charge."
+      ? " If part of the original batch already finished, Recover all memory checks whether current records can settle the unfinished work without a model call. A record stays held if that check needs a model decision or its sources are inaccessible."
       : "";
     return {
       state: "needs_attention",

@@ -753,9 +753,10 @@ describe("MemoryRecoveryCard", () => {
   test("explains fresh assessment for a confirmed missing result and keeps ambiguous outcomes separate", () => {
     const status = { ...reflectionFixture(), unresolvedProviderOutcomes: 1, resumedFromSavedProposal: 0 };
     const paid = summarizeReflection({ ...status, providerSucceededResultMissing: 1 });
-    expect(paid.detail).toContain("unfinished record");
-    expect(paid.detail).toContain("another charge");
-    expect(summarizeReflection({ ...status, providerSucceededResultMissing: 0 }).detail).not.toContain("assessed again");
+    expect(paid.detail).toContain("original batch already finished");
+    expect(paid.detail).toContain("without a model call");
+    expect(paid.detail).toContain("stays held");
+    expect(summarizeReflection({ ...status, providerSucceededResultMissing: 0 }).detail).not.toContain("without a model call");
   });
 
   test("retains the canonical Reflection hold count when its detailed evidence is unavailable", async () => {
