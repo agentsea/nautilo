@@ -576,7 +576,8 @@ export async function queryStenographerAdminStatus(
             WHEN rjs.compaction_failure_count > 0
               AND rjs.compaction_retry_after > ${now}
               THEN 'retrying'
-            WHEN rjs.compaction_due_at IS NOT NULL THEN 'awaiting'
+            WHEN rjs.compaction_due_at IS NOT NULL AND rjs.rebuild_requested_at IS NULL
+              THEN 'awaiting'
             ELSE 'idle'
           END AS category
         FROM room_journal_state rjs

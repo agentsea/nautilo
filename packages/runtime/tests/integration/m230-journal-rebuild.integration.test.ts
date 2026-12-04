@@ -56,6 +56,7 @@ import {
   candidateRoomIds,
   claimJournalRebuildExtraction,
   claimNextExtraction,
+  compactionCandidateRooms,
   failExtraction,
   prepareNextJournalRebuild,
   renewStenographerProviderLease,
@@ -250,6 +251,40 @@ async function initializeFixtureJournal(fixture: Fixture): Promise<void> {
 }
 
 describe("M230 Room-journal rebuild (live Postgres)", () => {
+  test("compaction becomes overdue only while its Room can run it outside a rebuild", async () => {
+    const fixture = await makeFixture("rebuild-compaction-status");
+    try {
+      await initializeFixtureJournal(fixture);
+      const status = () => queryStenographerAdminStatus({
+        now: REBUILD_TIME, since: BASE, until: REBUILD_TIME,
+      }, db);
+      const before = await status();
+      await db.update(roomJournalState).set({
+        compactionDueAt: BASE,
+        rebuildRequestedAt: FIRST_EDIT_TIME,
+        rebuildTargetMessageId: fixture.messageId,
+      }).where(eq(roomJournalState.roomId, fixture.roomId));
+      const rebuilding = await status();
+      expect((await compactionCandidateRooms(db, REBUILD_TIME)).map(row => row.roomId))
+        .not.toContain(fixture.roomId);
+      expect(rebuilding.current.rebuildingRooms).toBe(before.current.rebuildingRooms + 1);
+      expect(rebuilding.compaction.awaitingRooms).toBe(before.compaction.awaitingRooms);
+      expect(rebuilding.compaction.oldestOverdueMs).toBe(before.compaction.oldestOverdueMs);
+
+      await db.update(roomJournalState).set({
+        rebuildRequestedAt: null, rebuildTargetMessageId: null,
+      }).where(eq(roomJournalState.roomId, fixture.roomId));
+      const runnable = await status();
+      expect((await compactionCandidateRooms(db, REBUILD_TIME)).map(row => row.roomId))
+        .toContain(fixture.roomId);
+      expect(runnable.compaction.awaitingRooms).toBe(before.compaction.awaitingRooms + 1);
+      expect(runnable.compaction.oldestOverdueMs).toBeGreaterThanOrEqual(REBUILD_TIME.getTime() - BASE.getTime());
+      expect(runnable.health).toBe("degraded");
+    } finally {
+      await cleanupFixture(fixture);
+    }
+  });
+
   test("compaction renewal cannot revive a lease that expired while waiting for a competing poll", async () => {
     const fixture = await makeFixture("slow-compaction-lock");
     try {
