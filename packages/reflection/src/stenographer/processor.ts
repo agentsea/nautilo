@@ -15,18 +15,16 @@ import type {
 export const EXTRACTION_CONTRACT = `
 [Required output]
 Return one JSON object only:
-{"operations":[
-  {"op":"append","kind":"decision|commitment|goal|state_change|fact|preference_or_norm|open_question|risk","statement":"...","sourceMessageIds":["<shown M reference>"]},
-  {"op":"supersede","eventSequence":"<shown active E reference>","kind":"...","statement":"...","sourceMessageIds":["<shown M reference>"]},
-  {"op":"resolve","eventSequence":"<shown active E reference>","statement":"...","sourceMessageIds":["<shown M reference>"]}
-]}
-Zero operations is normal. Return at most five. Statements must be concise,
-source-grounded, and at most 500 Unicode code points. Use only M/E references
-from the new evidence rows and individually shown active events respectively.
-Resolve or supersede each active event at most once per response. Never repeat transcript text verbatim when a concise semantic
-statement suffices. Greetings, acknowledgements, jokes, raw reasoning, verbose
-tool output, and ephemeral coordination normally produce no event.
-P references are prior context only and must never appear in sourceMessageIds.
+{"operations":[]}
+Return up to five operations. Each has op, statement, and sourceMessageIds.
+Use op "append" for a new event. "resolve" and "supersede" also require
+eventSequence, an individually shown active E reference. Target each event once.
+Only append and supersede include kind: decision, commitment, goal, state_change,
+fact, preference_or_norm, open_question, or risk.
+Cite distinct M references from NEW EVIDENCE as strings. P rows are context only.
+Keep statements source-grounded, concise, at most 500 Unicode code points.
+Zero operations is normal for greetings, jokes, acknowledgements, reasoning,
+verbose tool output, or ephemeral coordination.
 `.trim();
 const EXTRACTION_REPAIR_INSTRUCTION =
   "Your previous response was invalid. Return a corrected JSON object only.";
