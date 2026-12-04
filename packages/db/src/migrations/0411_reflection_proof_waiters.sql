@@ -1,0 +1,3 @@
+ALTER TABLE "reflection_record_semantic_work" ADD COLUMN "waiting_proof_target" text;--> statement-breakpoint
+ALTER TABLE "reflection_record_semantic_work" ADD COLUMN "waiting_proof_generation" integer;--> statement-breakpoint
+CREATE INDEX "idx_reflection_work_waiting_proof" ON "reflection_record_semantic_work" USING btree ("waiting_proof_target") WHERE "reflection_record_semantic_work"."waiting_proof_target" is not null;

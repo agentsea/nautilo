@@ -263,6 +263,8 @@ describe("Reflection durable Record schema", () => {
       "failure_code",
       "failure_detail",
       "waiting_reason",
+      "waiting_proof_target",
+      "waiting_proof_generation",
       "completion_outcome",
       "ordinary_fallback_reason",
       "due_since",

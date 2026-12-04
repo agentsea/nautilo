@@ -377,6 +377,55 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
     });
   }, 15_000);
 
+  test("E358 waiters yield to the most shared proof and wake when it is published", async () => {
+    if (connectionString === undefined) throw new Error("missing integration database URL");
+    process.env["DB_DIRECT_CONNECTION"] = connectionString;
+    await withIsolatedRecordProductTransaction(async ({handle, executor}) => {
+      let now = new Date("1900-01-01T01:00:00Z");
+      const prefix = `000-e358-queue:${randomUUID()}:`;
+      const names = ["0-a-wait", "0-z-wait-1", "0-z-wait-2", "1-normal", "2-normal", "a-owner", "z-owner"];
+      for (const name of names) {
+        const id = prefix + name;
+        const target = name.startsWith("0-") ? prefix + name.slice(2, 3) : null;
+        const updated = new Date(+now - (target ? 60_000 : name.endsWith("owner") ? 0 : 30_000));
+        await executor.query(`INSERT INTO reflection_records
+          (record_id,lifecycle,structural_height,producer_policy_version,processing_generation,payload_version,disposition)
+          VALUES ($1,'current',0,'fixture',1,1,'available')`, [id]);
+        await executor.query(`INSERT INTO reflection_record_semantic_work
+          (record_id,generation,completed_generation,change_reason,stage,state,waiting_reason,
+           waiting_proof_target,waiting_proof_generation,next_attempt_at,due_since,updated_at)
+          VALUES ($1,1,0,'dependency_lost','organization','checkpointed','authority',$2,
+            CASE WHEN $2::text IS NULL THEN NULL ELSE 1 END,$3,$3,$3)`, [id, target, updated]);
+        if (name.endsWith("owner")) {
+          // Only scheduling metadata is consumed by claimNext. No authority
+          // proof or projection can be obtained from these fixture bytes.
+          await executor.query(`INSERT INTO reflection_record_cold_proof_cells
+            (root_record_id,generation,kind,cell_key,sealed_value,expires_at,proof_target_key,proof_owner_until)
+            VALUES ($1,1,'state','manifest',decode('00','hex'),$2,$3,$2)`,
+          [id, new Date(+now+600_000), prefix+name[0]]);
+        }
+      }
+      const store = new PostgresSemanticWorkStore({handle, clock: () => now, leaseMilliseconds: 600_000,
+        commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(31))});
+      const next = async () => {
+        const result = await store.claimNext();
+        return result.status === "claimed" ? result.claim.recordRef : result.status;
+      };
+      expect(await next()).toBe(prefix+"1-normal");
+      expect(await next()).toBe(prefix+"2-normal");
+      expect(await next()).toBe(prefix+"z-owner");
+      await executor.query("DELETE FROM reflection_record_cold_proof_cells WHERE root_record_id=$1", [prefix+"z-owner"]);
+      expect(await next()).toBe(prefix+"0-z-wait-1");
+      expect(await next()).toBe(prefix+"0-z-wait-2");
+      const [cleared] = await executor.query("SELECT waiting_proof_target FROM reflection_record_semantic_work WHERE record_id=$1", [prefix+"0-z-wait-1"]);
+      expect(cleared?.["waiting_proof_target"]).toBeNull();
+      // A live but unproductive dependency cannot suppress a fresh check forever.
+      now = new Date(+now+121_000);
+      expect(await next()).toBe(prefix+"a-owner");
+      expect(await next()).toBe(prefix+"0-a-wait");
+    });
+  }, 15_000);
+
   test("parent-conflict admission reaches the seventeenth unresolved child after restart", async () => {
     if (connectionString === undefined) throw new Error("missing integration database URL");
     process.env["DB_DIRECT_CONNECTION"] = connectionString;

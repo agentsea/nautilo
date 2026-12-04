@@ -1062,6 +1062,10 @@ export const reflectionRecordSemanticWork = pgTable(
     waitingReason: text("waiting_reason", {
       enum: REFLECTION_RECORD_SEMANTIC_WORK_WAITING_REASONS,
     }),
+    // A waiting parent may yield to the current proof owner. These coordinates
+    // never satisfy source, access, model or publication checks.
+    waitingProofTarget: text("waiting_proof_target"),
+    waitingProofGeneration: integer("waiting_proof_generation"),
     completionOutcome: text("completion_outcome", {
       enum: REFLECTION_RECORD_SEMANTIC_WORK_COMPLETION_OUTCOMES,
     }),
@@ -1280,6 +1284,8 @@ export const reflectionRecordSemanticWork = pgTable(
       "reflection_record_semantic_work_due_starts_authority",
       sql`${table.state} <> 'due' or ${table.stage} = 'authority_projection'`,
     ),
+    index("idx_reflection_work_waiting_proof").on(table.waitingProofTarget)
+      .where(sql`${table.waitingProofTarget} is not null`),
     index("idx_reflection_record_semantic_work_due").on(
       table.state,
       table.nextAttemptAt,

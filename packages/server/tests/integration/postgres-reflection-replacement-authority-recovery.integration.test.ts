@@ -507,6 +507,11 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
     for (const parent of parents.slice(1)) {
       expect(await peer.runExactReplacement(parent, sharedTarget, unexpectedVisit)).toBe("waiting");
     }
+    const [waiters] = await handle.query<{n: number}>(`SELECT count(*)::int AS n
+      FROM reflection_record_semantic_work w JOIN reflection_record_cold_proof_cells owner
+        ON owner.proof_target_key=w.waiting_proof_target
+      WHERE owner.root_record_id=$1 AND w.waiting_proof_generation=w.generation`, [first.recordRef]);
+    expect(waiters?.n).toBe(112);
     // The first worker stops. Its live semantic lease alone cannot bypass the
     // new proof owner after takeover; the new owner gets its own empty scratch.
     await handle.query(`UPDATE reflection_record_cold_proof_cells

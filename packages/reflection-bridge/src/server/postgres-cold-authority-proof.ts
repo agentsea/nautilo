@@ -111,8 +111,19 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
           ])).digest("hex")
           : null;
         if (targetKey !== null) {
+          const waitForOwner = async () => {
+            // A different prerequisite can become the first missing input.
+            // Release this parent's old scheduling priority in the same commit.
+            await executeTypedRecordProductQuery(tx, db.update(table)
+              .set({ proofTargetKey: null, proofOwnerUntil: null }).where(and(manifest, ne(table.proofTargetKey, targetKey))));
+            await executeTypedRecordProductQuery(tx, db.update(work)
+              .set({waitingProofTarget: targetKey, waitingProofGeneration: claim.generation}).where(live));
+            return "waiting" as const;
+          };
           const [lock] = await tx.query<{acquired: boolean}>(
             "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 1)) AS acquired", [targetKey]);
+          // A concurrent first slice may not have committed a manifest yet.
+          // Leave its serializable election free to commit before recording a waiter.
           if (!lock?.acquired) return "waiting";
           const [holder] = await executeTypedRecordProductQuery(tx, db.select({
             rootRecordId: table.rootRecordId, generation: table.generation,
@@ -125,13 +136,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
               ))`.as("live"),
           }).from(table).innerJoin(work, eq(work.recordId, table.rootRecordId)).where(eq(table.proofTargetKey, targetKey)));
           if (holder && (holder.root_record_id !== claim.recordRef || holder.generation !== claim.generation)) {
-            if (holder.live) {
-              // If this parent now needs a different prerequisite, let another
-              // parent take over its former target without waiting for grace.
-              await executeTypedRecordProductQuery(tx, db.update(table)
-                .set({ proofTargetKey: null, proofOwnerUntil: null }).where(and(manifest, ne(table.proofTargetKey, targetKey))));
-              return "waiting";
-            }
+            if (holder.live) return waitForOwner();
             // Relinquish scheduling priority only. A successor worker cannot
             // open another parent's cells or publish from its partial proof.
             await executeTypedRecordProductQuery(tx, db.update(table)

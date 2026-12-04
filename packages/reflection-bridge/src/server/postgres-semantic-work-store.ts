@@ -2193,14 +2193,29 @@ export class PostgresSemanticWorkStore
                   OR work.recovery_policy_version < ${DURABLE_SLEEP_QUARANTINE_RECOVERY_POLICY_VERSION}
                 ))
               )
-            ORDER BY CASE WHEN $8::boolean AND EXISTS (
-                       SELECT 1 FROM reflection_record_cold_proof_cells proof
+              AND NOT EXISTS (
+                SELECT 1 FROM reflection_record_cold_proof_cells leader
+                WHERE work.state = 'checkpointed' AND work.waiting_reason = 'authority'
+                  AND work.waiting_proof_generation = work.generation
+                  AND work.updated_at > $1::timestamptz - interval '2 minutes'
+                  AND leader.proof_target_key = work.waiting_proof_target
+                  AND leader.root_record_id <> work.record_id AND leader.proof_owner_until > $1
+              )
+            ORDER BY CASE WHEN $8::boolean THEN COALESCE((
+                       SELECT 1 + (
+                         SELECT count(*) FROM reflection_record_semantic_work waiter
+                         WHERE waiter.waiting_proof_target = proof.proof_target_key
+                           AND waiter.waiting_proof_generation = waiter.generation
+                           AND waiter.state = 'checkpointed' AND waiter.waiting_reason = 'authority'
+                       )
+                       FROM reflection_record_cold_proof_cells proof
                        WHERE proof.root_record_id = work.record_id AND proof.generation = work.generation
+                         AND proof.kind = 'state' AND proof.cell_key = 'manifest'
                          AND proof.proof_target_key IS NOT NULL AND (
                            proof.proof_owner_until > $1 OR (work.state = 'checkpointed' AND work.waiting_reason = 'authority'
                              AND proof.proof_owner_until + interval '${SHARED_PROOF_QUEUE_GRACE_SECONDS} seconds' > $1)
                          )
-                     ) THEN 0 ELSE 1 END,
+                     ), 0) ELSE 0 END DESC,
                      CASE
                        WHEN ${PARKED_FRESH_ASSESSMENT} THEN work.due_since
                        WHEN work.state = 'quarantined'
@@ -2262,6 +2277,8 @@ export class PostgresSemanticWorkStore
                 failure_code = null,
                 failure_detail = null,
                 waiting_reason = null,
+                waiting_proof_target = null,
+                waiting_proof_generation = null,
                 completion_outcome = null,
                 started_at = coalesce(work.started_at, $1),
                 completed_at = null,
