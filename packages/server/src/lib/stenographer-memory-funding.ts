@@ -268,7 +268,7 @@ export function createStenographerMemoryFunding(input: Common) {
     }
     const readPredecessor = input.readRetiredJournalPredecessor;
     const readRetiredJournalPredecessor =
-      !protectedEvidence && extraction && readPredecessor !== undefined
+      !protectedEvidence && readPredecessor !== undefined
         ? (dependency: RecordDependency) => readPredecessor(dependency, claim.roomId)
         : undefined;
     if (!protectedEvidence && extraction) {
