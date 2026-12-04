@@ -377,7 +377,7 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
     });
   }, 15_000);
 
-  test("E358 waiters yield to the most shared proof and wake when it is published", async () => {
+  test.each([false, true])("E358 waiters share proof owners without starving an older prerequisite (aged owner: %s)", async agedOwner => {
     if (connectionString === undefined) throw new Error("missing integration database URL");
     process.env["DB_DIRECT_CONNECTION"] = connectionString;
     await withIsolatedRecordProductTransaction(async ({handle, executor}) => {
@@ -387,7 +387,8 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       for (const name of names) {
         const id = prefix + name;
         const target = name.startsWith("0-") ? prefix + name.slice(2, 3) : null;
-        const updated = new Date(+now - (target ? 60_000 : name.endsWith("owner") ? 0 : 30_000));
+        const ownerAge = agedOwner && name === "a-owner" ? 40_000 : 0;
+        const updated = new Date(+now - (target ? 90_000 : name.endsWith("owner") ? ownerAge : 60_000));
         await executor.query(`INSERT INTO reflection_records
           (record_id,lifecycle,structural_height,producer_policy_version,processing_generation,payload_version,disposition)
           VALUES ($1,'current',0,'fixture',1,1,'available')`, [id]);
@@ -413,6 +414,12 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       };
       expect(await next()).toBe(prefix+"1-normal");
       expect(await next()).toBe(prefix+"2-normal");
+      if (agedOwner) {
+        // E348 had fewer waiters. Under an uninterrupted stream of busier
+        // proofs its owner repeatedly lost six verified records at takeover.
+        expect(await next()).toBe(prefix+"a-owner");
+        return;
+      }
       expect(await next()).toBe(prefix+"z-owner");
       await executor.query("DELETE FROM reflection_record_cold_proof_cells WHERE root_record_id=$1", [prefix+"z-owner"]);
       expect(await next()).toBe(prefix+"0-z-wait-1");

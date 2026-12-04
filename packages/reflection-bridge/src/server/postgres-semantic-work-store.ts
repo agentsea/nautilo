@@ -2064,7 +2064,9 @@ export class PostgresSemanticWorkStore
       assertRepresentationAdmission(representationAdmission);
     }
     // Keep large shared proofs moving between slices while preserving normal
-    // queue order for at least two of every three claims.
+    // queue order for at least two of every three claims. On the reserved
+    // turn, compare time since each owner's last opportunity in 30-second
+    // buckets, then favor the proof that can release the most waiting jobs.
     this.#proofSchedulingTurn = (this.#proofSchedulingTurn + 1) % 3;
     const preferProofOwner = this.#proofSchedulingTurn === 0;
     const mutationStartedAt = performance.now();
@@ -2201,13 +2203,15 @@ export class PostgresSemanticWorkStore
                   AND leader.proof_target_key = work.waiting_proof_target
                   AND leader.root_record_id <> work.record_id AND leader.proof_owner_until > $1
               )
-            ORDER BY CASE WHEN $8::boolean THEN COALESCE((
-                       SELECT 1 + (
+            ORDER BY CASE WHEN $8::boolean THEN (
+                       SELECT ARRAY[
+                         greatest(0, floor(extract(epoch FROM ($1::timestamptz - work.updated_at)) / 30)::bigint),
+                         (
                          SELECT count(*) FROM reflection_record_semantic_work waiter
                          WHERE waiter.waiting_proof_target = proof.proof_target_key
                            AND waiter.waiting_proof_generation = waiter.generation
                            AND waiter.state = 'checkpointed' AND waiter.waiting_reason = 'authority'
-                       )
+                       )]
                        FROM reflection_record_cold_proof_cells proof
                        WHERE proof.root_record_id = work.record_id AND proof.generation = work.generation
                          AND proof.kind = 'state' AND proof.cell_key = 'manifest'
@@ -2215,7 +2219,7 @@ export class PostgresSemanticWorkStore
                            proof.proof_owner_until > $1 OR (work.state = 'checkpointed' AND work.waiting_reason = 'authority'
                              AND proof.proof_owner_until + interval '${SHARED_PROOF_QUEUE_GRACE_SECONDS} seconds' > $1)
                          )
-                     ), 0) ELSE 0 END DESC,
+                     ) END DESC NULLS LAST,
                      CASE
                        WHEN ${PARKED_FRESH_ASSESSMENT} THEN work.due_since
                        WHEN work.state = 'quarantined'
