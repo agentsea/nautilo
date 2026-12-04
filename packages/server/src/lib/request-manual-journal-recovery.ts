@@ -575,6 +575,12 @@ async function queueCandidate(
       await tx.update(roomJournalBatches).set({ lastErrorModelId: failureModelId })
         .where(and(eq(roomJournalBatches.id, candidate.workId), isNull(roomJournalBatches.lastErrorModelId)));
     }
+    if (candidate.workKind === "extraction" && failureCode === "invalid_output") {
+      // This backoff belongs to the rejected answer. A newly approved attempt
+      // can run immediately, after the ordinary worker rechecks its inputs.
+      await tx.update(roomJournalState).set({ extractionRetryAfter: null })
+        .where(eq(roomJournalState.roomId, candidate.roomId));
+    }
     const authorization = {
       observedThrough: input.observedThrough,
       authorizedAt: input.observedThrough,

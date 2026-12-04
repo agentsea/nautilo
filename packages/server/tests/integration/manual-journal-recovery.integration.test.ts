@@ -3201,13 +3201,13 @@ describe("manual Journal recovery on PostgreSQL", () => {
       });
       expect(click.queued).toBeGreaterThanOrEqual(1);
       const clickedCandidates = lane === "live"
-        ? await candidateRoomIds(db, scheduledAt, 100)
-        : await historicalCandidateRoomIds(db, scheduledAt, 100);
+        ? await candidateRoomIds(db, clickedAt, 100)
+        : await historicalCandidateRoomIds(db, clickedAt, 100);
       expect(clickedCandidates).toContain(f.roomId);
       const rearmed = await tryClaimRoom(
         db,
         f.roomId,
-        scheduledAt,
+        clickedAt,
         120_000,
         lane,
       );
