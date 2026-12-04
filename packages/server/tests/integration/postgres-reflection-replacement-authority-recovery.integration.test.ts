@@ -314,6 +314,14 @@ test("a live parent cold-proves a large exact successor without reviving its qua
       await cells.set("state", "cursor", { refresh: null });
       return "progress";
     })).toBe("progress");
+    // An active traversal can checkpoint another bounded slice. Its eventual
+    // publication still uses the full stamp check inside the installer.
+    let activeVisits = 0;
+    expect(await coldProof.runExactReplacement(parentClaim, target, async () => {
+      activeVisits++;
+      return "progress";
+    })).toBe("progress");
+    expect(activeVisits).toBe(1);
     await ageCheckpoint();
     let visitsWithStaleEvidence = 0;
     expect(await coldProof.runExactReplacement(parentClaim, target, async () => {
