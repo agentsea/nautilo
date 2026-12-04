@@ -1,3 +1,4 @@
+import { SHARED_PROOF_QUEUE_GRACE_SECONDS } from "./cold-authority-proof";
 import { checkFreshReflectionClaim } from "./fresh-reflection-assessment-claim";
 import { createHmac, randomUUID } from "node:crypto";
 import { prepareFreshReflectionAssessments } from "./fresh-reflection-assessment";
@@ -2195,7 +2196,10 @@ export class PostgresSemanticWorkStore
             ORDER BY CASE WHEN $8::boolean AND EXISTS (
                        SELECT 1 FROM reflection_record_cold_proof_cells proof
                        WHERE proof.root_record_id = work.record_id AND proof.generation = work.generation
-                         AND proof.proof_target_key IS NOT NULL AND proof.proof_owner_until > $1
+                         AND proof.proof_target_key IS NOT NULL AND (
+                           proof.proof_owner_until > $1 OR (work.state = 'checkpointed' AND work.waiting_reason = 'authority'
+                             AND proof.proof_owner_until + interval '${SHARED_PROOF_QUEUE_GRACE_SECONDS} seconds' > $1)
+                         )
                      ) THEN 0 ELSE 1 END,
                      CASE
                        WHEN ${PARKED_FRESH_ASSESSMENT} THEN work.due_since

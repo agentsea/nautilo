@@ -512,6 +512,19 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
     await handle.query(`UPDATE reflection_record_cold_proof_cells
       SET proof_owner_until = statement_timestamp() - interval '1 second'
       WHERE root_record_id = $1 AND proof_target_key IS NOT NULL`, [first.recordRef]);
+    await db.update(reflectionRecordSemanticWork).set({state: "checkpointed", claimGeneration: null,
+      leaseToken: null, leaseExpiresAt: null, waitingReason: "authority", nextAttemptAt: new Date()})
+      .where(eq(reflectionRecordSemanticWork.recordId, first.recordRef));
+    expect(await peer.runExactReplacement(successor, sharedTarget, unexpectedVisit)).toBe("waiting");
+    await db.update(reflectionRecordSemanticWork).set({state: "claimed", claimGeneration: 1,
+      leaseToken: first.leaseToken, leaseExpiresAt: new Date(Date.now() + 600_000),
+      waitingReason: null, nextAttemptAt: null}).where(eq(reflectionRecordSemanticWork.recordId, first.recordRef));
+    expect(await peer.runExactReplacement(successor, sharedTarget, unexpectedVisit)).toBe("waiting");
+    // A worker that stops making progress cannot keep the target forever,
+    // even if its process still holds a nominally live semantic lease.
+    await handle.query(`UPDATE reflection_record_cold_proof_cells
+      SET proof_owner_until = statement_timestamp() - interval '4 minutes'
+      WHERE root_record_id = $1 AND proof_target_key IS NOT NULL`, [first.recordRef]);
     expect(await peer.runExactReplacement(successor, sharedTarget, async cells => {
       expect(await cells.get("state", "worker-marker")).toBeNull();
       await cells.set("state", "worker-marker", successor.recordRef);

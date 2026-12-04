@@ -3,6 +3,10 @@ import type { DurableRecordEnvelope, DurableSleepClaim, SuccessorEdge } from "@n
 
 import type { CurrentAuthorityProjection, MaterializedAccessAudience } from "./authority-contracts";
 
+// A checkpointed parent may need to wait behind other eligible work before a
+// different worker can resume its lease. Only actual proof progress renews it.
+export const SHARED_PROOF_QUEUE_GRACE_SECONDS = 180;
+
 export type ColdSource = Pick<DurableRecordEnvelope["semantic"]["sourceDependencies"][number],
   "sourceKind" | "logicalSourceRef" | "terminalAuthorityLeafHandle" | "observedRevision" | "observedContentFingerprint">;
 

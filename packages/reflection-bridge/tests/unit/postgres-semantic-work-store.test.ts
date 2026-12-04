@@ -1714,7 +1714,7 @@ describe("PostgreSQL semantic work leases", () => {
     const claims = value.queries.filter(query => query.statement.includes("WITH candidate AS"));
     expect(claims.map(query => query.parameters?.[7])).toEqual([false, false, true, false, false, true]);
     expect(normalizedSql(claims[2]!.statement)).toContain(
-      "proof.generation = work.generation and proof.proof_target_key is not null and proof.proof_owner_until > $1",
+      "proof.generation = work.generation and proof.proof_target_key is not null and ( proof.proof_owner_until > $1",
     );
   });
 
