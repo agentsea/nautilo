@@ -33,7 +33,8 @@ export function buildMemoryReviewStatusQuery(input: MemoryReviewStatusInput) {
     ), turns AS (
       SELECT t.*, (NOT author_deleted AND receipt_id IS NULL AND attempt_id IS NOT NULL AND state IN ('completed','interrupted')
         AND (lease_until IS NULL OR lease_until <= ${now}::timestamptz)
-        AND failure_code IN ('provider_outcome_unknown','source_changed','input_too_large')) IS TRUE AS isolated_hold
+        AND (failure_code IN ('provider_outcome_unknown','source_changed','input_too_large')
+          OR (failure_code='invalid_proposal' AND retry_at IS NULL))) IS TRUE AS isolated_hold
       FROM observed t
     ), held_sources AS MATERIALIZED (
       SELECT session_id, agent_id, owner_id, access_scope, first_message_id, id, source.value AS source_id

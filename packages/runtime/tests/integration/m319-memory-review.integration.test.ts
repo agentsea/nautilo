@@ -1258,7 +1258,7 @@ describe("M319 durable Memory processing on PostgreSQL", () => {
     }
   });
 
-  test("a held predecessor cannot hide a dependent later turn behind a disjoint eligible head", async () => {
+  test.each(["provider_outcome_unknown", "invalid_proposal"] as const)("a %s predecessor isolates only its dependent turns", async (failureCode) => {
     const fixtureThread = `${threadId}:hidden-held-dependency:${randomUUID()}`;
     const [fixtureSession] = await db.insert(sessions).values({
       threadId: fixtureThread, ownerId: userId, agentId, roomId,
@@ -1279,7 +1279,7 @@ describe("M319 durable Memory processing on PostgreSQL", () => {
           ownerId: userId, actorId, accessScope: "namespace", threadId: fixtureThread,
           checkpointThreadId: fixtureThread, turnId: randomUUID(), sourceIds: [messages[0]!.id],
           firstMessageId: messages[0]!.id, hasHuman: 1, state: "completed" as const,
-          attemptId: heldAttemptId, failurePhase: "model", failureCode: "provider_outcome_unknown",
+          attemptId: heldAttemptId, failurePhase: "model", failureCode,
         },
         {
           generationId: cleanWorkId, sessionId: fixtureSession.id, agentId, roomId,
@@ -1303,7 +1303,7 @@ describe("M319 durable Memory processing on PostgreSQL", () => {
       ]).returning({ id: memoryReviewTurns.id });
       await db.insert(memoryReviewReceipts).values({
         id: heldAttemptId, workId: heldWorkId, actorId, ownerId: userId, agentId,
-        modelId: "surplus:held", outcome: "failed", phase: "model", code: "provider_outcome_unknown",
+        modelId: "surplus:held", outcome: "failed", phase: "model", code: failureCode,
         counts: { created: 0, replaced: 0, promoted: 0, demoted: 0 }, effects: [], durationMs: 0,
       });
 
@@ -1340,7 +1340,7 @@ describe("M319 durable Memory processing on PostgreSQL", () => {
         .where(inArray(memoryReviewTurns.id, rows.map((row) => row.id)));
       const byId = new Map(covered.map((turn) => [turn.id, turn]));
       expect(rows.slice(1, 3).every((turn) => byId.get(turn.id)?.state === "covered")).toBe(true);
-      expect(byId.get(rows[0]!.id)).toMatchObject({ failureCode: "provider_outcome_unknown", receiptId: null });
+      expect(byId.get(rows[0]!.id)).toMatchObject({ failureCode, receiptId: null });
       expect(byId.get(rows[3]!.id)).toMatchObject({ state: "completed", receiptId: null });
 
       const checked = Promise.withResolvers<void>();
@@ -1431,18 +1431,15 @@ describe("M319 durable Memory processing on PostgreSQL", () => {
     });
     expect(unchanged?.updatedAt).toEqual(service.held.updatedAt);
     const capacityAt = new Date(unchanged!.retryAt!.getTime() + 1);
-    expect(await service.fixtureRepo.claimNext({
-      now: capacityAt, currentServiceModelId: "openai:service-capacity", currentServiceInputBudget: 100_000,
-    })).toBeNull();
-    const [serviceWoken] = await db.select().from(memoryReviewTurns)
-      .where(eq(memoryReviewTurns.id, service.held.id));
-    expect(serviceWoken).toMatchObject({ attemptId: null, failureCode: null, holdFingerprint: null });
-    expect(service.providerCalls()).toBe(0);
-
+    // The restored turn is now below the ordinary batching threshold.
+    // Increased capacity must let that exact admitted turn finish on its own.
+    const higherThreshold = new PostgresMemoryReviewRepository({
+      ...policy, threshold: () => 10,
+    }, getSharedDirectDb());
     let recoveredCalls = 0;
     const servicePublished = Promise.withResolvers<void>();
     const serviceRepository: MemoryReviewRepository = {
-      claimNext: input => service.fixtureRepo.claimNext(input),
+      claimNext: input => higherThreshold.claimNext(input),
       assertCurrent: claim => service.fixtureRepo.assertCurrent(claim),
       load: claim => service.fixtureRepo.load(claim),
       applyInputPlan: (claim, plan) => service.fixtureRepo.applyInputPlan(claim, plan),

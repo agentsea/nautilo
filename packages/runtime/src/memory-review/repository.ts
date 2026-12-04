@@ -100,7 +100,8 @@ function isIndependentMemoryReviewGap(
 ): boolean {
   return (turn.failureCode === "provider_outcome_unknown"
       || turn.failureCode === "source_changed"
-      || turn.failureCode === "input_too_large")
+      || turn.failureCode === "input_too_large"
+      || (turn.failureCode === "invalid_proposal" && turn.retryAt === null))
     && (turn.state === "completed" || turn.state === "interrupted")
     && typeof turn.attemptId === "string"
     && (turn.leaseUntil === null || turn.leaseUntil <= now)
@@ -677,7 +678,8 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
           WHERE p.session_id=t.session_id AND p.agent_id=t.agent_id AND p.owner_id=t.owner_id
             AND p.access_scope=t.access_scope AND p.receipt_id IS NULL
             AND (p.first_message_id,p.id)<(t.first_message_id,t.id)
-            AND NOT (coalesce(p.failure_code=ANY(ARRAY['provider_outcome_unknown','source_changed','input_too_large']::text[]),false)
+            AND NOT (coalesce((p.failure_code=ANY(ARRAY['provider_outcome_unknown','source_changed','input_too_large']::text[])
+                    OR (p.failure_code='invalid_proposal' AND p.retry_at IS NULL)),false)
               AND p.state IN ('completed','interrupted') AND p.attempt_id IS NOT NULL
               AND (p.lease_until IS NULL OR p.lease_until <= ${now.toISOString()})
               AND NOT EXISTS (
@@ -710,7 +712,8 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
                   barrier.failure_code IS NOT NULL AND NOT (
                     (t.retry_at IS NOT NULL AND t.retry_at <= ${now.toISOString()}
                       AND barrier.attempt_id=t.attempt_id AND barrier.failure_code=t.failure_code)
-                    OR (barrier.failure_code=ANY(ARRAY['provider_outcome_unknown','source_changed','input_too_large']::text[])
+                    OR ((barrier.failure_code=ANY(ARRAY['provider_outcome_unknown','source_changed','input_too_large']::text[])
+                    OR (barrier.failure_code='invalid_proposal' AND barrier.retry_at IS NULL))
                       AND barrier.state IN ('completed','interrupted')
                       AND barrier.attempt_id IS NOT NULL
                       AND (barrier.lease_until IS NULL OR barrier.lease_until <= ${now.toISOString()})))))))
@@ -765,7 +768,14 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
         // an accepted payer. Re-measure each once after upgrade through fresh
         // live admission; this does not authorize a provider dispatch.
         const legacyUnboundHold = held === null && acceptedServiceModel === null;
-        if (sourceChanged || serviceCapacityChanged || legacyServiceModelChanged || legacyUnboundHold) {
+        if (serviceCapacityChanged && !sourceChanged && snapshot !== null
+          && recovery === undefined && head.acceptedModelBinding === null
+          && head.attemptId !== null && head.holdFingerprint !== null) {
+          // This exact turn previously reached ordinary admission and was held
+          // before dispatch. Re-measure it alone when capacity changes, even
+          // if subsequent turns cannot form another threshold-sized batch.
+          capacityRecheck = { attemptId: head.attemptId, fingerprint: head.holdFingerprint };
+        } else if (sourceChanged || serviceCapacityChanged || legacyServiceModelChanged || legacyUnboundHold) {
           await tx.update(memoryReviewTurns).set({
             ...(legacyServiceModelChanged ? { acceptedModelBinding: null } : {}),
             attemptId: null,
