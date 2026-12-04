@@ -2193,6 +2193,8 @@ export class PostgresSemanticWorkStore
                          AND work.recovery_policy_version
                            < ${DURABLE_SLEEP_QUARANTINE_RECOVERY_POLICY_VERSION}
                          THEN work.due_since
+                       WHEN work.state = 'quarantined' AND ${SETTLE_RETIRED_QUARANTINE}
+                         THEN LEAST(work.recover_after, record.updated_at)
                        WHEN work.state = 'quarantined' THEN work.recover_after
                        WHEN work.state = 'claimed'
                          AND work.lease_expires_at <= $1 THEN work.lease_expires_at

@@ -1170,8 +1170,13 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
         acceptedModelBinding: null, acceptedModelBindingGeneration: null,
       }).where(inArray(reflectionRecordSemanticWork.recordId, recordRefs));
 
-      // The database has now made both records terminal. The next ordinary
-      // worker pass can settle them before either original quarantine deadline.
+      // The replacement has also become runnable. It was serviced after the
+      // retirements and cannot indefinitely push their free settlement behind
+      // the old quarantine deadlines.
+      await db.update(reflectionRecordSemanticWork).set({
+        nextAttemptAt: QUARANTINE_TIME,
+        updatedAt: QUARANTINE_TIME,
+      }).where(eq(reflectionRecordSemanticWork.recordId, survivor.recordId));
       const semanticWork = beforeDeadline;
       const recoveredStages = new Map<string, string>();
       for (let index = 0; index < recordRefs.length; index += 1) {
@@ -1217,6 +1222,11 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
         )
         .where(eq(reflectionRecords.recordId, survivor.recordId)))
         .toEqual([{ lifecycle: "current", semanticWorkState: "due" }]);
+      const next = await semanticWork.claimNext();
+      expect(next).toMatchObject({ status: "claimed", claim: { recordRef: survivor.recordId } });
+      if (next.status === "claimed") {
+        expect(await semanticWork.pause({ claim: next.claim })).toMatchObject({ status: "accepted" });
+      }
     } finally {
       if (cleanupRecordRefs.length > 0) {
         await db.update(reflectionRecords)
