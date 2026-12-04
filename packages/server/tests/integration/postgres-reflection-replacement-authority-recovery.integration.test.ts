@@ -347,8 +347,17 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
     expect(visitsWithStaleEvidence).toBe(0);
 
     let beforeInstall: (() => Promise<void>) | undefined;
+    let afterInstall: (() => Promise<void>) | undefined;
     const readiness = new DurableRecordSemanticReadiness({
-      coldProof,
+      coldProof: {
+        run: (claim, visit) => coldProof.run(claim, visit),
+        runExactReplacement: (claim, target, visit) => coldProof.runExactReplacement(claim, target,
+          cells => visit({ ...cells, async install(input) {
+            const result = await cells.install(input);
+            if (result === "installed") await afterInstall?.();
+            return result;
+          } })),
+      },
       commitments: searchCommitments,
       repository,
       bindings: createCanonicalSameRoomBindingPorts({
@@ -513,7 +522,7 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
     await db.update(reflectionRecordSemanticWork).set({leaseToken: replacementLease})
       .where(eq(reflectionRecordSemanticWork.recordId, successor.recordRef));
     expect(await peer.runExactReplacement(successor, sharedTarget, unexpectedVisit)).toBe("waiting");
-    const resumed = { ...successor, leaseToken: replacementLease };
+    let resumed = { ...successor, leaseToken: replacementLease };
     expect(await newWorker().runExactReplacement(resumed, sharedTarget, async cells => {
       expect(await cells.get("state", "worker-marker")).toBe(successor.recordRef);
       return "progress";
@@ -542,6 +551,33 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
     expect(await projections.readCurrent(sharedTarget.recordRef)).toBeNull();
     expect(providerCalls).toBe(1);
     await db.update(users).set({disabledAt: null}).where(eq(users.id, identity.ownerId));
+    // Stop the worker after it has applied the real projection CAS, but
+    // before the surrounding transaction can commit. Its expired lease must
+    // roll back that publication as well as the new proof checkpoint.
+    let appliedBeforeExpiry = false;
+    beforeInstall = async () => {
+      await handle.query(`UPDATE reflection_record_semantic_work
+        SET lease_expires_at=clock_timestamp()+interval '2 seconds' WHERE record_id=$1`, [resumed.recordRef]);
+      beforeInstall = undefined;
+    };
+    afterInstall = async () => {
+      appliedBeforeExpiry = true;
+      await handle.query(`SELECT pg_sleep(greatest(0,extract(epoch from
+        (lease_expires_at-clock_timestamp())))::float8 + 0.02)
+        FROM reflection_record_semantic_work WHERE record_id=$1`, [resumed.recordRef]);
+      afterInstall = undefined;
+    };
+    for (let poll = 0; poll < 32 && !appliedBeforeExpiry; poll++) {
+      expect((await prove()).status).toBe("waiting");
+    }
+    expect(appliedBeforeExpiry).toBe(true);
+    expect(await projections.readCurrent(sharedTarget.recordRef)).toBeNull();
+    const expired = resumed;
+    resumed = {...expired, leaseToken: randomUUID()};
+    await db.update(reflectionRecordSemanticWork).set({
+      leaseToken: resumed.leaseToken, leaseExpiresAt: new Date(Date.now() + 600_000),
+    }).where(eq(reflectionRecordSemanticWork.recordId, resumed.recordRef));
+    expect(await coldProof.runExactReplacement(expired, sharedTarget, unexpectedVisit)).toBe("waiting");
     let installed = false;
     for (let poll = 0; poll < 32 && !installed; poll++) {
       const result = await prove();
