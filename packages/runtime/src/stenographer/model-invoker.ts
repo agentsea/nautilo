@@ -1,6 +1,7 @@
 import { HumanMessage, type BaseMessage } from "@langchain/core/messages";
 import {
   invokeChatModelWithFallback,
+  isPreparedContextExceededError,
   MemoryProviderOutcomeUnknownError,
   SurplusOutcomeUnknownError,
   type UsageCallType,
@@ -120,13 +121,14 @@ export function createRoomSideModelInvoker(opts: {
 
 export function mapModelFailure(
   error: unknown,
-): "provider" | "provider_outcome_unknown" | "input_authority_unavailable" | "timeout" | "unknown" {
+): "provider" | "provider_outcome_unknown" | "input_authority_unavailable" | "input_too_large" | "timeout" | "unknown" {
   if (error instanceof StenographerInputAuthorityUnavailableError) {
     return "input_authority_unavailable";
   }
   if (error instanceof SurplusOutcomeUnknownError || error instanceof MemoryProviderOutcomeUnknownError) {
     return "provider_outcome_unknown";
   }
+  if (isPreparedContextExceededError(error)) return "input_too_large";
   const text = error instanceof Error
     ? error.message.toLowerCase()
     : String(error).toLowerCase();
