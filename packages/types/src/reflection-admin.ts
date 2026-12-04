@@ -188,6 +188,8 @@ export const reflectionAdminStatusSchema = z.object({
     capacity: nonNegativeInteger.optional(), unknown: nonNegativeInteger.optional(),
   }).strict().optional(),
   unresolvedProviderOutcomes: nonNegativeInteger.optional(),
+  /** Terminal provider history on sunset Records with no pending publication or reconciliation. */
+  retiredProviderOutcomes: nonNegativeInteger.optional(),
   /** Normal-worker resumptions from a durable saved proposal in this window.
    * Terminal holds are excluded. */
   resumedFromSavedProposal: nonNegativeInteger.optional(),

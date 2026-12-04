@@ -765,6 +765,18 @@ describe("MemoryRecoveryCard", () => {
     expect(view.getByText(/37 with invalid source links · 4 missing current access evidence/)).toBeTruthy();
   });
 
+  test("distinguishes retired provider history from an active Reflection hold", () => {
+    const status = { ...reflectionFixture(), unresolvedProviderOutcomes: 0,
+      providerSucceededResultMissing: 0, retiredProviderOutcomes: 91 };
+    const historical = summarizeReflection(status);
+    expect(historical.state).toBe(summarizeReflection({ ...status, retiredProviderOutcomes: 0 }).state);
+    expect(historical.recovery).toContain("91 retired Reflection jobs retain provider history");
+    const mixed = summarizeReflection({ ...status, unresolvedProviderOutcomes: 1, providerSucceededResultMissing: 1 });
+    expect(mixed.state).toBe("needs_attention");
+    expect(mixed.detail).toContain("1 job has a successful provider call and a missing result");
+    expect(mixed.recovery).toContain("91 retired Reflection jobs");
+  });
+
   test("requires read permission before requesting status", () => {
     capabilities.clear();
     const view = show();

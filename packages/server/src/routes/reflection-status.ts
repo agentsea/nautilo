@@ -63,7 +63,7 @@ export function reflectionStatusRoutes(
   });
   const now = deps.now ?? (() => new Date());
 
-  app.get<{ Querystring: { recovery?: string } }>("/api/admin/reflection-status", async (request, reply) => {
+  app.get<{ Querystring: { recovery?: string; retired?: string } }>("/api/admin/reflection-status", async (request, reply) => {
     if (!(await requireServerSettingsRead(request, reply, hasCapability))) return;
     const includeRecovery = request.query.recovery === "1";
     const until = now();
@@ -76,8 +76,13 @@ export function reflectionStatusRoutes(
         deps.queryAuthorityStatus?.(input),
         includeRecovery ? recoveryDetails(deps.queryRecoveryStatus, input) : undefined,
       ]);
+      // Existing clients validate a strict schema. New clients explicitly
+      // advertise support for the optional historical count on the wire.
+      const { retiredProviderOutcomes, ...compatibleStatus } = ordinaryStatus;
       status = {
-        ...ordinaryStatus,
+        ...compatibleStatus,
+        ...(includeRecovery && request.query.retired === "1" && retiredProviderOutcomes !== undefined
+          ? { retiredProviderOutcomes } : {}),
         ...(recoveryStatus ?? {}),
         ...(protectedAuthority === undefined ? {} : { protectedAuthority }),
       };

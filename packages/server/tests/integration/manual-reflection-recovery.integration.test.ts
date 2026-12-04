@@ -9,6 +9,8 @@ import {
   llmUsageEvents,
   namespaces,
   readReflectionRecoveryDiagnostics,
+  queryReflectionAdminStatus,
+  reflectionRecordAuthorityReconciliations,
   type PostgresJsBridgeExecutor,
   reflectionRecords,
   reflectionRecordPublications,
@@ -22,7 +24,7 @@ import {
 import { bootstrapTestDbInstance } from "@nautilo/db/testing";
 import { PUSH_TOKEN_ENCRYPTION_KEY } from "@nautilo/operator-secrets";
 import { DURABLE_SLEEP_QUARANTINE_RECOVERY_POLICY_VERSION } from "@nautilo/reflection";
-import { reflectionModelOperationId } from "@nautilo/runtime";
+import { disabledReflectionSemanticSchedulerStatus, reflectionModelOperationId } from "@nautilo/runtime";
 import {
   PostgresSemanticWorkStore,
   createHmacRecordSemanticCommitmentPort,
@@ -80,6 +82,87 @@ test("Reflection diagnostics find the last matching wire beyond the driver param
     throw rollbackFixture;
   }).catch((error: unknown) => error);
   expect(rollback).toBe(rollbackFixture);
+});
+
+test("retired provider outcomes remain in a paid family without inflating its active holds", async () => {
+  const rollback = new Error("roll back historical Reflection outcomes");
+  const result = await createPostgresJsCanonicalBridgeConnection(db).transaction(async (tx, executor) => {
+    const current = randomUUID();
+    const retired = randomUUID();
+    const pendingPublication = randomUUID();
+    const pendingAuthority = randomUUID();
+    const ids = [current, retired, pendingPublication, pendingAuthority];
+    const now = new Date("1971-01-02T00:00:00Z");
+    const binding = {
+      version: 1, kind: "service", role: "memoryReflection", modelId: "openai:fixture",
+      inputCommitment: `hmac-sha256:${randomBytes(32).toString("base64url")}`,
+    } as const;
+    const [operator] = await tx.insert(users).values({
+      name: "Reflection history", email: `reflection-history-${current}@integration.test`,
+      handle: `history_${current.slice(0, 8)}`,
+    }).returning({ id: users.id });
+    if (!operator) throw new Error("missing test operator");
+    await tx.insert(reflectionRecords).values(ids.map(recordId => ({
+      recordId, lifecycle: recordId === current ? "current" as const : "sunset" as const,
+      structuralHeight: 0, producerPolicyVersion: "test", processingGeneration: recordId === retired ? 2 : 1,
+    })));
+    const terminalWork = (recordId: string): typeof reflectionRecordSemanticWork.$inferInsert => ({
+      recordId, generation: 1, completedGeneration: 1, changeReason: "created",
+      stage: "organization", state: "complete", acceptedModelBindingGeneration: 1,
+      acceptedModelBinding: binding, completionOutcome: "provider_outcome_unknown",
+      startedAt: now, completedAt: now, dueSince: now, createdAt: now, updatedAt: now,
+    });
+    const readStatus = () => queryReflectionAdminStatus({
+      now, since: now, until: now, scheduler: disabledReflectionSemanticSchedulerStatus(), includeRecovery: true,
+    }, tx);
+    const baseline = await readStatus();
+    await tx.insert(reflectionRecordSemanticWork).values(terminalWork(retired));
+    expect(await readStatus()).toMatchObject({
+      health: baseline.health, unresolvedProviderOutcomes: baseline.unresolvedProviderOutcomes,
+      retiredProviderOutcomes: (baseline.retiredProviderOutcomes ?? 0) + 1,
+    });
+    const request = () => requestManualReflectionRecovery({
+      db: tx, executor, now: new Date(now.getTime() + 1), observedThrough: now, authorizedBy: operator.id, modelId: binding.modelId,
+    });
+    expect(await request()).toMatchObject({ queued: 0, held: 0 });
+    await tx.insert(reflectionRecordSemanticWork).values(terminalWork(current));
+    expect(await request()).toMatchObject({ queued: 0, held: 1 });
+    await tx.insert(reflectionRecordSemanticWork).values([pendingPublication, pendingAuthority].map(terminalWork));
+    await tx.insert(reflectionRecordPublications).values({
+      publicationId: randomUUID(), recordId: pendingPublication, representation: "protected", representationGeneration: 1,
+      requestCommitment: new Uint8Array(32).fill(7), publicationBindingRef: randomUUID(), state: "reserved",
+    });
+    await tx.insert(reflectionRecordAuthorityReconciliations).values({
+      reconciliationId: randomUUID(), recordId: pendingAuthority, expectedProjectionGeneration: 1,
+      sourceChangeGeneration: 1, state: "pending", nextAttemptAt: now,
+    });
+    const operationId = reflectionModelOperationId(binding, "primary");
+    const charge = { id: llmUsageEvents.id, cost: llmUsageEvents.actualCostUsd, providerRequestId: llmUsageEvents.providerRequestId };
+    const [receipt] = await tx.insert(llmUsageEvents).values({
+      callType: "room_reflection", model: binding.modelId, provider: "openai", fundingKind: "service",
+      providerRoute: "openai", endpoint: "/v1/responses", attemptOutcome: "succeeded", costState: "actual",
+      actualCostUsd: "0.01", providerRequestId: randomUUID(), metadata: { operationId },
+    }).returning(charge);
+    if (!receipt) throw new Error("missing fixture charge");
+    expect(await readStatus()).toMatchObject({
+      unresolvedProviderOutcomes: (baseline.unresolvedProviderOutcomes ?? 0) + 3,
+      retiredProviderOutcomes: (baseline.retiredProviderOutcomes ?? 0) + 1, health: "degraded",
+    });
+    const evidence = await readReflectionRecoveryDiagnostics({ since: now, until: now,
+      operationIds: b => b.inputCommitment === binding.inputCommitment ? [operationId] : [],
+    }, tx);
+    expect(evidence.providerSucceededResultMissing).toBe(3);
+    expect(await request()).toMatchObject({ queued: 0, held: 3 });
+    expect(await tx.select(charge).from(llmUsageEvents).where(eq(llmUsageEvents.id, receipt.id))).toEqual([receipt]);
+    const rows = await tx.select().from(reflectionRecordSemanticWork).where(inArray(reflectionRecordSemanticWork.recordId, ids));
+    expect(rows).toHaveLength(4);
+    for (const row of rows) {
+      expect(row).toMatchObject({ state: "complete", generation: 1, completionOutcome: "provider_outcome_unknown",
+        manualRecoveryId: null, acceptedModelBinding: binding });
+    }
+    throw rollback;
+  }, { isolationLevel: "read committed" }).catch((error: unknown) => error);
+  expect(result).toBe(rollback);
 });
 
 test("manual Reflection recovery queues each observed service hold once and retains unsafe or Human work", async () => {

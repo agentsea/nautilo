@@ -4746,7 +4746,7 @@ export class NautiloApiClient {
     reflectionStatus: {
       get: async (options?: { includeRecovery?: boolean; signal?: AbortSignal }): Promise<ReflectionAdminStatus> => {
         return this.request<ReflectionAdminStatus>({
-          path: `/api/admin/reflection-status${options?.includeRecovery ? "?recovery=1" : ""}`,
+          path: `/api/admin/reflection-status${options?.includeRecovery ? "?recovery=1&retired=1" : ""}`,
           schema: reflectionAdminStatusSchema,
           ...(options?.signal === undefined ? {} : { signal: options.signal }),
           defaultErrorPrefix: "GET /api/admin/reflection-status",

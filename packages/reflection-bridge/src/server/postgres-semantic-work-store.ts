@@ -1447,7 +1447,16 @@ export class PostgresSemanticWorkStore
           queued += 1;
         }
       }
-      return pageResult({ queued, held: candidates.length - queued });
+      // Membership above still fences the entire paid operation. Report a
+      // settled sunset only as history once its full family was locked.
+      const retired = held.filter(row => row.state === "complete"
+        && row.completion_outcome === "provider_outcome_unknown"
+        && row.completed_generation === row.generation
+        && row.lease_token === null
+        && row.organizer_proposal_checkpoint === null
+        && row.lifecycle === "sunset"
+        && !unsafeRecords.has(row.record_id)).length;
+      return pageResult({ queued, held: candidates.length - queued - retired });
     }, { isolationLevel: "read committed" });
   }
 

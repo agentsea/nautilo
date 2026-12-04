@@ -6,6 +6,7 @@ import { asc, desc, isNotNull, sql } from "drizzle-orm";
 import type { DirectDatabase } from "../config/direct-database";
 import { getSharedDirectDb } from "../config/database";
 import { reflectionRecordSemanticWork } from "../schema/reflection-records";
+import { retiredReflectionProviderOutcomeSql } from "./reflection-recovery-diagnostics";
 
 const DELAYED_OVERDUE_MS = 60_000;
 const DEGRADED_OVERDUE_MS = 5 * 60_000;
@@ -20,6 +21,7 @@ interface SummaryRow {
   deferred: number | string;
   complete: number | string;
   unresolved_provider_outcomes: number | string;
+  retired_provider_outcomes: number | string;
   quarantined: number | string;
   recovery_eligible: number | string;
   maximum_recovery_round: number | string;
@@ -152,14 +154,14 @@ export async function queryReflectionAdminStatus(
     scheduler: ReflectionSemanticSchedulerStatus;
     includeRecovery?: boolean;
   }>,
-  db: DirectDatabase = getSharedDirectDb(),
+  db: Pick<DirectDatabase, "select" | "execute"> = getSharedDirectDb(),
 ): Promise<ReflectionAdminStatus> {
   const now = input.now.toISOString();
   const since = input.since.toISOString();
   const until = input.until.toISOString();
   const summaryRows = rows<SummaryRow>(await db.execute(sql`
     WITH work AS (
-      SELECT * FROM reflection_record_semantic_work
+      SELECT *, ${retiredReflectionProviderOutcomeSql()} AS retired_provider_outcome FROM reflection_record_semantic_work
     ), projection AS (
       SELECT
         count(*) FILTER (
@@ -206,8 +208,9 @@ export async function queryReflectionAdminStatus(
       count(*) FILTER (WHERE state = 'deferred')::integer AS deferred,
       count(*) FILTER (WHERE state = 'complete')::integer AS complete,
       count(*) FILTER (
-        WHERE completion_outcome = 'provider_outcome_unknown'
+        WHERE completion_outcome = 'provider_outcome_unknown' AND NOT retired_provider_outcome
       )::integer AS unresolved_provider_outcomes,
+      count(*) FILTER (WHERE retired_provider_outcome)::integer AS retired_provider_outcomes,
       count(*) FILTER (WHERE state = 'quarantined')::integer AS quarantined,
       count(*) FILTER (
         WHERE state = 'quarantined' AND recover_after <= ${now}
@@ -267,7 +270,7 @@ export async function queryReflectionAdminStatus(
   `));
   const summary: SummaryRow = summaryRows[0] ?? {
     total_records: 0, backlog: 0, due: 0, claimed: 0, checkpointed: 0,
-    deferred: 0, complete: 0, unresolved_provider_outcomes: 0, quarantined: 0, recovery_eligible: 0,
+    deferred: 0, complete: 0, unresolved_provider_outcomes: 0, retired_provider_outcomes: 0, quarantined: 0, recovery_eligible: 0,
     maximum_recovery_round: 0, stale_leases: 0,
     maximum_attempts: 0, current_parent_violations: 0,
     oldest_overdue_at: null, authority_projection: 0,
@@ -328,7 +331,10 @@ export async function queryReflectionAdminStatus(
     window: { since: input.since.toISOString(), until: input.until.toISOString() },
     health: scheduler.state === "pressure_paused" ? "degraded" : durableHealth,
     scheduler,
-    ...(input.includeRecovery === true ? { unresolvedProviderOutcomes: count(summary.unresolved_provider_outcomes) } : {}),
+    ...(input.includeRecovery === true ? {
+      unresolvedProviderOutcomes: count(summary.unresolved_provider_outcomes),
+      retiredProviderOutcomes: count(summary.retired_provider_outcomes),
+    } : {}),
     current,
     stages: {
       authorityProjection: count(summary.authority_projection),

@@ -1,8 +1,11 @@
-import { and, asc, count, eq, gt, gte, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, count, eq, gt, gte, isNull, lte, ne, not, notExists, exists, or, sql } from "drizzle-orm";
+import { QueryBuilder } from "drizzle-orm/pg-core";
 import { parseMemoryOperationBinding, type MemoryOperationBinding } from "@nautilo/types";
 import { getSharedDirectDb, type DirectDatabase } from "../config/direct-database";
 import { llmUsageEvents } from "../schema/llm-usage";
-import { reflectionRecordSemanticWork } from "../schema/reflection-records";
+import {
+  reflectionRecordAuthorityReconciliations, reflectionRecordPublications, reflectionRecords, reflectionRecordSemanticWork,
+} from "../schema/reflection-records";
 
 type ServiceBinding = Extract<MemoryOperationBinding, { kind: "service" }>;
 type QueryDb = Pick<DirectDatabase, "select">;
@@ -22,6 +25,30 @@ export type ReflectionRecoveryDiagnostics = Readonly<{
     unknown: number;
   };
 }>;
+
+/** Reporting only. Keep retired members in the paid operation's recovery family. */
+export function retiredReflectionProviderOutcomeSql() {
+  const qb = new QueryBuilder();
+  const work = reflectionRecordSemanticWork;
+  const publication = reflectionRecordPublications;
+  const reconciliation = reflectionRecordAuthorityReconciliations;
+  return sql<boolean>`(${and(
+    eq(work.state, "complete"),
+    eq(work.completionOutcome, "provider_outcome_unknown"),
+    eq(work.completedGeneration, work.generation),
+    isNull(work.leaseToken),
+    isNull(work.organizerProposalCheckpoint),
+    exists(qb.select({ id: reflectionRecords.recordId }).from(reflectionRecords).where(and(
+      eq(reflectionRecords.recordId, work.recordId), eq(reflectionRecords.lifecycle, "sunset"),
+    ))),
+    notExists(qb.select({ id: publication.recordId }).from(publication).where(and(
+      eq(publication.recordId, work.recordId), ne(publication.state, "complete"),
+    ))),
+    notExists(qb.select({ id: reconciliation.recordId }).from(reconciliation).where(and(
+      eq(reconciliation.recordId, work.recordId), ne(reconciliation.state, "complete"),
+    ))),
+  )}) is true`;
+}
 
 function serviceBinding(value: unknown): ServiceBinding | null {
   try {
@@ -88,6 +115,7 @@ export async function readReflectionRecoveryDiagnostics(
       binding: reflectionRecordSemanticWork.acceptedModelBinding,
     }).from(reflectionRecordSemanticWork).where(and(
       eq(reflectionRecordSemanticWork.state, "complete"),
+      not(retiredReflectionProviderOutcomeSql()),
       eq(reflectionRecordSemanticWork.completionOutcome, "provider_outcome_unknown"),
       eq(reflectionRecordSemanticWork.acceptedModelBindingGeneration, reflectionRecordSemanticWork.generation),
       afterRecordId === null ? undefined : gt(reflectionRecordSemanticWork.recordId, afterRecordId),

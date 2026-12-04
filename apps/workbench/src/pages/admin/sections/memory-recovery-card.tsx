@@ -133,13 +133,16 @@ export function summarizeStenographer(status: StenographerAdminStatus): Recovery
 
 export function summarizeReflection(status: ReflectionAdminStatus): RecoverySummary {
   const summary = reflectionHealth(status);
-  if (status.providerSucceededResultMissing !== undefined) return summary;
   const held = status.unresolvedProviderOutcomes;
-  return {
+  const result: RecoverySummary = status.providerSucceededResultMissing !== undefined ? summary : {
     ...summary,
     ...(held && { state: "needs_attention", detail: `${held.toLocaleString()} Reflection ${held === 1 ? "job is" : "jobs are"} held pending provider reconciliation.` }),
     recovery: "Detailed recovery evidence is unavailable.",
   };
+  const retired = status.retiredProviderOutcomes ?? 0;
+  if (retired === 0) return result;
+  const history = `${retired.toLocaleString()} retired Reflection ${retired === 1 ? "job retains" : "jobs retain"} provider history. No retry is needed for retired jobs.`;
+  return { ...result, recovery: [result.recovery, history].filter(Boolean).join(" ") };
 }
 
 function reflectionHealth(status: ReflectionAdminStatus): RecoverySummary {
