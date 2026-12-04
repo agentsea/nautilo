@@ -17,6 +17,8 @@ import { executeTypedRecordProductQuery, recordProductTypedDb as db, verifyRecor
 
 const PAGE = 256;
 const RETENTION_MS = 24 * 60 * 60 * 1000;
+const IDLE_REPLACEMENT_PROBE_MS = 60_000;
+const RESUME_READSET_SAMPLE = 32;
 
 class LostClaim extends Error {}
 
@@ -351,9 +353,29 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
             return "installed";
           },
         };
+        // A paused replacement can have many peers installing the same prerequisites.
+        // Reject an already-stale sample before spending another slice on it. A matching
+        // sample grants nothing. Installation must still recheck the complete inventory.
+        const staleOnResume = async () => {
+          if (!delegated || !prior) return false;
+          const remainingRetention = Number(prior.expires) - Date.now();
+          if (remainingRetention <= 0 || remainingRetention > RETENTION_MS - IDLE_REPLACEMENT_PROBE_MS) return false;
+          const page = await executeTypedRecordProductQuery(tx, db.select({ key: table.cellKey, value: table.sealedValue })
+            .from(table).where(and(scope, eq(table.kind, "readset")))
+            .orderBy(asc(table.cellKey)).limit(RESUME_READSET_SAMPLE));
+          if (!page.length) return false;
+          const cursor = await cells.get<{refresh: string | null}>("state", "cursor");
+          const receipts = await Promise.all(page.map(async row =>
+            await decode("readset", row.cell_key, row.sealed_value) as Pick<ColdProofObservation, "recordRef" | "stamp">));
+          // A successful historical installation changes its own access stamp. The
+          // next traversal step checks its immutable stamp and refreshes the receipt.
+          const sampled = receipts.filter(receipt => receipt.recordRef !== cursor?.refresh);
+          const stamps = await readColdProofRecordStamps(tx, sampled.map(receipt => receipt.recordRef));
+          return sampled.some(receipt => stamps.get(receipt.recordRef)?.stamp !== receipt.stamp);
+        };
         let result;
         try {
-          result = await visit(cells);
+          result = await staleOnResume() ? "changed" : await visit(cells);
         } catch (error) {
           if (!(error instanceof InvalidColdProofCell)) throw error;
           result = "changed" as const;

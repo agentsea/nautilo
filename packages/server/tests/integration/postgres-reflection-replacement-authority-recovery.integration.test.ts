@@ -218,30 +218,6 @@ test("a live parent cold-proves a large exact successor without reviving its qua
       { recordRef: retiredRef, relation: "resolves" },
     );
 
-    expect(await projections.installInitialClosure({
-      recordRef: currentRef,
-      closureGeneration: 1,
-      terminalAuthorityLeafHandles: [identity.namespaceId],
-    })).toBe("installed");
-    expect(await projections.applyProjectionCas({
-      recordRef: currentRef,
-      expectedProjectionGeneration: 1,
-      sourceChangeGeneration: 1,
-      terminalAuthorityLeafHandles: [identity.namespaceId],
-      audienceSetCommitment: authorityCommitments.commitSet([{
-        humanRefs: [identity.humanActorId],
-        includesPublicBoundary: false,
-      }]),
-      alternatives: [{
-        accessNamespaceId: identity.namespaceId,
-        includesPublicBoundary: false,
-        alternativeCommitment: authorityCommitments.commitAlternative({
-          humanRefs: [identity.humanActorId],
-          includesPublicBoundary: false,
-        }),
-      }],
-    })).toBe("applied");
-
     const parentLease = randomUUID();
     await db.insert(reflectionRecordSemanticWork).values({
       recordId: parentRef,
@@ -279,17 +255,75 @@ test("a live parent cold-proves a large exact successor without reviving its qua
     const accessAudiences = createCanonicalRecordAccessAudience({ db });
     const searchCommitments = createHmacRecordSearchCommitmentPort(key);
     const eligibility = new ProjectedAuthorityEligibility({ projections, accessAudiences });
+    const coldProof = new PostgresColdAuthorityProof({
+      handle,
+      selection,
+      key,
+      commitments: authorityCommitments,
+      sourceFingerprints: {
+        memory: () => { throw new Error("unexpected Memory source"); },
+        profileSoul: () => { throw new Error("unexpected profile source"); },
+      },
+    });
+    const target = { recordRef: replacementRef, processingGeneration: 1 };
+    const ageCheckpoint = () => handle.query(
+      `UPDATE reflection_record_cold_proof_cells
+       SET expires_at = statement_timestamp() + interval '23 hours'
+       WHERE root_record_id = $1 AND generation = 1 AND kind = 'state' AND cell_key = 'manifest'`,
+      [parentRef],
+    );
+    expect(await coldProof.runExactReplacement(parentClaim, target, async cells => {
+      const observed = await cells.observe(currentRef);
+      if (!observed) throw new Error("fixture record missing");
+      await cells.set("observation", currentRef, observed);
+      return "progress";
+    })).toBe("progress");
+    await ageCheckpoint();
+    expect(await coldProof.runExactReplacement(parentClaim, target, async cells => {
+      // A historical installation refreshes exactly one observed access stamp on the next visit.
+      await cells.set("state", "cursor", { refresh: currentRef });
+      return "progress";
+    })).toBe("progress");
+
+    expect(await projections.installInitialClosure({
+      recordRef: currentRef,
+      closureGeneration: 1,
+      terminalAuthorityLeafHandles: [identity.namespaceId],
+    })).toBe("installed");
+    expect(await projections.applyProjectionCas({
+      recordRef: currentRef,
+      expectedProjectionGeneration: 1,
+      sourceChangeGeneration: 1,
+      terminalAuthorityLeafHandles: [identity.namespaceId],
+      audienceSetCommitment: authorityCommitments.commitSet([{
+        humanRefs: [identity.humanActorId],
+        includesPublicBoundary: false,
+      }]),
+      alternatives: [{
+        accessNamespaceId: identity.namespaceId,
+        includesPublicBoundary: false,
+        alternativeCommitment: authorityCommitments.commitAlternative({
+          humanRefs: [identity.humanActorId],
+          includesPublicBoundary: false,
+        }),
+      }],
+    })).toBe("applied");
+
+    await ageCheckpoint();
+    expect(await coldProof.runExactReplacement(parentClaim, target, async cells => {
+      await cells.set("state", "cursor", { refresh: null });
+      return "progress";
+    })).toBe("progress");
+    await ageCheckpoint();
+    let visitsWithStaleEvidence = 0;
+    expect(await coldProof.runExactReplacement(parentClaim, target, async () => {
+      visitsWithStaleEvidence++;
+      return "progress";
+    })).toBe("changed");
+    expect(visitsWithStaleEvidence).toBe(0);
+
     const readiness = new DurableRecordSemanticReadiness({
-      coldProof: new PostgresColdAuthorityProof({
-        handle,
-        selection,
-        key,
-        commitments: authorityCommitments,
-        sourceFingerprints: {
-          memory: () => { throw new Error("unexpected Memory source"); },
-          profileSoul: () => { throw new Error("unexpected profile source"); },
-        },
-      }),
+      coldProof,
       commitments: searchCommitments,
       repository,
       bindings: createCanonicalSameRoomBindingPorts({
