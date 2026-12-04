@@ -78,6 +78,16 @@ describe("MemoryRecoveryCard", () => {
     expect(summarizeMemory({ ...status, heldTurns: { sourceChanged: 0, inputTooLarge: 0 } }).state)
       .toBe(summarizeMemory(status).state);
   });
+  test("a previously successful reviewer is healthy between reviews while real holds stay visible", () => {
+    const fixture = memoryFixture();
+    const idle = { ...fixture, health: "waiting" as const, current: { ...fixture.current, accumulating: 19 } };
+    expect(summarizeMemory(idle).state).toBe("healthy");
+    expect(summarizeMemory({ ...idle, lastSuccessfulReviewAt: null }).state).toBe("waiting");
+    expect(summarizeMemory({ ...idle, encryption: { ...idle.encryption, available: false } }).state).toBe("waiting");
+    expect(summarizeMemory({ ...idle, current: { ...idle.current, due: 1 } }).state).toBe("catching_up");
+    expect(summarizeMemory({ ...idle, current: { ...idle.current, blocked: 1 } }).state).toBe("needs_attention");
+    expect(summarizeMemory({ ...idle, heldTurns: { sourceChanged: 1, inputTooLarge: 0 } }).state).toBe("needs_attention");
+  });
   test("shows a server-wide read-only summary without Room, job, or model controls", async () => {
     const view = show();
     await waitFor(() => expect(view.getByTestId("memory-recovery-summary")).toBeTruthy());

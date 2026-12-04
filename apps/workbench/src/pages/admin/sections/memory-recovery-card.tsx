@@ -219,6 +219,10 @@ export function summarizeMemory(status: MemoryAdminStatus): RecoverySummary {
   }
   const active = memoryActiveWork(status);
   if (active > 0) return { state: "catching_up", detail: "Memory review or follow-up work is queued, retrying, or processing automatically." };
+  if (status.current.accumulating > 0 && status.trackedSince !== null && status.lastSuccessfulReviewAt !== null
+    && (status.health === "waiting" || status.health === "healthy")) {
+    return { state: "healthy", detail: "Memory reviews are caught up. New conversation is accumulating for the next review." };
+  }
   if (status.current.accumulating > 0 || status.trackedSince === null || status.health === "waiting") {
     return { state: "waiting", detail: "Healthy and waiting for enough eligible conversation to review." };
   }
