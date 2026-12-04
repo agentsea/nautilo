@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { EmbeddingWithProvenanceV1 } from "@nautilo/types";
 import type { DurableModelExposureDependency } from "@nautilo/reflection/durable";
+import { EmbeddingProviderError } from "../store/embeddings";
 import type { MemoryDetail, MemoryResult } from "../store/memory-store";
 
 export type MemoryReviewAction = "save" | "replace" | "promote" | "remove";
@@ -83,6 +84,7 @@ function cosine(a: readonly number[], b: readonly number[]): number {
 async function storageRead<T>(read: () => Promise<T>): Promise<T> {
   try { return await read(); } catch (error) {
     if (error instanceof MemoryReviewError) throw error;
+    if (error instanceof EmbeddingProviderError) throw new MemoryReviewError("embedding_failed");
     throw new MemoryReviewError("storage_failed");
   }
 }
