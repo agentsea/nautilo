@@ -139,6 +139,18 @@ export function summarizeReflection(status: ReflectionAdminStatus): RecoverySumm
     ...(held && { state: "needs_attention", detail: `${held.toLocaleString()} Reflection ${held === 1 ? "job is" : "jobs are"} held pending provider reconciliation.` }),
     recovery: "Detailed recovery evidence is unavailable.",
   };
+  const reasons = status.assessmentReasons;
+  if (reasons) {
+    const count = (n: number) => (reasons.limited ? "at least " : "") + n.toLocaleString();
+    const evidence = [
+      reasons.disabledSourceOwner && `${count(reasons.disabledSourceOwner)} with a disabled source owner`,
+      reasons.incompleteSourceExposure && `${count(reasons.incompleteSourceExposure)} whose source has incomplete memory-access history`,
+      reasons.requiresOrganizer && `${count(reasons.requiresOrganizer)} requiring a decision involving other records`,
+    ].filter(Boolean).join(", ");
+    const stale = reasons.staleAfterDependencyLoss ?? 0;
+    if (stale) result.detail += ` ${stale.toLocaleString()} held ${stale === 1 ? "job belongs" : "jobs belong"} to stale records that lost a dependency.`;
+    if (evidence) result.detail += ` Current holds include ${evidence}.`;
+  }
   const retired = status.retiredProviderOutcomes ?? 0;
   if (retired === 0) return result;
   const history = `${retired.toLocaleString()} retired Reflection ${retired === 1 ? "job retains" : "jobs retain"} provider history. No retry is needed for retired jobs.`;

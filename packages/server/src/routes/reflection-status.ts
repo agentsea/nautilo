@@ -25,6 +25,7 @@ export interface ReflectionStatusRoutesDeps {
   queryRecoveryStatus?: (
     input: ReflectionStatusQueryInput,
   ) => Promise<Pick<ReflectionAdminStatus, "providerSucceededResultMissing" | "resumedFromSavedProposal" | "quarantinedByReason">>;
+  queryAssessmentReasons?: () => Promise<NonNullable<ReflectionAdminStatus["assessmentReasons"]>>;
   queryAuthorityStatus?: (
     input: ReflectionStatusQueryInput,
   ) => Promise<ReflectionProtectedAuthorityStatus>;
@@ -63,7 +64,7 @@ export function reflectionStatusRoutes(
   });
   const now = deps.now ?? (() => new Date());
 
-  app.get<{ Querystring: { recovery?: string; retired?: string } }>("/api/admin/reflection-status", async (request, reply) => {
+  app.get<{ Querystring: { recovery?: string; retired?: string; assessment?: string } }>("/api/admin/reflection-status", async (request, reply) => {
     if (!(await requireServerSettingsRead(request, reply, hasCapability))) return;
     const includeRecovery = request.query.recovery === "1";
     const until = now();
@@ -71,19 +72,22 @@ export function reflectionStatusRoutes(
     let status: ReflectionAdminStatus;
     try {
       const input = { now: until, since, until };
-      const [ordinaryStatus, protectedAuthority, recoveryStatus] = await Promise.all([
+      const [ordinaryStatus, protectedAuthority, recoveryStatus, assessmentReasons] = await Promise.all([
         deps.queryStatus({ ...input, ...(includeRecovery ? { includeRecovery } : {}) }),
         deps.queryAuthorityStatus?.(input),
         includeRecovery ? recoveryDetails(deps.queryRecoveryStatus, input) : undefined,
+        includeRecovery && request.query.assessment === "1" && deps.queryAssessmentReasons
+          ? assessmentDetails(deps.queryAssessmentReasons) : undefined,
       ]);
       // Existing clients validate a strict schema. New clients explicitly
       // advertise support for the optional historical count on the wire.
-      const { retiredProviderOutcomes, ...compatibleStatus } = ordinaryStatus;
+      const { retiredProviderOutcomes, assessmentReasons: _unused, ...compatibleStatus } = ordinaryStatus;
       status = {
         ...compatibleStatus,
         ...(includeRecovery && request.query.retired === "1" && retiredProviderOutcomes !== undefined
           ? { retiredProviderOutcomes } : {}),
         ...(recoveryStatus ?? {}),
+        ...(assessmentReasons === undefined ? {} : { assessmentReasons }),
         ...(protectedAuthority === undefined ? {} : { protectedAuthority }),
       };
     } catch (error) {
@@ -124,6 +128,17 @@ async function recoveryDetails(
   } catch {
     logError("[reflection-status] supplemental recovery details unavailable", {
       failureCode: "reflection_recovery_diagnostics_unavailable",
+    });
+    return undefined;
+  }
+}
+
+async function assessmentDetails(query: NonNullable<ReflectionStatusRoutesDeps["queryAssessmentReasons"]>) {
+  try {
+    return reflectionAdminStatusSchema.shape.assessmentReasons.unwrap().parse(await query());
+  } catch {
+    logError("[reflection-status] assessment reasons unavailable", {
+      failureCode: "reflection_assessment_reasons_unavailable",
     });
     return undefined;
   }

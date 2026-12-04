@@ -173,6 +173,35 @@ describe("GET /api/admin/reflection-status", () => {
     } finally { await server.close(); }
   });
 
+  test("negotiates assessment reasons independently and isolates diagnostic errors", async () => {
+    const reasons = { disabledSourceOwner: 2, incompleteSourceExposure: 1, requiresOrganizer: 0, limited: false };
+    let fail = false;
+    const query = mock(async () => {
+      if (fail) throw Error("unavailable");
+      return reasons;
+    });
+    const server = Fastify();
+    server.decorateRequest("sessionUserId", null);
+    server.addHook("preHandler", async request => { request.sessionUserId = "owner"; });
+    reflectionStatusRoutes(server, {
+      queryStatus: async () => fixture(), hasCapability: async () => true, queryAssessmentReasons: query,
+    });
+    try {
+      for (const suffix of ["?assessment=1", "?recovery=1&retired=1"]) {
+        const response = await server.inject({ method: "GET", url: "/api/admin/reflection-status" + suffix });
+        expect(response.json()).not.toHaveProperty("assessmentReasons");
+      }
+      expect(query).not.toHaveBeenCalled();
+      const url = "/api/admin/reflection-status?recovery=1&assessment=1";
+      const extended = await server.inject({ method: "GET", url });
+      expect(reflectionAdminStatusSchema.parse(extended.json()).assessmentReasons).toEqual(reasons);
+      fail = true;
+      const response = await server.inject({ method: "GET", url });
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).not.toHaveProperty("assessmentReasons");
+    } finally { await server.close(); }
+  });
+
   test("preserves canonical health and hold counts when optional recovery evidence fails", async () => {
     const server = Fastify();
     server.decorateRequest("sessionUserId", null);

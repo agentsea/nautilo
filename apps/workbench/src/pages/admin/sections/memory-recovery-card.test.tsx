@@ -759,6 +759,16 @@ describe("MemoryRecoveryCard", () => {
     expect(summarizeReflection({ ...status, providerSucceededResultMissing: 0 }).detail).not.toContain("without a model call");
   });
 
+  test("explains current held sources and distinguishes lower bounds", () => {
+    const reason = { disabledSourceOwner: 2, incompleteSourceExposure: 1, requiresOrganizer: 0, staleAfterDependencyLoss: 91, limited: true };
+    const status = { ...reflectionFixture(), providerSucceededResultMissing: 3, assessmentReasons: reason };
+    expect(summarizeReflection(status).detail).toContain("91 held jobs belong to stale records that lost a dependency");
+    expect(summarizeReflection(status).detail).toContain("at least 2 with a disabled source owner");
+    expect(summarizeReflection(status).detail).toContain("at least 1 whose source has incomplete memory-access history");
+    expect(summarizeReflection(status).detail).not.toContain("requiring a decision");
+    expect(summarizeReflection({ ...status, assessmentReasons: { ...reason, limited: false } }).detail).not.toContain("at least");
+  });
+
   test("retains the canonical Reflection hold count when its detailed evidence is unavailable", async () => {
     getReflection.mockImplementation(async () => ({ ...reflectionFixture(), unresolvedProviderOutcomes: 3 }));
     const view = show();

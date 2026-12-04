@@ -688,6 +688,7 @@ import {
   queryStenographerAdminStatus,
   queryReflectionAdminStatus,
   readReflectionRecoveryDiagnostics,
+  readReflectionAssessmentReasons,
   getAccountSecurityRowByUserId,
   acquireEncryptionConsumptionFence,
   getEncryptionTransitionPolicy,
@@ -2803,6 +2804,7 @@ export async function createApp(options?: CreateAppOptions) {
             REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.scanIntervalMilliseconds,
           ),
       }, getServerDirectDb()),
+    queryAssessmentReasons: () => readReflectionAssessmentReasons(getServerDirectDb()),
     queryRecoveryStatus: async (input) => {
       const diagnostics = await readReflectionRecoveryDiagnostics({
         ...input,
