@@ -70,6 +70,8 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
   let humanActorId: string | undefined;
   let accessRoomId: string | undefined;
   let namespaceId: string | undefined;
+  const materializedNamespace = randomUUID();
+  const materializedRoom = randomUUID();
   let sessionId: string | undefined;
   let messageId: number | undefined;
 
@@ -286,6 +288,14 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
       return "progress";
     })).toBe("progress");
 
+    // Production may materialize an equivalent audience in a different
+    // access Room. Both the original and the new room must be checked.
+    await db.insert(namespaces).values({id: materializedNamespace, scope: "integration", label: prefix});
+    await db.insert(rooms).values({
+      id: materializedRoom, namespaceId: materializedNamespace, ownerId: identity.ownerId,
+      type: "shared", kind: "access", label: prefix, graphThreadId: `${prefix}:materialized`,
+      humanActorIds: [identity.humanActorId],
+    });
     expect(await projections.installInitialClosure({
       recordRef: currentRef,
       closureGeneration: 1,
@@ -301,7 +311,7 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
         includesPublicBoundary: false,
       }]),
       alternatives: [{
-        accessNamespaceId: identity.namespaceId,
+        accessNamespaceId: materializedNamespace,
         includesPublicBoundary: false,
         alternativeCommitment: authorityCommitments.commitAlternative({
           humanRefs: [identity.humanActorId],
@@ -634,6 +644,8 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
     if (sessionId !== undefined) {
       await db.delete(sessions).where(eq(sessions.id, sessionId));
     }
+    await db.delete(rooms).where(eq(rooms.id, materializedRoom));
+    await db.delete(namespaces).where(eq(namespaces.id, materializedNamespace));
     if (accessRoomId !== undefined) {
       await db.delete(rooms).where(eq(rooms.id, accessRoomId));
     }
