@@ -13,6 +13,12 @@ Keep ordinary recovery on the existing **Recover all memory** button. Offer **Re
 3. In one transaction, lock the turn and relevant authority rows and recheck those conditions. A stale preview returns an updated count and requires a fresh decision. Concurrent confirmations of an already committed retirement return the original receipt.
 4. Record the operator, timestamp, reason, policy version, turn generation, source-set commitment and disablement versions in the restricted audit trail. The transition preserves existing messages, review effects, billing and coverage under their ordinary retention rules.
 
+## Data and authorization
+
+Store a retirement receipt separately from a successful review receipt. Give each turn generation at most one retirement receipt. Store a bounded preview with an opaque ID, the acting administrator, its expiration and the exact candidate generations. Verify the server permission for retiring Memory work at preview and confirmation. A successful request to recover Memory grants no retirement permission.
+
+The account row currently stores `disabled_at`. Add a monotonic account-state revision, incremented in the existing enable and disable transactions, so an enable followed by another disable invalidates an old preview even if timestamps coincide. Build the source-set commitment from the original message IDs, authoritative revision metadata and source-owner identities. A turn whose exact original membership or revisions cannot be established from metadata stays on hold. Keep message bodies and the account's free-text disable reason out of previews, receipts and logs.
+
 ## Scheduling and status
 
 The scheduler stops claiming the retired generation. It can select a later eligible turn in the same scope once it proves that the new input excludes the retired messages. The dashboard reports a separate **Retired for disabled owner** count. Retiring work creates no Memory, coverage receipt or successful-review count.
@@ -26,3 +32,4 @@ Re-enabling an account preserves the retirement receipt. A later explicit recove
 - Keep mixed-owner, missing-owner, unresolved-payment and pending-publication turns visible. A later eligible turn in the same scope can complete without including any retired source.
 - Restore an owner, run recovery explicitly and verify that fresh evidence and funding are required. Assert one publication at most, no duplicate charge and no retroactive coverage.
 - Verify dashboard counts and audit access through the API and Workbench. Test a deployment with an older worker present and prove the rollout gate prevents an incompatible claim.
+- Deny a preview or confirmation without the required permission. Reject expired previews and previews issued to another administrator. Enabling and disabling the same owner between preview and confirmation invalidates the preview even when both operations share a timestamp.
