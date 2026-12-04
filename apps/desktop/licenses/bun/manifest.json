@@ -1,6 +1,6 @@
 {
-  "version": "1.4.4",
-  "sourceRevision": "38afee6c84fcf48c0edb2466aa4b27d287a59c30",
-  "sourceUrl": "https://raw.githubusercontent.com/oven-sh/bun/38afee6c84fcf48c0edb2466aa4b27d287a59c30/LICENSE.md",
+  "version": "1.4.5",
+  "sourceRevision": "a7733435cf40429e3b35c36072769df2052b80f1",
+  "sourceUrl": "https://raw.githubusercontent.com/oven-sh/bun/a7733435cf40429e3b35c36072769df2052b80f1/LICENSE.md",
   "sha256": "362fe32c954ec829240bd7429c53d705eef08c6bfa45ffc2d02005f857cba4dd"
 }

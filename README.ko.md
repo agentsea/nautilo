@@ -99,7 +99,7 @@ Genie를 만나 나에게 맞게 꾸미고, 첫 문서를 함께 만들어 보�
 
 ## 소스에서 개발하기
 
-저장소는 **Bun 1.4.4**과 **Node 24.22.1**를 사용하도록 지정합니다. 로컬 PostgreSQL과 Logto 인프라를 위해 Docker를 설치하세요. Desktop 준비에는 네이티브 헬퍼용 Rust가 필요할 수도 있습니다.
+저장소는 **Bun 1.4.5**과 **Node 24.22.1**를 사용하도록 지정합니다. 로컬 PostgreSQL과 Logto 인프라를 위해 Docker를 설치하세요. Desktop 준비에는 네이티브 헬퍼용 Rust가 필요할 수도 있습니다.
 
 ```bash
 git clone https://github.com/agentsea/nautilo.git

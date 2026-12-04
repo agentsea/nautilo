@@ -99,7 +99,7 @@ Genie と出会い、自分らしくカスタマイズして、最初の文書�
 
 ## ソースから開発する
 
-このリポジトリでは **Bun 1.4.4** と **Node 24.22.1** を指定しています。ローカルの PostgreSQL と Logto 基盤のために Docker をインストールしてください。Desktop の準備では、ネイティブヘルパー用に Rust が必要になる場合もあります。
+このリポジトリでは **Bun 1.4.5** と **Node 24.22.1** を指定しています。ローカルの PostgreSQL と Logto 基盤のために Docker をインストールしてください。Desktop の準備では、ネイティブヘルパー用に Rust が必要になる場合もあります。
 
 ```bash
 git clone https://github.com/agentsea/nautilo.git

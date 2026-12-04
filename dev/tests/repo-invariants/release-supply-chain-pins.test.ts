@@ -10,7 +10,7 @@ function source(path: string): string {
 }
 
 const bunBase =
-  "oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d";
+  "oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18";
 const bunBaseMatch = /^oven\/bun:(\d+\.\d+\.\d+)@sha256:([a-f0-9]{64})$/.exec(
   bunBase,
 );
@@ -27,6 +27,8 @@ describe("Release supply-chain pins", () => {
     const bunFromLines = dockerfile.match(/^FROM\s+oven\/bun:[^\s]+/gm) ?? [];
     const bunBaseReference = /^oven\/bun:(\d+\.\d+\.\d+)@sha256:([a-f0-9]{64})$/;
 
+    expect(bunVersion).toBe(source(".bun-version").trim());
+
     // deps starts from the pinned base and copies the prepared manifests in
     // one layer to avoid exhausting Docker overlay depth during app builds.
     expect(bunFromLines).toEqual([
@@ -39,7 +41,6 @@ describe("Release supply-chain pins", () => {
       const match = bunBaseReference.exec(line.slice("FROM ".length));
       expect(match).not.toBeNull();
       expect(match?.[1]).toBe(bunVersion);
-      expect(match?.[1]?.split(".").map(Number)).toEqual([1, 4, 4]);
       expect(match?.[2]).toBe(bunDigest);
     }
     expect(dockerfile).not.toMatch(/^FROM\s+oven\/bun:[^@\s]+(?:\s|$)/m);

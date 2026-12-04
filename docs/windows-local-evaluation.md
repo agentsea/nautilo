@@ -18,7 +18,7 @@ not been accepted.
   it. A Microsoft Store installation is not at that path; without the MSI
   package every private file operation fails with
   `PowerShell 7 was not found at …`.
-- Bun **1.4.4**, matching `.bun-version`, and Node **24.22.1**. Check both exact
+- Bun **1.4.5**, matching `.bun-version`, and Node **24.22.1**. Check both exact
   versions before running repository scripts.
 - Docker Desktop with the Linux engine running. `docker version` must show both
   Client and Server, and `docker compose version` must work. Docker Desktop's

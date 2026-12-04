@@ -13,7 +13,7 @@
       "devDependencies": {
         "@eslint/js": "9.39.2",
         "@stryker-mutator/core": "9.6.1",
-        "bun-types": "1.4.4",
+        "bun-types": "1.4.5",
         "eslint": "9.39.2",
         "eslint-plugin-react-hooks": "7.1.1",
         "happy-dom": "20.11.6",
@@ -496,7 +496,7 @@
       },
       "devDependencies": {
         "@types/node": "24.10.4",
-        "bun-types": "1.4.4",
+        "bun-types": "1.4.5",
       },
     },
     "packages/acp-host": {
@@ -870,7 +870,7 @@
       "version": "0.1.0",
       "devDependencies": {
         "@types/node": "24.10.4",
-        "bun-types": "1.4.4",
+        "bun-types": "1.4.5",
         "typescript": "5.9.3",
       },
       "peerDependencies": {
@@ -1381,7 +1381,7 @@
       },
       "devDependencies": {
         "@types/node": "24.10.4",
-        "bun-types": "1.4.4",
+        "bun-types": "1.4.5",
         "typescript": "5.9.3",
       },
     },
@@ -3406,7 +3406,7 @@
 
     "builder-util-runtime": ["builder-util-runtime@9.7.0", "", { "dependencies": { "debug": "^4.3.4", "sax": "^1.2.4" } }, "sha512-g/kR520giAFYkSXTzcmF3kqQq7wi8F6N6SzeDgZrqTBN+VHdmgWOyTdD1yD7AATDId/yXLvuP34CxW46/BwCdw=="],
 
-    "bun-types": ["bun-types@1.4.4", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-yjrJh5oGX7mMPKGd19YXyIjmEuj4G4zNC30bs7PM9Az7NQ3ndF3j6hbeRdvJTRQEhJ/FYQwW0a2moweEi2hMxQ=="],
+    "bun-types": ["bun-types@1.4.5", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-ECHn+9dhL3wv0G6u0+7dQvrnaimXiRDxxerYBmhTaLyJEEuvTPWk2Fye3XIf5Y++JIIiHKfQw4Z7V5D8KuiXbg=="],
 
     "bundle-require": ["bundle-require@5.1.0", "", { "dependencies": { "load-tsconfig": "^0.2.3" }, "peerDependencies": { "esbuild": ">=0.18" } }, "sha512-3WrrOuZiyaaZPWiEt4G3+IffISVC9HYlWueJEBWED4ZH4aIAC2PnkdnuRrR94M+w6yGWn4AglWtJtBI8YqvgoA=="],
 
