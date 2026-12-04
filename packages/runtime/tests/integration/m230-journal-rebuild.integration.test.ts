@@ -909,6 +909,9 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
         .where(eq(roomJournalRecordRebuildRetirements.roomId, fixture.roomId)))
         .toEqual([{ state: "pending" }, { state: "pending" }]);
 
+      // A stale record is still owned by the unfinished rebuild.
+      expect(await beforeDeadline.claimNext()).toEqual({ status: "empty" });
+
       await editHumanRoomMessage({
         roomId: fixture.roomId,
         messageId: fixture.messageId,
@@ -1001,12 +1004,22 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
           state: "sunset",
         })));
 
+      // A saved model attempt retains its original reconciliation deadline.
+      await db.update(reflectionRecordSemanticWork).set({
+        acceptedModelBinding: {
+          version: 1, kind: "service", role: "memoryReflection", modelId: "service-model",
+          inputCommitment: `hmac-sha256:${"W".repeat(43)}`,
+        },
+        acceptedModelBindingGeneration: reflectionRecordSemanticWork.generation,
+      }).where(inArray(reflectionRecordSemanticWork.recordId, recordRefs));
       expect(await beforeDeadline.claimNext()).toEqual({ status: "empty" });
-      const semanticWork = new PostgresSemanticWorkStore({
-        handle,
-        commitments,
-        clock: () => TARGET_RECOVERY_TIME,
-      });
+      await db.update(reflectionRecordSemanticWork).set({
+        acceptedModelBinding: null, acceptedModelBindingGeneration: null,
+      }).where(inArray(reflectionRecordSemanticWork.recordId, recordRefs));
+
+      // The database has now made both records terminal. The next ordinary
+      // worker pass can settle them before either original quarantine deadline.
+      const semanticWork = beforeDeadline;
       const recoveredStages = new Map<string, string>();
       for (let index = 0; index < recordRefs.length; index += 1) {
         const recovered = await semanticWork.claimNext();

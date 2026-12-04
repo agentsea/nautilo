@@ -2311,13 +2311,13 @@ describe("PostgreSQL semantic work repair and publication", () => {
       "inner join reflection_records",
     );
     expect(normalizedSql(value.queries.at(-1)?.statement ?? "")).toMatch(
-      /reflection_records\.disposition = \$[0-9]+/u,
+      /record\.disposition = \$[0-9]+/u,
     );
     expect(normalizedSql(value.queries.at(-1)?.statement ?? "")).toContain(
-      "count(*) filter (where reflection_record_semantic_work.state <> 'complete')",
+      "count(*) filter (where work.state <> 'complete')",
     );
     expect(normalizedSql(value.queries.at(-1)?.statement ?? "")).toContain(
-      "filter (where reflection_record_semantic_work.state <> 'complete')",
+      "filter (where work.state <> 'complete')",
     );
   });
 

@@ -172,6 +172,25 @@ export interface RecordSemanticCommitmentPort {
   }>): Uint8Array;
 }
 
+// A sunset is irreversible. The leased settlement step can close an unpaid
+// quarantine from metadata alone, without waiting for its retry deadline.
+// Both queries below bind the same work and record aliases.
+const SETTLE_RETIRED_QUARANTINE = `(
+  record.lifecycle = 'sunset'
+  AND work.failure_code IN ('candidate_unavailable', 'authority_unavailable')
+  AND work.accepted_model_binding IS NULL
+  AND work.manual_recovery_id IS NULL
+  AND work.organizer_proposal_checkpoint IS NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM reflection_record_publications publication
+    WHERE publication.record_id = work.record_id AND publication.state <> 'complete'
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM reflection_record_authority_reconciliations reconciliation
+    WHERE reconciliation.record_id = work.record_id AND reconciliation.state <> 'complete'
+  )
+)`;
+
 export const PARENT_CONFLICT_REPAIR_POLICY_V1 = Object.freeze({
   version: "parent-conflict-repair-v1",
   maximumParents: 32,
@@ -2099,6 +2118,7 @@ export class PostgresSemanticWorkStore
                   AND work.state = 'claimed' AND work.lease_expires_at <= $1)
                 OR (work.state = 'quarantined' AND (
                   work.recover_after <= $1
+                  OR ${SETTLE_RETIRED_QUARANTINE}
                   OR work.recovery_policy_version < ${DURABLE_SLEEP_QUARANTINE_RECOVERY_POLICY_VERSION}
                 ))
               )
@@ -3191,40 +3211,43 @@ export class PostgresSemanticWorkStore
   }
 
   async health(): Promise<SemanticWorkHealth> {
+    const work = alias(reflectionRecordSemanticWork, "work");
+    const record = alias(reflectionRecords, "record");
     const rows = await executeTypedRecordProductQuery(this.options.handle,
       recordProductTypedDb.select({
-        backlog: sql<bigint>`count(*) filter (where ${reflectionRecordSemanticWork.state}
+        backlog: sql<bigint>`count(*) filter (where ${work.state}
           <> 'complete')::bigint`.as("backlog"),
         ready: sql<bigint>`count(*) filter (where (
-          (${reflectionRecordSemanticWork.attemptCount} < ${MAXIMUM_ATTEMPTS}
-            and ${reflectionRecordSemanticWork.state} in ('due', 'checkpointed', 'deferred')
-            and ${reflectionRecordSemanticWork.nextAttemptAt} <= now())
-          or (${reflectionRecordSemanticWork.attemptCount} < ${MAXIMUM_ATTEMPTS}
-            and ${reflectionRecordSemanticWork.state} = 'claimed'
-            and ${reflectionRecordSemanticWork.leaseExpiresAt} <= now())
-          or (${reflectionRecordSemanticWork.state} = 'quarantined' and (
-            ${reflectionRecordSemanticWork.recoverAfter} <= now()
-            or ${reflectionRecordSemanticWork.recoveryPolicyVersion}
+          (${work.attemptCount} < ${MAXIMUM_ATTEMPTS}
+            and ${work.state} in ('due', 'checkpointed', 'deferred')
+            and ${work.nextAttemptAt} <= now())
+          or (${work.attemptCount} < ${MAXIMUM_ATTEMPTS}
+            and ${work.state} = 'claimed'
+            and ${work.leaseExpiresAt} <= now())
+          or (${work.state} = 'quarantined' and (
+            ${work.recoverAfter} <= now()
+            or ${sql.raw(SETTLE_RETIRED_QUARANTINE)}
+            or ${work.recoveryPolicyVersion}
               < ${DURABLE_SLEEP_QUARANTINE_RECOVERY_POLICY_VERSION}
           ))
         ))::bigint`.as("ready"),
-        claimed: sql<bigint>`count(*) filter (where ${reflectionRecordSemanticWork.state}
+        claimed: sql<bigint>`count(*) filter (where ${work.state}
           = 'claimed')::bigint`.as("claimed"),
-        quarantined: sql<bigint>`count(*) filter (where ${reflectionRecordSemanticWork.state}
+        quarantined: sql<bigint>`count(*) filter (where ${work.state}
           = 'quarantined')::bigint`.as("quarantined"),
         maximum_attempts: sql<number>`coalesce(max(${
-          reflectionRecordSemanticWork.attemptCount
-        }) filter (where ${reflectionRecordSemanticWork.state} <> 'complete'), 0)
+          work.attemptCount
+        }) filter (where ${work.state} <> 'complete'), 0)
           ::integer`.as("maximum_attempts"),
-        oldest_due_at: sql<Date | null>`min(${reflectionRecordSemanticWork.dueSince})
-          filter (where ${reflectionRecordSemanticWork.state}
+        oldest_due_at: sql<Date | null>`min(${work.dueSince})
+          filter (where ${work.state}
             <> 'complete')`.as("oldest_due_at"),
-      }).from(reflectionRecordSemanticWork)
+      }).from(work)
         .innerJoin(
-          reflectionRecords,
-          eq(reflectionRecords.recordId, reflectionRecordSemanticWork.recordId),
+          record,
+          eq(record.recordId, work.recordId),
         )
-        .where(eq(reflectionRecords.disposition, "available")));
+        .where(eq(record.disposition, "available")));
     const row = rows[0];
     if (row === undefined) {
       return {
