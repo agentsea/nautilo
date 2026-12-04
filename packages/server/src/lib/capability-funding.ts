@@ -57,6 +57,8 @@ function assertModel(
 interface CapabilityFundingOverrides {
   readonly parentBinding?: TaskFundingBinding;
   readonly allowUnpinnedSurplusRetry?: true;
+  readonly allowInlineTavily?: true;
+  readonly openServiceFunding?: typeof openServiceFunding;
   readonly readPreferences?: (humanUserId: string) => Promise<PersonalCapabilityPreferences>;
   readonly readProjectionCustody?: typeof readPersonalProviderCustody;
   readonly resolveCatalog?: typeof resolveCatalogModel;
@@ -82,6 +84,14 @@ export function createCapabilityFundingSession(
   const subscription = overrides.parentBinding?.kind === "personal" && overrides.parentBinding.providerRoute === "openai-chatgpt"
     ? overrides.parentBinding : undefined;
   const denySeparateFunding = () => { if (subscription) throw new ModelFundingError("unsupported_workload"); };
+  const admitService: CapabilityFundingSession["openService"] = async (provider, prior) => {
+    await recheckAuthority();
+    const admitted = await (overrides.openServiceFunding ?? openServiceFunding)(humanUserId, provider, prior);
+    return { binding: admitted.binding, runAttempt: async (run) => {
+      await recheckAuthority();
+      return admitted.runAttempt(run);
+    } };
+  };
   const resolveFunding = (modelId: string, workload: "research" | "decision" | "memory" | "image_assistance", priorDecision?: ModelFundingDecision) => {
     if (subscription && workload !== "research") throw new ModelFundingError("unsupported_workload");
     const pinned: ModelFundingDecision | undefined = subscription
@@ -303,19 +313,15 @@ export function createCapabilityFundingSession(
     },
     async openService(provider, prior) {
       denySeparateFunding();
-      await recheckAuthority();
-      const admitted = await openServiceFunding(humanUserId, provider, prior);
-      return { binding: admitted.binding, runAttempt: async (run) => {
-        await recheckAuthority();
-        return admitted.runAttempt(run);
-      } };
+      return admitService(provider, prior);
     },
+    ...(subscription && overrides.allowInlineTavily ? { openInlineTavily: () => admitService("tavily") } : {}),
   };
 }
 
 
 /** Readiness is a projection; the selected operation still admits and rechecks live. */
-export async function prepareCapabilityFundingSession(humanUserId: string, recheckAuthority: () => Promise<void>, parentFundingKind: "personal" | "server", parentBinding?: TaskFundingBinding, allowUnpinnedSurplusRetry?: true): Promise<CapabilityFundingSession> {
+export async function prepareCapabilityFundingSession(humanUserId: string, recheckAuthority: () => Promise<void>, parentFundingKind: "personal" | "server", parentBinding?: TaskFundingBinding, allowUnpinnedSurplusRetry?: true, foreground?: { allowInlineTavily: true }): Promise<CapabilityFundingSession> {
   await recheckAuthority();
   const [snapshot, preferences] = await Promise.all([
     createModelFundingSnapshot(humanUserId),
@@ -330,6 +336,7 @@ export async function prepareCapabilityFundingSession(humanUserId: string, reche
   const session = createCapabilityFundingSession(humanUserId, recheckAuthority, undefined, {
     ...(parentBinding ? { parentBinding } : {}),
     ...(allowUnpinnedSurplusRetry ? { allowUnpinnedSurplusRetry } : {}),
+    ...foreground,
   });
   const [decisionModelId, image, video, music] = await Promise.all([
     projection.resolveModel("decision").then((choice) => choice.modelId).catch(() => null),

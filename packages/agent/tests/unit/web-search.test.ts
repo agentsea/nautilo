@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import { fromRuntimeConfig } from "@nautilo/config";
 import { BLOCKED_CONTENT_USER_MESSAGE } from "@nautilo/security";
 import { __setStubModelForTests } from "../../src/providers/universal";
@@ -103,6 +103,50 @@ describe("web-search", () => {
 
     expect(captured[0]).toMatchObject({ confidential: true });
     expect(captured[1]).not.toHaveProperty("confidential");
+  });
+
+  test("rejects unsupported subscription synthesis before opening or calling Tavily", async () => {
+    const modelId = "openai:gpt-5.6-sol";
+    const denial = Object.assign(new Error("unsupported_workload"), { code: "unsupported_workload" });
+    const openModel = mock<CapabilityFundingSession["openModel"]>(async () => { throw denial; });
+    const openInlineTavily = mock(async () => { throw new Error("unexpected Tavily admission"); });
+    const tavilySearch = mock(async (query: string): Promise<SearchResults> => ({
+      provider: "tavily",
+      query,
+      items: [{ url: "https://example.org/article", title: "Example", snippet: "Useful evidence" }],
+    }));
+    const readPage = mock(async (url: string) => ({
+      url, status: 200, content: "Evidence", preview: "Evidence",
+      contentLength: 8, totalContentLength: 8, truncated: false,
+    }));
+    const invokeSynthesis = mock(async () => { throw new Error("unexpected synthesis"); });
+    const capability: CapabilityFundingSession = {
+      humanUserId: "human-web-search",
+      parentFundingKind: "personal",
+      resolveModel: async () => ({ modelId, preferenceRevision: 7 }),
+      openModel,
+      openInlineTavily,
+      openService: async () => { throw new Error("unexpected ordinary service admission"); },
+    };
+    const tool = createRunWebSearchTool({ causalHumanUserId: capability.humanUserId }, {
+      getRuntimeConfig: () => toolRuntimeConfig({
+        nautilo_search_provider: "tavily",
+        nautilo_search_trusted_domains: [],
+        nautilo_web_search_model: modelId,
+      }),
+      createSearchFetcher: () => tavilySearch,
+      createPageFetcher: () => readPage,
+      invokeChatModelWithFallback: invokeSynthesis,
+    });
+
+    const failure: unknown = await runWithCapabilityFundingSession(capability, () =>
+      tool.invoke({ query: "subscription synthesis" })).catch((error: unknown) => error);
+    expect(failure).toBe(denial);
+    expect(openModel).toHaveBeenCalledWith(modelId, "research");
+    expect(openInlineTavily).not.toHaveBeenCalled();
+    expect(tavilySearch).not.toHaveBeenCalled();
+    expect(readPage).not.toHaveBeenCalled();
+    expect(invokeSynthesis).not.toHaveBeenCalled();
   });
 
   test("personal synthesis admission projects trusted Task identity over stale ambient metadata", async () => {

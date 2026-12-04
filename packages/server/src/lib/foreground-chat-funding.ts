@@ -203,7 +203,8 @@ export async function openForegroundChatFundingSession(
     admission: { modelId: admitted.modelId, binding: capabilityFundingBinding(admitted) },
     capabilityFunding: await prepareCapabilityFundingSession(input.humanUserId, recheckAuthority,
       admitted.kind, capabilityFundingBinding(admitted),
-      input.protectedTurn !== true ? true : undefined),
+      input.protectedTurn !== true ? true : undefined,
+      input.protectedTurn !== true ? { allowInlineTavily: true } : undefined),
     personalTaskControls: admitted.kind === "personal"
       && (mindSwapperModel !== undefined || resolveCatalogModel(input.modelId, { env: {} }).features.tools === true),
     runnableModelIds,
