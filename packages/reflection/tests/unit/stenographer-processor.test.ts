@@ -7,6 +7,7 @@ import {
   projectStenographerEvidence,
   runStenographerCompaction,
   runStenographerExtraction,
+  validateStenographerOutput,
   type StenographerExtractionSnapshot,
 } from "../../src";
 
@@ -113,6 +114,27 @@ describe("shared Stenographer extraction", () => {
     expect(result).toEqual({ ok: false, errorCode: "invalid_output", attempts: 2 });
     expect(prompts[0]).toContain("E73 | fact | inactive | An earlier decision.");
     expect(prompts[1]).not.toContain("private adapter diagnostic");
+  });
+
+  test("accepts numeric event sequences only through the same source and event checks", () => {
+    const context = { visibleSourceReferences: ["M1"], visibleEventReferences: [
+      { localReference: "E445", active: true }, { localReference: "E446", active: false },
+    ] };
+    const resolve = (target: unknown, sources: unknown[] = ["M1"]) => ({
+      op: "resolve", eventSequence: target, statement: "Decision reached.", sourceMessageIds: sources,
+    });
+    const check = (...operations: unknown[]) => validateStenographerOutput(JSON.stringify({ operations }), context);
+    expect(check(resolve(445))).toEqual(check(resolve("E445")));
+    expect(check({ ...resolve(445), op: "supersede", kind: "decision" })).toMatchObject({
+      ok: true, proposal: { operations: [{ eventReference: "E445" }] },
+    });
+    expect(check(resolve(438))).toMatchObject({ ok: false, reason: "event_not_visible" });
+    expect(check(resolve(446))).toMatchObject({ ok: false, reason: "event_not_active" });
+    expect(check(resolve(445), resolve("E445"))).toMatchObject({ ok: false, reason: "event_reused" });
+    expect(check(resolve(445, [1]))).toMatchObject({ ok: false, reason: "schema" });
+    for (const target of [0, -1, 4.5, "445", Number.MAX_SAFE_INTEGER + 1]) {
+      expect(check(resolve(target))).toMatchObject({ ok: false, reason: "schema" });
+    }
   });
 
   test("reports only rows and journal context actually disclosed by projection", () => {

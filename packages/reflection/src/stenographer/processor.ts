@@ -18,7 +18,7 @@ Return one JSON object only:
 {"operations":[]}
 Return up to five operations. Each has op, statement, and sourceMessageIds.
 Use op "append" for a new event. "resolve" and "supersede" also require
-eventSequence, an individually shown active E reference. Target each event once.
+eventSequence, a string copied from an individually shown active E reference. Target each event once.
 Only append and supersede include kind: decision, commitment, goal, state_change,
 fact, preference_or_norm, open_question, or risk.
 Cite distinct M references from NEW EVIDENCE as strings. P rows are context only.
