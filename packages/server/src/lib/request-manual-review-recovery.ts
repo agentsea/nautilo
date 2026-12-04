@@ -2,7 +2,7 @@ import {
   acquireEncryptionConsumptionFence, and, asc, eq, gt, inArray, isNotNull, isNull, memoryReviewModelRecoveries,
   getServerContextConfig, memoryReviewAuthorDeletedSql, memoryReviewReceipts, memoryReviewTurns, users, type DirectDatabase,
 } from "@nautilo/db";
-import { memoryReviewOrdinaryPolicyAvailable, readMemoryReviewSourceRevisionSnapshot } from "@nautilo/runtime";
+import { memoryReviewOrdinaryPolicyAvailable, readMemoryReviewSourceRevisionSnapshot, selectIndependentMemoryReviewSuffix } from "@nautilo/runtime";
 import { not, notExists, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { parseMemoryOperationBinding, type MemoryOperationBinding } from "@nautilo/types";
@@ -100,14 +100,6 @@ function exactBlockedPrefix(turns: readonly Turn[], now: Date): Turn[] {
   return prefix;
 }
 
-function isIndependentReviewGap(turn: Turn, now: Date): boolean {
-  return turn.failureCode === "provider_outcome_unknown"
-    && (turn.state === "completed" || turn.state === "interrupted")
-    && turn.attemptId !== null
-    && turn.retryAt === null
-    && (turn.leaseUntil === null || turn.leaseUntil <= now);
-}
-
 function canReplaceRecovery(recovery: Recovery, blockedAttemptId: string): boolean {
   if (recovery.blockedAttemptId === blockedAttemptId) {
     return recovery.spentAt === null && recovery.recoveryAttemptId === null;
@@ -184,7 +176,7 @@ export async function requestManualReviewRecovery(input: Readonly<{
       isNull(blockingPredecessor.receiptId), not(memoryReviewAuthorDeletedSql(blockingPredecessor)),
       sql`(${blockingPredecessor.firstMessageId}, ${blockingPredecessor.id}) <
         (${memoryReviewTurns.firstMessageId}, ${memoryReviewTurns.id})`,
-      sql`NOT (${blockingPredecessor.failureCode} IS NOT DISTINCT FROM 'provider_outcome_unknown'
+      sql`NOT (coalesce(${blockingPredecessor.failureCode} IN ('provider_outcome_unknown','source_changed','input_too_large','invalid_proposal'), false)
         AND ${blockingPredecessor.state} IN ('completed','interrupted')
         AND ${blockingPredecessor.attemptId} IS NOT NULL
         AND ${blockingPredecessor.retryAt} IS NULL
@@ -234,14 +226,15 @@ export async function requestManualReviewRecovery(input: Readonly<{
       const head = scopeTurns[headIndex];
       if (!head?.failureCode || scopeKey(head) !== candidateScope) continue;
       if (scopeTurns.some(turn => turn.leaseUntil !== null && turn.leaseUntil > now)
-        || scopeTurns.slice(0, headIndex).some(turn => !isIndependentReviewGap(turn, now))) {
+        || scopeTurns.slice(0, headIndex).some(turn => turn.retryAt !== null)) {
         held += 1;
         continue;
       }
       const turns = scopeTurns.slice(headIndex);
       const prefix = exactBlockedPrefix(turns, now);
       const blockedAttemptId = head.attemptId;
-      if (prefix.length === 0 || blockedAttemptId === null) {
+      const independent = selectIndependentMemoryReviewSuffix(scopeTurns, head, now);
+      if (prefix.length === 0 || blockedAttemptId === null || prefix.length > independent.length) {
         held += 1;
         continue;
       }

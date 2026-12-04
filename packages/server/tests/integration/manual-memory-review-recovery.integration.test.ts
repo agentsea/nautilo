@@ -29,7 +29,8 @@ afterAll(async () => {
   await db?.end();
 });
 
-test("manual Memory review recovery durably deduplicates explicit service retries and retains unsafe holds", async () => {
+test.each(["provider_outcome_unknown", "source_changed", "input_too_large", "invalid_proposal"])(
+  "manual Memory recovery deduplicates explicit service retries around a %s predecessor", async (previousFailure) => {
   const suffix = randomUUID();
   const [operator] = await db.insert(users).values({
     name: "Memory recovery operator",
@@ -100,7 +101,7 @@ test("manual Memory review recovery durably deduplicates explicit service retrie
     { scope: "edited-after-click", binding: binding("E"), code: "invalid_proposal", phase: "model", at: failedAt },
     { scope: "deleted-after-click", binding: binding("X"), code: "invalid_proposal", phase: "model", at: failedAt },
     { scope: "author-deleted", binding: null, code: "source_changed", phase: "input", at: failedAt },
-    { scope: "multi-gap", binding: binding("G"), code: "provider_outcome_unknown", phase: "model", at: failedAt },
+    { scope: "multi-gap", binding: binding("G"), code: previousFailure, phase: "model", at: failedAt },
     { scope: "multi-gap", binding: binding("J"), code: "provider_outcome_unknown", phase: "model", at: failedAt },
   ].map((value, index) => ({
     ...value,
@@ -210,9 +211,15 @@ test("manual Memory review recovery durably deduplicates explicit service retrie
       targetMode: "shadow_encryption",
       targetShadowBehavior: "fallback",
     });
-    expect(await request(observedThrough)).toEqual({ queued: 2, held: 9 });
-    await db.update(memoryReviewTurns).set({ leaseUntil: null })
-      .where(eq(memoryReviewTurns.id, multiGaps[1]!.id));
+    expect(await request(observedThrough)).toEqual({ queued: 2, held: 10 });
+    const [earlierGap, laterGap] = [multiGaps[0]!, multiGaps[1]!];
+    await db.update(memoryReviewTurns).set({ leaseUntil: null, sourceIds: [earlierGap.firstMessageId, laterGap.firstMessageId] })
+      .where(eq(memoryReviewTurns.id, laterGap.id));
+    expect((await request(observedThrough)).queued).toBe(1);
+    expect(await db.select().from(memoryReviewModelRecoveries)
+      .where(eq(memoryReviewModelRecoveries.workId, laterGap.generationId))).toHaveLength(0);
+    await db.update(memoryReviewTurns).set({ sourceIds: [laterGap.firstMessageId] })
+      .where(eq(memoryReviewTurns.id, laterGap.id));
     let after: string | null = null;
     const counts = { queued: 0, held: 0 };
     let pages = 0;
@@ -225,8 +232,8 @@ test("manual Memory review recovery durably deduplicates explicit service retrie
       after = result.nextCursor ?? null;
     } while (after);
     expect(pages).toBeGreaterThan(1);
-    expect(counts).toEqual({ queued: 2, held: 7 });
-    expect(await request(observedThrough)).toEqual({ queued: 0, held: 7 });
+    expect(counts).toEqual({ queued: 1, held: 8 });
+    expect(await request(observedThrough)).toEqual({ queued: 0, held: 8 });
     const maintenance = new MaintenanceController({ db });
     const maintenanceOperationId = randomUUID();
     await maintenance.enterDraining({ operationId: maintenanceOperationId });
@@ -256,8 +263,8 @@ test("manual Memory review recovery durably deduplicates explicit service retrie
       targetMode: "shadow_encryption",
       targetShadowBehavior: "fallback",
     });
-    expect(await request(newerFailureAt)).toEqual({ queued: 1, held: 6 });
-    expect(await request(newerFailureAt)).toEqual({ queued: 0, held: 6 });
+    expect(await request(newerFailureAt)).toEqual({ queued: 1, held: 7 });
+    expect(await request(newerFailureAt)).toEqual({ queued: 0, held: 7 });
 
     const recoveries = await db.select().from(memoryReviewModelRecoveries)
       .where(inArray(memoryReviewModelRecoveries.workId, fixtures.map(value => value.generationId)));

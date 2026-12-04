@@ -83,11 +83,13 @@ function independentMemoryReviewGapAttempts(turns: readonly Turn[], now: Date): 
   const candidates = new Set(turns.filter((turn) => isIndependentMemoryReviewGap(turn, now))
     .map((turn) => turn.attemptId!));
   const codes = new Map<string, string>();
-  for (const turn of turns) {
+  for (const [index, turn] of turns.entries()) {
     if (!turn.attemptId || !candidates.has(turn.attemptId)) continue;
     const code = codes.get(turn.attemptId);
     if (!isIndependentMemoryReviewGap(turn, now)
-      || code !== undefined && code !== turn.failureCode) candidates.delete(turn.attemptId);
+      || code !== undefined && (code !== turn.failureCode || turns[index - 1]?.attemptId !== turn.attemptId)) {
+      candidates.delete(turn.attemptId);
+    }
     else codes.set(turn.attemptId, turn.failureCode!);
   }
   return candidates;
@@ -108,7 +110,7 @@ function isIndependentMemoryReviewGap(
     && (independentAttempts === undefined || independentAttempts.has(turn.attemptId));
 }
 
-function claimableScopeSuffix(turns: readonly Turn[], head: Turn, now: Date): Turn[] {
+export function selectIndependentMemoryReviewSuffix(turns: readonly Turn[], head: Turn, now: Date): Turn[] {
   const index = turns.findIndex((turn) => turn.id === head.id);
   const independentGapAttempts = independentMemoryReviewGapAttempts(turns, now);
   const prior = turns.slice(0, index);
@@ -590,7 +592,7 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
           : previousRequest.recoveryAttemptId !== head.attemptId)
         || (head.leaseUntil && head.leaseUntil > input.now))) return "already_requested";
       if (!head.attemptId || head.failureCode !== "provider_outcome_unknown") return "blocked";
-      const turns = claimableScopeSuffix(scopeTurns, head, input.now);
+      const turns = selectIndependentMemoryReviewSuffix(scopeTurns, head, input.now);
       const prefix = recoveryPrefix(turns, head.attemptId, input.now);
       if (prefix[0]?.id !== head.id
         || (previousRequest && !matchesRecoveryTurns(prefix, previousRequest.turnIds))) return "blocked";
@@ -748,7 +750,7 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
         && head.holdFingerprint !== null && head.retryAt === null;
       if (!recovering && !legacyRecoveryNeedsHold && !automaticRecoveryCandidate
         && !legacyInputHold && !normallyDue) return null;
-      const turns = claimableScopeSuffix(scopeTurns, head, now);
+      const turns = selectIndependentMemoryReviewSuffix(scopeTurns, head, now);
       if (turns[0]?.id !== head.id) return null;
       let capacityRecheck: { attemptId: string; fingerprint: string } | null = null;
       if (!recovering && !legacyRecoveryNeedsHold
