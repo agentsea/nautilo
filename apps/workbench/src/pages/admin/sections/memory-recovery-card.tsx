@@ -176,9 +176,12 @@ function reflectionHealth(status: ReflectionAdminStatus): RecoverySummary {
         ? `${ambiguous.toLocaleString()} ${ambiguous === 1 ? "job has" : "jobs have"} an unknown provider outcome`
         : null,
     ].filter((value): value is string => value !== null).join(". ");
+    const paidAction = succeededWithoutResult > 0
+      ? " Recover all memory checks whether each unfinished record can be assessed again from its current sources. A new assessment can incur another charge."
+      : "";
     return {
       state: "needs_attention",
-      detail: `${reasons}. Automatic retries are on hold.${sourceHolds ? ` Quarantined: ${sourceHolds}.` : ""}${planAction}${capacityAction}`,
+      detail: `${reasons}. Automatic retries are on hold.${paidAction}${sourceHolds ? ` Quarantined: ${sourceHolds}.` : ""}${planAction}${capacityAction}`,
       ...(recovery === undefined ? {} : { recovery }),
     };
   }

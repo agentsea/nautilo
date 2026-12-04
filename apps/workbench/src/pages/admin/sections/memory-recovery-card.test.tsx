@@ -750,6 +750,14 @@ describe("MemoryRecoveryCard", () => {
     expect(summarizeReflection({ ...reflectionFixture(), scheduler: { ...reflectionFixture().scheduler, state: "pressure_paused", pauseReason: "repeated_failure" } }).state).toBe("paused");
   });
 
+  test("explains fresh assessment for a confirmed missing result and keeps ambiguous outcomes separate", () => {
+    const status = { ...reflectionFixture(), unresolvedProviderOutcomes: 1, resumedFromSavedProposal: 0 };
+    const paid = summarizeReflection({ ...status, providerSucceededResultMissing: 1 });
+    expect(paid.detail).toContain("unfinished record");
+    expect(paid.detail).toContain("another charge");
+    expect(summarizeReflection({ ...status, providerSucceededResultMissing: 0 }).detail).not.toContain("assessed again");
+  });
+
   test("retains the canonical Reflection hold count when its detailed evidence is unavailable", async () => {
     getReflection.mockImplementation(async () => ({ ...reflectionFixture(), unresolvedProviderOutcomes: 3 }));
     const view = show();
