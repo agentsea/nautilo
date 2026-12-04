@@ -89,7 +89,7 @@ function parseUnknownResponse(response: unknown): unknown {
   }
 }
 
-// Some chat models serialize an event sequence as a JSON integer. It names
+// Some chat models serialize an event sequence as digits, with or without JSON quotes. It names
 // the same E reference. Sources use call-local aliases and remain strict.
 function canonicalizeEventSequences(response: unknown): unknown {
   if (response === null || typeof response !== "object" || !("operations" in response)
@@ -99,9 +99,12 @@ function canonicalizeEventSequences(response: unknown): unknown {
     operations: response.operations.map((operation: unknown) => {
       if (operation === null || typeof operation !== "object" || !("op" in operation)
         || (operation.op !== "resolve" && operation.op !== "supersede")
-        || !("eventSequence" in operation) || typeof operation.eventSequence !== "number"
-        || !Number.isSafeInteger(operation.eventSequence) || operation.eventSequence < 1) return operation;
-      return { ...operation, eventSequence: `E${operation.eventSequence}` };
+        || !("eventSequence" in operation)) return operation;
+      const value = operation.eventSequence;
+      if (typeof value !== "string" && typeof value !== "number") return operation;
+      const sequence = Number(value);
+      if (!Number.isSafeInteger(sequence) || sequence < 1 || String(sequence) !== String(value)) return operation;
+      return { ...operation, eventSequence: `E${sequence}` };
     }),
   };
 }

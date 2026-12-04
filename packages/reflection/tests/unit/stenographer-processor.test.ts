@@ -125,6 +125,7 @@ describe("shared Stenographer extraction", () => {
     });
     const check = (...operations: unknown[]) => validateStenographerOutput(JSON.stringify({ operations }), context);
     expect(check(resolve(445))).toEqual(check(resolve("E445")));
+    expect(check(resolve("445"))).toEqual(check(resolve("E445")));
     expect(check({ ...resolve(445), op: "supersede", kind: "decision" })).toMatchObject({
       ok: true, proposal: { operations: [{ eventReference: "E445" }] },
     });
@@ -132,7 +133,7 @@ describe("shared Stenographer extraction", () => {
     expect(check(resolve(446))).toMatchObject({ ok: false, reason: "event_not_active" });
     expect(check(resolve(445), resolve("E445"))).toMatchObject({ ok: false, reason: "event_reused" });
     expect(check(resolve(445, [1]))).toMatchObject({ ok: false, reason: "schema" });
-    for (const target of [0, -1, 4.5, "445", Number.MAX_SAFE_INTEGER + 1]) {
+    for (const target of [0, -1, 4.5, "0445", "445.0", "4e2", "+445", " 445", Number.MAX_SAFE_INTEGER + 1]) {
       expect(check(resolve(target))).toMatchObject({ ok: false, reason: "schema" });
     }
   });
