@@ -127,10 +127,38 @@ implements DurableSemanticReadinessPort {
         },
       }, AUTHORITY_WORK_MAXIMUM, signal,
     );
+    // A shared replacement may contain thousands of edges. Reuse the
+    // transaction cache for bounded slices once the first checkpoint exists.
+    // Commit each installation separately so its refreshed stamps are visible.
+    let resumingReplacement = false;
+    const visitReplacement = async (cells: ColdProofCells) => {
+      if (owner.recordRef === target.recordRef || !await cells.get("state", "cursor")) return visit(cells);
+      resumingReplacement = true;
+      const started = performance.now();
+      let attemptedInstallation = false;
+      const scoped: ColdProofCells = { ...cells, install(input) {
+        attemptedInstallation = true;
+        return cells.install(input);
+      } };
+      for (let slice = 1; ; slice++) {
+        const result = await visit(scoped);
+        if (result !== "progress" || attemptedInstallation || slice >= 8
+          || performance.now() - started >= 250) return result;
+      }
+    };
     const advance = () => delegated
-      ? proof.runExactReplacement!(owner, target, visit)
+      ? proof.runExactReplacement!(owner, target, visitReplacement)
       : proof.run(owner, visit);
+    // Returning to the parent resolver reopens all preceding exposures. Do a
+    // bounded amount of useful work while its lease is live. Each transaction
+    // independently checks the lease, proof owner, representation and policy.
+    const started = performance.now();
     let result = await advance();
+    for (let count = 1; resumingReplacement && result === "progress"
+      && count < 8 && performance.now() - started < 1_500; count++) {
+      signal?.throwIfAborted();
+      result = await advance();
+    }
     if (result === "waiting" && requestedAudience) {
       // The access-Room resolver uses the same connection pool as the proof.
       // Release the proof transaction first. The next visit checks the lease,

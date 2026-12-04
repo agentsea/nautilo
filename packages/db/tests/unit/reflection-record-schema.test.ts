@@ -66,7 +66,7 @@ function columnNames(table: Parameters<typeof getTableConfig>[0]): string[] {
 describe("Reflection durable Record schema", () => {
   test("cold proof cells expose only scheduling coordinates and an authenticated ciphertext", () => {
     expect(columnNames(reflectionRecordColdProofCells)).toEqual([
-      "root_record_id", "generation", "kind", "cell_key", "sealed_value", "expires_at",
+      "root_record_id", "generation", "kind", "cell_key", "sealed_value", "proof_target_key", "proof_owner_until", "expires_at",
     ]);
     const config = getTableConfig(reflectionRecordColdProofCells);
     expect(config.enableRLS).toBe(true);

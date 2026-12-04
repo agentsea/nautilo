@@ -959,6 +959,7 @@ export class PostgresSemanticWorkStore
   implements DurableSleepWorkPort, RecordSemanticPublicationPort {
   readonly #clock: () => Date;
   readonly #leaseMilliseconds: number;
+  #proofSchedulingTurn = 0;
   readonly #retryMilliseconds: number;
 
   constructor(
@@ -2061,6 +2062,10 @@ export class PostgresSemanticWorkStore
     if (representationAdmission !== undefined) {
       assertRepresentationAdmission(representationAdmission);
     }
+    // Keep large shared proofs moving between slices while preserving normal
+    // queue order for at least two of every three claims.
+    this.#proofSchedulingTurn = (this.#proofSchedulingTurn + 1) % 3;
+    const preferProofOwner = this.#proofSchedulingTurn === 0;
     const mutationStartedAt = performance.now();
     const result: DurableSleepClaimResult = await this.options.handle.transaction(async (tx) => {
       const now = this.#clock();
@@ -2187,7 +2192,12 @@ export class PostgresSemanticWorkStore
                   OR work.recovery_policy_version < ${DURABLE_SLEEP_QUARANTINE_RECOVERY_POLICY_VERSION}
                 ))
               )
-            ORDER BY CASE
+            ORDER BY CASE WHEN $8::boolean AND EXISTS (
+                       SELECT 1 FROM reflection_record_cold_proof_cells proof
+                       WHERE proof.root_record_id = work.record_id AND proof.generation = work.generation
+                         AND proof.proof_target_key IS NOT NULL AND proof.proof_owner_until > $1
+                     ) THEN 0 ELSE 1 END,
+                     CASE
                        WHEN ${PARKED_FRESH_ASSESSMENT} THEN work.due_since
                        WHEN work.state = 'quarantined'
                          AND work.recovery_policy_version
@@ -2276,6 +2286,7 @@ export class PostgresSemanticWorkStore
           maximumStageRank,
           representationAdmission?.ordinary ?? null,
           representationAdmission?.protected ?? null,
+          preferProofOwner,
         ],
       );
       const row = rows[0];

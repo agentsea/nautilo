@@ -60,8 +60,11 @@ export async function readColdProofRooms(tx: RecordProductPostgresExecutor, name
  * without copying or hashing semantic bytes during final validation.
  */
 export async function readColdProofRecordStamps(tx: RecordProductPostgresExecutor, refs: readonly string[]) {
-  const rows = await tx.query<{record_id: string; immutable_stamp: string; stamp: string; protected_present: boolean}>(`
-    SELECT r.record_id, f.immutable_stamp,
+  const rows = await tx.query<{record_id: string; immutable_stamp: string; stamp: string; protected_present: boolean; initial_stamp: string; projection_current: boolean}>(`
+    SELECT r.record_id, f.immutable_stamp, coalesce(p.processing_state='current',false) AS projection_current,
+      encode(sha256(convert_to(jsonb_build_array(
+        f.immutable_stamp, NULL, NULL, NULL, NULL, NULL
+      )::text,'UTF8')),'hex') AS initial_stamp,
       EXISTS(SELECT 1 FROM reflection_record_payload_representation_heads ph
         WHERE ph.record_id=r.record_id AND ph.representation='protected') AS protected_present, encode(sha256(convert_to(jsonb_build_array(
       f.immutable_stamp, p.xmin::text, p.projection_generation, p.source_change_generation,
@@ -88,7 +91,8 @@ export async function readColdProofRecordStamps(tx: RecordProductPostgresExecuto
     )::text,'UTF8')),'hex') AS immutable_stamp) f
     WHERE r.record_id=ANY($1::text[]) AND r.disposition='available'
       AND NOT EXISTS (SELECT 1 FROM reflection_record_authority_blocks b WHERE b.record_id=r.record_id)`, [refs]);
-  return new Map(rows.map(row => [row.record_id, { immutableStamp: row.immutable_stamp, stamp: row.stamp, protectedPresent: row.protected_present }]));
+  return new Map(rows.map(row => [row.record_id, { immutableStamp: row.immutable_stamp, stamp: row.stamp, protectedPresent: row.protected_present,
+    initialStamp: row.initial_stamp, projectionCurrent: row.projection_current }]));
 }
 
 /** All ports in this object use the same serializable transaction snapshot. */
@@ -149,8 +153,9 @@ export class ColdProofEvidence {
       if (edge) successor = { predecessorRecordRef: edge.predecessor_record_id, successorRecordRef: edge.successor_record_id, relation: edge.relation };
     }
     const exposures = record.semantic.modelExposureDependencies ?? [];
+    const { initialStamp, projectionCurrent, ...observedIdentity } = identity;
     return {
-      ...identity, recordRef: ref, lifecycle: record.lifecycle, generation: record.processingGeneration,
+      ...observedIdentity, recordRef: ref, lifecycle: record.lifecycle, generation: record.processingGeneration,
       children: record.semantic.childRecordRefs, declared: record.semantic.terminalAuthorityLeafHandles,
       exposures: exposures.filter(dep => dep.kind === "record"),
       direct: [...record.semantic.sourceDependencies.filter(d => d.authorityBearing).map(d => d.terminalAuthorityLeafHandle),

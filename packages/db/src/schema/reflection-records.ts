@@ -1350,12 +1350,21 @@ export const reflectionRecordColdProofCells = pgTable(
     kind: text("kind", { enum: ["state", "frame", "visit", "observation", "path", "coordinate", "leaf", "source", "chunk", "readset"] }).notNull(),
     cellKey: text("cell_key").notNull(),
     sealedValue: bytea("sealed_value").notNull(),
+    // Scheduling metadata on the manifest. Neither value grants access to evidence.
+    proofTargetKey: text("proof_target_key"),
+    proofOwnerUntil: timestamp("proof_owner_until", { withTimezone: true }),
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   },
   (table) => [
     primaryKey({ columns: [table.rootRecordId, table.generation, table.kind, table.cellKey] }),
     check("reflection_record_cold_proof_generation_positive", sql`${table.generation} > 0`),
     index("idx_reflection_record_cold_proof_expiry").on(table.expiresAt),
+    uniqueIndex("uq_reflection_cold_proof_owner").on(table.proofTargetKey)
+      .where(sql`${table.proofTargetKey} is not null`),
+    check("reflection_cold_proof_owner_manifest", sql`
+      (${table.proofTargetKey} is null and ${table.proofOwnerUntil} is null)
+      or (${table.proofTargetKey} is not null and ${table.proofOwnerUntil} is not null
+        and ${table.kind} = 'state' and ${table.cellKey} = 'manifest')`),
     productPolicy("reflection_record_cold_proof_cells"),
   ],
 ).enableRLS();

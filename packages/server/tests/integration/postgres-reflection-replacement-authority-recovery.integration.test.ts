@@ -40,7 +40,7 @@ import {
   REFLECTION_SEMANTIC_RUNTIME_POLICY_V1,
 } from "@nautilo/runtime";
 
-test("a live parent cold-proves a large exact successor without reviving its quarantined job", async () => {
+test("E358 shared replacement proof survives worker takeover and rejects revoked access without reviving quarantined work", async () => {
   bootstrapTestDbInstance();
   const db = getSharedDirectDb();
   const suffix = randomUUID();
@@ -196,7 +196,7 @@ test("a live parent cold-proves a large exact successor without reviving its qua
     };
 
     const chain: string[] = [];
-    for (let index = 0; index < 270; index += 1) {
+    for (let index = 0; index < 310; index += 1) {
       const recordRef = `${prefix}:chain:${index}`;
       await publish(envelope(recordRef, index === 0
         ? { directSource: true }
@@ -255,7 +255,7 @@ test("a live parent cold-proves a large exact successor without reviving its qua
     const accessAudiences = createCanonicalRecordAccessAudience({ db });
     const searchCommitments = createHmacRecordSearchCommitmentPort(key);
     const eligibility = new ProjectedAuthorityEligibility({ projections, accessAudiences });
-    const coldProof = new PostgresColdAuthorityProof({
+    const newWorker = () => new PostgresColdAuthorityProof({
       handle,
       selection,
       key,
@@ -265,6 +265,7 @@ test("a live parent cold-proves a large exact successor without reviving its qua
         profileSoul: () => { throw new Error("unexpected profile source"); },
       },
     });
+    const coldProof = newWorker();
     const target = { recordRef: replacementRef, processingGeneration: 1 };
     const ageCheckpoint = () => handle.query(
       `UPDATE reflection_record_cold_proof_cells
@@ -323,6 +324,11 @@ test("a live parent cold-proves a large exact successor without reviving its qua
     })).toBe("progress");
     expect(activeVisits).toBe(1);
     await ageCheckpoint();
+    // The neighboring projection changed its tuple identity, but this ordinary
+    // record still opens for the identical audience from unchanged source data.
+    expect(await coldProof.runExactReplacement(parentClaim, target, async () => "progress")).toBe("progress");
+    await handle.query("UPDATE rooms SET namespace_access_revision=namespace_access_revision+1 WHERE id=$1", [identity.accessRoomId]);
+    await ageCheckpoint();
     let visitsWithStaleEvidence = 0;
     expect(await coldProof.runExactReplacement(parentClaim, target, async () => {
       visitsWithStaleEvidence++;
@@ -330,6 +336,7 @@ test("a live parent cold-proves a large exact successor without reviving its qua
     })).toBe("changed");
     expect(visitsWithStaleEvidence).toBe(0);
 
+    let beforeInstall: (() => Promise<void>) | undefined;
     const readiness = new DurableRecordSemanticReadiness({
       coldProof,
       commitments: searchCommitments,
@@ -345,7 +352,14 @@ test("a live parent cold-proves a large exact successor without reviving its qua
         selection,
         projections,
         commitments: authorityCommitments,
-        accessAudiences,
+        accessAudiences: {
+          readExactSet: ids => accessAudiences.readExactSet(ids),
+          async resolveOrCreateExact(humans) {
+            const access = await accessAudiences.resolveOrCreateExact(humans);
+            await beforeInstall?.();
+            return access;
+          },
+        },
         sourceAuthority: {} as never,
       },
       embedding: {} as never,
@@ -435,6 +449,108 @@ test("a live parent cold-proves a large exact successor without reviving its qua
       state: "quarantined",
       failureDetail: "candidate_selection_invalid",
     });
+
+    // E358: 113 independent parent leases encounter the same missing projection
+    // with 310 recorded exposures. Synthetic data exercises the real PG store.
+    const sharedTarget = { recordRef: `${prefix}:E358`, processingGeneration: 1 };
+    await publish(envelope(sharedTarget.recordRef, { exposures: chain }));
+    const parents: DurableSleepClaim[] = [];
+    for (let index = 0; index < 113; index++) {
+      const recordRef = `${prefix}:E358-parent:${index}`;
+      await publish(envelope(recordRef, { exposures: [sharedTarget.recordRef] }));
+      parents.push({ ...parentClaim, recordRef, logicalObjectRef: recordRef, leaseToken: randomUUID() });
+    }
+    await db.insert(reflectionRecordSemanticWork).values(parents.map(parent => ({
+      recordId: parent.recordRef, generation: parent.generation, completedGeneration: 0,
+      changeReason: parent.changeReason, stage: parent.stage, state: "claimed" as const,
+      claimGeneration: parent.generation, attemptCount: 1, leaseToken: parent.leaseToken,
+      leaseExpiresAt: new Date(Date.now() + 10 * 60_000),
+    })));
+    const first = parents[0]!;
+    const successor = parents[1]!;
+    const peer = newWorker();
+    const unexpectedVisit = async (): Promise<never> => { throw new Error("duplicate or unfenced proof"); };
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const holding = coldProof.runExactReplacement(first, sharedTarget, async cells => {
+      entered.resolve();
+      await release.promise;
+      await cells.set("state", "worker-marker", first.recordRef);
+      return "progress";
+    });
+    try {
+      await entered.promise;
+      expect(await peer.runExactReplacement(successor, sharedTarget, unexpectedVisit)).toBe("waiting");
+    } finally {
+      release.resolve();
+      expect(await holding).toBe("progress");
+    }
+    for (const parent of parents.slice(1)) {
+      expect(await peer.runExactReplacement(parent, sharedTarget, unexpectedVisit)).toBe("waiting");
+    }
+    // The first worker stops. Its live semantic lease alone cannot bypass the
+    // new proof owner after takeover; the new owner gets its own empty scratch.
+    await handle.query(`UPDATE reflection_record_cold_proof_cells
+      SET proof_owner_until = statement_timestamp() - interval '1 second'
+      WHERE root_record_id = $1 AND proof_target_key IS NOT NULL`, [first.recordRef]);
+    expect(await peer.runExactReplacement(successor, sharedTarget, async cells => {
+      expect(await cells.get("state", "worker-marker")).toBeNull();
+      await cells.set("state", "worker-marker", successor.recordRef);
+      return "progress";
+    })).toBe("progress");
+    expect(await coldProof.runExactReplacement(first, sharedTarget, unexpectedVisit)).toBe("waiting");
+    const replacementLease = randomUUID();
+    await db.update(reflectionRecordSemanticWork).set({leaseToken: replacementLease})
+      .where(eq(reflectionRecordSemanticWork.recordId, successor.recordRef));
+    expect(await peer.runExactReplacement(successor, sharedTarget, unexpectedVisit)).toBe("waiting");
+    const resumed = { ...successor, leaseToken: replacementLease };
+    expect(await newWorker().runExactReplacement(resumed, sharedTarget, async cells => {
+      expect(await cells.get("state", "worker-marker")).toBe(successor.recordRef);
+      return "progress";
+    })).toBe("progress");
+
+    const prove = () => readiness.ensureExactReplacementAuthority(resumed, sharedTarget);
+    expect((await prove()).status).toBe("waiting");
+    const [receipts] = await handle.query<{n: number}>(`SELECT count(*)::int AS n FROM reflection_record_cold_proof_cells
+      WHERE root_record_id=$1 AND kind='readset'`, [resumed.recordRef]);
+    expect(Number(receipts?.n)).toBeGreaterThan(0);
+    // Revoke after all graph evidence has been collected and the exact room
+    // resolved, immediately before the serializable publication recheck.
+    let revoked = false;
+    beforeInstall = async () => {
+      await db.update(users).set({disabledAt: new Date()}).where(eq(users.id, identity.ownerId));
+      revoked = true;
+      beforeInstall = undefined;
+    };
+    for (let poll = 0; poll < 24; poll++) {
+      const result = await prove();
+      expect(result.status).not.toBe("ready");
+      if (result.status === "unavailable") break;
+      if (poll === 23) throw new Error("revoked proof failed to settle");
+    }
+    expect(revoked).toBe(true);
+    expect(await projections.readCurrent(sharedTarget.recordRef)).toBeNull();
+    expect(providerCalls).toBe(1);
+    await db.update(users).set({disabledAt: null}).where(eq(users.id, identity.ownerId));
+    let installed = false;
+    for (let poll = 0; poll < 32 && !installed; poll++) {
+      const result = await prove();
+      expect(result.status).not.toBe("unavailable");
+      installed = result.status === "ready";
+    }
+    expect(installed).toBe(true);
+    for (const parent of [first, resumed, ...parents.slice(2)]) {
+      expect(await readiness.ensureExactReplacementAuthority(parent, sharedTarget)).toEqual({status: "ready"});
+    }
+    expect(await coldProof.runExactReplacement(first, sharedTarget, unexpectedVisit)).toBe("changed");
+    expect(providerCalls).toBe(1);
+
+    expect(await projections.block({blockRef: `${prefix}:revoked`,
+      recordRef: sharedTarget.recordRef, disposition: "blocked"})).toBe("applied");
+    expect(await readiness.ensureExactReplacementAuthority(first, sharedTarget)).toMatchObject({status: "unavailable"});
+    expect(await eligibility.check({ recordRef: sharedTarget.recordRef,
+      invocationAudience: bindingValue.invocationAudience })).toMatchObject({status: "unavailable"});
+    expect(providerCalls).toBe(1);
 
     const invalidRetiredRef = `${prefix}:invalid-retired`;
     const invalidReplacementRef = `${prefix}:invalid-replacement`;

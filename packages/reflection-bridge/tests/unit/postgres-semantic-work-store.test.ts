@@ -1352,10 +1352,10 @@ describe("PostgreSQL semantic work leases", () => {
       "work.recovery_policy_version < 2",
     );
     expect(normalizedSql(claimSql?.statement ?? "")).toContain(
-      "then work.due_since when work.state = 'quarantined' then work.recover_after",
+      "then least(work.recover_after, record.updated_at) when work.state = 'quarantined' then work.recover_after",
     );
     expect(normalizedSql(claimSql?.statement ?? "").indexOf(
-      "then work.due_since when work.state = 'quarantined' then work.recover_after",
+      "then least(work.recover_after, record.updated_at) when work.state = 'quarantined' then work.recover_after",
     )).toBeLessThan(normalizedSql(claimSql?.statement ?? "").indexOf(
       "when work.change_reason = 'parent_conflict' then 0",
     ));
@@ -1695,7 +1695,7 @@ describe("PostgreSQL semantic work leases", () => {
         claim: { stage: maximumStage },
       });
       const claimSql = value.queries.find(query => query.statement.includes("WITH candidate AS"))!;
-      expect(claimSql.parameters?.slice(4)).toEqual([
+      expect(claimSql.parameters?.slice(4, 7)).toEqual([
         maximumStageRank,
         "none",
         "organization",
@@ -1705,6 +1705,18 @@ describe("PostgreSQL semantic work leases", () => {
       );
     },
   );
+
+  test("reserves every third scheduling turn for a live shared proof owner", async () => {
+    const value = await verifiedConnection(async <Row extends RecordProductPostgresRow>() => [] as Row[]);
+    const store = new PostgresSemanticWorkStore({ handle: value.handle,
+      commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(3)) });
+    for (let poll = 0; poll < 6; poll++) await store.claimNext();
+    const claims = value.queries.filter(query => query.statement.includes("WITH candidate AS"));
+    expect(claims.map(query => query.parameters?.[7])).toEqual([false, false, true, false, false, true]);
+    expect(normalizedSql(claims[2]!.statement)).toContain(
+      "proof.generation = work.generation and proof.proof_target_key is not null and proof.proof_owner_until > $1",
+    );
+  });
 
   test("admits protected organization only when explicitly requested", async () => {
     const value = await verifiedConnection(async <Row extends RecordProductPostgresRow>() =>
@@ -1727,7 +1739,7 @@ describe("PostgreSQL semantic work leases", () => {
       },
     })).toEqual({ status: "empty" });
     const authoritySql = value.queries.find(query => query.statement.includes("WITH candidate AS"))!;
-    expect(authoritySql.parameters?.slice(4)).toEqual([
+    expect(authoritySql.parameters?.slice(4, 7)).toEqual([
       2,
       "none",
       "authority_projection",
@@ -1806,7 +1818,7 @@ describe("PostgreSQL semantic work leases", () => {
     });
     const claimSql = value.queries.find((query) => query.statement.includes("WITH candidate AS"))!;
     const normalized = normalizedSql(claimSql.statement);
-    expect(claimSql.parameters?.slice(4)).toEqual([
+    expect(claimSql.parameters?.slice(4, 7)).toEqual([
       2,
       "without_protected_head",
       "authority_projection",
@@ -1867,7 +1879,7 @@ describe("PostgreSQL semantic work leases", () => {
       claim: { recordRef: "record:plain", stage: "organization" },
     });
     const claimSql = value.queries.find((query) => query.statement.includes("WITH candidate AS"))!;
-    expect(claimSql.parameters?.slice(4)).toEqual([2, "any", "none"]);
+    expect(claimSql.parameters?.slice(4, 7)).toEqual([2, "any", "none"]);
     expect(normalizedSql(claimSql.statement)).toContain(
       "$6 = 'any' and case work.stage",
     );

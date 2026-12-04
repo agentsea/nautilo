@@ -32,6 +32,8 @@ export interface ColdProofObservation {
 
 export type ColdCellKind = "state" | "frame" | "visit" | "observation" | "path" | "coordinate" | "leaf" | "source" | "chunk" | "readset";
 export interface ColdProofCells {
+  /** Read previously sealed cells into this transaction’s cache without observing new records. */
+  prefetch?(coordinates: readonly (readonly [ColdCellKind, string])[]): Promise<void>;
   get<T>(kind: ColdCellKind, key: string): Promise<T | null>;
   set(kind: ColdCellKind, key: string, value: unknown): Promise<void>;
   /** All observations, including historical eligibility and leaf access, must still match. */
@@ -272,6 +274,18 @@ export async function advanceColdAuthorityProof(
       state.history = null;
       state.refresh = scope.root;
       return save("progress");
+    }
+    const exposureIndex = frame.index - node.children.length;
+    if (cells.prefetch && exposure && !frame.following && exposureIndex % 16 === 0
+      && node.exposures.length - exposureIndex >= 8) {
+      const keys: [ColdCellKind, string][] = [];
+      for (const next of node.exposures.slice(exposureIndex, exposureIndex + 16)) {
+        const ref = next.recordRef;
+        keys.push(["observation", ref], ["visit", visitKey(scope, ref)]);
+        if (state.history) keys.push(["coordinate", key(scope.root, ref)], ["visit", exposureClosureKey(ref)]);
+        else keys.push(["visit", key(ref, ref)]);
+      }
+      await cells.prefetch(keys);
     }
     const child = await read(target);
     if (child === null) return "unavailable";
