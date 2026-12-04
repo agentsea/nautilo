@@ -328,11 +328,14 @@ CrossRoomMemoryOpenPort, DeclaredInheritedMemorySourceReadPort {
     }
     if (input.signal?.aborted) return { status: "unavailable" };
     const binding = await this.ports.bindings.resolve(input.evidenceBindingRef);
-    if (
-      binding === null
-      || input.dependency.terminalAuthorityLeafHandle !== binding.namespaceId
-      || !input.dependency.authorityBearing
-    ) return { status: "unavailable" };
+    if (binding === null || !input.dependency.authorityBearing) {
+      return { status: "unavailable" };
+    }
+    if (input.dependency.terminalAuthorityLeafHandle !== binding.namespaceId) {
+      // No source lookup occurred. This caller's access cannot establish that
+      // the source has changed or disappeared for its native dependents.
+      return { status: "unavailable", reason: "outside_binding" };
+    }
     if (input.dependency.sourceKind === MEMORY_SOURCE_KIND) {
       return this.#readMemory(input.dependency, binding.namespaceId, input.returnedBytesMaximum);
     }

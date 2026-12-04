@@ -398,11 +398,23 @@ describe("selected Room-local Memory and Message source adapter", () => {
       evidenceBindingRef: BINDING,
       returnedBytesMaximum: 8_192,
     })).toEqual({ status: "changed" });
-    expect(await adapter().readExact({
+    let reads = 0;
+    const missing = adapter({ ordinary: queries({ readMessage: async () => {
+      reads += 1;
+      return null;
+    } }) });
+    expect(await missing.readExact({
       dependency: { ...dependency, terminalAuthorityLeafHandle: "other" },
       evidenceBindingRef: BINDING,
       returnedBytesMaximum: 8_192,
+    })).toEqual({ status: "unavailable", reason: "outside_binding" });
+    expect(reads).toBe(0);
+    expect(await missing.readExact({
+      dependency,
+      evidenceBindingRef: BINDING,
+      returnedBytesMaximum: 8_192,
     })).toEqual({ status: "unavailable" });
+    expect(reads).toBe(1);
   });
 
   test("verifies an intact oversized Message without returning its body", async () => {

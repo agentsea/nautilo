@@ -49,6 +49,26 @@ const input = {
 } as const;
 
 describe("exact grounded dependency loss", () => {
+  test("a caller binding mismatch holds the claim without invalidating the source", async () => {
+    const invalidations: unknown[] = [];
+    const source = { ...dependency, sourceKind: "message", logicalSourceRef: "message:12" };
+    const resolver = new ExactGroundedDependencyLossResolver({
+      repository: {} as never,
+      eligibility: {} as never,
+      source: { async readExact() { return { status: "unavailable", reason: "outside_binding" }; } },
+      inheritedMemorySource: { async readExactDeclaredMemory() { return { status: "not_applicable" }; } },
+      invalidation: { async admit(value) { invalidations.push(value); } },
+      statements: { async rewrite() { throw new Error("Unexpected rewrite"); } },
+    });
+    expect(await resolver.resolve({
+      ...input,
+      record: { ...input.record, semantic: {
+        ...input.record.semantic, childRecordRefs: [], sourceDependencies: [source],
+      } },
+    })).toEqual({ status: "unavailable" });
+    expect(invalidations).toEqual([]);
+  });
+
   test.each(["current", "stale"] as const)(
     "leaves a %s native Journal event with its owner on partial or total loss",
     async (lifecycle) => {

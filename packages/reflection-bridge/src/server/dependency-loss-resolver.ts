@@ -588,7 +588,7 @@ implements GroundedDependencyLossPort {
       const opened = await openExact(input.binding.invocationAudience);
       const exact = opened.result;
       if (exact.status === "unavailable") {
-        if (!opened.inherited) {
+        if (!opened.inherited && exact.reason !== "outside_binding") {
           await this.ports.invalidation.admit({ dependency, reason: "unavailable" });
         }
         return "unavailable";

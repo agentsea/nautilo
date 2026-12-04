@@ -46,6 +46,24 @@ describe("exact Record source evidence", () => {
     expect(admitted).toEqual([{ dependency, reason: "changed" }]);
   });
 
+  test("denies both unavailable reads and invalidates only a native source miss", async () => {
+    const admitted: unknown[] = [];
+    for (const reason of ["outside_binding", undefined] as const) {
+      const reader = new ExactRecordSourceEvidenceReader({
+        source: { async readExact() {
+          return reason === undefined ? { status: "unavailable" } : { status: "unavailable", reason };
+        } },
+        invalidation: { async admit(value) { admitted.push(value); } },
+      });
+      expect(await reader.read({
+        sourceDependency: dependency,
+        evidenceBindingRef: "binding",
+        returnedBytesRemaining: 1_024,
+      })).toEqual({ status: "unavailable", reason: "source_unavailable" });
+      expect(admitted).toEqual(reason === undefined ? [{ dependency, reason: "unavailable" }] : []);
+    }
+  });
+
   test("reports capacity without invalidating an exact oversized source", async () => {
     const admitted: unknown[] = [];
     const reader = new ExactRecordSourceEvidenceReader({
