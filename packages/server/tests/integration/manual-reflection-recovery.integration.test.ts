@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import {
+  actors,
   and,
   createDirectDb,
   createPostgresJsCanonicalBridgeConnection,
@@ -8,29 +9,45 @@ import {
   inArray,
   llmUsageEvents,
   namespaces,
+  readReflectionAssessmentReasons,
   readReflectionRecoveryDiagnostics,
   queryReflectionAdminStatus,
+  reflectionRecordDependencies,
+  reflectionRecordFreshAssessments,
+  reflectionRecordAuthorityProjections,
+  reflectionRecordAuthorityClosure,
+  reflectionRecordAuthorityAlternatives,
   reflectionRecordAuthorityReconciliations,
+  reflectionRecordPayloadRepresentationHeads,
+  reflectionRecordPayloadRepresentations,
   type PostgresJsBridgeExecutor,
   reflectionRecords,
   reflectionRecordPublications,
   reflectionRecordSemanticWork,
   roomEvents,
+  roomMembers,
   roomJournalBatches,
   rooms,
+  serverAdmission,
+  sessions,
+  sessionMessages,
   sql,
   users,
 } from "@nautilo/db";
 import { bootstrapTestDbInstance } from "@nautilo/db/testing";
 import { PUSH_TOKEN_ENCRYPTION_KEY } from "@nautilo/operator-secrets";
+import { runDurableHierarchySleep } from "@nautilo/reflection/durable";
 import { DURABLE_SLEEP_QUARANTINE_RECOVERY_POLICY_VERSION } from "@nautilo/reflection";
-import { disabledReflectionSemanticSchedulerStatus, reflectionModelOperationId } from "@nautilo/runtime";
+import { disabledReflectionSemanticSchedulerStatus, reflectionModelOperationId, REFLECTION_SEMANTIC_RUNTIME_POLICY_V1 } from "@nautilo/runtime";
 import {
   PostgresSemanticWorkStore,
+  encodeDurableRecordEnvelope,
+  stenographerMessageObservationFingerprint,
   createHmacRecordSemanticCommitmentPort,
   verifyRecordProductPostgresHandle,
 } from "@nautilo/reflection-bridge/server";
 import type { MemoryOperationBinding } from "@nautilo/types";
+import { deleteMessageHardInTx, editCanonicalTranscriptMessageInTx } from "@nautilo/trust";
 
 import { requestManualReflectionRecovery } from "../../src/reflection/request-manual-recovery";
 
@@ -82,6 +99,36 @@ test("Reflection diagnostics find the last matching wire beyond the driver param
     throw rollbackFixture;
   }).catch((error: unknown) => error);
   expect(rollback).toBe(rollbackFixture);
+});
+
+test("diagnoses only stale Reflection records that lost a dependency and their paid result", async () => {
+  const rollback = new Error("roll back stale Reflection diagnostics");
+  const result = await db.transaction(async tx => {
+    const before = await readReflectionAssessmentReasons(tx);
+    const now = new Date();
+    const fixtures = [
+      ["stale", "dependency_lost", "provider_outcome_unknown"],
+      ["current", "dependency_lost", "provider_outcome_unknown"],
+      ["sunset", "dependency_lost", "provider_outcome_unknown"],
+      ["stale", "created", "provider_outcome_unknown"],
+      ["stale", "dependency_lost", "completed"],
+    ] as const;
+    for (const [lifecycle, changeReason, completionOutcome] of fixtures) {
+      const recordId = randomUUID();
+      await tx.insert(reflectionRecords).values({
+        recordId, lifecycle, structuralHeight: 0, producerPolicyVersion: "test", processingGeneration: 1,
+      });
+      await tx.insert(reflectionRecordSemanticWork).values({
+        recordId, generation: 1, completedGeneration: 1, stage: "organization", changeReason,
+        state: "complete", completionOutcome, startedAt: now, completedAt: now, dueSince: now,
+      });
+    }
+    expect(await readReflectionAssessmentReasons(tx)).toEqual({
+      ...before, staleAfterDependencyLoss: before.staleAfterDependencyLoss + 1,
+    });
+    throw rollback;
+  }).catch((error: unknown) => error);
+  expect(result).toBe(rollback);
 });
 
 test("retired provider outcomes remain in a paid family without inflating its active holds", async () => {
@@ -160,6 +207,329 @@ test("retired provider outcomes remain in a paid family without inflating its ac
       expect(row).toMatchObject({ state: "complete", generation: 1, completionOutcome: "provider_outcome_unknown",
         manualRecoveryId: null, acceptedModelBinding: binding });
     }
+    throw rollback;
+  }, { isolationLevel: "read committed" }).catch((error: unknown) => error);
+  expect(result).toBe(rollback);
+});
+
+test.each([
+  "paid", "missing receipt", "extra wire", "receipt after cutoff", "personal receipt",
+  "deleted source", "disabled source owner", "pending publication", "changed sibling",
+  "incomplete producer", "external user", "covered incomplete producer", "parent authority revoked after click",
+  "replaced parent after click", "parent envelope missing child", "parent origin mismatch", "stale child coordinate",
+  "edit after claim", "delete after claim", "receipt after claim", "source owner disabled after claim",
+] as const)("fresh Reflection assessment of a partly settled paid family with %s", async scenario => {
+  const rollback = new Error("rollback fresh-assessment fixture");
+  const result = await createPostgresJsCanonicalBridgeConnection(db).transaction(async (tx, executor) => {
+    const roomId = randomUUID();
+    const namespaceId = randomUUID();
+    const operatorId = randomUUID();
+    const sourceOwnerId = randomUUID();
+    const sessionId = randomUUID();
+    const batchId = randomUUID();
+    const target = randomUUID();
+    const sibling = randomUUID();
+    const modelId = "openai:fresh-reflection";
+    const source = "A synthetic observation with an exact source.";
+    const covered = ["covered incomplete producer", "parent authority revoked after click",
+      "replaced parent after click", "parent envelope missing child", "parent origin mismatch", "stale child coordinate"].includes(scenario);
+    const incomplete = covered || scenario === "incomplete producer";
+    const audienceCommitment = randomBytes(32);
+    const started = new Date();
+    const cutoff = new Date(started.getTime() + 10_000);
+    const afterCutoff = new Date(cutoff.getTime() + 1);
+    const binding = { version: 1, kind: "service", role: "memoryReflection", modelId,
+      inputCommitment: `hmac-sha256:${randomBytes(32).toString("base64url")}` } as const;
+
+    await tx.insert(users).values([
+      { id: operatorId, email: `${operatorId}@integration.test`, name: "Recovery operator" },
+      { id: sourceOwnerId, email: `${sourceOwnerId}@integration.test`, name: "Source owner" },
+    ]);
+    await tx.insert(namespaces).values({ id: namespaceId, scope: "private", label: "Fresh assessment" });
+    await tx.insert(rooms).values({ id: roomId, ownerId: sourceOwnerId, type: "private",
+      namespaceId, label: "Fresh assessment", graphThreadId: `room:${roomId}` });
+    const [actor] = await tx.insert(actors).values({ ownerId: sourceOwnerId, displayName: "Fixture owner", kind: "user" })
+      .returning({ id: actors.id });
+    if (!actor) throw new Error("missing room member");
+    await tx.insert(roomMembers).values({ roomId, actorId: actor.id, roomRole: "admin", joinedAt: started });
+    await tx.insert(sessions).values({ id: sessionId, ownerId: sourceOwnerId, roomId, threadId: sessionId });
+    const [message] = await tx.insert(sessionMessages).values({
+      sessionId, role: incomplete ? "assistant" : "user", content: source, externalAuthorship: scenario === "external user",
+      ...(incomplete ? { metadata: { nautilo_memory_model_exposure: { version: 1, status: "incomplete" } } } : {}),
+    })
+      .returning({ id: sessionMessages.id });
+    if (!message) throw new Error("missing source message");
+    await tx.insert(roomJournalBatches).values({ id: batchId, roomId, status: "completed",
+      fromMessageIdExclusive: message.id - 1, throughMessageIdInclusive: message.id, extractorVersion: "test" });
+    await tx.insert(reflectionRecords).values([target, sibling].map(recordId => ({
+      recordId, lifecycle: "current" as const, structuralHeight: 0, processingGeneration: 1,
+      producerPolicyVersion: "test", payloadVersion: 1, createdAt: started, updatedAt: started,
+    })));
+    await tx.execute(sql`SELECT set_config('nautilo.stenographer_writer_version', '2', true)`);
+    for (const [index, recordId] of [target, sibling].entries()) {
+      const dependency = { sourceKind: "message", logicalSourceRef: `message:${message.id}`,
+        observedRevision: "0", observedContentFingerprint: stenographerMessageObservationFingerprint({
+          messageId: message.id, editRevision: 0, content: source,
+        }), authorityBearing: true, terminalAuthorityLeafHandle: namespaceId } as const;
+      const bytes = encodeDurableRecordEnvelope({ recordRef: recordId, lifecycle: "current",
+        structuralHeight: 0, processingGeneration: 1, semantic: { posture: "derived", statement: source,
+          observedContentFingerprint: `fixture:${recordId}`, observedLogicalObjectRef: recordId,
+          sourceOwnedKind: "journal_event:fact", childRecordRefs: [],
+          producer: { producerRef: "stenographer", policyVersion: "test" },
+          anchors: [{ anchorRef: roomId, kind: "room", role: "origin" }],
+          sourceDependencies: [dependency], modelExposureDependencies: [{ kind: "source", ...dependency }],
+          terminalAuthorityLeafHandles: [namespaceId],
+        } });
+      await tx.insert(reflectionRecordPayloadRepresentations).values({ recordId, representation: "ordinary",
+        representationGeneration: 1, payloadVersion: 1, plaintextPayloadBytes: bytes, createdAt: started });
+      await tx.insert(reflectionRecordPayloadRepresentationHeads).values({ recordId, representation: "ordinary",
+        currentRepresentationGeneration: 1, updatedAt: started });
+      await tx.insert(reflectionRecordPublications).values({ publicationId: randomUUID(), recordId,
+        representation: "ordinary", representationGeneration: 1, requestCommitment: randomBytes(32),
+        publicationBindingRef: `journal:namespace:${namespaceId}:ordinary:v1`, state: "complete",
+        productAttachedAt: started, completedAt: started, createdAt: started, updatedAt: started });
+      await tx.insert(reflectionRecordAuthorityProjections).values({ recordId, projectionGeneration: 1,
+        sourceChangeGeneration: 1, processingState: "current", current: true, audienceSetCommitment: audienceCommitment,
+        computedAt: started, updatedAt: started });
+      await tx.insert(roomEvents).values({ id: recordId, recordId, roomId, sequence: index + 1, kind: "fact",
+        status: "active", statement: null, projectionKind: "native", nativeAttachedAt: started, createdAt: started,
+        sourceMessageIds: [message.id], batchLocalOrdinal: index, sourceBatchId: batchId, extractorVersion: "test" });
+      await tx.insert(reflectionRecordSemanticWork).values({ recordId, generation: 1, completedGeneration: 1,
+        stage: "organization", state: "complete", changeReason: "created", acceptedModelBinding: binding,
+        acceptedModelBindingGeneration: 1, completionOutcome: recordId === target ? "provider_outcome_unknown" : "already_covered",
+        dueSince: started, startedAt: started, createdAt: started, completedAt: started,
+        updatedAt: recordId === sibling && scenario === "changed sibling" ? afterCutoff : started });
+    }
+    const accessNamespace = randomUUID();
+    if (covered) {
+      const accessRoom = randomUUID();
+      await tx.insert(serverAdmission).values({ userId: sourceOwnerId, admitted: true });
+      await tx.update(rooms).set({ humanActorIds: [actor.id] }).where(eq(rooms.id, roomId));
+      await tx.insert(namespaces).values({ id: accessNamespace, scope: "private", label: "Fixture access" });
+      await tx.insert(rooms).values({ id: accessRoom, namespaceId: accessNamespace, kind: "access", type: "private",
+        graphThreadId: `room:${accessRoom}`, ownerId: sourceOwnerId, humanActorIds: [actor.id], label: "Fixture access" });
+      await tx.insert(roomMembers).values({ roomId: accessRoom, actorId: actor.id, roomRole: "admin", joinedAt: started });
+    }
+    const addCoveringParent = async (children: readonly string[]) => {
+      const parent = `organizer-record:${randomBytes(32).toString("hex")}`;
+      const bytes = encodeDurableRecordEnvelope({ recordRef: parent, lifecycle: "current",
+        structuralHeight: 1, processingGeneration: 1, semantic: {
+          posture: "derived", statement: "An existing parent with exact children.", observedContentFingerprint: `fixture:${parent}`,
+          sourceDependencies: [], childRecordRefs: children, producer: { producerRef: "organizer", policyVersion: "test" },
+          anchors: [{ anchorRef: roomId, kind: "room", role: "origin" }], terminalAuthorityLeafHandles: [namespaceId],
+          modelExposureDependencies: children.map(recordRef => ({ kind: "record", recordRef,
+            observedProcessingGeneration: scenario === "stale child coordinate" && recordRef === target ? 2 : 1,
+            terminalAuthorityLeafHandles: [namespaceId] })),
+        } });
+      await tx.insert(reflectionRecords).values({ recordId: parent, lifecycle: "current", structuralHeight: 1,
+        processingGeneration: 1, producerPolicyVersion: "test", createdAt: started, updatedAt: started });
+      await tx.insert(reflectionRecordPayloadRepresentations).values({ recordId: parent, representation: "ordinary",
+        representationGeneration: 1, payloadVersion: 1, plaintextPayloadBytes: bytes, createdAt: started });
+      await tx.insert(reflectionRecordPayloadRepresentationHeads).values({ recordId: parent, representation: "ordinary",
+        currentRepresentationGeneration: 1, updatedAt: started });
+      await tx.insert(reflectionRecordPublications).values({ publicationId: randomUUID(), recordId: parent,
+        representation: "ordinary", representationGeneration: 1, requestCommitment: randomBytes(32),
+        publicationBindingRef: `journal:namespace:${scenario === "parent origin mismatch" ? accessNamespace : namespaceId}:ordinary:v1`, state: "complete",
+        productAttachedAt: started, completedAt: started, createdAt: started, updatedAt: started });
+      await tx.insert(reflectionRecordAuthorityProjections).values({ recordId: parent, projectionGeneration: 1,
+        sourceChangeGeneration: 1, processingState: "current", current: true, audienceSetCommitment: audienceCommitment,
+        computedAt: started, updatedAt: started });
+      await tx.insert(reflectionRecordAuthorityClosure).values({
+        recordId: parent, closureGeneration: 1, terminalLeafHandle: namespaceId, createdAt: started,
+      });
+      await tx.insert(reflectionRecordAuthorityAlternatives).values({ recordId: parent, projectionGeneration: 1,
+        alternativeOrdinal: 0, accessNamespaceId: accessNamespace, includesPublicBoundary: false, alternativeCommitment: audienceCommitment });
+      await tx.insert(reflectionRecordDependencies).values([target, sibling].map(childRecordId => ({
+        parentRecordId: parent, childRecordId,
+      })));
+      return parent;
+    };
+    const firstParent = covered ? await addCoveringParent(scenario === "parent envelope missing child" ? [sibling] : [target, sibling]) : null;
+    if (scenario !== "missing receipt") {
+      const charge = { roomId, callType: "room_reflection", model: modelId, provider: "openai", providerRoute: "openai",
+        endpoint: "/v1/responses", providerRequestId: randomUUID(), attemptOutcome: "succeeded" as const,
+        costState: "actual" as const, actualCostUsd: "0.01", occurredAt: scenario === "receipt after cutoff" ? afterCutoff : started,
+        settledAt: scenario === "receipt after cutoff" ? afterCutoff : started };
+      await tx.insert(llmUsageEvents).values({ ...charge, ...(scenario === "personal receipt"
+        ? { fundingKind: "personal" as const, payerHumanId: operatorId, credentialId: randomUUID(), credentialRevision: 1 }
+        : { fundingKind: "service" as const }), metadata: { operationId: reflectionModelOperationId(binding, "primary") } });
+      if (scenario === "extra wire") await tx.insert(llmUsageEvents).values({ ...charge, fundingKind: "service",
+        providerRequestId: randomUUID(), metadata: { operationId: reflectionModelOperationId(binding, "repair") } });
+    }
+    if (scenario === "disabled source owner") await tx.update(users).set({ disabledAt: started }).where(eq(users.id, sourceOwnerId));
+    if (scenario === "deleted source") await tx.delete(sessionMessages).where(eq(sessionMessages.id, message.id));
+    if (scenario === "pending publication") await tx.insert(reflectionRecordPublications).values({
+      publicationId: randomUUID(), recordId: sibling, representation: "protected", representationGeneration: 1,
+      requestCommitment: randomBytes(32), publicationBindingRef: randomUUID(), state: "reserved",
+    });
+    const workRow = (ref: string) => tx.select().from(reflectionRecordSemanticWork).where(eq(reflectionRecordSemanticWork.recordId, ref));
+    const charges = () => tx.select().from(llmUsageEvents).where(eq(llmUsageEvents.roomId, roomId)).orderBy(llmUsageEvents.id);
+    const before = await workRow(target);
+    const settledSibling = await workRow(sibling);
+    const originalCharges = await charges();
+    const click = () => requestManualReflectionRecovery({ db: tx, executor, authorizedBy: operatorId, modelId,
+      observedThrough: cutoff, now: new Date(cutoff.getTime() + 2) });
+    await click();
+    const after = await workRow(target);
+    const receipts = () => tx.select().from(reflectionRecordFreshAssessments).where(eq(
+      reflectionRecordFreshAssessments.recordId, target,
+    ));
+    if ((covered && !["parent envelope missing child", "parent origin mismatch", "stale child coordinate"].includes(scenario))
+      || scenario === "paid" || scenario === "edit after claim" || scenario === "delete after claim"
+      || scenario === "receipt after claim" || scenario === "source owner disabled after claim") {
+      expect(after[0]).toMatchObject({ generation: 2, state: "due", manualRecoverySourceGeneration: 1,
+        manualRecoveryServiceModelId: modelId, manualRecoverySpentAt: null, acceptedModelBinding: null });
+      expect(after[0]?.manualRecoveryId).toBeString();
+      const approved = await receipts();
+      const receiptId = approved[0]?.recoveryId;
+      expect(approved).toHaveLength(1);
+      expect(approved[0]).toMatchObject({
+        recoveryId: after[0]?.manualRecoveryId, recordId: target, originalBinding: binding,
+        sourceGeneration: 1, freshGeneration: 2, usageEventId: originalCharges[0]?.id,
+        authorizedBy: operatorId, originalState: "complete", originalReason: "provider_outcome_unknown",
+      });
+      expect(approved[0]?.observedFamily.map(member => member.recordRef).sort()).toEqual([target, sibling].sort());
+      await click();
+      expect(await workRow(target)).toEqual(after);
+      expect(await receipts()).toEqual(approved);
+
+      if (scenario === "paid") {
+        const [receipt] = approved;
+        if (!receipt) throw new Error("missing immutable assessment");
+        expect(await tx.transaction(inner => inner.insert(reflectionRecordFreshAssessments).values({
+          ...receipt, sourceGeneration: 2, freshGeneration: 3, recoveryId: randomUUID(), originalCharge: {},
+        })).catch((error: unknown) => error)).toMatchObject({ cause: { code: "23514" } });
+        expect(await tx.transaction(inner => inner.update(reflectionRecordFreshAssessments)
+          .set({ sourceFingerprint: "changed" }).where(eq(reflectionRecordFreshAssessments.recoveryId, receipt.recoveryId)))
+          .catch((error: unknown) => error)).toMatchObject({ cause: { code: "42501" } });
+        expect(await tx.transaction(inner => inner.delete(reflectionRecordFreshAssessments)
+          .where(eq(reflectionRecordFreshAssessments.recoveryId, receipt.recoveryId)))
+          .catch((error: unknown) => error)).toMatchObject({ cause: { code: "42501" } });
+
+        const rejectedSpend = await tx.transaction(inner => inner.update(reflectionRecordSemanticWork)
+          .set({ manualRecoverySpentAt: afterCutoff })
+          .where(eq(reflectionRecordSemanticWork.recordId, target))).catch((error: unknown) => error);
+        expect(rejectedSpend).toMatchObject({ cause: { code: "23514" } });
+        const rejectedBinding = await tx.transaction(inner => inner.update(reflectionRecordSemanticWork)
+          .set({ acceptedModelBinding: binding, acceptedModelBindingGeneration: 2 })
+          .where(eq(reflectionRecordSemanticWork.recordId, target))).catch((error: unknown) => error);
+        expect(rejectedBinding).toMatchObject({ cause: { code: "23514" } });
+        const other = randomUUID();
+        await tx.insert(reflectionRecords).values({ recordId: other, lifecycle: "current",
+          structuralHeight: 0, processingGeneration: 1, producerPolicyVersion: "test" });
+        await tx.insert(reflectionRecordSemanticWork).values({ recordId: other, generation: 1, state: "due",
+          stage: "authority_projection", changeReason: "created", dueSince: started, nextAttemptAt: started });
+        const releasedWorker = await tx.execute(sql`SELECT record_id FROM reflection_record_semantic_work
+          WHERE record_id IN (${target}, ${other}) AND state IN ('due','checkpointed','deferred')
+            AND next_attempt_at <= ${afterCutoff.toISOString()}`);
+        expect([...releasedWorker].map(row => row["record_id"])).toEqual([other]);
+        await tx.delete(reflectionRecordSemanticWork).where(eq(reflectionRecordSemanticWork.recordId, other));
+      }
+      const handle = await verifyRecordProductPostgresHandle({
+        query: executor.query.bind(executor), transaction: use => use(executor),
+      });
+      const store = new PostgresSemanticWorkStore({ handle, clock: () => new Date(cutoff.getTime() + 1_000),
+        commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(0x5a)) });
+      if (firstParent !== null) {
+        if (scenario === "parent authority revoked after click") await tx.update(reflectionRecordAuthorityProjections)
+          .set({ current: false, updatedAt: afterCutoff })
+          .where(eq(reflectionRecordAuthorityProjections.recordId, firstParent));
+        if (scenario === "replaced parent after click") {
+          await tx.update(reflectionRecords).set({ lifecycle: "superseded", processingGeneration: 2, updatedAt: afterCutoff })
+            .where(eq(reflectionRecords.recordId, firstParent));
+          await addCoveringParent([target, sibling]);
+        }
+        let calls = 0;
+        const unexpected = async (): Promise<never> => { throw new Error("Covered assessment invoked semantic work"); };
+        const run = await runDurableHierarchySleep({ work: store, semantic: {
+          resolveParentConflict: unexpected, resolveDependencyLoss: unexpected, ensureAuthority: unexpected,
+          ensureSearchProjection: unexpected, loadOrganizerView: unexpected, applyProposal: unexpected,
+          invokeOrganizer: async () => { calls++; throw new Error("Covered assessment invoked a model"); },
+        }, budget: { ...REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.budget, maxWorkItems: 1 } });
+        const settled = scenario === "covered incomplete producer";
+        expect(run.completed).toBe(settled ? 1 : 0);
+        expect(run.usage.modelCalls).toBe(0);
+        expect(calls).toBe(0);
+        const [final] = await workRow(target);
+        expect(final?.completionOutcome === "already_covered").toBe(settled);
+        expect(final?.acceptedModelBinding).toBeNull();
+        expect(final?.manualRecoverySpentAt).toBeNull();
+        expect(await charges()).toEqual(originalCharges);
+        expect(await workRow(sibling)).toEqual(settledSibling);
+        expect(await receipts()).toEqual(approved);
+        throw rollback;
+      }
+      // Isolate the grant/dispatch contract after its two preceding checkpoints.
+      for (const stage of ["authority_projection", "search_projection"] as const) {
+        const work = await store.claimNext();
+        if (work.status !== "claimed" || work.claim.recordRef !== target || work.claim.stage !== stage) {
+          throw new Error("missing fresh assessment checkpoint");
+        }
+        if (scenario === "paid" && stage === "authority_projection") {
+          // A released worker has no fresh-assessment protocol marker. Even
+          // after lease expiry it must leave the grant for a capable worker.
+          const expires = (await workRow(target))[0]?.leaseExpiresAt;
+          if (!expires) throw new Error("missing fresh assessment lease");
+          await tx.execute(sql`SELECT set_config('nautilo.reflection_assessment_claims', '', true)`);
+          const oldClaim = await tx.execute(sql`UPDATE reflection_record_semantic_work
+            SET state='claimed', lease_token=gen_random_uuid(), updated_at=${new Date(+expires + 1).toISOString()}
+            WHERE record_id=${target} AND lease_expires_at <= ${new Date(+expires + 1).toISOString()}
+            RETURNING record_id`);
+          expect(oldClaim).toHaveLength(0);
+          const parked = (await workRow(target))[0];
+          expect(parked).toMatchObject({ state: "due", leaseToken: null, manualRecoveryId: receiptId });
+          expect(parked?.nextAttemptAt?.getUTCFullYear()).toBe(9999);
+          expect(await store.isClaimCurrent(work.claim)).toBe(false);
+          const reclaimed = await store.claimNext();
+          if (reclaimed.status !== "claimed" || reclaimed.claim.freshAssessmentId !== receiptId) {
+            throw new Error("upgraded worker could not reclaim the parked assessment");
+          }
+          expect(reclaimed.claim.leaseToken).not.toBe(work.claim.leaseToken);
+          expect((await store.checkpoint({ claim: reclaimed.claim, completedStage: stage })).status).toBe("accepted");
+          continue;
+        }
+        expect((await store.checkpoint({ claim: work.claim, completedStage: stage })).status).toBe("accepted");
+      }
+      const claimed = await store.claimNext();
+      if (claimed.status !== "claimed" || claimed.claim.recordRef !== target) throw new Error("missing assessment lease");
+      expect(claimed.claim.freshAssessmentId).toBe(approved[0]!.recoveryId);
+      const claims = [claimed.claim];
+      expect(await store.bindAcceptedModelOperation(claims, async () => binding)
+        .catch((error: unknown) => error)).toBeInstanceOf(Error);
+      expect(await store.isClaimCurrent(claimed.claim)).toBe(true);
+      expect(await store.bindAcceptedModelOperation(claims, async () => ({
+        ...binding, inputCommitment: `hmac-sha256:${randomBytes(32).toString("base64url")}`,
+      })).catch((error: unknown) => error)).toBeInstanceOf(Error);
+      if (scenario === "edit after claim") {
+        expect(await editCanonicalTranscriptMessageInTx(tx, {
+          messageId: message.id, content: "Edited after the operator approved the original.", expectedRevision: 0,
+          clearCryptoObjectId: true, editedAt: afterCutoff,
+        })).not.toBeNull();
+      } else if (scenario === "delete after claim") {
+        await deleteMessageHardInTx(tx, message.id);
+      } else if (scenario === "source owner disabled after claim") {
+        await tx.update(users).set({ disabledAt: afterCutoff }).where(eq(users.id, sourceOwnerId));
+      } else if (scenario === "receipt after claim") {
+        await tx.insert(llmUsageEvents).values({
+          roomId, callType: "room_reflection", model: modelId, provider: "openai", providerRoute: "openai",
+          endpoint: "/v1/responses", providerRequestId: randomUUID(), fundingKind: "service",
+          attemptOutcome: "succeeded", costState: "actual", actualCostUsd: "0.01", occurredAt: afterCutoff,
+          settledAt: afterCutoff, metadata: { operationId: reflectionModelOperationId(binding, "repair") },
+        });
+      }
+      expect(await store.isClaimCurrent(claimed.claim)).toBe(scenario === "paid");
+      expect(await store.consumeManualProviderAttempt(claims)).toBe("blocked");
+      const { freshAssessmentId, ...unmarked } = claimed.claim;
+      expect(freshAssessmentId).toBe(receiptId);
+      expect(await store.consumeManualProviderAttempt([unmarked])).toBe("blocked");
+      expect((await workRow(target))[0]).toMatchObject({ acceptedModelBinding: null, manualRecoverySpentAt: null });
+    } else {
+      expect(after).toEqual(before);
+      expect(await receipts()).toEqual([]);
+    }
+    expect(await workRow(sibling)).toEqual(settledSibling);
+    const originalIds = new Set(originalCharges.map(charge => charge.id));
+    expect((await charges()).filter(charge => originalIds.has(charge.id))).toEqual(originalCharges);
     throw rollback;
   }, { isolationLevel: "read committed" }).catch((error: unknown) => error);
   expect(result).toBe(rollback);

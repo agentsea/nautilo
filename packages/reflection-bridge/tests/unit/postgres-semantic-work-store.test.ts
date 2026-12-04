@@ -319,8 +319,9 @@ describe("PostgreSQL semantic work commitments and admission", () => {
     const boundedPredicates = value.queries.slice(1, 4);
     expect(boundedPredicates).toHaveLength(3);
     for (const query of boundedPredicates) {
-      expect(normalizedSql(query.statement)).toContain("= any($1::text[])");
-      expect(query.parameters?.[0]).toEqual([recordRef]);
+      const arrayParameter = normalizedSql(query.statement).match(/= any\(\$(\d+)::text\[\]\)/);
+      expect(arrayParameter).not.toBeNull();
+      expect(query.parameters?.[Number(arrayParameter![1]) - 1]).toEqual([recordRef]);
     }
   });
 
@@ -701,6 +702,30 @@ describe("PostgreSQL semantic work leases", () => {
     expect(error).toBeInstanceOf(Error);
     expect(resolves).toBe(0);
     expect(value.queries).toHaveLength(1);
+  });
+
+  test.each([true, false])("a free assessment cannot resolve a payer or spend, tagged claim %s", async tagged => {
+    const now = new Date("2026-11-27T10:03:00Z");
+    const claim: DurableSleepClaim = { logicalObjectRef: "target", recordRef: "target", generation: 2,
+      changeReason: "created", stage: "organization", leaseToken: "lease", ...(tagged ? { freshAssessmentId: "click" } : {}) };
+    const fixture = await verifiedConnection(async <Row extends RecordProductPostgresRow>(statement: string) => {
+      if (!normalizedSql(statement).startsWith("select")) throw new Error("Unexpected assessment write");
+      return [{ record_id: claim.recordRef, generation: 2, claim_generation: 2, lease_token: claim.leaseToken,
+        lease_expires_at: new Date(now.getTime()+30_000), state: "claimed", stage: claim.stage, change_reason: claim.changeReason,
+        disposition: "available", free_assessment: true, accepted_model_binding: null, accepted_model_binding_generation: null,
+        manual_recovery_id: "click", manual_recovery_spent_at: null }] as unknown as Row[];
+    });
+    const store = new PostgresSemanticWorkStore({ handle: fixture.handle, clock: () => now,
+      commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(3)) });
+    let resolutions = 0;
+    const refusal = await store.bindAcceptedModelOperation([claim], async () => {
+      resolutions++;
+      throw new Error("unexpected resolver");
+    }).then(() => null, (error: unknown) => error);
+    expect(refusal).toBeInstanceOf(Error);
+    expect(resolutions).toBe(0);
+    expect(await store.consumeManualProviderAttempt([claim])).toBe("blocked");
+    expect(fixture.queries).toHaveLength(2);
   });
 
   test("binds manual service recovery without spending its provider attempt", async () => {

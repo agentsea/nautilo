@@ -1,4 +1,6 @@
+import { checkFreshReflectionClaim } from "./fresh-reflection-assessment-claim";
 import { createHmac, randomUUID } from "node:crypto";
+import { prepareFreshReflectionAssessments } from "./fresh-reflection-assessment";
 
 import {
   alias,
@@ -22,6 +24,8 @@ import {
   reflectionRecordPublications,
   reflectionRecordSemanticWork,
   reflectionRecordSemanticWorkAdmissions,
+  reflectionRecordFreshAssessments,
+  REFLECTION_FRESH_ASSESSMENT_PARKED_AT,
   reflectionRecordSearchProjections,
   reflectionRecordSourceChangeRepairs,
   reflectionRecordSourceDependencyIndex,
@@ -73,7 +77,18 @@ const DEFAULT_RETRY_MILLISECONDS = 15 * 1_000;
 const MAXIMUM_REPAIR_PAGE = 256;
 const COMMITMENT_BYTES = 32;
 const MAXIMUM_DATE_EPOCH_MILLISECONDS = 8_640_000_000_000_000;
+// An old scheduler must pass a parked assessment and continue serving ordinary
+// work. Only upgraded schedulers recognize this date paired with its exact grant.
+const PARKED_FRESH_ASSESSMENT = `(work.manual_recovery_id IS NOT NULL
+  AND ((work.state IN ('due','checkpointed','deferred') AND work.next_attempt_at='${REFLECTION_FRESH_ASSESSMENT_PARKED_AT}'::timestamptz)
+    OR (work.state='quarantined' AND work.recover_after='${REFLECTION_FRESH_ASSESSMENT_PARKED_AT}'::timestamptz))
+  AND EXISTS (SELECT 1 FROM reflection_record_fresh_assessments assessment
+    WHERE assessment.recovery_id=work.manual_recovery_id AND assessment.record_id=work.record_id
+      AND assessment.fresh_generation=work.generation))`;
 const encoder = new TextEncoder();
+const freeAssessmentWork = sql<boolean>`CASE WHEN ${reflectionRecordSemanticWork.manualRecoveryId} IS NULL THEN FALSE ELSE EXISTS (
+  SELECT 1 FROM reflection_record_fresh_assessments a WHERE a.record_id = ${reflectionRecordSemanticWork.recordId}
+    AND a.fresh_generation = ${reflectionRecordSemanticWork.generation}) END`;
 const settlementParentRecords = alias(reflectionRecords, "settlement_parent");
 
 const SEMANTIC_STAGE_RANK: Readonly<Record<DurableSleepStage, number>> =
@@ -1192,6 +1207,10 @@ export class PostgresSemanticWorkStore
         manual_recovery_spent_at: work.manualRecoverySpentAt,
         family_key: familyKey.as("family_key"),
         updated_at: work.updatedAt,
+        // A new assessment cannot enter a legacy recovery branch on a later click.
+        prior_assessment: sql<boolean>`EXISTS (SELECT 1 FROM ${reflectionRecordFreshAssessments} prior_assessment
+          WHERE prior_assessment.record_id=${work.recordId} AND prior_assessment.fresh_generation=${work.generation})`.as("prior_assessment"),
+        observed_for_assessment: sql<boolean>`${work.updatedAt} <= ${input.observedThrough}::timestamptz AND ${reflectionRecords.updatedAt} <= ${input.observedThrough}::timestamptz`.as("observed_for_assessment"),
         state: work.state,
         waiting_reason: work.waitingReason,
         lease_token: work.leaseToken,
@@ -1272,6 +1291,7 @@ export class PostgresSemanticWorkStore
             ne(reflectionRecordAuthorityReconciliations.state, "complete"),
           )));
       const unsafeRecords = new Set([
+        ...held.filter(row => row.prior_assessment).map(row => row.record_id),
         ...unsafePublications.map(row => row.record_id),
         ...unsafeAuthority.map(row => row.record_id),
       ]);
@@ -1376,6 +1396,7 @@ export class PostgresSemanticWorkStore
       };
 
       let queued = 0;
+      let frozen = 0;
       for (const family of heldFamilies.values()) {
         if (family.every(retryableQuarantine)) {
           const conditionalFamilyKeys = new Set(family.map(row =>
@@ -1425,11 +1446,17 @@ export class PostgresSemanticWorkStore
             recordRef: row.record_id,
             binding: row.accepted_model_binding,
           })));
-        if (!family.every(safeFreshCalculation)
-          || freshFamilyKeys.size !== 1
-          || freshFamilyKeys.has(null)) continue;
-        const recoveryId = randomUUID();
+        const ordinaryRecovery = family.every(safeFreshCalculation)
+          && freshFamilyKeys.size === 1 && !freshFamilyKeys.has(null);
+        const assessments = ordinaryRecovery || input.onlyProvenRefusals
+          ? [] : await prepareFreshReflectionAssessments(tx, family, unsafeRecords, input.observedThrough);
+        if (!ordinaryRecovery && assessments.length === 0) continue;
+        const ordinaryRecoveryId = ordinaryRecovery ? randomUUID() : null;
+        if (!ordinaryRecovery) frozen += family.length - assessments.length;
         for (const row of family) {
+          const assessment = assessments.find(value => value.recordId === row.record_id);
+          if (!ordinaryRecovery && !assessment) continue;
+          const recoveryId = ordinaryRecoveryId ?? randomUUID();
           const recordRef = row.record_id;
           const sourceGeneration = row.generation;
           const changeReason = row.change_reason;
@@ -1449,8 +1476,14 @@ export class PostgresSemanticWorkStore
           if (!admitted.admitted || admitted.generation !== sourceGeneration + 1) {
             throw new Error("Reflection manual recovery admission lost its generation fence");
           }
+          if (assessment) {
+            await executeTypedRecordProductQuery(tx, recordProductTypedDb.insert(reflectionRecordFreshAssessments)
+              .values({ ...assessment, recoveryId, sourceGeneration, freshGeneration: admitted.generation,
+                authorizedBy: input.authorizedBy, observedThrough: input.observedThrough, authorizedAt }).returning({ recoveryId: reflectionRecordFreshAssessments.recoveryId }));
+          }
           const marked = await executeTypedRecordProductQuery(tx,
             recordProductTypedDb.update(work).set({
+              ...(assessment && { nextAttemptAt: new Date(REFLECTION_FRESH_ASSESSMENT_PARKED_AT) }),
               manualRecoveryId: recoveryId,
               manualRecoverySourceGeneration: sourceGeneration,
               manualRecoveryAuthorizedBy: input.authorizedBy,
@@ -1479,7 +1512,7 @@ export class PostgresSemanticWorkStore
         && row.organizer_proposal_checkpoint === null
         && row.lifecycle === "sunset"
         && !unsafeRecords.has(row.record_id)).length;
-      return pageResult({ queued, held: candidates.length - queued - retired });
+      return pageResult({ queued, held: candidates.length - queued - retired - frozen });
     }, { isolationLevel: "read committed" });
   }
 
@@ -2145,16 +2178,17 @@ export class PostgresSemanticWorkStore
               AND (
                 (work.attempt_count < $2
                   AND work.state IN ('due', 'checkpointed', 'deferred')
-                  AND work.next_attempt_at <= $1)
+                  AND (work.next_attempt_at <= $1 OR ${PARKED_FRESH_ASSESSMENT}))
                 OR (work.attempt_count < $2
                   AND work.state = 'claimed' AND work.lease_expires_at <= $1)
                 OR (work.state = 'quarantined' AND (
-                  work.recover_after <= $1
+                  work.recover_after <= $1 OR ${PARKED_FRESH_ASSESSMENT}
                   OR ${SETTLE_RETIRED_QUARANTINE}
                   OR work.recovery_policy_version < ${DURABLE_SLEEP_QUARANTINE_RECOVERY_POLICY_VERSION}
                 ))
               )
             ORDER BY CASE
+                       WHEN ${PARKED_FRESH_ASSESSMENT} THEN work.due_since
                        WHEN work.state = 'quarantined'
                          AND work.recovery_policy_version
                            < ${DURABLE_SLEEP_QUARANTINE_RECOVERY_POLICY_VERSION}
@@ -2218,6 +2252,7 @@ export class PostgresSemanticWorkStore
                 updated_at = greatest(work.updated_at, $1)
            FROM candidate
           WHERE work.record_id = candidate.record_id
+            AND (work.manual_recovery_id IS NULL OR set_config('nautilo.reflection_assessment_claims', 'v1', true) = 'v1')
         RETURNING work.record_id, work.generation, work.change_reason,
                   work.stage, work.lease_token, work.due_since, work.started_at,
                   candidate.recovered_from_quarantine,
@@ -2226,7 +2261,11 @@ export class PostgresSemanticWorkStore
                   work.projection_refresh_only,
                   work.accepted_model_binding,
                   work.accepted_model_binding_generation,
-                  work.manual_recovery_id`,
+                  work.manual_recovery_id,
+                  CASE WHEN work.manual_recovery_id IS NOT NULL THEN (
+                    SELECT a.recovery_id FROM reflection_record_fresh_assessments a
+                    WHERE a.record_id = work.record_id AND a.fresh_generation = work.generation
+                  ) END AS fresh_assessment_id`,
         [
           now,
           MAXIMUM_ATTEMPTS,
@@ -2270,6 +2309,8 @@ export class PostgresSemanticWorkStore
       if (manualRecoveryId != null && typeof manualRecoveryId !== "string") {
         throw new TypeError("Invalid semantic work manual recovery identity");
       }
+      const freshAssessmentId = row["fresh_assessment_id"];
+      if (freshAssessmentId != null && freshAssessmentId !== manualRecoveryId) throw new DurableSleepOrganizationUnavailableError();
       let modelBatchFamilyKey = manualRecoveryId == null
         ? "fresh"
         : `manual-recovery:${manualRecoveryId}`;
@@ -2295,7 +2336,8 @@ export class PostgresSemanticWorkStore
           stage: stage as DurableSleepClaim["stage"],
           leaseToken: rowString(row, "lease_token"),
           modelBatchFamilyKey,
-          ...(manualRecoveryId == null ? {} : { operatorAuthorizedAttempt: true as const }),
+          ...(typeof freshAssessmentId === "string" ? { freshAssessmentId } : {}),
+          ...(manualRecoveryId == null || freshAssessmentId != null ? {} : { operatorAuthorizedAttempt: true as const }),
           timing: {
             admittedAtEpochMs: rowDate(row, "due_since")!.getTime(),
             firstClaimedAtEpochMs: rowDate(row, "started_at")!.getTime(),
@@ -2344,6 +2386,7 @@ export class PostgresSemanticWorkStore
 
   #currentClaimPredicate(claim: DurableSleepClaim) {
     return and(
+          claim.freshAssessmentId === undefined ? sql`not ${freeAssessmentWork}` : undefined,
           eq(reflectionRecordSemanticWork.recordId, claim.recordRef),
           eq(reflectionRecordSemanticWork.generation, claim.generation),
           eq(reflectionRecordSemanticWork.claimGeneration, claim.generation),
@@ -2366,6 +2409,17 @@ export class PostgresSemanticWorkStore
   /** Metadata-only access check. Publication uses the locking sibling below. */
   async isClaimCurrent(claim: DurableSleepClaim): Promise<boolean> {
     if (claim.logicalObjectRef !== claim.recordRef) return false;
+    if (claim.freshAssessmentId !== undefined) {
+      try {
+        await this.options.handle.transaction(async tx => {
+          await checkFreshReflectionClaim(tx, claim, this.#clock());
+        }, { isolationLevel: "serializable" });
+        return true;
+      } catch (error) {
+        if (error instanceof DurableSleepOrganizationUnavailableError) return false;
+        throw error;
+      }
+    }
     const rows = await executeTypedRecordProductQuery(this.options.handle, this.#currentClaimQuery(claim));
     return rows.length === 1;
   }
@@ -2456,6 +2510,7 @@ export class PostgresSemanticWorkStore
           accepted_model_binding: reflectionRecordSemanticWork.acceptedModelBinding,
           accepted_model_binding_generation:
             reflectionRecordSemanticWork.acceptedModelBindingGeneration,
+          free_assessment: freeAssessmentWork.as("free_assessment"),
           manual_recovery_id: reflectionRecordSemanticWork.manualRecoveryId,
           manual_recovery_source_generation:
             reflectionRecordSemanticWork.manualRecoverySourceGeneration,
@@ -2518,6 +2573,8 @@ export class PostgresSemanticWorkStore
       if (bindings.length !== 0 && bindings.length !== sorted.length) {
         throw new Error("Reflection model batch is partially bound");
       }
+      if (sorted.some(claim => claim.freshAssessmentId !== undefined)
+        || rows.some(row => row.free_assessment)) throw new DurableSleepOrganizationUnavailableError();
       const first = bindings[0];
       if (first !== undefined) {
         if (bindings.some((binding) =>
@@ -2620,6 +2677,7 @@ export class PostgresSemanticWorkStore
           accepted_model_binding: reflectionRecordSemanticWork.acceptedModelBinding,
           accepted_model_binding_generation:
             reflectionRecordSemanticWork.acceptedModelBindingGeneration,
+          free_assessment: freeAssessmentWork.as("free_assessment"),
           manual_recovery_id: reflectionRecordSemanticWork.manualRecoveryId,
           manual_recovery_source_generation:
             reflectionRecordSemanticWork.manualRecoverySourceGeneration,
@@ -2660,6 +2718,7 @@ export class PostgresSemanticWorkStore
           || expiresAt.getTime() <= now.getTime()
         ) return "blocked";
       }
+      if (sorted.some(claim => claim.freshAssessmentId !== undefined) || rows.some(row => row.free_assessment)) return "blocked";
       const recoveryRows = rows.filter(row => row.manual_recovery_id !== null);
       if (recoveryRows.length === 0) return "not_applicable";
       if (recoveryRows.length !== rows.length) return "blocked";
@@ -2721,6 +2780,7 @@ export class PostgresSemanticWorkStore
     const mutationStartedAt = performance.now();
     const result = await this.options.handle.transaction(async (tx) => {
       const now = this.#clock();
+      const freshCovered = input.claim.freshAssessmentId ? await checkFreshReflectionClaim(tx, input.claim, now) : undefined;
       await tx.query(
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
         [input.claim.recordRef],
@@ -2736,6 +2796,7 @@ export class PostgresSemanticWorkStore
           stage: reflectionRecordSemanticWork.stage,
           change_reason: reflectionRecordSemanticWork.changeReason,
           projection_refresh_only: reflectionRecordSemanticWork.projectionRefreshOnly,
+          free_assessment: freeAssessmentWork.as("free_assessment"),
           lifecycle: reflectionRecords.lifecycle,
           disposition: reflectionRecords.disposition,
         }).from(reflectionRecordSemanticWork)
@@ -2746,7 +2807,7 @@ export class PostgresSemanticWorkStore
           .where(eq(reflectionRecordSemanticWork.recordId, input.claim.recordRef))
           .for("update"));
       const row = rows[0];
-      if (row === undefined) return { status: "lease_lost" as const };
+      if (row === undefined || (row.free_assessment && freshCovered === undefined)) return { status: "lease_lost" as const };
       const generation = rowInteger(row, "generation");
       if (generation > input.claim.generation) return { status: "superseded" as const };
       if (generation < input.claim.generation) return { status: "lease_lost" as const };
@@ -2777,8 +2838,10 @@ export class PostgresSemanticWorkStore
         && ["superseded", "resolved", "sunset"].includes(String(row["lifecycle"]))
       ) {
         reason = "record_lifecycle_obsolete";
+      } else if (freshCovered === true) {
+        reason = "already_covered";
       } else if (
-        row["disposition"] === "available"
+        freshCovered === undefined && row["disposition"] === "available"
         && row["lifecycle"] === "current"
         && ["created", "revised"].includes(input.claim.changeReason)
         && row["projection_refresh_only"] !== true
@@ -2856,7 +2919,7 @@ export class PostgresSemanticWorkStore
     claim: DurableSleepClaim,
     use: (tx: RecordProductPostgresExecutor) => Promise<Value>,
   ): Promise<Readonly<{status: "current"; value: Value} | {status: "stale"}>> {
-    if (claim.logicalObjectRef !== claim.recordRef) return {status: "stale"};
+    if (claim.freshAssessmentId !== undefined || claim.logicalObjectRef !== claim.recordRef) return {status: "stale"};
     return this.options.handle.transaction(async tx => {
       const locked = await executeTypedRecordProductQuery(tx,
         this.#currentClaimQuery(claim).for("update", {of: reflectionRecordSemanticWork}));
@@ -3025,6 +3088,14 @@ export class PostgresSemanticWorkStore
       return Promise.resolve({ status: "lease_lost" });
     }
     return this.#claimedMutation(input.claim, async (tx, now) => {
+      if (input.claim.freshAssessmentId) {
+        if (input.resumedOrganizerProposal || input.ordinaryFallbackReason
+          || (input.completionOutcome !== undefined && !["already_covered", "completed"].includes(input.completionOutcome))) {
+          throw new DurableSleepOrganizationUnavailableError();
+        }
+        const covered = await checkFreshReflectionClaim(tx, input.claim, now);
+        if (input.completionOutcome === "already_covered" && !covered) throw new DurableSleepOrganizationUnavailableError();
+      }
       const rows = await executeTypedRecordProductQuery(tx,
         recordProductTypedDb.update(reflectionRecordSemanticWork)
           .set({
@@ -3047,6 +3118,7 @@ export class PostgresSemanticWorkStore
             updatedAt: sql`greatest(${reflectionRecordSemanticWork.updatedAt}, ${now})`,
           })
           .where(and(
+            input.claim.freshAssessmentId === undefined ? sql`not ${freeAssessmentWork}` : undefined,
             eq(reflectionRecordSemanticWork.recordId, input.claim.recordRef),
             eq(reflectionRecordSemanticWork.generation, input.claim.generation),
             eq(reflectionRecordSemanticWork.claimGeneration, input.claim.generation),
@@ -3071,7 +3143,7 @@ export class PostgresSemanticWorkStore
     input: Parameters<DurableSleepWorkPort["defer"]>[0],
   ): Promise<DurableSleepDeferralResult> {
     return this.#claimedDeferral(input.claim, async (tx, now) => {
-      if (input.requiresFreshCalculation === true) {
+      if (input.requiresFreshCalculation === true && !input.claim.freshAssessmentId) {
         const conditional = await executeTypedRecordProductQuery(tx,
           recordProductTypedDb.select({
             generation: reflectionRecordSemanticWork.generation,
@@ -3174,8 +3246,10 @@ export class PostgresSemanticWorkStore
           return "deferred";
         }
       }
+      const stableHold = input.stableCapacityHold === true || (input.claim.freshAssessmentId !== undefined
+        && input.failureCode === "publication_unavailable" && input.failureDetail === "assessment_requires_organizer");
       const exhausted = input.requiresFreshCalculation === true
-        || input.stableCapacityHold === true
+        || stableHold
         ? sql`true`
         : sql`${reflectionRecordSemanticWork.attemptCount}
           >= ${MAXIMUM_ATTEMPTS}`;
@@ -3192,7 +3266,7 @@ export class PostgresSemanticWorkStore
             quarantineRound: sql`${reflectionRecordSemanticWork.quarantineRound}
               + case when ${exhausted} then 1 else 0 end`,
             recoverAfter: input.requiresFreshCalculation === true
-              || input.stableCapacityHold === true
+              || stableHold
               ? sql`'infinity'::timestamptz`
               : sql`case when ${exhausted} then
                   ${now}::timestamptz + least(
@@ -3218,7 +3292,7 @@ export class PostgresSemanticWorkStore
                 }
               : {}),
             ...(input.requiresFreshCalculation === true
-                || input.stableCapacityHold === true
+                || stableHold
               ? {
                   recoveryPolicyVersion:
                     DURABLE_SLEEP_QUARANTINE_RECOVERY_POLICY_VERSION,
@@ -3971,7 +4045,7 @@ export class PostgresSemanticWorkStore
         };
       }
       return this.#miss(tx, claim);
-    }, { isolationLevel: "read committed" });
+    }, { isolationLevel: claim.freshAssessmentId ? "serializable" : "read committed" });
     if (result.status !== "accepted") return result;
     return {
       status: "accepted",

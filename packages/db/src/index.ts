@@ -1069,6 +1069,8 @@ export {
 } from "./queries/reflection-status";
 export {
   classifyReflectionHeldProviderEvidence,
+  readReflectionAssessmentReasons,
+  type ReflectionAssessmentReasons,
   readReflectionRecoveryDiagnostics,
   type ReflectionRecoveryDiagnostics,
 } from "./queries/reflection-recovery-diagnostics";

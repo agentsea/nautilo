@@ -950,6 +950,10 @@ implements DurableSleepSemanticPort {
   async applyProposal(
     input: Parameters<DurableSleepSemanticPort["applyProposal"]>[0],
   ): Promise<DurableSleepApplyResult> {
+    if (input.claim.freshAssessmentId !== undefined) {
+      // An unpaid topology assessment cannot apply or resume a model proposal.
+      return { status: "unavailable", failureCode: "publication_unavailable", failureDetail: "publication_evidence_unavailable" };
+    }
     if (input.applicationPlanToken === undefined || this.ports.crossRoom === undefined) {
       const startedAt = (this.ports.now ?? performance.now.bind(performance))();
       const result = await this.ports.proposals.apply(input);

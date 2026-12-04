@@ -3410,3 +3410,37 @@ test("stable dependency repair leaves projection refresh to an exact search-stag
   expect(events).toEqual(["claim:record:stable", "authority", "complete"]);
   expect(result).toMatchObject({completed: 1, failures: {}});
 });
+
+test("a singleton assessment settles current topology but cannot buy an inapplicable material proposal", async () => {
+  const single = { ...claim("fresh", "organization"), freshAssessmentId: "approval" };
+  for (const state of ["model-required", "covered", "ineligible", "partial-view", "partial-material", "no-legal-action", "unknown", "unexpected-old-provider-error"] as const) {
+    const events: string[] = [];
+    const semantic = semanticHarness(events);
+    if (state === "partial-view" || state === "partial-material" || state === "no-legal-action") {
+      semantic.loadOrganizerView = async () => ({
+        status: "ready", view: { ...mixedView(), candidates: state === "partial-material" ? mixedView().candidates : [], planning: {
+          sameRoomPlans: 1, crossRoomPlans: 0, candidatesOpened: 0, unsupportedAuthorityShapes: 0,
+          authorityParentsResolved: 0, authorityParentsSkipped: state === "no-legal-action" ? 0 : 1, protectedExecutionUnavailable: 0,
+        } },
+      });
+    } else if (state === "unexpected-old-provider-error") {
+      semantic.loadOrganizerView = async () => { throw new DurableSleepProviderOutcomeUnknownError(); };
+    } else if (state !== "model-required") {
+      semantic.loadOrganizerView = async () => ({ status: "no_change", reason: state === "covered" ? "already_covered" : state === "unknown" ? "provider_outcome_unknown" : "no_effective_audience" });
+    }
+    const work = workHarness([single], events).port;
+    work.complete = async ({ completionOutcome }) => {
+      events.push(completionOutcome ?? "completed");
+      return { status: "accepted" };
+    };
+    const result = await runDurableHierarchySleep({ work, semantic,
+      budget: { hierarchy: hierarchyBudget, maxWorkItems: 1 } });
+    expect(result.usage.modelCalls).toBe(0);
+    const settled = state === "covered" || state === "no-legal-action";
+    expect(result.completed).toBe(settled ? 1 : 0);
+    expect(result.deferred).toBe(settled ? 0 : 1);
+    if (state === "covered") expect(events).toContain("already_covered");
+    if (state === "model-required") expect(result.failureDetails).toEqual({ assessment_requires_organizer: 1 });
+    if (state === "partial-material") expect(result.failures).toEqual({ authority_unavailable: 1 });
+  }
+});

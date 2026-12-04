@@ -110,6 +110,8 @@ export interface DurableSleepClaim {
   readonly modelBatchFamilyKey?: string;
   /** The operator authorized one fresh provider attempt for this held work. */
   readonly operatorAuthorizedAttempt?: true;
+  /** A new singleton assessment of current evidence following a mixed paid batch. */
+  readonly freshAssessmentId?: string;
   /** Durable admission and first-claim coordinates for exact queue/service time. */
   readonly timing?: Readonly<{
     readonly admittedAtEpochMs: number;
@@ -160,6 +162,7 @@ export type DurableSleepFailureDetail =
   | "parent_conflict_capacity_exceeded"
   | "parent_conflict_storage_unavailable"
   | "publication_source_unavailable"
+  | "assessment_requires_organizer"
   | "publication_evidence_unavailable"
   | "publication_validation_unavailable"
   | "publication_budget_exhausted"
@@ -297,7 +300,7 @@ export interface DurableSleepWorkPort {
   complete(input: {
     readonly claim: DurableSleepClaim;
     readonly ordinaryFallbackReason?: DurableSleepOrdinaryFallbackReason;
-    readonly completionOutcome?: "completed" | "provider_outcome_unknown" | "dependency_repaired" | "dependency_retired";
+    readonly completionOutcome?: "completed" | "already_covered" | "provider_outcome_unknown" | "dependency_repaired" | "dependency_retired";
     readonly resumedOrganizerProposal?: true;
   }): Promise<DurableSleepLeaseResult>;
   defer(input: {
@@ -2128,6 +2131,11 @@ export async function runDurableHierarchySleep(input: {
         }
         const saved = await input.semantic.organizerCheckpoints?.read(claim, input.signal);
         if (saved != null) {
+          if (claim.freshAssessmentId) {
+            attemptOutcome = "unavailable";
+            await deferClaim(claim, "publication_unavailable", "publication_evidence_unavailable");
+            continue;
+          }
           unexpectedFailureDetail = "unexpected_publication_stage_failure";
           const resumed: Pick<PendingOrganizerItem, "claim" | "attempt" | "accumulator" | "outcome"> = {
             claim,
@@ -2226,12 +2234,19 @@ export async function runDurableHierarchySleep(input: {
         continue;
       }
       if (loaded.status === "no_change") {
+        if (claim.freshAssessmentId && !["already_covered", "record_lifecycle_obsolete", "publication_reconciled"].includes(loaded.reason)) {
+          attemptOutcome = "unavailable";
+          await deferClaim(claim, "authority_unavailable");
+          continue;
+        }
         await attempt?.assertCurrent();
         operations.no_change += 1;
         diagnostics.deterministicNoChanges += 1;
         terminalOutcomes[loaded.reason] = (terminalOutcomes[loaded.reason] ?? 0) + 1;
         unexpectedFailureDetail = "unexpected_work_mutation_failure";
-        const completion = await input.work.complete({ claim });
+        const completion = await input.work.complete({ claim,
+          ...(claim.freshAssessmentId && loaded.reason === "already_covered" ? { completionOutcome: "already_covered" as const } : {}),
+        });
         if (!acceptLeaseResult(completion)) { attemptOutcome = "unavailable"; continue; }
         attemptOutcome = "completed";
         completed += 1;
@@ -2260,12 +2275,22 @@ export async function runDurableHierarchySleep(input: {
             loaded.view.planning.selectedOpenElapsedMs ?? 0;
         }
       }
-      if (organizerOperationFeasibility(loaded.view) !== "model_required") {
+      const feasibility = organizerOperationFeasibility(loaded.view);
+      const omitted = loaded.view.planning;
+      if (claim.freshAssessmentId && feasibility !== "already_covered" && omitted
+        && (omitted.authorityParentsSkipped > 0 || omitted.unsupportedAuthorityShapes > 0 || omitted.protectedExecutionUnavailable > 0)) {
+        attemptOutcome = "unavailable";
+        await deferClaim(claim, "authority_unavailable");
+        continue;
+      }
+      if (feasibility !== "model_required") {
         await attempt?.assertCurrent();
         operations.no_change += 1;
         diagnostics.deterministicNoChanges += 1;
         unexpectedFailureDetail = "unexpected_work_mutation_failure";
-        const completion = await input.work.complete({ claim });
+        const completion = await input.work.complete({ claim,
+          ...(claim.freshAssessmentId && feasibility === "already_covered" ? { completionOutcome: "already_covered" as const } : {}),
+        });
         if (!acceptLeaseResult(completion)) { attemptOutcome = "unavailable"; continue; }
         attemptOutcome = "completed";
         completed += 1;
@@ -2279,6 +2304,14 @@ export async function runDurableHierarchySleep(input: {
         } else {
           planning.crossRoomCompletions += 1;
         }
+        continue;
+      }
+      if (claim.freshAssessmentId) {
+        // A singleton assessment covers current deterministic settlement. A
+        // decision to create or change a parent would need another approved
+        // structural input; do not buy a proposal we could never publish.
+        attemptOutcome = "unavailable";
+        await deferClaim(claim, "publication_unavailable", "assessment_requires_organizer");
         continue;
       }
       const batchFamilyKey = input.semantic.resolveOrganizerBatchFamily === undefined
@@ -2352,6 +2385,11 @@ export async function runDurableHierarchySleep(input: {
       continue;
     } catch (error) {
       if (error instanceof DurableSleepProviderOutcomeUnknownError) {
+        if (claim.freshAssessmentId) {
+          attemptOutcome = "unavailable";
+          await deferClaim(claim, "publication_unavailable", "publication_evidence_unavailable");
+          continue;
+        }
         await completeTerminalClaim(claim, "provider_outcome_unknown");
         attemptOutcome = "failed";
         continue;

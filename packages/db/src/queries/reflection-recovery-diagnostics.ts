@@ -249,3 +249,75 @@ export async function readReflectionRecoveryDiagnostics(
     resumedFromSavedProposal: diagnosticCount(resume?.count),
   };
 }
+
+/** Current causes that have a positive, content-free observation. These counts
+ * are lower bounds when more held records or source coordinates exist. */
+export type ReflectionAssessmentReasons = Readonly<{
+  disabledSourceOwner: number;
+  incompleteSourceExposure: number;
+  requiresOrganizer: number;
+  staleAfterDependencyLoss: number;
+  limited: boolean;
+}>;
+
+export async function readReflectionAssessmentReasons(
+  db: Pick<DirectDatabase, "execute"> = getSharedDirectDb(),
+): Promise<ReflectionAssessmentReasons> {
+  // The partial work index bounds the seed scan before any joins. Examine up to
+  // 32 current native Records and their first 32 source IDs.
+  // No transcript contents, embedding vectors or provider ledger scan.
+  const [row] = await db.execute<ReflectionAssessmentReasons & Record<string, unknown>>(sql`
+    WITH seed AS MATERIALIZED (
+      SELECT record_id,generation,manual_recovery_id,state,failure_code,failure_detail,recover_after
+      FROM reflection_record_semantic_work w
+      WHERE w.stage='organization' AND w.change_reason='created' AND w.lease_token IS NULL
+        AND w.organizer_proposal_checkpoint IS NULL AND (
+          (w.accepted_model_binding->>'kind'='service' AND (
+            (w.state='quarantined' AND w.failure_code='authority_unavailable')
+            OR (w.state='complete' AND w.completed_generation=w.generation
+              AND w.completion_outcome='provider_outcome_unknown')))
+          OR (w.manual_recovery_id IS NOT NULL AND w.state='quarantined'))
+      ORDER BY w.record_id LIMIT 129
+    ), candidates AS MATERIALIZED (
+      SELECT w.record_id,e.room_id,e.source_message_ids,
+        (w.failure_code='publication_unavailable' AND w.failure_detail='assessment_requires_organizer'
+          AND w.recover_after='infinity'::timestamptz AND a.recovery_id IS NOT NULL) IS TRUE AS needs_organizer
+      FROM (SELECT * FROM seed ORDER BY record_id LIMIT 128) w
+      JOIN reflection_records r ON r.record_id=w.record_id AND r.lifecycle='current'
+        AND r.disposition='available' AND r.structural_height=0
+      JOIN room_events e ON e.record_id=w.record_id AND e.id::text=w.record_id AND e.status='active'
+        AND e.projection_kind='native' AND e.native_attached_at IS NOT NULL AND e.crypto_object_id IS NULL
+      LEFT JOIN reflection_record_fresh_assessments a ON a.recovery_id=w.manual_recovery_id
+        AND a.record_id=w.record_id AND a.fresh_generation=w.generation
+      WHERE w.manual_recovery_id IS NULL OR a.recovery_id IS NOT NULL
+      ORDER BY w.record_id LIMIT 33
+    ), examined AS MATERIALIZED (SELECT * FROM candidates ORDER BY record_id LIMIT 32),
+    reasons AS (
+      SELECT e.record_id,e.needs_organizer,
+        coalesce(bool_or(u.disabled_at IS NOT NULL),false) AS disabled,
+        coalesce(bool_or(s.id IS NOT NULL AND m.role IN ('assistant','tool')
+          AND (m.metadata #>> '{nautilo_memory_model_exposure,status}'='incomplete'
+            OR NOT coalesce(m.metadata ? 'nautilo_memory_model_exposure',false))),false) AS incomplete,
+        coalesce(bool_or(src.id IS NULL OR m.id IS NULL OR s.id IS NULL OR u.id IS NULL),false) AS missing
+      FROM examined e
+      LEFT JOIN LATERAL unnest(e.source_message_ids[1:32]) src(id) ON true
+      LEFT JOIN session_messages m ON m.id=src.id
+      LEFT JOIN sessions s ON s.id=m.session_id AND s.room_id=e.room_id
+      LEFT JOIN users u ON u.id=s.owner_id
+      GROUP BY e.record_id,e.needs_organizer
+    )
+    SELECT count(*) FILTER (WHERE disabled)::integer AS "disabledSourceOwner",
+      count(*) FILTER (WHERE NOT disabled AND incomplete)::integer AS "incompleteSourceExposure",
+      count(*) FILTER (WHERE NOT disabled AND NOT incomplete AND needs_organizer)::integer AS "requiresOrganizer",
+      (SELECT count(*)::integer FROM reflection_record_semantic_work w
+        JOIN reflection_records r ON r.record_id=w.record_id AND r.lifecycle='stale'
+        WHERE w.state='complete' AND w.completed_generation=w.generation
+          AND w.completion_outcome='provider_outcome_unknown'
+          AND w.stage='organization' AND w.change_reason='dependency_lost') AS "staleAfterDependencyLoss",
+      ((SELECT count(*) FROM seed)>128 OR (SELECT count(*) FROM candidates)>32 OR EXISTS (SELECT 1 FROM examined WHERE cardinality(source_message_ids)>32)
+        OR coalesce(bool_or(missing),false)) AS limited
+    FROM reasons
+  `);
+  if (!row) throw new Error("Reflection assessment reasons unavailable");
+  return row;
+}

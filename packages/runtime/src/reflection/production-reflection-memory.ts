@@ -724,6 +724,7 @@ export async function createProductionReflectionMemoryRuntime(
     assertAdditionalCurrent?: () => Promise<void>,
   ): Promise<string> => {
     if (claims.length < 1) throw new TypeError("Record model batch cannot be empty");
+    if (claims.some(claim => claim.freshAssessmentId !== undefined)) throw new DurableSleepOrganizationUnavailableError();
     const contexts = await resolveContexts();
     if (contexts.length !== claims.length) {
       throw new DurableSleepOrganizationUnavailableError();

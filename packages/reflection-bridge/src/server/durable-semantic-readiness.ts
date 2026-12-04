@@ -241,6 +241,7 @@ implements DurableSemanticReadinessPort {
       && (this.ports.authorityReconciliation.selection.selectedRepresentation === "ordinary" || existing.protectedAuthorityCurrent === true)
     ) return { status: "ready" };
 
+    if (claim.freshAssessmentId) return unavailable("authority_unavailable");
     const reconcileWithDurableProgress = async (input: Readonly<{
       recordRef: string;
       current: CurrentAuthorityProjection;
@@ -841,6 +842,14 @@ implements DurableSemanticReadinessPort {
     const roomAnchorCommitment = this.ports.commitments.roomAnchor(
       resolved.binding.roomAnchorRef,
     );
+    if (claim.freshAssessmentId) {
+      // This free assessment may use the current indexed statement. A missing
+      // or obsolete projection requires ordinary maintenance, never a paid embed.
+      const current = await this.ports.searchProjections.readCurrent(claim.recordRef);
+      return current?.recordProcessingGeneration === opened.record.processingGeneration
+        && current.roomAnchorCommitment === roomAnchorCommitment
+        ? { status: "ready" } : unavailable("projection_unavailable");
+    }
     const embedded = await this.ports.embedding.embed({
       purpose: "record.statement_embedding",
       plaintext: opened.record.semantic.statement,

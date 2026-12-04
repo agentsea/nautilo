@@ -409,6 +409,31 @@ describe("durable semantic readiness", () => {
     });
   });
 
+  test("a free assessment uses only an existing current search projection", async () => {
+    let current: {recordProcessingGeneration:number; roomAnchorCommitment:string} | null = null;
+    let embeddingCalls = 0;
+    const readiness = new DurableRecordSemanticReadiness({
+      commitments: { roomAnchor: () => ROOM_COMMITMENT },
+      repository: { read: async () => ({ status: "available", record }) } as never,
+      bindings: { resolveWork: async () => ({}), resolve: async () => ({ status: "available", binding: { roomAnchorRef: "room" } }) } as never,
+      eligibility: { check: async () => ({ status: "eligible" }) } as never,
+      authorityProjections: { readCurrent: async () => null } as never,
+      authorityReconciliation: {} as never,
+      embedding: { embed: async () => { embeddingCalls++; throw new Error("Unexpected paid embedding"); } },
+      searchProjections: { readCurrent: async () => current } as never,
+    });
+    const owner = { ...claim, freshAssessmentId: "click" };
+    expect((await readiness.ensureAuthority(owner)).status).toBe("unavailable");
+    for (const value of [null, {recordProcessingGeneration:1,roomAnchorCommitment:ROOM_COMMITMENT},
+      {recordProcessingGeneration:record.processingGeneration,roomAnchorCommitment:"another-room"}]) {
+      current = value;
+      expect((await readiness.ensureSearchProjection(owner)).status).toBe("unavailable");
+    }
+    current = {recordProcessingGeneration:record.processingGeneration,roomAnchorCommitment:ROOM_COMMITMENT};
+    expect((await readiness.ensureSearchProjection(owner)).status).toBe("ready");
+    expect(embeddingCalls).toBe(0);
+  });
+
   test("replaces a legacy projection that lacks an exact Room commitment", async () => {
     let replacement: unknown;
     const readiness = new DurableRecordSemanticReadiness({
