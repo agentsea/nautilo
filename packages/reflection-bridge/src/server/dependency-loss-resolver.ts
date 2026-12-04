@@ -292,6 +292,9 @@ implements GroundedDependencyLossPort {
   async resolve(
     input: Parameters<GroundedDependencyLossPort["resolve"]>[0],
   ): Promise<GroundedDependencyLossDecision> {
+    const journalLeaf = input.record.structuralHeight === 0
+      && input.record.semantic.producer.producerRef === "stenographer"
+      && input.record.semantic.sourceOwnedKind?.startsWith("journal_event:") === true;
     const remainingChildRecordRefs: string[] = [];
     const remainingChildRecordSet = new Set<string>();
     const remainingSourceDependencies: DurableSourceDependency[] = [];
@@ -647,7 +650,8 @@ implements GroundedDependencyLossPort {
     const retainExactRecordExposure = async (
       exposure: Extract<DurableModelExposureDependency, { kind: "record" }>,
     ): Promise<
-      "available" | "historical" | "excluded" | "lost" | "unavailable"
+      | "available" | "historical" | "excluded" | "lost" | "unavailable"
+      | Extract<GroundedDependencyLossDecision, { status: "waiting" }>
     > => {
       const readBindingRef = await currentReadBinding(
         this.ports.recordBindings,
@@ -719,7 +723,21 @@ implements GroundedDependencyLossPort {
         recordRef: exposure.recordRef,
         invocationAudience: input.binding.invocationAudience,
       });
-      if (eligible.status !== "eligible") return "excluded";
+      if (eligible.status !== "eligible") {
+        // Native Journal events can reference current observations whose own
+        // organization work is waiting on access projections. Use the live
+        // claim to advance only this exact ordinary input, then check its
+        // generation, payload and audience again before retaining it.
+        if (!journalLeaf || input.record.lifecycle !== "current" || historical
+          || this.ports.replacementAuthority === undefined) return "excluded";
+        const readiness = await ensureReplacementAuthority(opened.record);
+        if (readiness.status === "waiting") return readiness;
+        if (readiness.status !== "ready" || !await validateCurrentRecord(
+          exposure,
+          opened.record,
+          input.binding.invocationAudience,
+        )) return "excluded";
+      }
       // Authenticated retired exposure proves that the existing summary may
       // remain stable. It is immutable provenance, not current evidence for a
       // new model input or publication, so never copy its text or coordinate
@@ -765,6 +783,7 @@ implements GroundedDependencyLossPort {
       if (exposureIdentities.has(identity)) continue;
       if (exposure.kind === "record") {
         const current = await retainExactRecordExposure(exposure);
+        if (typeof current !== "string") return current;
         if (current === "unavailable") return { status: "unavailable" };
         if (current === "lost") lost += 1;
         if (current === "excluded") recomputeWithoutHistoricalExposure = true;
@@ -777,6 +796,12 @@ implements GroundedDependencyLossPort {
 
     if (lost === 0 && !recomputeWithoutHistoricalExposure) {
       return { status: "stable" };
+    }
+    // A Journal event is derived, but Stenographer owns its publication and
+    // retirement alongside the Room event. An Organizer replacement requires
+    // a Record child and cannot update the Journal's event binding.
+    if (journalLeaf) {
+      return { status: "journal_repair_required" };
     }
     if (
       remainingChildRecordRefs.length === 0

@@ -308,6 +308,7 @@ export interface CrossRoomOrganizerPartitionPort {
 }
 
 export type GroundedDependencyLossDecision =
+  | { readonly status: "journal_repair_required" }
   | { readonly status: "stable" }
   | { readonly status: "invalid_model_output" }
   | Readonly<{ status: "waiting"; retryAt: number }>
@@ -849,6 +850,13 @@ implements DurableSleepSemanticPort {
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
     if (loss.status === "stable") return { status: "not_applicable" };
+    if (loss.status === "journal_repair_required") {
+      return {
+        status: "unavailable",
+        failureCode: "publication_unavailable",
+        failureDetail: "publication_invalid_record_shape",
+      };
+    }
     if (loss.status === "invalid_model_output") {
       return { status: "unavailable", failureCode: "invalid_model_output" };
     }

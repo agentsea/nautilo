@@ -49,6 +49,121 @@ const input = {
 } as const;
 
 describe("exact grounded dependency loss", () => {
+  test.each(["current", "stale"] as const)(
+    "leaves a %s native Journal event with its owner on partial or total loss",
+    async (lifecycle) => {
+      const messages = ["message:1", "message:2"].map((logicalSourceRef) => ({
+        ...dependency, sourceKind: "message" as const, logicalSourceRef,
+      }));
+      const journal = {
+        ...input,
+        record: {
+          ...input.record,
+          lifecycle,
+          structuralHeight: 0,
+          semantic: {
+            ...input.record.semantic,
+            producer: { producerRef: "stenographer", policyVersion: "v1" },
+            sourceOwnedKind: "journal_event:fact",
+            childRecordRefs: [],
+            sourceDependencies: messages,
+          },
+        },
+      };
+      const changed = new Set(messages.map((source) => source.logicalSourceRef));
+      const reads: string[] = [];
+      const invalidations: string[] = [];
+      const resolver = new ExactGroundedDependencyLossResolver({
+        eligibility: {} as never,
+        repository: {} as never,
+        source: { async readExact({ dependency: source }) {
+          reads.push(source.logicalSourceRef);
+          return changed.has(source.logicalSourceRef)
+            ? { status: "changed" as const }
+            : { status: "available" as const, kind: "message" as const, content: "Current message." };
+        } },
+        invalidation: { async admit({ dependency: source }) { invalidations.push(source.logicalSourceRef); } },
+        statements: { async rewrite() { throw new Error("Journal leaves must never invoke the Organizer model"); } },
+      });
+
+      expect(await resolver.resolve(journal)).toEqual({ status: "journal_repair_required" });
+      changed.delete("message:1");
+      expect(await resolver.resolve(journal)).toEqual({ status: "journal_repair_required" });
+      changed.clear();
+      expect(await resolver.resolve(journal)).toEqual({ status: "stable" });
+      expect(reads).toEqual(["message:1", "message:2", "message:1", "message:2", "message:1", "message:2"]);
+      expect(invalidations).toEqual(["message:1", "message:2", "message:2"]);
+    },
+  );
+
+  test.each([
+    ["progress", { status: "waiting", retryAt: 123 }, 1],
+    ["installed", { status: "stable" }, 1],
+    ["still denied", { status: "journal_repair_required" }, 1],
+    ["generation changed during repair", { status: "journal_repair_required" }, 1],
+    ["initial generation mismatch", { status: "unavailable" }, 0],
+    ["owner unavailable", { status: "journal_repair_required" }, 1],
+    ["no ordinary authority port", { status: "journal_repair_required" }, 0],
+    ["historical input", { status: "journal_repair_required" }, 0],
+  ] as const)("checks exact Journal exposure authority on %s", async (scenario, decision, expectedRepairs) => {
+    const exposure = {
+      kind: "record" as const, recordRef: "journal:prior", observedProcessingGeneration: 1,
+      terminalAuthorityLeafHandles: ["namespace:one"],
+    };
+    const ancestor = {
+      ...input.record, recordRef: exposure.recordRef,
+      lifecycle: scenario === "historical input" ? "superseded" as const : "current" as const,
+      processingGeneration: scenario === "initial generation mismatch" || scenario === "historical input" ? 2 : 1,
+    };
+    let repairs = 0;
+    let checks = 0;
+    const resolver = new ExactGroundedDependencyLossResolver({
+      repository: {
+        async read() {
+          return { status: "available", record: scenario === "generation changed during repair" && repairs > 0
+            ? { ...ancestor, processingGeneration: 2 } : ancestor };
+        },
+        async readSuccessors() {
+          return { status: "available", page: { items: [{
+            predecessorRecordRef: ancestor.recordRef, successorRecordRef: "journal:next", relation: "supersedes",
+          }] } };
+        },
+      } as never,
+      eligibility: {
+        async check() {
+          checks += 1;
+          return scenario === "installed" && repairs > 0 ? { status: "eligible" } : { status: "unavailable" };
+        },
+      } as never,
+      ...(scenario === "no ordinary authority port" ? {} : { replacementAuthority: {
+        async ensureCurrentAuthority({ recordRef, processingGeneration }) {
+          repairs += 1;
+          expect([recordRef, processingGeneration]).toEqual([exposure.recordRef, exposure.observedProcessingGeneration]);
+          if (scenario === "progress") return { status: "waiting" as const, retryAt: 123 };
+          if (scenario === "owner unavailable") return { status: "unavailable" as const };
+          return { status: "ready" as const };
+        },
+      } }),
+      source: { async readExact() { return { status: "available", kind: "message", content: "Current message." }; } },
+      invalidation: { async admit() { throw new Error("The exact message did not change"); } },
+      statements: { async rewrite() { throw new Error("Journal repair must not use the Organizer model"); } },
+    });
+    const message = { ...dependency, sourceKind: "message", logicalSourceRef: "message:1" };
+    const result = await resolver.resolve({
+      ...input,
+      record: {
+        ...input.record, structuralHeight: 0, semantic: {
+          ...input.record.semantic, producer: { producerRef: "stenographer", policyVersion: "v1" },
+          sourceOwnedKind: "journal_event:fact", sourceDependencies: [message],
+          modelExposureDependencies: [exposure], childRecordRefs: [],
+        },
+      },
+    });
+    expect(result).toEqual(decision);
+    expect(repairs).toBe(expectedRepairs);
+    if (scenario === "installed" || scenario === "still denied") expect(checks).toBe(2);
+  });
+
   test("withholds a changed source and rewrites only from remaining support", async () => {
     let rewriteInput: unknown;
     const invalidations: unknown[] = [];
