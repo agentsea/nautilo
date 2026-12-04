@@ -282,6 +282,57 @@ describe("selected Room-local Memory and Message source adapter", () => {
     })).toEqual({ status: "stale" });
   });
 
+  test("only verifies a declared Journal message at its immutable origin", async () => {
+    const content = "private evidence";
+    const request = {
+      owningRecordRef: "journal-event", sourceOwnedKind: "journal_event:decision",
+      originRoomId: ROOM,
+      originBindingRef: BINDING,
+      invocationAudience: { humanRefs: [HUMAN], includesPublicBoundary: false },
+      dependency: {
+        sourceKind: "message", logicalSourceRef: "message:42", observedRevision: "2",
+        observedContentFingerprint: messageFingerprint(content, 2),
+        terminalAuthorityLeafHandle: NAMESPACE, authorityBearing: true,
+      },
+    };
+    let reads = 0;
+    const row = { id: 42, roomId: ROOM, namespaceId: NAMESPACE, content, editRevision: 2 };
+    const ordinary = queries({ isCurrentJournalOrigin: async origin => (
+      origin.recordRef === request.owningRecordRef && origin.roomId === ROOM
+      && origin.sourceOwnedKind === request.sourceOwnedKind
+    ), readMessage: async coordinate => {
+      expect(coordinate).toEqual({ messageId: 42, roomId: ROOM, namespaceId: NAMESPACE });
+      reads += 1;
+      return row;
+    } });
+    for (const value of [
+      { ...request, originRoomId: "foreign-room" },
+      { ...request, owningRecordRef: "other-event" },
+      { ...request, sourceOwnedKind: "journal_event:wrong" },
+      { ...request, originBindingRef: "foreign-publication" },
+      { ...request, invocationAudience: { humanRefs: ["outsider"], includesPublicBoundary: false } },
+      { ...request, invocationAudience: { humanRefs: [HUMAN], includesPublicBoundary: true } },
+      { ...request, dependency: { ...request.dependency, terminalAuthorityLeafHandle: "foreign-namespace" } },
+      { ...request, dependency: { ...request.dependency, observedContentFingerprint: "" } },
+      { ...request, dependency: { ...request.dependency, authorityBearing: false } },
+    ]) expect(await adapter({ ordinary }).verifyNativeJournalMessage(value)).toEqual({ status: "unavailable" });
+    expect(await adapter({ ordinary, representation: "protected" }).verifyNativeJournalMessage(request))
+      .toEqual({ status: "unavailable" });
+    expect(await adapter({ ordinary, blocked: true }).verifyNativeJournalMessage(request))
+      .toEqual({ status: "unavailable" });
+    expect(reads).toBe(0);
+    expect(await adapter({ ordinary }).verifyNativeJournalMessage(request)).toEqual({ status: "verified", kind: "message" });
+    expect(await adapter({ ordinary }).verifyNativeJournalMessage({
+      ...request, dependency: { ...request.dependency, observedRevision: "1" },
+    })).toEqual({ status: "changed" });
+    expect(await adapter({ ordinary }).verifyNativeJournalMessage({
+      ...request, dependency: { ...request.dependency, observedContentFingerprint: "different" },
+    })).toEqual({ status: "changed" });
+    expect(reads).toBe(3);
+    expect(await adapter({ ordinary: { ...ordinary, readMessage: async () => null } })
+      .verifyNativeJournalMessage(request)).toEqual({ status: "unavailable" });
+  });
+
   test("reopens declared inherited Memory only through its native eligible audience", async () => {
     const dependency = {
       sourceKind: "memory",

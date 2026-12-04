@@ -69,6 +69,53 @@ describe("exact grounded dependency loss", () => {
     expect(invalidations).toEqual([]);
   });
 
+  test("only current native Journal leaves can verify an out-of-binding message, including a final recheck", async () => {
+    const message = { ...dependency, sourceKind: "message", logicalSourceRef: "message:12" };
+    const native = { ...input.record, structuralHeight: 0, semantic: {
+      ...input.record.semantic, childRecordRefs: [], sourceDependencies: [message],
+      producer: { producerRef: "stenographer", policyVersion: "v1" },
+      sourceOwnedKind: "journal_event:decision",
+      observedLogicalObjectRef: input.record.recordRef,
+    } };
+    const invalidations: string[] = [];
+    let status: "verified" | "revoked" | "changed" = "verified";
+    let checks = 0;
+    const resolver = new ExactGroundedDependencyLossResolver({
+      repository: {} as never, eligibility: {} as never,
+      source: { async readExact() { return { status: "unavailable", reason: "outside_binding" }; } },
+      nativeJournalSource: { async verifyNativeJournalMessage(request) {
+        checks += 1;
+        expect(request).toMatchObject({
+          owningRecordRef: input.record.recordRef, originRoomId: input.binding.roomAnchorRef,
+          originBindingRef: input.binding.publicationBindingRef, dependency: message,
+          invocationAudience: input.binding.invocationAudience,
+        });
+        if (status === "changed") return { status: "changed" };
+        if (status === "revoked" && checks === 2) return { status: "unavailable" };
+        return { status: "verified", kind: "message" };
+      } },
+      invalidation: { async admit({ reason }) { invalidations.push(reason); } },
+      statements: { async rewrite() { throw new Error("Unexpected model request"); } },
+    });
+    for (const record of [
+      { ...native, lifecycle: "stale" as const },
+      { ...native, semantic: { ...native.semantic, producer: input.record.semantic.producer } },
+      { ...native, semantic: { ...native.semantic, observedLogicalObjectRef: "foreign-event" } },
+      { ...native, semantic: { ...native.semantic, terminalAuthorityLeafHandles: ["foreign"] } },
+    ]) expect(await resolver.resolve({ ...input, record })).toEqual({ status: "unavailable" });
+    expect(checks).toBe(0);
+    expect(await resolver.resolve({ ...input, record: native })).toEqual({ status: "stable" });
+    expect(checks).toBe(2);
+    checks = 0;
+    status = "revoked";
+    expect(await resolver.resolve({ ...input, record: native })).toEqual({ status: "unavailable" });
+    expect(checks).toBe(2);
+    expect(invalidations).toEqual([]);
+    status = "changed";
+    expect(await resolver.resolve({ ...input, record: native })).toEqual({ status: "journal_repair_required" });
+    expect(invalidations).toEqual(["changed"]);
+  });
+
   test.each(["current", "stale"] as const)(
     "leaves a %s native Journal event with its owner on partial or total loss",
     async (lifecycle) => {

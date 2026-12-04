@@ -20,6 +20,7 @@ import type {
   CrossRoomMemoryCandidate,
   CrossRoomMemoryOpenPort,
   DeclaredInheritedMemorySourceReadPort,
+  NativeJournalMessageVerificationPort,
   RecordRepositorySelection,
   RoomLocalMemoryCandidate,
   RoomLocalMemoryCandidatePort,
@@ -68,6 +69,11 @@ export interface OrdinaryRoomSourceQueryPort {
     memoryId: string;
     namespaceId: string;
   }>): Promise<OrdinaryMemorySourceRow | null>;
+  isCurrentJournalOrigin?(input: Readonly<{
+    recordRef: string;
+    roomId: string;
+    sourceOwnedKind: string;
+  }>): Promise<boolean>;
   readMessage(input: Readonly<{
     messageId: number;
     roomId: string;
@@ -205,6 +211,17 @@ export function createDirectDatabaseOrdinaryRoomSourceQueries(
       );
       if (row === null || row.content === null || row.type === null) return null;
       return { ...row, type: row.type, content: row.content };
+    },
+    async isCurrentJournalOrigin(
+      { recordRef, roomId, sourceOwnedKind }: Parameters<NonNullable<OrdinaryRoomSourceQueryPort["isCurrentJournalOrigin"]>>[0],
+    ) {
+      const result = await db.execute(sql`
+        SELECT 1 FROM room_events
+         WHERE record_id = ${recordRef} AND id::text = record_id
+           AND room_id = ${roomId} AND ('journal_event:' || kind) = ${sourceOwnedKind}
+           AND status = 'active' AND projection_kind = 'native' AND native_attached_at IS NOT NULL
+      `);
+      return rowsFromExecute(result).length === 1;
     },
     async readMessage(
       input: Parameters<OrdinaryRoomSourceQueryPort["readMessage"]>[0],
@@ -347,6 +364,36 @@ CrossRoomMemoryOpenPort, DeclaredInheritedMemorySourceReadPort {
       );
     }
     return { status: "unavailable" };
+  }
+
+  async verifyNativeJournalMessage(
+    input: Parameters<NativeJournalMessageVerificationPort["verifyNativeJournalMessage"]>[0],
+  ): ReturnType<NativeJournalMessageVerificationPort["verifyNativeJournalMessage"]> {
+    const { dependency } = input;
+    if (
+      this.ports.selection.selectedRepresentation !== "ordinary" || input.signal?.aborted
+      || dependency.sourceKind !== MESSAGE_SOURCE_KIND || !dependency.authorityBearing
+      || !dependency.observedRevision || !dependency.observedContentFingerprint
+      || this.ports.authorityBlocks === undefined || !this.ports.ordinary.isCurrentJournalOrigin
+    ) return { status: "unavailable" };
+    const origin = await this.ports.bindings.resolveNamespace(dependency.terminalAuthorityLeafHandle);
+    if (
+      origin === null || origin.roomId !== input.originRoomId
+      || origin.namespaceId !== dependency.terminalAuthorityLeafHandle
+      || origin.bindingRef !== input.originBindingRef
+      || !await this.ports.ordinary.isCurrentJournalOrigin({
+        recordRef: input.owningRecordRef, roomId: origin.roomId, sourceOwnedKind: input.sourceOwnedKind,
+      })
+      || !invocationAudienceIsEligible(input.invocationAudience, [origin.audience])
+      || await this.ports.authorityBlocks.isImmediatelyBlocked({
+        recordRef: input.owningRecordRef, terminalAuthorityLeafHandles: [origin.namespaceId],
+      }) !== null
+    ) return { status: "unavailable" };
+    const result = await this.#readMessage(dependency, origin, 0);
+    if (result.status === "available" || result.status === "verified") {
+      return { status: "verified", kind: "message" };
+    }
+    return result;
   }
 
   async readExactDeclaredMemory(

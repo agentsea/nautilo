@@ -48,6 +48,22 @@ export interface GroundedDependencyStatementPort {
   >;
 }
 
+/** An exact Journal observation can be verified without returning message contents. */
+export interface NativeJournalMessageVerificationPort {
+  verifyNativeJournalMessage(input: Readonly<{
+    dependency: DurableSourceDependency;
+    owningRecordRef: string;
+    originRoomId: string;
+    originBindingRef: string;
+    sourceOwnedKind: string;
+    invocationAudience: EffectiveAudienceAlternative;
+    signal?: AbortSignal;
+  }>): Promise<
+    | Readonly<{ status: "verified"; kind: "message" }>
+    | Readonly<{ status: "changed" | "unavailable" }>
+  >;
+}
+
 export interface DeclaredInheritedMemorySourceReadPort {
   readExactDeclaredMemory(input: Readonly<{
     dependency: DurableSourceDependency;
@@ -284,6 +300,7 @@ implements GroundedDependencyLossPort {
     eligibility: ProjectedAuthorityEligibility;
     source: CanonicalRecordSourceReadPort;
     inheritedMemorySource?: DeclaredInheritedMemorySourceReadPort;
+    nativeJournalSource?: NativeJournalMessageVerificationPort;
     replacementAuthority?: ExactReplacementAuthorityReadinessPort;
     invalidation: RecordSourceInvalidationPort;
     statements: GroundedDependencyStatementPort;
@@ -295,6 +312,15 @@ implements GroundedDependencyLossPort {
     const journalLeaf = input.record.structuralHeight === 0
       && input.record.semantic.producer.producerRef === "stenographer"
       && input.record.semantic.sourceOwnedKind?.startsWith("journal_event:") === true;
+    const currentNativeEvent = journalLeaf && input.record.lifecycle === "current"
+      && input.record.semantic.posture === "derived"
+      && input.record.semantic.observedLogicalObjectRef === input.record.recordRef
+      && input.record.semantic.childRecordRefs.length === 0
+      && input.record.semantic.anchors.length === 1
+      && input.record.semantic.anchors[0]?.kind === "room"
+      && input.record.semantic.anchors[0]?.role === "origin"
+      && input.record.semantic.anchors[0]?.anchorRef === input.binding.roomAnchorRef;
+    const nativeMessageChecks = new Map<string, () => Promise<boolean>>();
     const remainingChildRecordRefs: string[] = [];
     const remainingChildRecordSet = new Set<string>();
     const remainingSourceDependencies: DurableSourceDependency[] = [];
@@ -566,6 +592,28 @@ implements GroundedDependencyLossPort {
           ...(input.signal === undefined ? {} : { signal: input.signal }),
         });
         if (
+          sameRoom.status === "unavailable" && sameRoom.reason === "outside_binding"
+          && currentNativeEvent && dependency.sourceKind === "message"
+          && input.record.semantic.terminalAuthorityLeafHandles.includes(dependency.terminalAuthorityLeafHandle)
+          && this.ports.nativeJournalSource
+        ) {
+          const owner = this.ports.nativeJournalSource;
+          const verify = () => owner.verifyNativeJournalMessage({
+            dependency,
+            owningRecordRef: input.record.recordRef,
+            originRoomId: input.binding.roomAnchorRef,
+            originBindingRef: input.binding.publicationBindingRef,
+            sourceOwnedKind: input.record.semantic.sourceOwnedKind!,
+            invocationAudience,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+          });
+          const result = await verify();
+          if (result.status === "verified") {
+            nativeMessageChecks.set(identity, async () => (await verify()).status === "verified");
+          }
+          return { result, inherited: true };
+        }
+        if (
           sameRoom.status !== "unavailable"
           || this.ports.inheritedMemorySource === undefined
         ) return { result: sameRoom, inherited: false };
@@ -795,6 +843,11 @@ implements GroundedDependencyLossPort {
     }
 
     if (lost === 0 && !recomputeWithoutHistoricalExposure) {
+      for (const recheck of nativeMessageChecks.values()) {
+        input.signal?.throwIfAborted();
+        if (!await recheck()) return { status: "unavailable" };
+      }
+      if (nativeMessageChecks.size > 0) await input.assertCurrent?.();
       return { status: "stable" };
     }
     // A Journal event is derived, but Stenographer owns its publication and

@@ -1161,7 +1161,7 @@ export async function createProductionReflectionMemoryRuntime(
             : {}),
           source: sources,
           ...(input.selection.selectedRepresentation === "ordinary"
-            ? { inheritedMemorySource: sources }
+            ? { inheritedMemorySource: sources, nativeJournalSource: sources }
             : {}),
           invalidation,
           statements: {
