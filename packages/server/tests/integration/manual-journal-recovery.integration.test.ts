@@ -992,8 +992,11 @@ describe("manual Journal recovery on PostgreSQL", () => {
       });
 
       if (sourceState === "reverted") {
-        await db.update(roomEvents).set({ status: "superseded" })
-          .where(eq(roomEvents.id, f.recordIds[0]!));
+        await db.transaction(async tx => {
+          await tx.execute(sql`SELECT set_config('nautilo.stenographer_writer_version', '2', true)`);
+          await tx.update(roomEvents).set({ status: "superseded" })
+            .where(eq(roomEvents.id, f.recordIds[0]!));
+        });
       }
       const coords = await db.transaction((tx) =>
         resolveCurrentOrdinaryExtractionCoordinates(tx, f.roomId, retry.batchId)
