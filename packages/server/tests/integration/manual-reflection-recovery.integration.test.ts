@@ -165,6 +165,82 @@ test("retired provider outcomes remain in a paid family without inflating its ac
   expect(result).toBe(rollback);
 });
 
+test("a recovery click wakes only observed unpaid native Journal leaves for source verification", async () => {
+  const rollback = new Error("rollback native leaf fixtures");
+  const result = await createPostgresJsCanonicalBridgeConnection(db).transaction(async (tx, executor) => {
+    const observed = new Date("1970-03-01T00:00:00Z");
+    const clicked = new Date(observed.getTime() + 5);
+    const deadline = new Date("1970-03-05T00:00:00Z");
+    const modelId = "openai:fixture";
+    const roomId = randomUUID();
+    const [owner] = await tx.insert(users).values({
+      name: "Journal leaf recovery", handle: `leaf_${roomId.slice(0, 8)}`, email: `${roomId}@integration.test`,
+    }).returning({ id: users.id });
+    const [namespace] = await tx.insert(namespaces).values({ scope: "private", label: roomId }).returning();
+    if (!owner || !namespace) throw new Error("missing fixture owner");
+    await tx.insert(rooms).values({
+      id: roomId, ownerId: owner.id, type: "private", label: "Journal leaves",
+      graphThreadId: `room:${roomId}`, namespaceId: namespace.id,
+    });
+    const batchId = randomUUID();
+    await tx.insert(roomJournalBatches).values({
+      id: batchId, roomId, fromMessageIdExclusive: 0, throughMessageIdInclusive: 12,
+      extractorVersion: "test", status: "completed",
+    });
+    const kinds = ["eligible", "organizer", "missingEvent", "resolved", "changed", "diagnosed",
+      "bound", "reserved", "pendingAuthority", "afterCutoff"] as const;
+    await tx.execute(sql`SELECT set_config('nautilo.stenographer_writer_version', '2', true)`);
+    const byKind = new Map<typeof kinds[number], string>();
+    for (const [index, kind] of kinds.entries()) {
+      const id = randomUUID();
+      byKind.set(kind, id);
+      await tx.insert(reflectionRecords).values({
+        recordId: id, lifecycle: "current", structuralHeight: kind === "organizer" ? 1 : 0,
+        producerPolicyVersion: "test", processingGeneration: 1,
+      });
+      if (kind !== "missingEvent") await tx.insert(roomEvents).values({
+        id, recordId: id, roomId, sequence: index + 1, kind: "fact", statement: null,
+        status: kind === "resolved" ? "resolved" : "active", sourceMessageIds: [index + 1],
+        sourceBatchId: batchId, batchLocalOrdinal: index, extractorVersion: "test",
+        projectionKind: "native", nativeAttachedAt: observed, createdAt: observed,
+      });
+      await tx.insert(reflectionRecordSemanticWork).values({
+        recordId: id, generation: 1, state: "quarantined", stage: "organization",
+        changeReason: kind === "changed" ? "created" : "dependency_lost",
+        failureCode: "candidate_unavailable", failureDetail: kind === "diagnosed" ? "candidate_selection_invalid" : null,
+        ...(kind === "bound" ? { acceptedModelBindingGeneration: 1, acceptedModelBinding: {
+          version: 1, kind: "service", role: "memoryReflection", modelId,
+          inputCommitment: `hmac-sha256:${randomBytes(32).toString("base64url")}`,
+        } as const } : {}),
+        attemptCount: 8, quarantineRound: 1, recoverAfter: deadline, dueSince: observed,
+        startedAt: observed, createdAt: observed, updatedAt: kind === "afterCutoff" ? clicked : observed,
+      });
+      if (kind === "reserved") await tx.insert(reflectionRecordPublications).values({
+        publicationId: randomUUID(), recordId: id, representation: "protected", representationGeneration: 1,
+        requestCommitment: new Uint8Array(32).fill(6), publicationBindingRef: randomUUID(), state: "reserved",
+      });
+      if (kind === "pendingAuthority") await tx.insert(reflectionRecordAuthorityReconciliations).values({
+        reconciliationId: randomUUID(), recordId: id, expectedProjectionGeneration: 1,
+        sourceChangeGeneration: 1, state: "pending", nextAttemptAt: observed,
+      });
+    }
+    const request = () => requestManualReflectionRecovery({
+      db: tx, executor, modelId, now: clicked, observedThrough: observed, authorizedBy: owner.id,
+    });
+    expect((await request()).queued).toBe(1);
+    expect((await request()).queued).toBe(0);
+    const result = await tx.select().from(reflectionRecordSemanticWork)
+      .where(inArray(reflectionRecordSemanticWork.recordId, [...byKind.values()]));
+    for (const row of result) {
+      expect(row.recoverAfter).toEqual(row.recordId === byKind.get("eligible") ? clicked : deadline);
+      expect(row).toMatchObject({ state: "quarantined", generation: 1, manualRecoveryId: null, attemptCount: 8 });
+      if (row.recordId !== byKind.get("bound")) expect(row.acceptedModelBinding).toBeNull();
+    }
+    throw rollback;
+  }, { isolationLevel: "read committed" }).catch((error: unknown) => error);
+  expect(result).toBe(rollback);
+});
+
 test("manual Reflection recovery queues each observed service hold once and retains unsafe or Human work", async () => {
   const suffix = randomUUID();
   const [operator] = await db.insert(users).values({

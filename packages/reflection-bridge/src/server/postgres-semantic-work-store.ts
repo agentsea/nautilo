@@ -29,6 +29,7 @@ import {
   reflectionManualRecoveryBindingKeySql,
   reflectionManualRecoveryFamilyKeySql,
   reflectionRecordSuccessors,
+  roomEvents,
   sql,
 } from "@nautilo/db";
 import type {
@@ -1197,6 +1198,7 @@ export class PostgresSemanticWorkStore
         completion_outcome: work.completionOutcome,
         failure_code: work.failureCode,
         failure_detail: work.failureDetail,
+        structural_height: reflectionRecords.structuralHeight,
         lifecycle: reflectionRecords.lifecycle,
         disposition: reflectionRecords.disposition,
       }).from(work)
@@ -1274,6 +1276,27 @@ export class PostgresSemanticWorkStore
         ...unsafeAuthority.map(row => row.record_id),
       ]);
 
+      // Only native Journal leaves take the source-owner verification path on
+      // dependency loss. Bringing their deadline forward grants no model attempt.
+      const journalCandidates = held.filter(row =>
+        row.state === "quarantined" && row.stage === "organization"
+        && row.failure_code === "candidate_unavailable" && row.failure_detail === null
+        && row.change_reason === "dependency_lost" && row.structural_height === 0
+        && row.accepted_model_binding === null && row.accepted_model_binding_generation === null
+        && row.manual_recovery_id === null && row.organizer_proposal_checkpoint === null
+        && row.lease_token === null && row.completion_outcome === null
+        && row.lifecycle === "current" && row.disposition === "available"
+        && !unsafeRecords.has(row.record_id)
+        && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(row.record_id)
+      ).map(row => row.record_id);
+      const journalLeaves = new Set(journalCandidates.length === 0 ? [] :
+        (await executeTypedRecordProductQuery(tx, recordProductTypedDb
+          .select({ id: roomEvents.id }).from(roomEvents).where(and(
+            sql`${roomEvents.id} = ANY(${sql.param(journalCandidates)}::uuid[])`,
+            eq(roomEvents.recordId, sql<string>`${roomEvents.id}::text`),
+            eq(roomEvents.status, "active"), eq(roomEvents.projectionKind, "native"),
+            isNotNull(roomEvents.nativeAttachedAt), isNull(roomEvents.cryptoObjectId),
+          )))).map(row => row.id));
       const heldFamilies = new Map<string, Array<(typeof held)[number]>>();
       for (const row of held) {
         const root = connectedRoots.get(row.record_id)!;
@@ -1307,7 +1330,7 @@ export class PostgresSemanticWorkStore
           // deterministic evidence and cannot be repaired by reclaiming the
           // same generation, so it remains held.
           && (
-            unspentAdmission || row.failure_code === "authority_unavailable"
+            journalLeaves.has(recordRef) || unspentAdmission || row.failure_code === "authority_unavailable"
             || (
               row.failure_code === "publication_unavailable"
               && [
