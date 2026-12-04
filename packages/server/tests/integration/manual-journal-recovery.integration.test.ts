@@ -4000,11 +4000,41 @@ describe("manual Journal recovery on PostgreSQL", () => {
     expect(await candidateRoomIds(db, resumedAt))
       .not.toContain(exact.f.roomId);
 
+    const status = (now = resumedAt) => queryStenographerAdminStatus({
+      now, since: firstClaimAt, until: now, includeAuthorityHolds: true,
+    }, db);
+    const held = await status();
+    const beforeExpiry = await status(disabledAt);
+    expect(beforeExpiry.disabledSourceOwnerRooms).toBe(held.disabledSourceOwnerRooms);
+    expect(held.disabledSourceOwnerRooms).toBeGreaterThan(0);
+    const [parked] = await db.select({ token: roomJournalState.leaseToken })
+      .from(roomJournalState).where(eq(roomJournalState.roomId, exact.f.roomId));
+    if (!parked?.token) throw new Error("expected a parked token");
+    await db.update(roomJournalState).set({ leaseToken: randomUUID() })
+      .where(eq(roomJournalState.roomId, exact.f.roomId));
+    expect((await status()).current.staleLeases).toBe(held.current.staleLeases + 1);
+    await db.update(roomJournalState).set({ leaseToken: parked.token })
+      .where(eq(roomJournalState.roomId, exact.f.roomId));
+
+    // A receipt arriving after the parked claim prevents status from treating
+    // this as a known unspent hold, even with the original token still intact.
+    await recordUnknownAttempt({
+      roomId: exact.f.roomId, callType: "room_stenographer", modelId: RECOVERY_MODEL,
+      at: resumedAt, operationId: exact.claim.batchId, payerHumanId: exact.f.userId,
+    });
+    expect((await status()).current.staleLeases).toBe(held.current.staleLeases + 1);
+    await db.delete(llmUsageEvents).where(and(
+      eq(llmUsageEvents.roomId, exact.f.roomId), eq(llmUsageEvents.occurredAt, resumedAt),
+    ));
+
     // Authority recovery is operational, not a new consent decision. Once the
     // same owner is available, the parked unspent grant resumes after its lease
     // without another Recover click or stale-input reauthorization.
     await db.update(users).set({ disabledAt: null })
       .where(eq(users.id, exact.f.userId));
+    const restored = await status();
+    expect(restored.disabledSourceOwnerRooms).toBe(held.disabledSourceOwnerRooms! - 1);
+    expect(restored.current.staleLeases).toBe(held.current.staleLeases + 1);
     expect(await candidateRoomIds(db, resumedAt, 100))
       .toContain(exact.f.roomId);
     const resumed = await tryClaimRoom(db, exact.f.roomId, resumedAt);

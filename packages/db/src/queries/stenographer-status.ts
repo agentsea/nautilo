@@ -238,19 +238,21 @@ export async function queryStenographerAdminStatus(
       extractionAuthorizationWaitLane: sql`rjs.extraction_authorization_wait_lane`,
       extractionAuthorizationWaitingSince: sql`rjs.extraction_authorization_waiting_since`,
     });
-  const disabledSourceOwnerHold = input.includeAuthorityHolds === true ? sql`CASE
+  const heldLane = (lane: "live" | "historical") => input.includeAuthorityHolds === true ? sql`CASE
     WHEN rjs.last_extraction_error_code = 'input_authority_unavailable'
       OR rjs.extraction_authorization_waiting_since IS NOT NULL THEN
-        (CASE WHEN rjs.rebuild_requested_at IS NULL THEN ${holdForLane("live")}
-          ELSE ${holdForLane("rebuild")} END)
-        OR (rjs.historical_backfill_status = 'pending' AND ${holdForLane("historical")})
+        ${lane === "historical"
+          ? sql`rjs.historical_backfill_status = 'pending' AND ${holdForLane("historical")}`
+          : sql`CASE WHEN rjs.rebuild_requested_at IS NULL THEN ${holdForLane("live")}
+              ELSE ${holdForLane("rebuild")} END`}
     ELSE false END` : sql`false`;
   const current = rows<CurrentRow>(
     await db.execute(sql`
-      WITH eligible_rooms AS (
+      WITH authority_rooms AS MATERIALIZED (
         SELECT
           r.id AS room_id,
-          ${disabledSourceOwnerHold} AS disabled_source_owner_hold,
+          ${heldLane("live")} AS current_lane_hold,
+          ${heldLane("historical")} AS historical_lane_hold,
           rjs.last_processed_message_id,
           rjs.lease_token,
           rjs.lease_expires_at,
@@ -271,6 +273,44 @@ export async function queryStenographerAdminStatus(
             INNER JOIN actors a ON a.id = rm.actor_id
             WHERE rm.room_id = r.id AND a.kind = 'agent'
           )
+      ),
+      eligible_rooms AS MATERIALIZED (
+        SELECT ar.*,
+          -- failExtraction parks a fresh token on both the room and its
+          -- unspent grant so that restoring the source can resume the claim.
+          CASE WHEN (ar.current_lane_hold OR ar.historical_lane_hold) AND ar.lease_token IS NOT NULL THEN EXISTS (
+              SELECT 1
+              FROM room_journal_state rjs
+              JOIN room_journal_model_recoveries grant_row
+                ON grant_row.room_id = rjs.room_id AND grant_row.work_kind = 'extraction'
+                AND grant_row.rebuild_generation = rjs.rebuild_generation
+                AND grant_row.claim_lease_token = rjs.lease_token
+                AND grant_row.spent_at IS NULL AND grant_row.source_changed_at IS NULL
+              JOIN room_journal_batches batch ON batch.id = grant_row.source_batch_id
+                AND batch.room_id = rjs.room_id AND batch.id::text = grant_row.work_id
+                AND batch.status = 'running' AND batch.started_at = grant_row.claimed_at
+                AND batch.attempt_count > grant_row.observed_attempt
+              WHERE rjs.room_id = ar.room_id
+                AND rjs.last_extraction_error_code = 'input_authority_unavailable'
+                AND rjs.last_extraction_error_at >= batch.started_at
+                AND rjs.lease_expires_at IS NOT NULL
+                AND CASE WHEN batch.lane = 'historical' THEN
+                  rjs.historical_backfill_status = 'pending'
+                  AND batch.from_message_id_exclusive = rjs.historical_backfill_cursor_message_id
+                  AND ar.historical_lane_hold
+                ELSE batch.from_message_id_exclusive = rjs.last_processed_message_id
+                  AND ar.current_lane_hold
+                END
+                AND (rjs.extraction_retry_after = rjs.lease_expires_at
+                  OR rjs.extraction_authorization_waiting_since >= batch.started_at)
+                AND NOT EXISTS (SELECT 1 FROM llm_usage_events usage
+                  WHERE usage.metadata->>'operationId' = grant_row.work_id
+                    AND usage.occurred_at >= grant_row.claimed_at)
+                AND NOT EXISTS (SELECT 1 FROM room_events event WHERE event.source_batch_id = batch.id)
+                AND NOT EXISTS (SELECT 1 FROM room_journal_crypto_publications publication
+                  WHERE publication.source_batch_id = batch.id)
+          ) ELSE false END AS parked_authority_lease
+        FROM authority_rooms ar
       ),
       eligible_source AS (
         SELECT
@@ -350,7 +390,8 @@ export async function queryStenographerAdminStatus(
       pending AS (
         SELECT
           er.room_id,
-          er.disabled_source_owner_hold,
+          er.parked_authority_lease,
+          (er.current_lane_hold OR er.historical_lane_hold) AS disabled_source_owner_hold,
           COALESCE(ss.source_count, 0) AS source_count,
           COALESCE(cs.conversation_count_capped, 0) AS conversation_count_capped,
           ss.newest_source_at,
@@ -378,7 +419,7 @@ export async function queryStenographerAdminStatus(
             ELSE NULL
           END AS due_at,
           CASE
-            WHEN lease_token IS NOT NULL AND lease_expires_at > ${now}
+            WHEN lease_token IS NOT NULL AND lease_expires_at > ${now} AND NOT parked_authority_lease
               THEN 'processing'
             WHEN disabled_source_owner_hold THEN 'authority_hold'
             WHEN extraction_failure_count > 0
@@ -415,6 +456,7 @@ export async function queryStenographerAdminStatus(
         COUNT(*) FILTER (
           WHERE lease_token IS NOT NULL
             AND (lease_expires_at IS NULL OR lease_expires_at <= ${now})
+            AND NOT parked_authority_lease
         )::integer AS stale_leases,
         COALESCE(MAX(
           CASE WHEN category = 'due'
