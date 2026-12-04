@@ -338,9 +338,11 @@ function OperatorMemoryRecoveryCard({ operatorId }: { operatorId: string | null 
     void read("stenographer", signal => apiClient.admin.stenographerStatus.get({ includeRecovery: true, includeRecoverySources: true, includeAuthorityHolds: true, signal }), value => {
       const work = observeStenographerActiveWork(value, heldStenographerObservation.current);
       heldStenographerObservation.current = work.observation;
+      const summary = summarizeStenographer(value);
       setSummaries(previous => ({ ...previous, stenographer: {
-        ...summarizeStenographer(value),
+        ...summary,
         counts: `${value.current.caughtUpRooms.toLocaleString()} of ${value.current.eligibleRooms.toLocaleString()} Rooms caught up · ${value.last24h.eventsWritten.toLocaleString()} events written in 24h`,
+        detail: [summary.detail, summary.counts].filter(Boolean).join(" "),
       } }));
       return work.active;
     });

@@ -297,6 +297,14 @@ describe("MemoryRecoveryCard", () => {
     expect(waiting.detail).toContain("when source access is restored");
   });
 
+  test("keeps disabled-owner holds visible while other Journal work runs", async () => {
+    getStenographer.mockImplementation(async () => ({ ...stenographerFixture(), disabledSourceOwnerRooms: 2 }));
+    const view = show();
+    await waitFor(() => expect(view.getByText(/2 Rooms are waiting for a disabled source owner/)).toBeTruthy());
+    expect(view.getByText(/2 of 4 Rooms caught up/)).toBeTruthy();
+    expect(view.getByText(/Journal or compaction work is queued/)).toBeTruthy();
+  });
+
   test("refreshes all processor summaries", async () => {
     const view = show();
     await waitFor(() => expect(getMemory).toHaveBeenCalledTimes(1));
