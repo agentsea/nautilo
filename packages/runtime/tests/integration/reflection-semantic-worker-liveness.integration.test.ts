@@ -1,14 +1,18 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
+import type { DirectDatabase } from "@nautilo/db";
 import {
   DurableSleepOrganizationUnavailableError,
   runDurableHierarchySleep,
   type DurableSleepClaim,
   type DurableSleepOrganizerView,
   type DurableSleepSemanticPort,
+  type DurableOrganizerProposalCheckpoint,
 } from "@nautilo/reflection";
 import {
   PostgresSemanticWorkStore,
+  PostgresCrossRoomOrganizerStore,
+  createHmacAuthorityProjectionCheckpointPort,
   createHmacRecordSemanticCommitmentPort,
   verifyRecordProductPostgresHandle,
   type RecordProductPostgresConnection,
@@ -18,6 +22,7 @@ import {
 } from "@nautilo/reflection-bridge/server";
 
 import { createReflectionOrganizationAttemptOpener } from "../../src/reflection/organization-attempt";
+import { createProductionReflectionMemoryRuntime } from "../../src/reflection/production-reflection-memory";
 import { ReflectionSemanticWorker } from "../../src/reflection/semantic-sleep-worker";
 import { createRecordProductPostgresConnection } from "../../src/stenographer/native-record-publication";
 import {
@@ -57,6 +62,7 @@ async function waitForFirstPoll(worker: ReflectionSemanticWorker): Promise<void>
 
 async function withIsolatedRecordProductTransaction<Result>(
   use: (input: Readonly<{
+    db: DirectDatabase;
     handle: Awaited<ReturnType<typeof verifyRecordProductPostgresHandle>>;
     executor: RecordProductPostgresExecutor;
   }>) => Promise<Result>,
@@ -84,7 +90,18 @@ async function withIsolatedRecordProductTransaction<Result>(
           return callback(executor);
         },
       };
+      const transactionDb = new Proxy(db, {
+        get(target, property, receiver) {
+          if (property === "$client") return transaction;
+          const value: unknown = Reflect.get(target, property, receiver);
+          // Construction of the production composition uses the transaction
+          // transport while retaining Drizzle's bound query builders.
+          // eslint-disable-next-line @typescript-eslint/no-unsafe-return
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      }) as DirectDatabase;
       result = await use({
+        db: transactionDb,
         handle: await verifyRecordProductPostgresHandle(connection),
         executor,
       });
@@ -356,6 +373,79 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
         [firstRecordRef],
       );
       expect(new Date(String(row?.["due_since"])).getTime()).toBe(preservedDueSince);
+    });
+  }, 15_000);
+
+  test("parent-conflict admission reaches the seventeenth unresolved child after restart", async () => {
+    if (connectionString === undefined) throw new Error("missing integration database URL");
+    process.env["DB_DIRECT_CONNECTION"] = connectionString;
+    await withIsolatedRecordProductTransaction(async ({ handle, executor }) => {
+      const now = new Date("1900-01-01T01:00:00.000Z");
+      const prefix = `000-runtime-integration:parent-page:${randomUUID()}`;
+      const childRefs = Array.from(
+        { length: 17 },
+        (_, index) => `${prefix}:child:${String(index).padStart(2, "0")}`,
+      );
+      for (const [index, childRef] of childRefs.entries()) {
+        const parentRefs = [
+          `${prefix}:parent:${String(index).padStart(2, "0")}:a`,
+          `${prefix}:parent:${String(index).padStart(2, "0")}:b`,
+        ];
+        for (const recordRef of [childRef, ...parentRefs]) {
+          await executor.query(
+            `INSERT INTO reflection_records (
+               record_id, lifecycle, structural_height, producer_policy_version,
+               processing_generation, payload_version, disposition, created_at, updated_at
+             ) VALUES ($1, 'current', $2, 'runtime-integration', 1, 1,
+                       'available', $3, $3)`,
+            [recordRef, recordRef === childRef ? 0 : 1, now],
+          );
+        }
+        for (const parentRef of parentRefs) {
+          await executor.query(
+            `INSERT INTO reflection_record_dependencies (
+               parent_record_id, child_record_id
+             ) VALUES ($1, $2)`,
+            [parentRef, childRef],
+          );
+        }
+      }
+
+      const firstStore = new PostgresSemanticWorkStore({
+        handle,
+        commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(30)),
+        clock: () => now,
+      });
+      expect(await firstStore.admitParentConflictsPage({ limit: 16 }))
+        .toEqual({ admitted: 16 });
+      const firstRows = await executor.query(
+        `SELECT record_id FROM reflection_record_semantic_work
+          WHERE record_id = ANY($1::text[])
+            AND change_reason = 'parent_conflict'
+            AND state <> 'complete'
+          ORDER BY record_id`,
+        [childRefs],
+      );
+      expect(firstRows.map(row => row["record_id"])).toEqual(childRefs.slice(0, 16));
+
+      const restartedStore = new PostgresSemanticWorkStore({
+        handle,
+        commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(30)),
+        clock: () => now,
+      });
+      expect(await restartedStore.admitParentConflictsPage({ limit: 16 }))
+        .toEqual({ admitted: 1 });
+      expect(await restartedStore.admitParentConflictsPage({ limit: 16 }))
+        .toEqual({ admitted: 0 });
+      const allRows = await executor.query(
+        `SELECT record_id FROM reflection_record_semantic_work
+          WHERE record_id = ANY($1::text[])
+            AND change_reason = 'parent_conflict'
+            AND state <> 'complete'
+          ORDER BY record_id`,
+        [childRefs],
+      );
+      expect(allRows.map(row => row["record_id"])).toEqual(childRefs);
     });
   }, 15_000);
 
@@ -898,6 +988,521 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
         organizer_proposal_resumed_at: null,
       });
       await expectStaleLease(store.readOrganizerProposalCheckpoint(superseded));
+    });
+  }, 15_000);
+
+  test("isolates paid sibling checkpoints and blocks revoked shared exposure after restart", async () => {
+    if (connectionString === undefined) throw new Error("missing integration database URL");
+    process.env["DB_DIRECT_CONNECTION"] = connectionString;
+    await withIsolatedRecordProductTransaction(async ({ db, handle, executor }) => {
+      let now = new Date("1970-01-06T13:00:00.000Z");
+      const prefix = `runtime-integration:reflection-checkpoint-isolation:${randomUUID()}`;
+      const commitmentKey = new Uint8Array(32).fill(62);
+      const binding = {
+        version: 1 as const,
+        kind: "human" as const,
+        role: "memoryReflection" as const,
+        modelId: "runtime-integration-model",
+        inputCommitment: `hmac-sha256:${"C".repeat(43)}`,
+        humanUserId: `${prefix}:payer`,
+        preferenceRevision: 7,
+        funding: {
+          kind: "personal" as const,
+          providerRoute: "openai" as const,
+          credentialId: randomUUID(),
+          credentialRevision: 3,
+        },
+      };
+      const ownerId = randomUUID();
+      const humanActorId = randomUUID();
+      const sourceNamespaceId = randomUUID();
+      const sourceRoomId = randomUUID();
+      const sourceMemoryId = randomUUID();
+      await executor.query(
+        `INSERT INTO users (id, name, email, handle)
+         VALUES ($1, $2, $3, $4)`,
+        [
+          ownerId,
+          "Reflection checkpoint payer",
+          `${ownerId}@integration.test`,
+          `reflection_${ownerId.replaceAll("-", "").slice(0, 16)}`,
+        ],
+      );
+      await executor.query(
+        `INSERT INTO actors (id, owner_id, display_name, kind)
+         VALUES ($1, $2, $3, 'user')`,
+        [humanActorId, ownerId, "Reflection checkpoint payer"],
+      );
+      await executor.query(
+        `INSERT INTO namespaces (id, scope, label)
+         VALUES ($1, 'private', $2)`,
+        [sourceNamespaceId, `reflection-checkpoint-${sourceMemoryId}`],
+      );
+      await executor.query(
+        `INSERT INTO rooms (
+           id, owner_id, type, label, graph_thread_id, namespace_id,
+           human_actor_ids, kind, created_by
+         ) VALUES ($1, $2, 'shared', $3, $4, $5, $6::uuid[], 'access', $7)`,
+        [
+          sourceRoomId,
+          ownerId,
+          "Reflection checkpoint access",
+          `reflection-checkpoint:${sourceRoomId}`,
+          sourceNamespaceId,
+          [humanActorId],
+          humanActorId,
+        ],
+      );
+      const sourceEmbedding = `[${Array.from({ length: 1_536 }, () => 0).join(",")}]`;
+      await executor.query(
+        `INSERT INTO memories (
+           id, tier, type, content, content_revision, embedding,
+           embedding_revision, embedding_provider, embedding_model,
+           embedding_dimensions, embedding_contract_version, created_at, updated_at
+         ) VALUES (
+           $1, 1, 'general', $2, 1, $3::vector(1536),
+           1, 'openai', $4, 1536, 1, $5, $5
+         )`,
+        [
+          sourceMemoryId,
+          "Checkpointed source removed before replay",
+          sourceEmbedding,
+          "reflection-checkpoint-integration",
+          now,
+        ],
+      );
+      await executor.query(
+        `INSERT INTO memory_namespaces (memory_id, namespace_id)
+         VALUES ($1, $2)`,
+        [sourceMemoryId, sourceNamespaceId],
+      );
+      const sourceFence = new PostgresCrossRoomOrganizerStore(handle);
+      const sourceCandidate = {
+        kind: "memory" as const,
+        memoryRef: sourceMemoryId,
+        logicalSourceRef: `memory:${sourceMemoryId}` as const,
+        score: 1,
+        contentRevision: 1,
+        embeddingRevision: 1,
+        embeddingProvenance: {
+          provider: "openai",
+          canonicalModel: "reflection-checkpoint-integration",
+          dimensions: 1_536 as const,
+          contractVersion: 1 as const,
+        },
+        updatedAtCoordinate: "1970-01-06T13:00:00.000000Z",
+        audience: {
+          humanRefs: [humanActorId],
+          includesPublicBoundary: false,
+        },
+        authorityNamespaceRefs: [sourceNamespaceId],
+        readNamespaceRef: sourceNamespaceId,
+        readBindingRef: `journal:namespace:${sourceNamespaceId}:ordinary:v1`,
+      };
+      expect(await sourceFence.fence({
+        selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
+        candidates: [sourceCandidate],
+      }, executor)).toEqual({ status: "current" });
+      const source = {
+        kind: "source" as const,
+        sourceKind: "memory",
+        logicalSourceRef: sourceCandidate.logicalSourceRef,
+        observedRevision: "1",
+        observedContentFingerprint: "sha256:checkpoint-source",
+        terminalAuthorityLeafHandle: sourceNamespaceId,
+      };
+      const insertDue = async (suffixes: readonly string[]) => {
+        const refs = suffixes.map(suffix => `${prefix}:${suffix}`);
+        for (const recordRef of refs) {
+          await executor.query(
+            `INSERT INTO reflection_records (
+               record_id, lifecycle, structural_height, producer_policy_version,
+               processing_generation, payload_version, disposition, created_at, updated_at
+             ) VALUES ($1, 'current', 0, 'runtime-integration', 1, 1,
+                       'available', $2, $2)`,
+            [recordRef, now],
+          );
+          await executor.query(
+            `INSERT INTO reflection_record_semantic_work (
+               record_id, generation, completed_generation, change_reason, stage,
+               state, attempt_count, next_attempt_at, due_since, created_at, updated_at
+             ) VALUES ($1, 1, 0, 'created', 'organization', 'checkpointed',
+                       0, $2, $2, $2, $2)`,
+            [recordRef, now],
+          );
+        }
+        return refs;
+      };
+      const viewFor = (recordRef: string): DurableSleepOrganizerView => ({
+        changed: {
+          handle: "R1",
+          snapshot: {
+            recordRef,
+            observedContentFingerprint: `fingerprint:${recordRef}`,
+            posture: "derived",
+            anchors: ["room:integration"],
+            statement: `Evidence ${recordRef}`,
+            sourceRefs: [],
+            childRecordRefs: [],
+            structuralHeight: 0,
+            lifecycle: "current",
+          },
+          dependency: { kind: "record", recordRef },
+        },
+        candidates: [{
+          handle: "R2",
+          snapshot: {
+            recordRef: `${recordRef}:neighbor`,
+            observedContentFingerprint: `fingerprint:${recordRef}:neighbor`,
+            posture: "derived",
+            anchors: ["room:integration"],
+            statement: `Neighbor ${recordRef}`,
+            sourceRefs: [],
+            childRecordRefs: [],
+            structuralHeight: 0,
+            lifecycle: "current",
+          },
+          dependency: { kind: "record", recordRef: `${recordRef}:neighbor` },
+        }],
+        existingParents: [],
+        maxSelectedChildren: 2,
+        applicationPlanToken: `plan:${recordRef}`,
+        modelExposureDependencies: [source],
+      });
+
+      const liveRefs = await insertDue(["a-lease-lost", "b-healthy"]);
+      const liveStore = new PostgresSemanticWorkStore({
+        handle,
+        commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(61)),
+        clock: () => now,
+      });
+      let providerCalls = 0;
+      const published: string[] = [];
+      const liveSemantic: DurableSleepSemanticPort = {
+        ...SEMANTIC,
+        organizerCheckpoints: {
+          read: async () => null,
+          save: async (items) => {
+            await liveStore.pause({
+              claim: items[0]!.claim,
+              nextAttemptAt: now.getTime() + 86_400_000,
+            });
+            const saved: DurableSleepClaim[] = [];
+            for (const item of items) {
+              const sealed = new TextEncoder().encode(JSON.stringify(item.checkpoint));
+              try {
+                await liveStore.saveOrganizerProposalCheckpoints([{
+                  claim: item.claim,
+                  binding,
+                  sealed,
+                }]);
+                saved.push(item.claim);
+              } catch (error) {
+                if (!(error instanceof DurableSleepOrganizationUnavailableError)) throw error;
+              }
+            }
+            return saved;
+          },
+        },
+        loadOrganizerView: async claim => ({ status: "ready", view: viewFor(claim.recordRef) }),
+        invokeOrganizerBatch: async claims => {
+          providerCalls += 1;
+          await liveStore.bindAcceptedModelOperation(claims, async () => binding);
+          return JSON.stringify({
+            answers: claims.map((_, index) => ({
+              question: `Q${index + 1}`,
+              proposal: { operation: "no_change" },
+            })),
+          });
+        },
+        applyProposal: async ({ claim }) => {
+          published.push(claim.recordRef);
+          return {
+            status: "applied",
+            operation: "no_change",
+            replayed: false,
+            usage: { modelCalls: 0, visitedRecords: 0, createdRecords: 0, traversalWork: 0 },
+          };
+        },
+      };
+      const liveResult = await runDurableHierarchySleep({
+        work: liveStore,
+        semantic: liveSemantic,
+        budget: {
+          maxWorkItems: 2,
+          hierarchy: {
+            maxModelCalls: 2,
+            maxVisitedRecords: 32,
+            maxCreatedRecords: 2,
+            maxTraversalWork: 32,
+            maxStatementCharacters: 800,
+          },
+        },
+      });
+      expect(providerCalls).toBe(1);
+      expect(published).toEqual([liveRefs[1]!]);
+      expect(liveResult).toMatchObject({ completed: 1, leaseLost: 1 });
+      // The restart phase intentionally switches to the process clock used by
+      // the production checkpoint owner. Retire the synthetic lease-loss row
+      // so its 1970 retry timestamp cannot compete with that isolated phase.
+      await executor.query(
+        `UPDATE reflection_records SET disposition = 'purged' WHERE record_id = $1`,
+        [liveRefs[0]!],
+      );
+
+      const restartRefs = await insertDue(["revoked"]);
+      const beforeCrash = new PostgresSemanticWorkStore({
+        handle,
+        commitments: createHmacRecordSemanticCommitmentPort(commitmentKey),
+        clock: () => now,
+      });
+      const crashClaims: DurableSleepClaim[] = [];
+      for (let index = 0; index < restartRefs.length; index += 1) {
+        const claimed = await beforeCrash.claimNext();
+        expect(claimed.status).toBe("claimed");
+        if (claimed.status !== "claimed") throw new Error("expected pre-crash claim");
+        crashClaims.push(claimed.claim);
+      }
+      await beforeCrash.bindAcceptedModelOperation(crashClaims, async () => binding);
+      const checkpoint = (claim: DurableSleepClaim): DurableOrganizerProposalCheckpoint => ({
+        proposal: { operation: "no_change" },
+        applicationPlanToken: `plan:${claim.recordRef}`,
+        modelExposureDependencies: [source],
+      });
+      const checkpointSeal = createHmacAuthorityProjectionCheckpointPort(
+        createHmac("sha256", commitmentKey)
+          .update("nautilo-reflection-organizer-proposal-v1")
+          .digest(),
+      );
+      await beforeCrash.saveOrganizerProposalCheckpoints(crashClaims.map(claim => ({
+        claim,
+        binding,
+        sealed: checkpointSeal.sealCheckpoint(JSON.stringify([[
+          "organizer-proposal/v1",
+          claim.recordRef,
+          claim.generation,
+          claim.changeReason,
+          binding.modelId,
+          binding.inputCommitment,
+        ], checkpoint(claim)])),
+      })));
+      const storedBindings = await executor.query<{ accepted_model_binding: string }>(
+        `SELECT accepted_model_binding::text AS accepted_model_binding
+           FROM reflection_record_semantic_work
+          WHERE record_id = ANY($1::text[])
+          ORDER BY record_id`,
+        [restartRefs],
+      );
+      expect(storedBindings.map(row => {
+        const parsed: unknown = JSON.parse(row.accepted_model_binding);
+        return parsed;
+      })).toEqual([
+        binding,
+      ]);
+      const recordsBeforeReplay = await executor.query<{ record_count: number }>(
+        `SELECT count(*)::integer AS record_count FROM reflection_records`,
+      );
+      await executor.query(
+        `DELETE FROM memory_namespaces WHERE memory_id = $1 AND namespace_id = $2`,
+        [sourceMemoryId, sourceNamespaceId],
+      );
+
+      now = new Date(now.getTime() + 700_000);
+      const restartedAt = new Date();
+      const restarted = new PostgresSemanticWorkStore({
+        handle,
+        commitments: createHmacRecordSemanticCommitmentPort(commitmentKey),
+        // The production owner below uses the process clock. Reclaim with the
+        // same wall-clock domain so its lease-current check is meaningful.
+        clock: () => restartedAt,
+      });
+      let productionCheckpoints: NonNullable<DurableSleepSemanticPort["organizerCheckpoints"]> | undefined;
+      await createProductionReflectionMemoryRuntime({
+        db,
+        selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
+        commitmentKey,
+        maintenanceGate: { isAcceptingWork: async () => false },
+        resolveModelId: () => "integration:no-model-call",
+        bindSemanticDataOperations({ work, ordinary }) {
+          productionCheckpoints = ordinary.organizerCheckpoints;
+          return { work, semantic: ordinary };
+        },
+      });
+      const checkpointOwner = productionCheckpoints;
+      if (checkpointOwner === undefined) {
+        throw new Error("production organizer checkpoint owner was not composed");
+      }
+      let resumedModelCalls = 0;
+      let checkpointReads = 0;
+      let checkpointsOpened = 0;
+      let exactSourceFenceChecks = 0;
+      let publicationAttempts = 0;
+      const restartedSemantic: DurableSleepSemanticPort = {
+        ...SEMANTIC,
+        organizerCheckpoints: {
+          read: async (claim, signal) => {
+            checkpointReads += 1;
+            const checkpoint = await checkpointOwner.read(claim, signal);
+            expect(checkpoint).not.toBeNull();
+            checkpointsOpened += 1;
+            return checkpoint;
+          },
+          save: checkpointOwner.save,
+        },
+        loadOrganizerView: async () => {
+          throw new Error("a saved proposal must resume before rebuilding a view");
+        },
+        invokeOrganizerBatch: async () => {
+          resumedModelCalls += 1;
+          throw new Error("revoked saved exposure must not invoke the provider");
+        },
+        applyProposal: async ({ modelExposureDependencies }) => {
+          expect(modelExposureDependencies).toEqual([source]);
+          exactSourceFenceChecks += 1;
+          expect(await sourceFence.fence({
+            selection: {
+              selectedRepresentation: "ordinary",
+              migrationGeneration: 1,
+            },
+            candidates: [sourceCandidate],
+          }, executor)).toEqual({ status: "stale" });
+          publicationAttempts += 1;
+          return {
+            status: "unavailable",
+            failureCode: "publication_unavailable",
+            failureDetail: "publication_source_unavailable",
+          };
+        },
+      };
+      const restartedResult = await runDurableHierarchySleep({
+        work: restarted,
+        semantic: restartedSemantic,
+        budget: {
+          maxWorkItems: 2,
+          hierarchy: {
+            maxModelCalls: 2,
+            maxVisitedRecords: 32,
+            maxCreatedRecords: 2,
+            maxTraversalWork: 32,
+            maxStatementCharacters: 800,
+          },
+        },
+      });
+      expect(resumedModelCalls).toBe(0);
+      expect(checkpointReads).toBe(1);
+      expect(checkpointsOpened).toBe(1);
+      expect(exactSourceFenceChecks).toBe(1);
+      expect(publicationAttempts).toBe(1);
+      expect(restartedResult).toMatchObject({ completed: 0, deferred: 1, usage: { modelCalls: 0 } });
+      expect(await executor.query<{ record_count: number }>(
+        `SELECT count(*)::integer AS record_count FROM reflection_records`,
+      )).toEqual(recordsBeforeReplay);
+    });
+  }, 15_000);
+
+  test("keeps an over-capacity publication checkpoint durably held until a new generation", async () => {
+    if (connectionString === undefined) throw new Error("missing integration database URL");
+    process.env["DB_DIRECT_CONNECTION"] = connectionString;
+    await withIsolatedRecordProductTransaction(async ({ handle, executor }) => {
+      let now = new Date("1970-01-07T00:00:00.000Z");
+      const recordRef = `runtime-integration:reflection-capacity-hold:${randomUUID()}`;
+      const leaseToken = randomUUID();
+      const binding = {
+        version: 1 as const,
+        kind: "service" as const,
+        role: "memoryReflection" as const,
+        modelId: "runtime-integration-model",
+        inputCommitment: `hmac-sha256:${"D".repeat(43)}`,
+      };
+      const claim: DurableSleepClaim = {
+        logicalObjectRef: recordRef,
+        recordRef,
+        generation: 1,
+        changeReason: "created",
+        stage: "organization",
+        leaseToken,
+      };
+      await executor.query(
+        `INSERT INTO reflection_records (
+           record_id, lifecycle, structural_height, producer_policy_version,
+           processing_generation, payload_version, disposition, created_at, updated_at
+         ) VALUES ($1, 'current', 0, 'runtime-integration', 1, 1, 'available', $2, $2)`,
+        [recordRef, now],
+      );
+      await executor.query(
+        `INSERT INTO reflection_record_semantic_work (
+           record_id, generation, completed_generation, change_reason, stage, state,
+           claim_generation, accepted_model_binding, accepted_model_binding_generation,
+           attempt_count, lease_token, lease_expires_at, due_since, started_at,
+           created_at, updated_at
+         ) VALUES ($1, 1, 0, 'created', 'organization', 'claimed', 1,
+                   $2::jsonb, 1, 1, $3, $4, $5, $5, $5, $5)`,
+        [
+          recordRef,
+          JSON.stringify(binding),
+          leaseToken,
+          new Date(now.getTime() + 610_000),
+          now,
+        ],
+      );
+      const store = new PostgresSemanticWorkStore({
+        handle,
+        commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(63)),
+        clock: () => now,
+      });
+      const sealed = Uint8Array.of(2, 4, 6, 8);
+      await store.saveOrganizerProposalCheckpoints([{ claim, binding, sealed }]);
+      expect(await store.defer({
+        claim,
+        failureCode: "publication_unavailable",
+        failureDetail: "publication_budget_exhausted",
+        stableCapacityHold: true,
+      })).toEqual({ status: "quarantined" });
+
+      const [held] = await executor.query(
+        `SELECT state, failure_code, failure_detail, recover_after::text AS recover_after,
+                recovery_policy_version, organizer_proposal_checkpoint
+           FROM reflection_record_semantic_work
+          WHERE record_id = $1`,
+        [recordRef],
+      );
+      expect(held).toMatchObject({
+        state: "quarantined",
+        failure_code: "publication_unavailable",
+        failure_detail: "publication_budget_exhausted",
+        recover_after: "infinity",
+      });
+      expect(Number(held?.["recovery_policy_version"])).toBeGreaterThan(0);
+      expect(Array.from(held?.["organizer_proposal_checkpoint"] as Uint8Array))
+        .toEqual(Array.from(sealed));
+
+      now = new Date(now.getTime() + 86_400_000);
+      const restarted = new PostgresSemanticWorkStore({
+        handle,
+        commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(63)),
+        clock: () => now,
+      });
+      await restarted.enqueue({
+        logicalObjectRef: recordRef,
+        recordRef,
+        generation: 2,
+        changeReason: "revised",
+      });
+      const [advanced] = await executor.query(
+        `SELECT generation, state, recover_after, failure_code, failure_detail,
+                organizer_proposal_checkpoint
+           FROM reflection_record_semantic_work
+          WHERE record_id = $1`,
+        [recordRef],
+      );
+      expect(advanced).toMatchObject({
+        generation: 2,
+        state: "due",
+        recover_after: null,
+        failure_code: null,
+        failure_detail: null,
+        organizer_proposal_checkpoint: null,
+      });
     });
   }, 15_000);
 

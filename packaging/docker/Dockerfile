@@ -24,7 +24,7 @@
 #                              workbench Vite bundle reads. Outputs the
 #                              static SPA bundle.
 #   Stage 4  mobile-web-build → derives the Expo static web export from `deps`.
-#   Stage 5  runtime          → digest-pinned oven/bun:1.4.4 base (same glibc + bun
+#   Stage 5  runtime          → digest-pinned oven/bun:1.4.5 base (same glibc + bun
 #                              version as deps → ABI match for the
 #                              compiled .node files). Copies the
 #                              minimum source tree the server entry

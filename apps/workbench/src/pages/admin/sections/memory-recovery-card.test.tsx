@@ -68,6 +68,16 @@ afterEach(cleanup);
 const show = () => render(<MemoryRouter><MemoryRecoveryCard /></MemoryRouter>);
 
 describe("MemoryRecoveryCard", () => {
+  test("explains present source and capacity holds even when another review is due", () => {
+    const status = memoryFixture();
+    const summary = summarizeMemory({ ...status, current: { ...status.current, due: 1 },
+      heldTurns: { sourceChanged: 3, inputTooLarge: 1 } });
+    expect(summary.state).toBe("needs_attention");
+    expect(summary.detail).toContain("3 held for unavailable sources");
+    expect(summary.detail).toContain("1 turn exceeds");
+    expect(summarizeMemory({ ...status, heldTurns: { sourceChanged: 0, inputTooLarge: 0 } }).state)
+      .toBe(summarizeMemory(status).state);
+  });
   test("shows a server-wide read-only summary without Room, job, or model controls", async () => {
     const view = show();
     await waitFor(() => expect(view.getByTestId("memory-recovery-summary")).toBeTruthy());
@@ -80,6 +90,32 @@ describe("MemoryRecoveryCard", () => {
     expect(view.getByText("Healthy")).toBeTruthy();
     expect(view.getByRole("link", { name: "Server Models" }).getAttribute("href")).toBe("/admin#models");
     expect(view.getByRole("link", { name: "View Stenographer details" }).getAttribute("href")).toBe("/admin#stenographer");
+  });
+
+  test("shows independent publications and the request while a diagnostic read is still pending", async () => {
+    const slow = Promise.withResolvers<ReflectionAdminStatus>();
+    getReflection.mockImplementationOnce(() => slow.promise);
+    latest.mockResolvedValueOnce({ run: receipt });
+    const view = show();
+    try {
+      await act(async () => {});
+      expect(view.getByText("Tracked Memory review work is caught up.")).toBeTruthy();
+      expect(view.getByRole("status").textContent).toContain("8 queued");
+      expect(view.getByText("Reading current status…")).toBeTruthy();
+    } finally {
+      await act(async () => slow.resolve(reflectionFixture()));
+    }
+  });
+
+  test("shows partial admissions on the original request while busy candidates wait", async () => {
+    latest.mockResolvedValueOnce({ run: { ...receipt, stenographer: null,
+      progress: { stenographer: { queued: 100, held: 1, revisiting: true } },
+    } });
+    const view = show();
+    await waitFor(() => expect(view.getByRole("status").textContent).toContain(
+      "100 queued · 1 held so far. Waiting to reassess busy items.",
+    ));
+    expect(recover).not.toHaveBeenCalled();
   });
 
   test("keeps available processors visible when one status read fails", async () => {
@@ -203,6 +239,24 @@ describe("MemoryRecoveryCard", () => {
     expect(summary.detail).toContain("2 missing a publication source");
   });
 
+  test("explains stable capacity holds without promising an automatic replay", () => {
+    const summary = summarizeReflection({
+      ...reflectionFixture(),
+      current: { ...reflectionFixture().current, quarantined: 3 },
+      quarantinedByReason: {
+        invalidSelection: 0,
+        missingAuthority: 0,
+        capacity: 2,
+        unknown: 1,
+      },
+    });
+    expect(summary.state).toBe("needs_attention");
+    expect(summary.detail).toContain("2 over the publication capacity");
+    expect(summary.detail).toContain("held without another model call");
+    expect(summary.detail).toContain("1 with an unknown failure cause");
+    expect(summary.detail).not.toContain("one fresh model attempt");
+  });
+
   test("resolved historical failures do not keep the recovery indicators red", () => {
     expect(summarizeStenographer({ ...stenographerFixture(), unresolvedProviderOutcomes: 0,
       recentFailures: [{ stage: "extraction", errorCode: "provider_outcome_unknown", occurredAt: receipt.observedThrough, attemptCount: 1, modelId: null }] }).state).toBe("catching_up");
@@ -221,6 +275,18 @@ describe("MemoryRecoveryCard", () => {
     );
   });
 
+  test("shows disabled source owners separately from runnable Rooms", () => {
+    const status = { ...stenographerFixture(), disabledSourceOwnerRooms: 2 };
+    expect(summarizeStenographer(status)).toMatchObject({
+      state: "catching_up", counts: expect.stringContaining("2 Rooms are waiting"),
+    });
+    const waiting = summarizeStenographer({ ...status,
+      current: { ...status.current, processingRooms: 0, retryingRooms: 0 },
+    });
+    expect(waiting.state).toBe("waiting");
+    expect(waiting.detail).toContain("when source access is restored");
+  });
+
   test("refreshes all processor summaries", async () => {
     const view = show();
     await waitFor(() => expect(getMemory).toHaveBeenCalledTimes(1));
@@ -230,6 +296,8 @@ describe("MemoryRecoveryCard", () => {
     expect(getStenographer).toHaveBeenLastCalledWith({
       includeRecovery: true,
       includeRecoverySources: true,
+      includeAuthorityHolds: true,
+      signal: expect.any(AbortSignal),
     });
     expect(getReflection).toHaveBeenCalledTimes(2);
   });
@@ -660,6 +728,13 @@ describe("MemoryRecoveryCard", () => {
     expect(summarizeStenographer({ ...stenographerFixture(), recentFailures: [{ stage: "extraction", errorCode: "provider_outcome_unknown", occurredAt: "2026-11-27T10:00:00.000Z", attemptCount: 1, modelId: "test:model" }] }).state).toBe("needs_attention");
     expect(summarizeMemory({ ...memoryFixture(), current: { ...memoryFixture().current, blocked: 1 }, recentFailures: [{ phase: "model", code: "provider_outcome_unknown", occurredAt: "2026-11-27T10:00:00.000Z", nextRetryAt: null, retryable: false }] }).state).toBe("needs_attention");
     expect(summarizeStenographer({ ...stenographerFixture(), unresolvedProviderOutcomes: 1 }).state).toBe("needs_attention");
+    const changed = summarizeStenographer({
+      ...stenographerFixture(),
+      unresolvedProviderOutcomes: 0,
+      changedInputHolds: 2,
+    });
+    expect(changed.state).toBe("needs_attention");
+    expect(changed.detail).toContain("2 Journal batches have changed model inputs");
     expect(summarizeReflection({ ...reflectionFixture(), unresolvedProviderOutcomes: 1 }).state).toBe("needs_attention");
     expect(summarizeMemory({ ...memoryFixture(), enabled: false }).state).toBe("paused");
     expect(summarizeReflection({ ...reflectionFixture(), scheduler: { ...reflectionFixture().scheduler, state: "pressure_paused", pauseReason: "repeated_failure" } }).state).toBe("paused");

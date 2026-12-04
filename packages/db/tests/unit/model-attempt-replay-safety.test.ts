@@ -5,8 +5,10 @@ import type { DirectDatabase } from "../../src/config/direct-database";
 import {
   classifyModelAttemptReplaySafety,
   hasOnlyRefusedServiceAttempts,
+  hasSettledJournalPreServiceRefusal,
   hasSettledServiceMemoryReview,
   resolveFreshCompactionAttemptReplaySafety,
+  resolveFreshJournalAttemptReplaySafety,
   resolveModelAttemptReplaySafety,
   type ModelAttemptReplayIdentity,
 } from "../../src/queries/model-attempt-replay-safety";
@@ -85,6 +87,87 @@ describe("model attempt replay safety", () => {
     }
     expect(boundaryError).toBeInstanceOf(TypeError);
     expect((boundaryError as Error).message).toContain("replay boundary is ambiguous");
+  });
+
+  test("fresh extraction checks only the exact Stenographer wire", async () => {
+    const input = {
+      roomId: "11111111-1111-4111-8111-111111111111",
+      operationId: "batch:changed-input",
+      callType: "room_stenographer" as const,
+      occurredAfter: new Date("2026-11-27T10:00:00.000Z"),
+      excludeAttemptId: "current-prewire-attempt",
+    };
+    const blocked = queryDb([row("unknown")]);
+    expect(await resolveFreshJournalAttemptReplaySafety(input, blocked.db))
+      .toMatchObject({ decision: "block_unknown" });
+    const query = blocked.query();
+    expect(query.params).toContain("room_stenographer");
+    expect(query.params).toContain(input.operationId);
+    expect(query.params).toContain(input.excludeAttemptId);
+    expect(query.params).toContain(input.occurredAfter.toISOString());
+  });
+
+  test("recognizes strictly settled unsent evidence only for Journal work", async () => {
+    const identity = {
+      kind: "operation",
+      roomId: "11111111-1111-4111-8111-111111111111",
+      operationId: "batch:known-unsent",
+      callType: "room_stenographer",
+    } as const;
+    const fresh = queryDb([row("cancelled", "cancelled")]);
+    const ordinary = queryDb([row("failed", "authorization_changed")]);
+    expect(await resolveFreshJournalAttemptReplaySafety(identity, fresh.db)).toMatchObject({ decision: "block_unknown" });
+    expect(await resolveModelAttemptReplaySafety(identity, { db: ordinary.db })).toMatchObject({ decision: "block_unknown" });
+    for (const { sql, params } of [fresh.query(), ordinary.query()]) {
+      for (const param of [
+        "actual", "0", "service", "server", "pre_wire_cancelled",
+        "pre_wire_authorization_changed", "authorization_changed",
+      ]) {
+        expect(params).toContain(param);
+      }
+      expect(sql).toContain('not coalesce(');
+      expect(sql).toContain('"llm_usage_events"."settled_at" is not null');
+      for (const column of ["provider_request_id", "serving_provider", "payer_human_id", "credential_id",
+        "credential_revision", "recovery_state"]) {
+        expect(sql).toContain(`"llm_usage_events"."${column}" is null`);
+      }
+      for (const column of ["estimated_cost_usd", "input_tokens", "output_tokens", "total_tokens",
+        "reasoning_tokens", "cached_input_tokens"]) {
+        expect(sql).toContain(`"llm_usage_events"."${column}" =`);
+      }
+      expect(params.filter(param => param === "cancelled")).toHaveLength(1);
+    }
+
+    const reflection = queryDb([row("cancelled", "pre_wire_cancelled")]);
+    expect(await resolveModelAttemptReplaySafety({ ...identity, callType: "room_reflection" }, { db: reflection.db }))
+      .toMatchObject({ decision: "block_unknown" });
+    expect(reflection.query().params).not.toContain("pre_wire_cancelled");
+  });
+
+  test("requires a positive settled refusal for the exact prior Journal ledger row", async () => {
+    const input = {
+      roomId: "11111111-1111-4111-8111-111111111111",
+      operationId: "batch:prior-refusal",
+      callType: "room_stenographer",
+      attemptId: "22222222-2222-4222-8222-222222222222",
+    } as const;
+    const settled = queryDb([row("failed", "pre_service_refusal")]);
+    expect(await hasSettledJournalPreServiceRefusal(input, settled.db)).toBe(true);
+    expect(await hasSettledJournalPreServiceRefusal(input, queryDb([]).db)).toBe(false);
+    const { sql, params, limit } = settled.query();
+    expect(limit).toBe(1);
+    for (const param of [
+      input.roomId, input.operationId, input.callType, input.attemptId, "failed",
+      "provider_refused", "no_sellers_for_model", "pre_service_refusal",
+      "actual", "0", "service", "server",
+    ]) {
+      expect(params).toContain(param);
+    }
+    expect(sql).toContain('"llm_usage_events"."id" =');
+    expect(sql).toContain('"llm_usage_events"."settled_at" is not null');
+    expect(sql).toContain('"llm_usage_events"."payer_human_id" is null');
+    expect(sql).toContain('"llm_usage_events"."recovery_state" is null');
+    expect(params).not.toContain("pre_wire_cancelled");
   });
 
   test("allows work with no prior wire and verified pre-service refusals", () => {

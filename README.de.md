@@ -108,7 +108,7 @@ mit den Oberflächen der Anwendungen interagieren.
 
 ## Aus dem Quellcode entwickeln
 
-Das Repository legt **Bun 1.4.4** und **Node 24.22.1** als Versionen fest. Installiere
+Das Repository legt **Bun 1.4.5** und **Node 24.22.1** als Versionen fest. Installiere
 Docker für die lokale PostgreSQL- und Logto-Infrastruktur. Zur Vorbereitung von
 Desktop kann außerdem Rust für das native Hilfsprogramm erforderlich sein.
 

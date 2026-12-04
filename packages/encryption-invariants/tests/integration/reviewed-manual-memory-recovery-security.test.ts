@@ -20,10 +20,101 @@ async function source(path: string): Promise<string> {
 }
 
 describe("manual Memory recovery encryption review", () => {
+  test("the Room scan checkpoint carries only closed scheduling coordinates", async () => {
+    const schema = await source("packages/db/src/schema/room-journal.ts");
+    const envelopeFields = /export type StenographerExtractionScanProgress = Readonly<\{([\s\S]*?)^\}>;/mu.exec(schema)?.[1];
+    // Pin the nested schema as well as the envelope so source content cannot
+    // enter the ordinary scheduling checkpoint via the authority-wait marker.
+    expect(envelopeFields?.split("\n").map(line => line.trim())
+      .filter(line => line && !line.startsWith("/**"))).toEqual([
+      "version: 1;",
+      "live: StenographerExtractionLaneScanProgress | null;",
+      "historical: StenographerExtractionLaneScanProgress | null;",
+      "authorityHold?: Readonly<{",
+      'lane: "live" | "historical" | "rebuild";',
+      "sources: readonly Readonly<{",
+      "messageId: number;",
+      "sourceOwnerId: string;",
+      "}>[];",
+      "}>;",
+    ]);
+    const laneFields = /export type StenographerExtractionLaneScanProgress = Readonly<\{([^}]+)\}>/u.exec(schema)?.[1];
+    expect(laneFields?.trim().split("\n").filter(line =>
+      !line.trim().startsWith("/**")
+    ).map(line => line.trim().split(":")[0])).toEqual([
+      "cursorMessageId", "upperBoundMessageId", "scannedThroughMessageId",
+      "totalMessageCount", "conversationalMessageCount", "newestEligibleSourceAt",
+      "completedThroughMessageId", "sourceAuthorityToken",
+    ]);
+    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE.find(entry =>
+      entry.locator === "public.room_journal_state.extraction_scan_progress")?.classification).toBe("bounded_metadata");
+
+    const repository = await source("packages/runtime/src/stenographer/repository.ts");
+    const metadataScan = repository.slice(
+      repository.indexOf("export async function advanceExtractionMetadataScan"),
+      repository.indexOf("export async function tryClaimRoom"),
+    );
+    expect(metadataScan).toContain(
+      "extractionScanProgress: { ...envelope, [lane]: progress }",
+    );
+    const claim = repository.slice(
+      repository.indexOf("export async function tryClaimRoom"),
+      repository.indexOf("export async function", repository.indexOf(
+        "export async function tryClaimRoom",
+      ) + 1),
+    );
+    expect(claim).toContain("authorityHold: _authorityHold, ...rest");
+    expect(claim).toContain("extractionScanProgress: scanWithoutAuthorityHold === null");
+    for (const write of [metadataScan, claim]) {
+      expect(write).not.toMatch(/\.set\(\{[^}]*\b(?:content|fingerprint|metadata)\s*:/su);
+    }
+  });
+
+  test("keeps capacity holds content-free and closed to recheck coordinates", async () => {
+    const repository = await source("packages/runtime/src/memory-review/repository.ts");
+    const holdFields = /type MemoryReviewInputHold = Readonly<\{([^}]+)\}>/u.exec(repository)?.[1];
+    expect(holdFields?.trim().split("\n").map(line =>
+      line.trim().split(":")[0]
+    )).toEqual([
+      "version", "modelId", "inputBudget", "serviceFunded",
+      "sourceRevisionFingerprint",
+    ]);
+    const holdCodec = repository.slice(
+      repository.indexOf("function memoryReviewInputHoldFingerprint"),
+      repository.indexOf("export type MemoryReviewSourceTurn"),
+    );
+    expect(holdCodec).toContain('value?.startsWith("memory-input-v1:")');
+    expect(holdCodec).toContain('/^[0-9a-f]{64}$/.test(parsed.sourceRevisionFingerprint)');
+    for (const forbidden of [
+      "content", "prompt", "output", "credentialId", "credentialValue", "payerHumanId",
+    ]) expect(holdCodec).not.toContain(forbidden);
+
+    const capacityRecheck = repository.slice(
+      repository.indexOf("let capacityRecheck:"),
+      repository.indexOf("if (!recovering && !legacyRecoveryNeedsHold\n        && head.failureCode === \"source_changed\""),
+    );
+    expect(capacityRecheck).toContain("snapshot.fingerprint !== held.sourceRevisionFingerprint");
+    expect(capacityRecheck).toContain("held.modelId !== currentServiceModelId");
+    expect(capacityRecheck).toContain("held.inputBudget !== currentServiceInputBudget");
+    expect(capacityRecheck).toContain("retryAt: new Date(now.getTime() + this.policy.retryMs)");
+    expect(capacityRecheck).not.toContain("tx.insert(memoryReviewReceipts)");
+
+    const failedRecheck = repository.slice(
+      repository.indexOf("if (input.claim.capacityRecheck === true"),
+      repository.indexOf("await tx.insert(memoryReviewReceipts)",
+        repository.indexOf("if (input.claim.capacityRecheck === true")),
+    );
+    for (const field of [
+      "attemptId", "leaseUntil", "retryAt", "failurePhase", "failureCode",
+      "holdFingerprint",
+    ]) expect(failedRecheck).toContain(`${field}:`);
+    expect(failedRecheck).not.toContain("content");
+  });
+
   test("classifies only the exact new operational metadata surfaces", () => {
-    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(37);
-    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(37);
-    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(39);
+    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(93);
+    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(93);
+    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(95);
 
     for (const entry of REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE) {
       expect(validateCoverageEntry(entry)).toEqual({ ok: true });
@@ -51,8 +142,32 @@ describe("manual Memory recovery encryption review", () => {
       additionalAuthenticatedData: "nautilo-reflection-authority-checkpoint-v1",
       maximumStoredBytes: 3_407_872,
     });
+    const coldCell = REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE.find(entry =>
+      entry.locator === "public.reflection_record_cold_proof_cells.sealed_value"
+    );
+    expect(coldCell).toMatchObject({
+      classification: "server_encrypted", keyCustody: "server_instance_commitment_key",
+      maximumStoredBytes: 262_144, supportsEncryptedMode: false, algorithm: "AES-256-GCM",
+    });
+    expect(new Set(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE
+      .filter(entry => entry.surface === "db").map(entry => entry.locator)))
+      .toEqual(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS));
+    const syntheticIntegrationWriters = REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE.filter(
+      (entry) => entry.id.startsWith(
+        "db.manual-memory-recovery.synthetic-integration-writer.",
+      ),
+    );
+    expect(syntheticIntegrationWriters).toHaveLength(26);
+    expect(syntheticIntegrationWriters.filter(
+      (entry) => entry.classification === "public",
+    )).toHaveLength(18);
+    expect(syntheticIntegrationWriters.filter(
+      (entry) => entry.classification === "bounded_metadata",
+    )).toHaveLength(8);
     expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE.filter((entry) =>
       entry !== checkpoint
+      && entry !== coldCell
+      && !syntheticIntegrationWriters.includes(entry)
     ).every((entry) => entry.classification === "bounded_metadata")).toBe(true);
 
     const allowlist = REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE.flatMap(
@@ -73,23 +188,51 @@ describe("manual Memory recovery encryption review", () => {
   });
 
   test("declares the exact closed GET and POST wire shapes", () => {
-    expect(REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS).toHaveLength(4);
+    expect(REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS).toHaveLength(5);
     expect(REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS.map((entry) =>
       entry.locator
     )).toEqual([
       "http:request_response:GET /api/admin/memory-recovery",
       "http:request_response:POST /api/admin/memory-recovery",
+      "http:request_response:GET /api/admin/memory-status",
       "http:request_response:GET /api/admin/reflection-status",
       "http:request_response:GET /api/admin/stenographer-status",
     ]);
     for (const declaration of REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS) {
       expect(declaration.arbitraryPayloads).toEqual([]);
+      if (declaration.locator.endsWith("memory-status")) {
+        expect(declaration.structuralSignatures).toContain(
+          "request.query:{recovery?:string}",
+        );
+        expect(declaration.structuralSignatures?.join("\n")).toContain(
+          "heldTurns?:{inputTooLarge:number;sourceChanged:number}",
+        );
+        expect(declaration.structuralSignatures?.join("\n")).toContain(
+          '"input_too_large"',
+        );
+        continue;
+      }
       if (declaration.locator.endsWith("reflection-status")) {
         expect(declaration.structuralSignatures).toContain("request.query:{recovery?:string}");
+        expect(declaration.structuralSignatures?.join("\n")).toContain(
+          'phase?:"authority"|"candidate"|"model"|"organization"|"projection"|"publication"|"unknown"',
+        );
+        expect(declaration.structuralSignatures?.join("\n")).toContain(
+          'cause?:"access_unavailable"|"capacity"',
+        );
+        expect(declaration.structuralSignatures?.join("\n")).toContain(
+          "capacity?:number",
+        );
+        expect(declaration.structuralSignatures?.join("\n")).toContain(
+          "unknown?:number",
+        );
         continue;
       }
       if (declaration.locator.endsWith("stenographer-status")) {
-        expect(declaration.structuralSignatures).toContain("request.query:{recovery?:string;sources?:string}");
+        expect(declaration.structuralSignatures).toContain("request.query:{holds?:string;recovery?:string;sources?:string}");
+        expect(declaration.structuralSignatures?.join("\n")).toContain(
+          "disabledSourceOwnerRooms?:number",
+        );
         expect(declaration.structuralSignatures?.join("\n")).toContain(
           "staleAuthorizedSourceRooms?:number",
         );
@@ -104,10 +247,78 @@ describe("manual Memory recovery encryption review", () => {
       expect(declaration.structuralSignatures?.join("\n")).toContain(
         "held:number;queued:number;state:\"assessed\"",
       );
+      expect(declaration.structuralSignatures?.join("\n")).toContain(
+        "revisiting:boolean",
+      );
+      if (declaration.locator.endsWith("GET /api/admin/memory-recovery")) {
+        expect(declaration.structuralSignatures).toContain(
+          "request.query:{progress?:string}",
+        );
+      }
       expect(declaration.structuralSignatures?.join("\n")).not.toContain(
         "unknown",
       );
     }
+  });
+
+  test("confines synthetic writers to the guarded disposable integration runner", async () => {
+    const coldAuthorityScript = await source(
+      "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts",
+    );
+    const integrationRunner = await source(
+      "packages/reflection-bridge/scripts/run-postgres-integration.ts",
+    );
+
+    expect(integrationRunner).toContain(
+      'import { assertColdAuthorityProof } from "./cold-authority-proof.integration"',
+    );
+    expect(integrationRunner).toContain(
+      "if (!/test|cruft|qa/iu.test(connectionString))",
+    );
+    expect(integrationRunner).toContain(
+      "Reflection bridge integration refuses a non-test-looking database URL",
+    );
+    expect(coldAuthorityScript).toContain("cold-${run}@integration.test");
+    expect(coldAuthorityScript).toContain("Synthetic cold authority input ${id}");
+
+    const bridgeSourceRoot = resolve(repoRoot, "packages/reflection-bridge/src");
+    const bridgeSourceFiles = (await readdir(bridgeSourceRoot, {
+      recursive: true,
+    })).filter((path) => path.endsWith(".ts"));
+    const productSources = await Promise.all(bridgeSourceFiles.map(
+      (path) => Bun.file(resolve(bridgeSourceRoot, path)).text(),
+    ));
+    expect(productSources.some((text) =>
+      text.includes("cold-authority-proof.integration")
+    )).toBe(false);
+  });
+
+  test("keeps recovery writers limited to claims and expiry deletion", async () => {
+    const coldProofStore = await source(
+      "packages/reflection-bridge/src/server/postgres-cold-authority-proof.ts",
+    );
+    const sweep = coldProofStore.slice(
+      coldProofStore.indexOf("async sweepExpired"),
+      coldProofStore.indexOf("async clear"),
+    );
+    expect(sweep).toContain("DELETE FROM reflection_record_cold_proof_cells");
+    expect(sweep).toContain("m.expires_at<=clock_timestamp()");
+    expect(sweep).toContain("LIMIT $1");
+    expect(sweep).toContain("[Math.min(limit, PAGE)]");
+    expect(sweep).not.toContain("sealed_value =");
+
+    const repository = await source(
+      "packages/runtime/src/memory-review/repository.ts",
+    );
+    const drain = repository.slice(
+      repository.indexOf("async drainEffects"),
+      repository.indexOf("async completeEffect"),
+    );
+    expect(drain).toContain("claim_id=${claimId}::uuid");
+    expect(drain).toContain("lease_until=${leaseUntil.toISOString()}::timestamptz");
+    expect(drain).toContain("retry_at=NULL");
+    expect(drain).toContain("attempt_count=delivery.attempt_count+1");
+    expect(drain).not.toContain("effect_payload =");
   });
 
   test("gates status and billable recovery behind separate capabilities", async () => {

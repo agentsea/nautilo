@@ -10,6 +10,11 @@ export type CanonicalRecordSourceReadResult =
       kind: "memory" | "message" | "observation";
       content: string;
     }>
+  | Readonly<{
+      /** Exact authority, revision, and content fingerprint verified; body withheld by the return bound. */
+      status: "verified";
+      kind: "memory" | "message" | "observation";
+    }>
   | Readonly<{ status: "changed" }>
   | Readonly<{ status: "unavailable" }>;
 
@@ -66,6 +71,9 @@ implements SyntheticRecordEvidenceReaderPort {
         reason: "unavailable",
       });
       return { status: "unavailable", reason: "source_unavailable" };
+    }
+    if (result.status === "verified") {
+      return { status: "unavailable", reason: "capacity_exceeded" };
     }
     const evidence = {
       evidenceRef: `exact-${result.kind}-evidence`,

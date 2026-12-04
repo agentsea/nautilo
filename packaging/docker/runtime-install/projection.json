@@ -207,6 +207,11 @@
     },
     {
       "kind": "root-override",
+      "name": "cross-spawn",
+      "reason": "Keep process spawning on the supported patched 7.1.0 release throughout the production dependency closure."
+    },
+    {
+      "kind": "root-override",
       "name": "hono",
       "reason": "Keep the shipped MCP HTTP transport on the audited patched Hono release."
     },
@@ -224,6 +229,11 @@
       "kind": "root-override",
       "name": "qs",
       "reason": "Keep the shipped Express query parser on the audited patched release."
+    },
+    {
+      "kind": "runtime-only-override",
+      "name": "ws",
+      "reason": "Keep every production WebSocket dependency on the supported patched 8.23.0 release, including nested Engine.IO clients, without changing older major versions outside the server closure."
     },
     {
       "kind": "runtime-only-override",

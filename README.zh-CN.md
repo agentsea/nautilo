@@ -99,7 +99,7 @@ https://github.com/user-attachments/assets/79a6c37f-ea01-4e95-afd5-85d4b9b55e0d
 
 ## 从源码开发
 
-仓库固定使用 **Bun 1.4.4** 和 **Node 24.22.1**。安装 Docker，以运行本地 PostgreSQL 和 Logto 基础设施。准备桌面端环境时，还可能需要 Rust 来构建原生辅助程序。
+仓库固定使用 **Bun 1.4.5** 和 **Node 24.22.1**。安装 Docker，以运行本地 PostgreSQL 和 Logto 基础设施。准备桌面端环境时，还可能需要 Rust 来构建原生辅助程序。
 
 ```bash
 git clone https://github.com/agentsea/nautilo.git

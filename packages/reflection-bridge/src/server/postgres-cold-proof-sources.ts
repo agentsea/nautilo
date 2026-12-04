@@ -1,0 +1,93 @@
+import type { DurableModelExposureDependency } from "@nautilo/reflection/durable";
+import type { RoomEventKind } from "@nautilo/reflection";
+import type { RecordProductPostgresExecutor } from "./product-postgres";
+import {
+  stenographerJournalEventObservationFingerprint, stenographerJournalRollupObservationFingerprint,
+  stenographerMessageObservationFingerprint,
+} from "./postgres-ordinary-stenographer-publisher";
+
+import type { ColdSource } from "./cold-authority-proof";
+export interface ColdSourceFingerprints {
+  memory(row: { id: string; type: string; content: string; contentRevision: number }): string;
+  profileSoul(row: { agentId: string; profileId: string; userId: string; soulRevision: number; soulFile: string }): string;
+}
+
+const uuid = /^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu;
+const prefixes = new Map([["message","message:"], ["memory","memory:"], ["profile_soul","agent-soul:"],
+  ["journal_event","journal-event:"], ["journal_rollup","journal-rollup:"]]);
+function coordinate(input: ColdSource, idx: number) {
+  const prefix = prefixes.get(input.sourceKind);
+  if (!prefix || !input.logicalSourceRef.startsWith(prefix) || !uuid.test(input.terminalAuthorityLeafHandle)) return null;
+  const id = input.logicalSourceRef.slice(prefix.length);
+  if (input.sourceKind === "message") {
+    if (!/^[1-9][0-9]*$/.test(id) || !Number.isSafeInteger(Number(id))) return null;
+    return {idx, k: input.sourceKind, msg: Number(id), ns: input.terminalAuthorityLeafHandle};
+  }
+  return uuid.test(id) ? {idx, k: input.sourceKind, obj: id, ns: input.terminalAuthorityLeafHandle} : null;
+}
+
+/** Payloads are used once to compare the producing observation's canonical fingerprint.
+ * Final validation requests only MVCC identities, exact source revision and access edges. */
+export async function readColdProofSources(
+  tx: RecordProductPostgresExecutor, requests: readonly ColdSource[], fingerprints?: ColdSourceFingerprints,
+): Promise<(string | null)[]> {
+  const result: (string | null)[] = Array.from({ length: requests.length }, () => null);
+  const coords = requests.map(coordinate).filter(c => c !== null);
+  if (!coords.length) return result;
+  const rows = await tx.query<{idx: number; stamp: string; revision: string; payload: string | null}>(`
+    WITH requested AS MATERIALIZED (SELECT * FROM jsonb_to_recordset($1::text::jsonb)
+      AS q(idx integer,k text,msg bigint,obj uuid,ns uuid))
+    SELECT q.idx,jsonb_build_array(m.xmin::text,s.room_id,s.owner_id)::text AS stamp,m.edit_revision::text AS revision,
+      CASE WHEN $2::boolean THEN jsonb_build_array(m.id,m.edit_revision,m.content)::text END AS payload
+      FROM requested q JOIN session_messages m ON m.id=q.msg JOIN sessions s ON s.id=m.session_id
+      JOIN rooms r ON r.id=s.room_id AND r.namespace_id=q.ns JOIN users u ON u.id=s.owner_id AND u.disabled_at IS NULL
+      WHERE q.k='message' AND m.content IS NOT NULL
+    UNION ALL SELECT q.idx,jsonb_build_array(m.xmin::text,e.xmin::text)::text,m.content_revision::text,
+      CASE WHEN $2 THEN jsonb_build_array(m.id,m.type,m.content,m.content_revision)::text END
+      FROM requested q JOIN memories m ON m.id=q.obj JOIN memory_namespaces e ON e.memory_id=m.id AND e.namespace_id=q.ns
+      WHERE q.k='memory' AND m.tier<=2 AND m.type IS NOT NULL AND m.content IS NOT NULL
+    UNION ALL SELECT q.idx,jsonb_build_array(p.xmin::text,a.id,p.user_id)::text,p.soul_revision::text,
+      CASE WHEN $2 THEN jsonb_build_array(p.agent_id,p.id,p.user_id,p.soul_revision,p.soul_file)::text END
+      FROM requested q JOIN profiles p ON p.agent_id=q.obj
+      JOIN actors a ON a.agent_id=p.agent_id AND a.owner_id=p.user_id AND a.kind='agent'
+      JOIN users u ON u.id=p.user_id AND u.disabled_at IS NULL
+      WHERE q.k='profile_soul' AND p.soul_file IS NOT NULL
+    UNION ALL SELECT q.idx,jsonb_build_array(e.xmin::text,r.id)::text,'sequence:'||e.sequence||':status:'||e.status,
+      CASE WHEN $2 THEN jsonb_build_array(e.id,e.sequence,e.kind,e.statement,e.status)::text END
+      FROM requested q JOIN room_events e ON e.id=q.obj JOIN rooms r ON r.id=e.room_id AND r.namespace_id=q.ns
+      WHERE q.k='journal_event' AND e.projection_kind='legacy' AND e.statement IS NOT NULL
+    UNION ALL SELECT q.idx,jsonb_build_array(e.xmin::text,r.id)::text,'through:'||e.through_event_sequence||':version:'||e.compactor_version,
+      CASE WHEN $2 THEN jsonb_build_array(e.id,e.through_event_sequence,e.content,e.compactor_version,e.model_exposure_dependencies)::text END
+      FROM requested q JOIN room_event_rollups e ON e.id=q.obj JOIN rooms r ON r.id=e.room_id AND r.namespace_id=q.ns
+      WHERE q.k='journal_rollup' AND e.content IS NOT NULL`, [JSON.stringify(coords), fingerprints !== undefined]);
+  const seen = new Set<number>();
+  for (const row of rows) {
+    const request = requests[row.idx]!;
+    if (seen.has(row.idx)) { result[row.idx] = null; continue; }
+    seen.add(row.idx);
+    if ((request.observedRevision ?? (request.sourceKind === "memory" ? "0" : undefined)) !== row.revision) continue;
+    if (fingerprints) {
+      if (!row.payload) continue;
+      const v = JSON.parse(row.payload) as [string, string, string, string, unknown];
+      let fingerprint: string;
+      switch (request.sourceKind) {
+        case "message":
+          fingerprint = stenographerMessageObservationFingerprint({messageId: Number(v[0]), editRevision: Number(v[1]), content: v[2]}); break;
+        case "memory":
+          fingerprint = fingerprints.memory({id: v[0], type: v[1], content: v[2], contentRevision: Number(v[3])}); break;
+        case "profile_soul":
+          fingerprint = fingerprints.profileSoul({agentId: v[0], profileId: v[1], userId: v[2], soulRevision: Number(v[3]), soulFile: String(v[4])}); break;
+        case "journal_event":
+          fingerprint = stenographerJournalEventObservationFingerprint({ eventId: v[0], sequence: Number(v[1]),
+            kind: v[2] as RoomEventKind, statement: v[3], status: v[4] as "active" | "resolved" | "superseded" }); break;
+        case "journal_rollup":
+          fingerprint = stenographerJournalRollupObservationFingerprint({rollupId: v[0], throughEventSequence: Number(v[1]),
+            content: v[2], compactorVersion: v[3], ...(v[4] === null ? {} : {modelExposureDependencies: v[4] as DurableModelExposureDependency[]})}); break;
+        default: continue;
+      }
+      if (request.observedContentFingerprint !== fingerprint) continue;
+    }
+    result[row.idx] = row.stamp;
+  }
+  return result;
+}

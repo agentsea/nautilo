@@ -1,5 +1,6 @@
 import type { StenographerAdminStatus } from "@nautilo/types";
 import { and, desc, eq, gt, gte, isNotNull, lte, notExists, sql } from "drizzle-orm";
+import { stenographerDisabledSourceAuthorityHold, type StenographerExtractionAuthorityLane } from "./stenographer-disabled-source-authority";
 import type { DirectDatabase } from "../config/direct-database";
 import { getSharedDirectDb } from "../config/database";
 import {
@@ -10,6 +11,7 @@ import {
 
 interface CurrentRow {
   eligible_rooms: number | string;
+  disabled_source_owner_rooms: number | string;
   caught_up_rooms: number | string;
   accumulating_rooms: number | string;
   processing_rooms: number | string;
@@ -17,6 +19,7 @@ interface CurrentRow {
   due_rooms: number | string;
   stale_leases: number | string;
   unresolved_provider_outcomes: number | string;
+  changed_input_holds: number | string;
   manual_invalid_output_holds: number | string;
   oldest_overdue_ms: number | string;
   maximum_failure_count: number | string;
@@ -219,15 +222,35 @@ export async function queryStenographerAdminStatus(
     until: Date;
     includeRecovery?: boolean;
     includeRecoverySources?: boolean;
+    includeAuthorityHolds?: boolean;
   },
   db: DirectDatabase = getSharedDirectDb(),
 ): Promise<StenographerAdminStatus> {
   const now = input.now.toISOString();
+  const holdForLane = (lane: StenographerExtractionAuthorityLane) =>
+    stenographerDisabledSourceAuthorityHold({
+      lane,
+      roomId: sql`rjs.room_id`,
+      cursorMessageId: lane === "historical"
+        ? sql`rjs.historical_backfill_cursor_message_id` : sql`rjs.last_processed_message_id`,
+      extractionScanProgress: sql`rjs.extraction_scan_progress`,
+      lastExtractionErrorCode: sql`rjs.last_extraction_error_code`,
+      extractionAuthorizationWaitLane: sql`rjs.extraction_authorization_wait_lane`,
+      extractionAuthorizationWaitingSince: sql`rjs.extraction_authorization_waiting_since`,
+    });
+  const disabledSourceOwnerHold = input.includeAuthorityHolds === true ? sql`CASE
+    WHEN rjs.last_extraction_error_code = 'input_authority_unavailable'
+      OR rjs.extraction_authorization_waiting_since IS NOT NULL THEN
+        (CASE WHEN rjs.rebuild_requested_at IS NULL THEN ${holdForLane("live")}
+          ELSE ${holdForLane("rebuild")} END)
+        OR (rjs.historical_backfill_status = 'pending' AND ${holdForLane("historical")})
+    ELSE false END` : sql`false`;
   const current = rows<CurrentRow>(
     await db.execute(sql`
       WITH eligible_rooms AS (
         SELECT
           r.id AS room_id,
+          ${disabledSourceOwnerHold} AS disabled_source_owner_hold,
           rjs.last_processed_message_id,
           rjs.lease_token,
           rjs.lease_expires_at,
@@ -327,6 +350,7 @@ export async function queryStenographerAdminStatus(
       pending AS (
         SELECT
           er.room_id,
+          er.disabled_source_owner_hold,
           COALESCE(ss.source_count, 0) AS source_count,
           COALESCE(cs.conversation_count_capped, 0) AS conversation_count_capped,
           ss.newest_source_at,
@@ -356,6 +380,7 @@ export async function queryStenographerAdminStatus(
           CASE
             WHEN lease_token IS NOT NULL AND lease_expires_at > ${now}
               THEN 'processing'
+            WHEN disabled_source_owner_hold THEN 'authority_hold'
             WHEN extraction_failure_count > 0
               AND extraction_retry_after > ${now}
               THEN 'retrying'
@@ -381,6 +406,7 @@ export async function queryStenographerAdminStatus(
       )
       SELECT
         COUNT(*)::integer AS eligible_rooms,
+        COUNT(*) FILTER (WHERE category = 'authority_hold')::integer AS disabled_source_owner_rooms,
         COUNT(*) FILTER (WHERE category = 'caught_up')::integer AS caught_up_rooms,
         COUNT(*) FILTER (WHERE category = 'accumulating')::integer AS accumulating_rooms,
         COUNT(*) FILTER (WHERE category = 'processing')::integer AS processing_rooms,
@@ -396,12 +422,16 @@ export async function queryStenographerAdminStatus(
             ELSE 0
           END
         ), 0)::bigint AS oldest_overdue_ms,
-        COALESCE(MAX(extraction_failure_count), 0)::integer AS maximum_failure_count,
+        COALESCE(MAX(extraction_failure_count) FILTER (WHERE category <> 'authority_hold'), 0)::integer AS maximum_failure_count,
         COUNT(*) FILTER (
           WHERE last_extraction_error_code = 'provider_outcome_unknown'
             AND extraction_failure_count > 0
         )::integer
           AS unresolved_provider_outcomes,
+        COUNT(*) FILTER (
+          WHERE last_extraction_error_code = 'input_evidence_changed'
+            AND extraction_failure_count > 0
+        )::integer AS changed_input_holds,
         COUNT(*) FILTER (
           WHERE last_extraction_error_code = 'invalid_output'
             AND extraction_failure_count > 0
@@ -425,10 +455,10 @@ export async function queryStenographerAdminStatus(
             )
         )::integer AS manual_invalid_output_holds,
         COUNT(*) FILTER (
-          WHERE rebuild_requested_at IS NOT NULL
+          WHERE rebuild_requested_at IS NOT NULL AND category <> 'authority_hold'
         )::integer AS rebuilding_rooms,
         COUNT(*) FILTER (
-          WHERE historical_backfill_status = 'pending'
+          WHERE historical_backfill_status = 'pending' AND category <> 'authority_hold'
         )::integer AS historical_pending_rooms,
         COUNT(*) FILTER (
           WHERE historical_backfill_status IN ('completed', 'not_needed')
@@ -437,6 +467,7 @@ export async function queryStenographerAdminStatus(
     `),
   )[0] ?? {
     eligible_rooms: 0,
+    disabled_source_owner_rooms: 0,
     caught_up_rooms: 0,
     accumulating_rooms: 0,
     processing_rooms: 0,
@@ -444,6 +475,7 @@ export async function queryStenographerAdminStatus(
     due_rooms: 0,
     stale_leases: 0,
     unresolved_provider_outcomes: 0,
+    changed_input_holds: 0,
     manual_invalid_output_holds: 0,
     oldest_overdue_ms: 0,
     maximum_failure_count: 0,
@@ -590,6 +622,7 @@ export async function queryStenographerAdminStatus(
 
   const extractionDegraded =
     n(current.unresolved_provider_outcomes) > 0 ||
+    n(current.changed_input_holds) > 0 ||
     n(current.manual_invalid_output_holds) > 0 ||
     n(current.stale_leases) > 0 ||
     n(current.maximum_failure_count) >= 3 ||
@@ -601,6 +634,7 @@ export async function queryStenographerAdminStatus(
     n(journalCompaction.maximum_failure_count) >= 3 ||
     n(journalCompaction.oldest_overdue_ms) >= 5 * 60_000;
   const delayed =
+    n(current.disabled_source_owner_rooms) > 0 ||
     n(current.retrying_rooms) > 0 ||
     n(current.rebuilding_rooms) > 0 ||
     n(journalCompaction.retrying_rooms) > 0 ||
@@ -620,6 +654,8 @@ export async function queryStenographerAdminStatus(
           ? "delayed"
           : "healthy",
     ...(input.includeRecovery === true ? { unresolvedProviderOutcomes: n(current.unresolved_provider_outcomes) + n(journalCompaction.unresolved_provider_outcomes) } : {}),
+    ...(input.includeRecovery === true ? { changedInputHolds: n(current.changed_input_holds) } : {}),
+    ...(input.includeAuthorityHolds === true ? { disabledSourceOwnerRooms: n(current.disabled_source_owner_rooms) } : {}),
     ...(input.includeRecovery === true && input.includeRecoverySources === true
       ? { staleAuthorizedSourceRooms: n(journalCompaction.stale_authorized_source_rooms) }
       : {}),

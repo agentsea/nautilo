@@ -1,5 +1,8 @@
 import { getSharedDirectDb, type DirectDatabase } from "@nautilo/db";
-import { PersonalMemoryEvidenceChangedError } from "@nautilo/reflection-bridge/server";
+import {
+  MemoryOperationInputCommitmentChangedError,
+  PersonalMemoryEvidenceChangedError,
+} from "@nautilo/reflection-bridge/server";
 import type { DurableModelExposureDependency } from "@nautilo/reflection/durable";
 import { error as logError, log, warn } from "@nautilo/logger";
 import type {
@@ -394,7 +397,11 @@ export function createOrdinaryStenographerIntentAdapter(
       } catch (error) {
         await failExtractionWork({
           claim,
-          errorCode: mapModelFailure(error) as StenographerErrorCode,
+          errorCode: error instanceof MemoryOperationInputCommitmentChangedError
+            ? "input_evidence_changed"
+            : error instanceof PersonalMemoryEvidenceChangedError
+              ? "input_authority_unavailable"
+            : mapModelFailure(error) as StenographerErrorCode,
           modelId,
           now: currentTime(),
           ...(options.db === undefined ? {} : { db: options.db }),

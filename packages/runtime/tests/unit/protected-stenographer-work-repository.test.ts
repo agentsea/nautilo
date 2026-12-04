@@ -597,6 +597,27 @@ describe("protected Stenographer product work repository", () => {
     assertMetadataOnly(postgres.connection.statements);
   });
 
+  test("holds an oversized protected retry instead of advancing past unread sources", async () => {
+    const sourceRows = Array.from({ length: 257 }, (_, index) =>
+      source(index + 11));
+    const postgres = await setup(extractionResults(state({
+      last_processed_message_id: 10,
+      upper_bound_message_id: 267,
+      retry_fixed_range: true,
+    }), sourceRows));
+
+    expect(await postgres.repository.claimExtraction({
+      roomId: ROOM_ID,
+      lane: "live",
+      now: NOW,
+    })).toEqual({
+      status: "blocked",
+      reason: "protected_source_unavailable",
+    });
+    expect(postgres.connection.statements).toHaveLength(3);
+    assertMetadataOnly(postgres.connection.statements);
+  });
+
   test("claims only the exact prepared rebuild target on the persisted live lane", async () => {
     const prepared = state({
       rebuild_requested_at: NOW,

@@ -26,9 +26,9 @@ describe("Memory committed-turn boundaries", () => {
   test("restart preserves exact interrupted checkpoint and never invents success", () => {
     const checkpoint = { channel_values: { turnId: "turn" } };
     expect(recoveredMemoryReviewTurnState("turn", { checkpoint, pendingWrites: [["task", "__interrupt__", [{ value: "approval" }]]] })).toBe("awaiting");
-    expect(recoveredMemoryReviewTurnState("older-turn", { checkpoint, pendingWrites: [["task", "__interrupt__", [{ value: "approval" }]]] })).toBe("interrupted");
+    expect(recoveredMemoryReviewTurnState("older-turn", { checkpoint, pendingWrites: [["task", "__interrupt__", [{ value: "approval" }]]] })).toBe("pending");
     expect(recoveredMemoryReviewTurnState("turn", { checkpoint, pendingWrites: [] })).toBe("interrupted");
-    expect(recoveredMemoryReviewTurnState("turn", undefined)).toBe("interrupted");
+    expect(recoveredMemoryReviewTurnState("turn", undefined)).toBe("pending");
   });
   test("Strict-unavailable startup never opens a checkpoint or a database scan", async () => {
     let reads = 0;
@@ -37,6 +37,7 @@ describe("Memory committed-turn boundaries", () => {
       pageSize: 10,
       bootCutoff: new Date(),
       isTurnActive: () => false,
+      isTurnTerminal: async () => false,
       checkAvailable: async () => false,
       readCheckpoint: async () => { reads++; return undefined; },
     });
@@ -67,7 +68,11 @@ test("startup recovery continues through pages while preserving active turns and
   const result = await recoverMemoryReviewTurnsAtStartup({
     db: db as never, pageSize: 2, bootCutoff: new Date("2026-09-05T10:00:00Z"),
     isTurnActive: (turnId) => turnId === "turn-b", checkAvailable: async () => true,
-    readCheckpoint: async (threadId) => { reads.push(threadId); return undefined; },
+    isTurnTerminal: async () => true,
+    readCheckpoint: async (threadId) => { reads.push(threadId); return {
+      checkpoint: { channel_values: { turnId: threadId.replace("checkpoint-", "turn-") } },
+      pendingWrites: [],
+    }; },
   });
   expect(result).toEqual({ recovered: 2, unavailable: false });
   expect(reads).toEqual(["checkpoint-a", "checkpoint-c"]);

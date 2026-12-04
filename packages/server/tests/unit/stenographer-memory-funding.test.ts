@@ -1,6 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { MemoryProviderOutcomeUnknownError, type CapabilityFundingSession } from "@nautilo/agent";
-import { roomJournalModelRecoveries, type DirectDatabase } from "@nautilo/db";
+import { llmUsageEvents, roomJournalModelRecoveries, type DirectDatabase } from "@nautilo/db";
 import type { DurableModelExposureDependency, DurableRecordEnvelope } from "@nautilo/reflection/durable";
 import { compactionModelExposureDependencies, createRoomSideModelInvoker, extractionModelExposureDependencies,
   type CompactionClaim, type ExtractionClaim } from "@nautilo/runtime";
@@ -136,10 +136,13 @@ function ordinaryExtractionDatabase(
             id: manualRecovery.id,
             rebuildGeneration: 0,
             authorizedInputDigest: null,
+            authorizedAt: new Date("2026-11-26T12:00:30.000Z"),
             freshServiceInputs: false,
           }]
       : keys.includes("targetModelId") && manualRecovery
         ? [{ targetModelId: manualRecovery.targetModelId }]
+      : keys.length === 1 && fields["id"] === llmUsageEvents.id
+        ? replayRows.map(row => ({ id: row["id"] }))
       : keys.length === 1 && keys[0] === "id" && manualRecovery
         ? [{ id: manualRecovery.id }]
       : keys.includes("attemptOutcome")
@@ -185,8 +188,14 @@ function ordinaryExtractionDatabase(
   const transaction = async <T>(run: (tx: {
     select: typeof select;
     update: typeof update;
+    delete: () => ReturnType<typeof update>;
     execute: () => Promise<unknown>;
-  }) => Promise<T>) => run({ select, update, execute: () => Promise.resolve([]) });
+  }) => Promise<T>) => run({
+    select,
+    update,
+    delete: () => update(roomJournalModelRecoveries),
+    execute: () => Promise.resolve([]),
+  });
   return {
     db: { select, update, transaction } as unknown as DirectDatabase,
     accepted: () => accepted,
@@ -602,7 +611,6 @@ describe("ordinary Stenographer Memory funding", () => {
       extractionModelExposureDependencies(claim),
     );
     expect(admitted.modelId).toBe(recovery.targetModelId);
-    expect(guard).toBeFunction();
     expect(state.updates.some((update) => "spentAt" in update)).toBe(false);
     expect(providerCalls).toBe(0);
 
@@ -610,7 +618,8 @@ describe("ordinary Stenographer Memory funding", () => {
     expect(ambiguous).toBeInstanceOf(MemoryProviderOutcomeUnknownError);
     expect(state.updates.filter((update) => "spentAt" in update)).toHaveLength(1);
     expect(providerCalls).toBe(1);
-    await guard!();
+    const repeated = await guard!().catch((error: unknown) => error);
+    expect(repeated).toBeInstanceOf(MemoryProviderOutcomeUnknownError);
     expect(state.updates.filter((update) => "spentAt" in update)).toHaveLength(1);
   });
 
@@ -626,7 +635,6 @@ describe("ordinary Stenographer Memory funding", () => {
       manualModelRecoveryId: recovery.id,
       manualRecoveryModelId: recovery.targetModelId,
     };
-    let guard: ((signal?: AbortSignal) => Promise<void>) | undefined;
     const admitted = await createStenographerMemoryFunding({
       db: state.db,
       ports: {
@@ -645,14 +653,14 @@ describe("ordinary Stenographer Memory funding", () => {
       resolveServiceModel: () => "openai:other-model",
       assertAvailable: () => Promise.resolve(),
       classifyCurrentInputs: async () => ({ kind: "human", humanUserId: HUMAN }),
-      createInvoker: (options) => {
-        guard = options.beforeProviderDispatch;
-        return async () => "unreachable";
+      createInvoker: (options) => async (_prompt, signal) => {
+        await options.beforeProviderDispatch?.(signal);
+        return "unreachable";
       },
     }).admitExtractionModel(claim, extractionModelExposureDependencies(claim));
 
     const cancellation = new AbortController();
-    const spending = guard!(cancellation.signal).catch((error: unknown) => error);
+    const spending = admitted.invoke("prompt", cancellation.signal).catch((error: unknown) => error);
     await Promise.resolve();
     cancellation.abort(new Error("cancelled while waiting for recovery lock"));
     lock.resolve();

@@ -66,6 +66,7 @@ export async function reconcileRoomJournalMembershipInTx(
       lastProcessedAt: sql<Date>`${timestamp}`.as("last_processed_at"),
       leaseToken: sql<null>`null`.as("lease_token"),
       leaseExpiresAt: sql<null>`null`.as("lease_expires_at"),
+      extractionScanProgress: sql<null>`null`.as("extraction_scan_progress"),
       compactionAcceptedModelBinding: sql<null>`null`.as("compaction_accepted_model_binding"),
       compactionAcceptedPlan: sql<null>`null`.as("compaction_accepted_plan"),
       compactionLeaseToken: sql<null>`null`.as("compaction_lease_token"),

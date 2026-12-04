@@ -15,6 +15,7 @@ import type {
   AdmittedMemoryReviewModel,
   MemoryReviewClaim,
   MemoryReviewInput,
+  MemoryReviewModelAdmissionOptions,
   MemoryReviewRepository,
 } from "@nautilo/runtime";
 import {
@@ -64,8 +65,12 @@ export function createPersonalMemoryReviewAdmitter(options: PersonalMemoryReview
     claim: MemoryReviewClaim,
     input: MemoryReviewInput,
     assertCurrent: () => Promise<void>,
+    admissionOptions?: MemoryReviewModelAdmissionOptions,
   ): Promise<AdmittedMemoryReviewModel> => {
     if (!options.repository.bindModelOperation) throw new Error("memory_review_binding_unavailable");
+    if (admissionOptions?.preview && !options.repository.previewModelOperation) {
+      throw new Error("memory_review_binding_preview_unavailable");
+    }
     const operation = await translatePersonalEvidenceLoss(() => (options.openOperation ?? openMemoryOperation)({
       role: "memoryReview",
       operationKey: claim.workId,
@@ -73,7 +78,9 @@ export function createPersonalMemoryReviewAdmitter(options: PersonalMemoryReview
       ports: options.evidence,
       budget: options.budget,
       commitmentKey: options.commitmentKey,
-      bind: (resolve) => options.repository.bindModelOperation!(claim, resolve),
+      bind: (resolve) => admissionOptions?.preview
+        ? options.repository.previewModelOperation!(claim, resolve)
+        : options.repository.bindModelOperation!(claim, resolve),
       assertCurrent,
       resolveServiceModel: options.resolveServiceModel,
       ...(options.openHumanSession === undefined ? {} : { openHumanSession: options.openHumanSession }),
@@ -108,6 +115,7 @@ export function createPersonalMemoryReviewAdmitter(options: PersonalMemoryReview
     }));
     return {
       modelId: operation.modelId,
+      fundingKind: operation.humanUserId === null ? "service" : "human",
       invokeModel,
       assertCurrent: () => translatePersonalEvidenceLoss(() => operation.assertCurrent()),
       resolveMemoryExposureDependencies: (snapshots) => translatePersonalEvidenceLoss(async () => {

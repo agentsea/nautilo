@@ -99,7 +99,7 @@ Para despliegue y mantenimiento, consulta [deploy](deploy/README.md), [el contro
 
 ## Desarrollar desde el código fuente
 
-El repositorio fija **Bun 1.4.4** y **Node 24.22.1**. Instala Docker para la infraestructura local de PostgreSQL y Logto. La preparación de Desktop también puede necesitar Rust para su componente auxiliar nativo.
+El repositorio fija **Bun 1.4.5** y **Node 24.22.1**. Instala Docker para la infraestructura local de PostgreSQL y Logto. La preparación de Desktop también puede necesitar Rust para su componente auxiliar nativo.
 
 ```bash
 git clone https://github.com/agentsea/nautilo.git

@@ -295,7 +295,12 @@ export const DATA_TABLES = [
   "public.memory_review_turns",
   "public.memory_review_model_recoveries",
   "public.memory_recovery_runs",
+  // Per-click deferred work references its recovery run and must survive an
+  // instance move so retry cutoffs are not silently widened or forgotten.
+  "public.memory_recovery_deferred_items",
   "public.memory_review_receipts",
+  // At-least-once effect delivery state follows its durable review receipt.
+  "public.memory_review_effect_deliveries",
   // content-free live Shadow turn receipt. It references Session and
   // Room, and message crypto revisions may reference it, so restore it after
   // the product parents and before the per-Message crypto lifecycle.
@@ -385,6 +390,10 @@ export const DATA_TABLES = [
   "public.reflection_record_source_dependency_index",
   "public.reflection_record_semantic_work_admissions",
   "public.reflection_record_semantic_work",
+  // Encrypted, authenticated cold-proof scratch is generation-scoped durable
+  // work state. Restore it after semantic work so an accepted in-flight proof
+  // can resume without losing its fixed authority coordinates.
+  "public.reflection_record_cold_proof_cells",
   // Durable thread-responder focus; FKs rooms, actors, session_messages.
   "public.subthread_user_focus",
 

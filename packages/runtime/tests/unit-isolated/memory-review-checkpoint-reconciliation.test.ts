@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { DirectDatabase, SQL } from "@nautilo/db";
 import {
+  MemoryReviewCheckpointReconciler,
   reconcileMemoryReviewTurnCheckpoint,
   recoveredMemoryReviewTurnState,
   type MemoryReviewCheckpointReconciliationRow,
@@ -40,7 +41,7 @@ describe("Memory Review checkpoint reconciliation", () => {
     expect(recoveredMemoryReviewTurnState(row.turnId, interrupt(row.turnId)))
       .toBe("awaiting");
     expect(recoveredMemoryReviewTurnState(row.turnId, interrupt("newer-mainline-turn")))
-      .toBe("interrupted");
+      .toBe("pending");
     expect(recoveredMemoryReviewTurnState(row.turnId, {
       checkpoint: { channel_values: { turnId: row.turnId } },
       pendingWrites: [],
@@ -64,6 +65,18 @@ describe("Memory Review checkpoint reconciliation", () => {
       expect(reads).toBe(activeChecks[0] ? 0 : 1);
       expect(writes).toHaveLength(0);
     }
+  });
+
+  test("resumption during the terminal proof prevents a stale completion", async () => {
+    const { db, writes } = database();
+    let active = false;
+    const result = await reconcileMemoryReviewTurnCheckpoint({
+      db, row, isTurnActive: () => active,
+      isTurnTerminal: async () => { active = true; return true; },
+      readCheckpoint: async () => ({ checkpoint: { channel_values: { turnId: row.turnId } }, pendingWrites: [] }),
+    });
+    expect(result).toBe("active");
+    expect(writes).toHaveLength(0);
   });
 
   test("a matching interrupt is preserved through the exact row-version CAS", async () => {
@@ -92,7 +105,25 @@ describe("Memory Review checkpoint reconciliation", () => {
       isTurnActive: () => false,
       readCheckpoint: async () => interrupt("newer-mainline-turn"),
     })).toBe("unchanged");
-    expect(writes[0]?.values).toMatchObject({ state: "interrupted" });
+    expect(writes).toHaveLength(0);
+  });
+
+  test("an exact non-interrupt checkpoint needs durable terminal execution proof", async () => {
+    for (const terminal of [false, true]) {
+      const { db, writes } = database();
+      expect(await reconcileMemoryReviewTurnCheckpoint({
+        db,
+        row,
+        isTurnActive: () => false,
+        isTurnTerminal: async () => terminal,
+        checkAvailable: async () => true,
+        readCheckpoint: async () => ({
+          checkpoint: { channel_values: { turnId: row.turnId } },
+          pendingWrites: [],
+        }),
+      })).toBe(terminal ? "changed" : "unchanged");
+      expect(writes).toHaveLength(terminal ? 1 : 0);
+    }
   });
 
   test("checkpoint failure propagates without touching the durable row", async () => {
@@ -111,5 +142,79 @@ describe("Memory Review checkpoint reconciliation", () => {
     }
     expect(caught).toBe(failure);
     expect(writes).toHaveLength(0);
+  });
+
+  test("a poisoned and a hanging checkpoint do not prevent a healthy row from reconciling", async () => {
+    const rows = [
+      { ...row, id: "poison", checkpointThreadId: "poison" },
+      { ...row, id: "hang", checkpointThreadId: "hang" },
+      { ...row, id: "healthy", checkpointThreadId: "healthy" },
+    ];
+    const writes: string[] = [];
+    const db = {
+      select: () => ({ from: () => ({ where: () => ({ orderBy: () => ({ limit: async () => rows }) }) }) }),
+      update: () => ({ set: () => ({ where: () => ({ returning: async () => {
+        writes.push("healthy");
+        return [{ id: "healthy" }];
+      } }) }) }),
+    };
+    const reconciler = new MemoryReviewCheckpointReconciler({
+      db: db as never,
+      pageSize: 3,
+      isTurnActive: () => false,
+      checkAvailable: async () => true,
+      isTurnTerminal: async () => true,
+      readCheckpoint: async (threadId) => {
+        if (threadId === "poison") throw new Error("poisoned checkpoint");
+        if (threadId === "hang") return new Promise(() => {});
+        return { checkpoint: { channel_values: { turnId: row.turnId } }, pendingWrites: [] };
+      },
+    });
+
+    await reconciler.wake();
+    for (let index = 0; index < 20 && writes.length === 0; index++) await Promise.resolve();
+    expect(writes).toEqual(["healthy"]);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(reconciler.inFlightCount()).toBe(1);
+  });
+
+  test.each(["failed", "unchanged"] as const)("a %s checkpoint advances the bounded scan", async (status) => {
+    const poison = { ...row, id: "poison", checkpointThreadId: "poison" };
+    const healthy = { ...row, id: "healthy", checkpointThreadId: "healthy" };
+    const pages = [[poison], [healthy]];
+    const scans: SQL[] = [];
+    const writes: string[] = [];
+    const db = {
+      select: () => ({ from: () => ({ where: (query: SQL) => {
+        scans.push(query);
+        return { orderBy: () => ({ limit: async () => pages.shift() ?? [] }) };
+      } }) }),
+      update: () => ({ set: () => ({ where: () => ({ returning: async () => {
+        writes.push("healthy");
+        return [{ id: "healthy" }];
+      } }) }) }),
+    };
+    const reconciler = new MemoryReviewCheckpointReconciler({
+      db: db as never,
+      pageSize: 1,
+      isTurnActive: () => false,
+      checkAvailable: async () => true,
+      isTurnTerminal: async () => true,
+      readCheckpoint: async (threadId) => {
+        if (threadId === "poison") {
+          if (status === "unchanged") return undefined;
+          throw new Error("poisoned checkpoint");
+        }
+        return { checkpoint: { channel_values: { turnId: row.turnId } }, pendingWrites: [] };
+      },
+    });
+
+    await reconciler.wake();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    await reconciler.wake();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(writes).toEqual(["healthy"]);
+    expect(new PgDialect().sqlToQuery(scans[1]!).params).toContain("poison");
   });
 });

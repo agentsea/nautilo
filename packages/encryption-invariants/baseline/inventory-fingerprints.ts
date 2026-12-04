@@ -2,9 +2,10 @@
 // November 30. The full daemon environment, unresolved credential transport,
 // and OfficeCLI scratch payloads remain explicit release-blocking alarm debt
 // in the review manifest.
+// Enrollment resume adds two fixed-string observer warnings.
 export const SOURCE_ALARM_BASELINE = {
-  "count": 3367,
-  "sha256": "7082465d4182595bf58475471cb3c823f4ca1cf040f5ab067004dc1fefbcb3d6"
+  "count": 3372,
+  "sha256": "bc0fc3c59d9e5468997a159f05806860325b21e1303b76ca91adcfc7e008fe90"
 } as const;
 
 // The complete immutable migration tree includes the reviewed protected-Task
@@ -23,11 +24,12 @@ export const SOURCE_ALARM_BASELINE = {
 // Memory source fingerprint and invalidation time follow in 0403. The focused
 // migration inventory pins those exact generated SQL and snapshot bytes and
 // proves the earlier schema/snapshot tree remains byte-identical without a DB.
+// Journal recovery widens the extraction digest and failure-code constraints.
 export const MIGRATION_TREE_BASELINE = {
-  "migrations": 404,
-  "snapshots": 375,
-  "tip": 403,
-  "sha256": "0ffa311affb5cec7e9c4ff6202ba557beab548fe4f18488a8b26250bcbdf7f62"
+  "migrations": 409,
+  "snapshots": 380,
+  "tip": 408,
+  "sha256": "e19baf7da2a224436d16a40295f1a24d15c578eb759194f16ae5e0c83134e90d"
 } as const;
 
 /**
@@ -93,13 +95,25 @@ export const MIGRATION_TREE_BASELINE = {
 // remove an unspent extraction grant when its source disappears.
 // A Memory review records when the approved transcript snapshot changes.
 // Only the funding check on the claimed turns can replace a typed commitment.
+// Recovery continuity adds disposable integration fixtures for cold authority
+// traversal and exact metadata-only production claims/expiry cleanup. The
+// fixture runner refuses non-test-looking databases, and its product-like
+// source values are fixed synthetic evidence. Three new warnings are fixed
+// literals without caught exceptions, identifiers, content, or provider data.
+// Journal scan continuation and two Memory capacity rechecks update only scheduling metadata.
+// Disabled source-owner holds persist only source coordinates and scheduling state.
+// Journal recovery writes claim, binding and consent metadata under the Room lock.
+// Claim and dispatch share the digest-bound extraction and compaction grant
+// retirement writers. The final dispatch guard moves the spend update and
+// two deletes into its per-invocation closure.
+// Invite completion reuses the same 12 writers under the shared completion function.
 export const DATABASE_WRITER_BASELINE = {
-  "count": 1712,
-  "insert": 539,
-  "update": 961,
-  "delete": 194,
-  "unresolved": 18,
-  "sha256": "22ac7a0d977dac05f138f446f9995eea1baf615055a58be5e8ee4b0e91d376cd"
+  "count": 1782,
+  "insert": 556,
+  "update": 1004,
+  "delete": 203,
+  "unresolved": 19,
+  "sha256": "b45b26c761ea556cff4bce0daa105d40977c223e7d585f1ded29d824e1a9ead1"
 } as const;
 
 /**

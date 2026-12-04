@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { installSurplusCatalogFixture } from "../../../agent/tests/helpers/surplus-catalog-fixture";
 import { resetSurplusModelCatalog } from "../../../agent/src/providers/surplus-catalog";
+import { buildReadWebpageFetcher } from "../../../agent/src/tools/utilities/read-webpage";
+import { buildTavilySearchFetcher } from "../../../agent/src/tools/utilities/web-search";
 import { resolveCatalogModel } from "@nautilo/agent";
 import type { PersonalProviderCredentialRecord, PersonalProviderId } from "@nautilo/db";
 import {
@@ -9,6 +11,7 @@ import {
   encryptPersonalProviderCredential,
 } from "@nautilo/operator-secrets";
 import { createCapabilityFundingSession } from "../../src/lib/capability-funding";
+import { openServiceFunding, type ServiceFundingDeps } from "../../src/lib/service-funding";
 import {
   ModelFundingError,
   type ModelFundingDeps,
@@ -329,11 +332,16 @@ describe("capability funding projection", () => {
   });
 });
 
-test("subscription parent cannot fund auxiliary work through another credential", async () => {
+const subscriptionParentBinding = {
+  kind: "personal", providerRoute: "openai-chatgpt", credentialId: CREDENTIAL_ID, credentialRevision: 1,
+} as const;
+
+test("subscription Tasks cannot fund auxiliary work through another credential", async () => {
   const session = createCapabilityFundingSession(HUMAN_ID, async () => {}, serverProjectionDeps(), {
-    parentBinding: { kind: "personal", providerRoute: "openai-chatgpt", credentialId: CREDENTIAL_ID, credentialRevision: 1 },
+    parentBinding: subscriptionParentBinding,
     readPreferences: async () => ({ revision: 1, overrides: {} }),
   });
+  expect(session.openInlineTavily).toBeUndefined();
   expect(await errorCode(session.openModel(RESEARCH_MODEL, "research"))).toBe("personal_credentials_forbidden");
   expect(await errorCode(session.openModel(DECISION_MODEL, "decision"))).toBe("unsupported_workload");
   expect(await errorCode(session.openModel(RESEARCH_MODEL, "memory"))).toBe("unsupported_workload");
@@ -344,6 +352,56 @@ test("subscription parent cannot fund auxiliary work through another credential"
   expect(await errorCode(session.openService("tavily"))).toBe("unsupported_workload");
   expect(await errorCode(session.openMedia!("openai:gpt-image-2", "image"))).toBe("unsupported_workload");
   expect(await errorCode(session.projectMediaFunding!("openai:gpt-image-2", "imageGeneration"))).toBe("unsupported_workload");
+});
+
+test("foreground subscription authorizes only inline Tavily and rechecks authority before dispatch", async () => {
+  const custody = createPersonalProviderCustody();
+  const row = credential("tavily", custody);
+  let capabilities = ["use_personal_provider_credentials"];
+  const deps: ServiceFundingDeps = {
+    getPolicy: async () => ({ allowPersonalProviderKeys: true }),
+    getCapabilities: async () => capabilities,
+    getCredential: async (human, provider) => human === HUMAN_ID && provider === "tavily" ? row : null,
+    serverKey: () => null,
+    readCustody: async () => custody,
+    decrypt: decryptPersonalProviderCredential,
+  };
+  const session = createCapabilityFundingSession(HUMAN_ID, undefined, undefined, {
+    parentBinding: subscriptionParentBinding,
+    allowInlineTavily: true,
+    openServiceFunding: (human, provider, prior) => openServiceFunding(human, provider, prior, deps),
+  });
+  // Deep Research admission calls the general service entry point even in a foreground turn.
+  expect(await errorCode(session.openService("tavily"))).toBe("unsupported_workload");
+  expect(await errorCode(session.openService("browser-use"))).toBe("unsupported_workload");
+
+  const service = await session.openInlineTavily!();
+  expect(service.binding).toMatchObject({ kind: "personal", providerRoute: "tavily" });
+  const endpoints: string[] = [];
+  const fetchImpl = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer test-only-secret");
+    const endpoint = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    endpoints.push(endpoint);
+    return Response.json({ results: [{
+      url: "https://example.com", title: "Example", raw_content: "Evidence",
+    }] });
+  }, { preconnect: () => {} });
+  const runAttempt = <T>(callback: (input: {
+    apiKey: string;
+    recordProviderCost: () => Promise<void>;
+  }) => Promise<T>) => service.runAttempt(({ apiKey }) =>
+    callback({ apiKey, recordProviderCost: async () => {} }));
+  const search = buildTavilySearchFetcher({ runProviderAttempt: runAttempt, fetchImpl });
+  const extract = buildReadWebpageFetcher({ runTavilyAttempt: runAttempt, fetchImpl });
+  expect((await search("example")).items).toHaveLength(1);
+  expect((await extract("https://example.com")).content).toBe("Evidence");
+  expect(endpoints).toEqual(["https://api.tavily.com/search", "https://api.tavily.com/extract"]);
+
+  capabilities = [];
+  expect(await errorCode(session.openInlineTavily!())).toBe("server_credentials_forbidden");
+  expect((await search("example")).failure).toBe("tavily_unconfigured");
+  expect((await extract("https://example.com")).error).toBeTruthy();
+  expect(endpoints).toHaveLength(2);
 });
 
 describe("personal Memory funding projection", () => {

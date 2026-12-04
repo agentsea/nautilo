@@ -25,6 +25,7 @@ import {
   namespaces,
   reflectionRecordAuthorityBlocks,
   reflectionRecordAuthorityDependencies,
+  reflectionRecordPayloadRepresentations,
   reflectionRecordSemanticWork,
   reflectionRecordSuccessors,
   reflectionRecords,
@@ -36,6 +37,7 @@ import {
   rooms,
   sessionMessages,
   sessions,
+  sql,
   users,
 } from "@nautilo/db";
 import { bootstrapTestDbInstance } from "@nautilo/db/testing";
@@ -47,10 +49,16 @@ import {
 import { editHumanRoomMessage } from "@nautilo/trust";
 import { createProductionReflectionMemoryRuntime } from "../../src/reflection/production-reflection-memory";
 import {
+  createOrdinaryStenographerIntentAdapter,
+} from "../../src/stenographer/ordinary-stenographer-data-operation";
+import {
+  advanceExtractionMetadataScan,
+  candidateRoomIds,
   claimJournalRebuildExtraction,
   claimNextExtraction,
   failExtraction,
   prepareNextJournalRebuild,
+  tryClaimRoom,
 } from "../../src/stenographer/repository";
 import {
   createNativeStenographerExtractionPublisher,
@@ -318,6 +326,149 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
     }
   });
 
+  test("a locked Room leaves the next extraction claim available throughout contention", async () => {
+    const blocked = await makeFixture("locked");
+    const healthy = await makeFixture("independent");
+    const holder = createDirectDb(1);
+    let release!: () => void;
+    let locked!: () => void;
+    const lockedRoom = new Promise<void>(resolve => { locked = resolve; });
+    const releaseRoom = new Promise<void>(resolve => { release = resolve; });
+    let tx: Promise<unknown> | undefined;
+    try {
+      await initializeFixtureJournal(blocked);
+      await initializeFixtureJournal(healthy);
+      await db.update(roomJournalState).set({ updatedAt: new Date(0) }).where(eq(roomJournalState.roomId, blocked.roomId));
+      tx = holder.transaction(async connection => {
+        await connection.select({id: rooms.id}).from(rooms).where(eq(rooms.id, blocked.roomId)).for("update");
+        locked();
+        await releaseRoom;
+      });
+      await Promise.race([lockedRoom, tx]);
+      const watchdog = setTimeout(release, 2000);
+      try {
+        expect((await claimNextExtraction({ db, now: FIRST_EXTRACTION_TIME, candidateLimit: 1 }))?.roomId).toBe(healthy.roomId);
+      } finally { clearTimeout(watchdog); }
+      release();
+      await tx;
+      expect((await claimNextExtraction({ db, now: FIRST_EXTRACTION_TIME }))?.roomId).toBe(blocked.roomId);
+    } finally {
+      release();
+      await tx;
+      await holder.$client.end();
+      await cleanupFixture(healthy);
+      await cleanupFixture(blocked);
+    }
+  });
+
+  test("resumes a complete window beyond one thousand rows without an extra paid boundary", async () => {
+    const fixture = await makeFixture("long-window");
+    try {
+      await initializeFixtureJournal(fixture);
+      for (let offset = 0; offset < 1_001; offset += 250) {
+        await db.insert(sessionMessages).values(
+          Array.from({ length: Math.min(250, 1_001 - offset) }, (_, index) => ({
+            sessionId: fixture.sessionId,
+            role: "tool",
+            content: `tool evidence ${offset + index}`,
+            createdAt: new Date(MESSAGE_TIME.getTime() + offset + index + 1),
+          })),
+        );
+      }
+      const tail = await db.insert(sessionMessages).values(
+        Array.from({ length: 4 }, (_, index) => ({
+          sessionId: fixture.sessionId,
+          role: "user",
+          content: `later human ${index}`,
+          fingerprint: `fp:v1:later:${randomUUID()}`,
+          createdAt: new Date(MESSAGE_TIME.getTime() + 2_000 + index),
+        })),
+      ).returning({ id: sessionMessages.id });
+
+      expect(await claimJournalRebuildExtraction(fixture.roomId, {
+        db, now: FIRST_EXTRACTION_TIME,
+      })).toBeNull();
+      const firstProgress = (await readState(fixture.roomId))?.extractionScanProgress;
+      expect(firstProgress).toMatchObject({ version: 1, live: {
+        conversationalMessageCount: 1, completedThroughMessageId: null,
+      }, historical: null });
+      expect(typeof firstProgress?.live?.scannedThroughMessageId).toBe("number");
+      expect(await claimJournalRebuildExtraction(fixture.roomId, {
+        db, now: FIRST_EXTRACTION_TIME,
+      })).toBeNull();
+      const claim = await claimJournalRebuildExtraction(fixture.roomId, {
+        db, now: FIRST_EXTRACTION_TIME,
+      });
+      expect(claim).toMatchObject({
+        plan: { trigger: "count", throughMessageIdInclusive: tail.at(-1)!.id,
+          conversationalMessageCount: 5 },
+      });
+      expect(claim?.sourceRows).toHaveLength(1_006);
+      expect(await db.select({ id: roomJournalBatches.id }).from(roomJournalBatches)
+        .where(eq(roomJournalBatches.roomId, fixture.roomId))).toHaveLength(1);
+    } finally {
+      await cleanupFixture(fixture);
+    }
+  });
+
+  test("keeps live and historical scan checkpoints isolated while visits interleave", async () => {
+    const fixture = await makeFixture("interleaved-lanes");
+    try {
+      await initializeFixtureJournal(fixture);
+      let historicalTarget = fixture.messageId;
+      for (let offset = 0; offset < 600; offset += 200) {
+        const inserted = await db.insert(sessionMessages).values(
+          Array.from({ length: 200 }, (_, index) => ({
+            sessionId: fixture.sessionId,
+            role: "tool",
+            content: `historical tool ${offset + index}`,
+            createdAt: new Date(MESSAGE_TIME.getTime() + offset + index + 1),
+          })),
+        ).returning({ id: sessionMessages.id });
+        historicalTarget = inserted.at(-1)!.id;
+      }
+      await db.update(roomJournalState).set({
+        lastProcessedMessageId: historicalTarget,
+        historicalBackfillStatus: "pending",
+        historicalBackfillCursorMessageId: 0,
+        historicalBackfillTargetMessageId: historicalTarget,
+      }).where(eq(roomJournalState.roomId, fixture.roomId));
+      for (let offset = 0; offset < 600; offset += 200) {
+        await db.insert(sessionMessages).values(
+          Array.from({ length: 200 }, (_, index) => ({
+            sessionId: fixture.sessionId,
+            role: "tool",
+            content: `live tool ${offset + index}`,
+            createdAt: new Date(MESSAGE_TIME.getTime() + 1_000 + offset + index),
+          })),
+        );
+      }
+      const afterSilence = new Date(FIRST_EXTRACTION_TIME.getTime() + 5_000);
+      expect((await advanceExtractionMetadataScan(
+        db, fixture.roomId, afterSilence, "historical",
+      )).ready).toBe(false);
+      expect((await advanceExtractionMetadataScan(
+        db, fixture.roomId, afterSilence, "live",
+      )).ready).toBe(false);
+      expect((await advanceExtractionMetadataScan(
+        db, fixture.roomId, afterSilence, "historical",
+      )).ready).toBe(true);
+      expect((await advanceExtractionMetadataScan(
+        db, fixture.roomId, afterSilence, "live",
+      )).ready).toBe(true);
+
+      const progress = (await readState(fixture.roomId))?.extractionScanProgress;
+      expect(progress).toMatchObject({
+        version: 1,
+        historical: { cursorMessageId: 0, completedThroughMessageId: historicalTarget },
+        live: { cursorMessageId: historicalTarget },
+      });
+      expect(typeof progress?.live?.completedThroughMessageId).toBe("number");
+    } finally {
+      await cleanupFixture(fixture);
+    }
+  });
+
   test("prepares a dirty Room through the typed cleanup transaction", async () => {
     const fixture = await makeFixture("typed-cleanup");
     try {
@@ -464,6 +615,162 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
         leaseExpiresAt: null,
       });
     } finally {
+      await cleanupFixture(fixture);
+    }
+  });
+
+  test("publishes and advances a rebuild whose active journal exceeds the model input cap", async () => {
+    const fixture = await makeFixture("oversized-active-journal");
+    const publishedRecordRefs: string[] = [];
+    try {
+      await initializeFixtureJournal(fixture);
+      const additionalMessages = await db.insert(sessionMessages).values(
+        Array.from({ length: 174 }, (_, index) => ({
+          sessionId: fixture.sessionId,
+          role: "user" as const,
+          content: `rebuild source boundary ${index + 2}`,
+          fingerprint: `fp:v1:human:${randomUUID()}`,
+          createdAt: new Date(MESSAGE_TIME.getTime() + index + 1),
+        })),
+      ).returning({ id: sessionMessages.id });
+      const allMessageIds = [
+        fixture.messageId,
+        ...additionalMessages.map((message) => message.id),
+      ];
+      expect(allMessageIds).toHaveLength(175);
+      const rebuildTargetMessageId = allMessageIds.at(-1)!;
+
+      await editHumanRoomMessage({
+        roomId: fixture.roomId,
+        messageId: rebuildTargetMessageId,
+        callerUserId: fixture.userId,
+        callerActorId: fixture.userActorId,
+        content: "edited evidence must publish despite oversized journal context",
+        expectedRevision: 0,
+        now: FIRST_EDIT_TIME,
+      });
+      expect(await prepareNextJournalRebuild({ db, now: REBUILD_TIME }))
+        .toBe(fixture.roomId);
+
+      const prompts: string[] = [];
+      let publishedDependencies:
+        | readonly import("@nautilo/reflection/durable").DurableModelExposureDependency[]
+        | undefined;
+      const adapter = createOrdinaryStenographerIntentAdapter({
+        db,
+        now: () => REBUILD_TIME,
+        createInvoker: () => (prompt) => {
+          prompts.push(prompt);
+          const invocation = prompts.length;
+          return Promise.resolve(JSON.stringify({
+            operations: invocation <= 34
+              ? Array.from({ length: 5 }, (_, index) => ({
+                  op: "append",
+                  kind: "fact",
+                  statement:
+                    `journal event ${(invocation - 1) * 5 + index + 1}: ${"x".repeat(460)}`,
+                  sourceMessageIds: ["M1"],
+                }))
+              : [{
+                  op: "append",
+                  kind: "fact",
+                  statement: "The edited evidence remains current.",
+                  sourceMessageIds: ["M1"],
+                }],
+          }));
+        },
+        publishExtraction: (input) => {
+          publishedDependencies = input.modelExposureDependencies;
+          return publisher.publishExtraction(input);
+        },
+      });
+      let outcome: Awaited<ReturnType<
+        Awaited<ReturnType<typeof adapter.prepareExtraction>>["publish"]
+      >> | undefined;
+      for (let pass = 0; pass < 40; pass += 1) {
+        const prepared = await adapter.prepareExtraction({
+          roomId: fixture.roomId,
+          lane: "rebuild",
+          modelId: "integration-stub",
+          now: REBUILD_TIME,
+          signal: new AbortController().signal,
+        });
+        const currentOutcome = await prepared.publish({ revalidationToken: 1 });
+        outcome = currentOutcome;
+        if ((await readState(fixture.roomId))?.rebuildRequestedAt === null) {
+          break;
+        }
+      }
+      const journalEvents = await db.select({
+        id: roomEvents.id,
+        sequence: roomEvents.sequence,
+        sourceMessageIds: roomEvents.sourceMessageIds,
+        projectionKind: roomEvents.projectionKind,
+        recordId: roomEvents.recordId,
+      }).from(roomEvents)
+        .where(eq(roomEvents.roomId, fixture.roomId))
+        .orderBy(roomEvents.sequence);
+      publishedRecordRefs.push(...journalEvents.flatMap((event) =>
+        typeof event.recordId === "string" ? [event.recordId] : []
+      ));
+
+      expect(outcome).toMatchObject({
+        status: "completed",
+        metrics: { operations: 1, eventsWritten: 1 },
+      });
+      expect(prompts).toHaveLength(35);
+      expect(Array.from(prompts.at(-1)!).length).toBeLessThanOrEqual(80_000);
+      expect(prompts.at(-1)).not.toContain("E1 | fact |");
+      expect(prompts.at(-1)).toContain("E170 | fact |");
+      const dependencyRefs = (publishedDependencies ?? []).map((dependency) =>
+        dependency.kind === "source"
+          ? dependency.logicalSourceRef
+          : dependency.recordRef
+      );
+      expect(dependencyRefs).not.toContain(
+        journalEvents[0]!.id,
+      );
+      expect(dependencyRefs).toContain(
+        journalEvents[169]!.id,
+      );
+      expect(await readState(fixture.roomId)).toMatchObject({
+        lastProcessedMessageId: rebuildTargetMessageId,
+        rebuildGeneration: 1,
+        rebuildRequestedAt: null,
+        rebuildTargetMessageId: null,
+        leaseToken: null,
+        leaseExpiresAt: null,
+      });
+      const finalEvent = journalEvents.at(-1);
+      expect(finalEvent).toMatchObject({
+        sequence: 171,
+        sourceMessageIds: [allMessageIds[170]!],
+        projectionKind: "native",
+      });
+      expect(typeof finalEvent?.recordId).toBe("string");
+    } finally {
+      const roomRecords = await db.select({
+        recordId: reflectionRecordPayloadRepresentations.recordId,
+      }).from(reflectionRecordPayloadRepresentations).where(sql`
+        convert_from(
+          ${reflectionRecordPayloadRepresentations.plaintextPayloadBytes},
+          'UTF8'
+        )::jsonb #>> '{anchors,0,anchorRef}' = ${fixture.roomId}
+      `);
+      const cleanupRecordRefs = [...new Set([
+        ...publishedRecordRefs,
+        ...roomRecords.map((record) => record.recordId),
+      ])];
+      if (cleanupRecordRefs.length > 0) {
+        await db.delete(reflectionRecordSemanticWork)
+          .where(inArray(
+            reflectionRecordSemanticWork.recordId,
+            cleanupRecordRefs,
+          ));
+        await db.update(reflectionRecords)
+          .set({ disposition: "purged" })
+          .where(inArray(reflectionRecords.recordId, cleanupRecordRefs));
+      }
       await cleanupFixture(fixture);
     }
   });
@@ -951,13 +1258,172 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
     }
   });
 
+  test("parks legacy high-attempt disabled-source windows without starving another Room", async () => {
+    const held = await makeFixture("disabled-source-high-attempt");
+    const healthy = await makeFixture("disabled-source-independent");
+    const now = new Date("2001-01-01T00:00:00.000Z");
+    try {
+      await initializeFixtureJournal(held);
+      await initializeFixtureJournal(healthy);
+      const original = await tryClaimRoom(db, held.roomId, now);
+      if (!original) throw new Error("expected legacy hold fixture claim");
+      await failExtraction({
+        claim: original,
+        errorCode: "input_authority_unavailable",
+        modelId: null,
+        db,
+        now,
+      });
+      await db.update(roomJournalBatches).set({
+        status: "failed",
+        attemptCount: 1_001,
+        errorCode: "input_authority_unavailable",
+        lastErrorAt: now,
+        lastErrorAttempt: 1_001,
+      }).where(eq(roomJournalBatches.id, original.batchId));
+      await db.update(roomJournalState).set({
+        leaseToken: null,
+        leaseExpiresAt: null,
+        extractionFailureCount: 1_001,
+        extractionRetryAfter: new Date("2001-01-02T00:00:00.000Z"),
+        lastExtractionErrorCode: "input_authority_unavailable",
+        lastExtractionErrorAt: now,
+        extractionScanProgress: null,
+        extractionAuthorizationWaitLane: null,
+        extractionAuthorizationWaitingSince: null,
+      }).where(eq(roomJournalState.roomId, held.roomId));
+      await db.update(users).set({ disabledAt: now })
+        .where(eq(users.id, held.userId));
+
+      for (let poll = 0; poll < 3; poll += 1) {
+        expect(await candidateRoomIds(db, now)).not.toContain(held.roomId);
+      }
+      expect((await tryClaimRoom(db, healthy.roomId, now))?.roomId)
+        .toBe(healthy.roomId);
+      const [unchanged] = await db.select({
+        attemptCount: roomJournalBatches.attemptCount,
+      }).from(roomJournalBatches).where(eq(roomJournalBatches.id, original.batchId));
+      expect(unchanged?.attemptCount).toBe(1_001);
+      expect(await db.select({ id: llmUsageEvents.id }).from(llmUsageEvents)
+        .where(eq(llmUsageEvents.roomId, held.roomId))).toEqual([]);
+
+      await db.update(users).set({ disabledAt: null })
+        .where(eq(users.id, held.userId));
+      expect(await candidateRoomIds(db, now)).not.toContain(held.roomId);
+      expect(await candidateRoomIds(
+        db,
+        new Date("2001-01-02T00:00:00.001Z"),
+      )).toContain(held.roomId);
+      const [stillUnchanged] = await db.select({
+        attemptCount: roomJournalBatches.attemptCount,
+      }).from(roomJournalBatches).where(eq(roomJournalBatches.id, original.batchId));
+      expect(stillUnchanged?.attemptCount).toBe(1_001);
+    } finally {
+      await db.delete(llmUsageEvents).where(eq(llmUsageEvents.roomId, held.roomId));
+      await db.update(users).set({ disabledAt: null })
+        .where(eq(users.id, held.userId));
+      await cleanupFixture(healthy);
+      await cleanupFixture(held);
+    }
+  });
+
+  test("scopes disabled-source holds to exact selected messages", async () => {
+    const fixture = await makeFixture("disabled-source-exact-scope");
+    const suffix = randomUUID();
+    const [historicalUser] = await db.insert(users).values({
+      name: "Historical disabled source",
+      email: `historical-disabled-${suffix}@integration.test`,
+      handle: `historical_disabled_${suffix.replaceAll("-", "").slice(0, 12)}`,
+    }).returning({ id: users.id });
+    if (!historicalUser) throw new Error("failed to create historical source owner");
+    const [historicalSession] = await db.insert(sessions).values({
+      threadId: `m230-historical-disabled:${suffix}`,
+      ownerId: historicalUser.id,
+      personaId: "owner",
+      roomId: fixture.roomId,
+      channel: "electron",
+    }).returning({ id: sessions.id });
+    if (!historicalSession) throw new Error("failed to create historical session");
+    let currentMessageId: number | null = null;
+    const now = new Date("2001-02-01T00:00:00.000Z");
+    try {
+      await initializeFixtureJournal(fixture);
+      const [historicalMessage] = await db.insert(sessionMessages).values({
+        sessionId: historicalSession.id,
+        role: "user",
+        content: "already processed disabled participant text",
+        fingerprint: `fp:v1:human:${randomUUID()}`,
+        createdAt: new Date("2000-01-01T08:01:30.000Z"),
+      }).returning({ id: sessionMessages.id });
+      if (!historicalMessage) throw new Error("failed to create historical message");
+      const [currentMessage] = await db.insert(sessionMessages).values({
+        sessionId: fixture.sessionId,
+        role: "user",
+        content: "selected current input",
+        fingerprint: `fp:v1:human:${randomUUID()}`,
+        createdAt: new Date("2000-01-01T08:02:00.000Z"),
+      }).returning({ id: sessionMessages.id });
+      if (!currentMessage) throw new Error("failed to create selected message");
+      currentMessageId = currentMessage.id;
+      await db.update(roomJournalState).set({
+        lastProcessedMessageId: historicalMessage.id,
+        extractionScanProgress: null,
+      }).where(eq(roomJournalState.roomId, fixture.roomId));
+      await db.update(users).set({ disabledAt: now }).where(inArray(users.id, [
+        fixture.userId,
+        historicalUser.id,
+      ]));
+
+      expect(await tryClaimRoom(db, fixture.roomId, now)).toBeNull();
+      expect(await candidateRoomIds(db, now)).not.toContain(fixture.roomId);
+      expect(await db.select({ id: roomJournalBatches.id }).from(roomJournalBatches)
+        .where(eq(roomJournalBatches.roomId, fixture.roomId))).toEqual([]);
+
+      await db.update(users).set({ disabledAt: null })
+        .where(eq(users.id, fixture.userId));
+      expect(await candidateRoomIds(db, now)).toContain(fixture.roomId);
+
+      await db.update(sessionMessages).set({ content: null })
+        .where(eq(sessionMessages.id, currentMessage.id));
+      expect(await tryClaimRoom(db, fixture.roomId, now)).toBeNull();
+      expect(await candidateRoomIds(db, now)).toContain(fixture.roomId);
+
+      await db.update(sessionMessages).set({ content: "changed selected input" })
+        .where(eq(sessionMessages.id, currentMessage.id));
+      await db.update(users).set({ disabledAt: now })
+        .where(eq(users.id, fixture.userId));
+      expect(await tryClaimRoom(db, fixture.roomId, now)).toBeNull();
+      expect(await candidateRoomIds(db, now)).not.toContain(fixture.roomId);
+      await db.delete(sessionMessages).where(eq(sessionMessages.id, currentMessage.id));
+      currentMessageId = null;
+      const afterDeletion = await queryStenographerAdminStatus({
+        now,
+        since: now,
+        until: now,
+        includeAuthorityHolds: true,
+      }, db);
+      expect(afterDeletion.disabledSourceOwnerRooms).toBe(0);
+    } finally {
+      await db.update(users).set({ disabledAt: null }).where(inArray(users.id, [
+        fixture.userId,
+        historicalUser.id,
+      ]));
+      if (currentMessageId !== null) {
+        await db.delete(sessionMessages).where(eq(sessionMessages.id, currentMessageId));
+      }
+      await db.delete(sessionMessages).where(eq(sessionMessages.sessionId, historicalSession.id));
+      await db.delete(sessions).where(eq(sessions.id, historicalSession.id));
+      await db.delete(users).where(eq(users.id, historicalUser.id));
+      await cleanupFixture(fixture);
+    }
+  });
+
   test("a rebuild preserves invalid-output replay proof across restored input authority", async () => {
     const fixture = await makeFixture("authority-retry");
     const invalidOutputTime = new Date("2000-01-01T09:00:30.000Z");
     const invalidOutputRetryTime = new Date("2000-01-01T09:00:45.000Z");
     const authorityFailureTime = new Date("2000-01-01T09:01:00.000Z");
     const beforeRetryTime = new Date("2000-01-01T09:01:29.999Z");
-    const retryTime = new Date("2000-01-01T09:01:30.000Z");
     const recentFailures = async (now: Date) =>
       (await queryStenographerAdminStatus({ now, since: REBUILD_TIME, until: now }, db)).recentFailures;
     try {
@@ -1036,30 +1502,67 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
         leaseToken: null,
         leaseExpiresAt: null,
         extractionFailureCount: 2,
-        extractionRetryAfter: retryTime,
+        extractionRetryAfter: null,
         lastExtractionErrorCode: "input_authority_unavailable",
+        extractionAuthorizationWaitLane: "rebuild",
+        extractionScanProgress: {
+          authorityHold: {
+            lane: "rebuild",
+            sources: [{
+              messageId: fixture.messageId,
+              sourceOwnerId: fixture.userId,
+            }],
+          },
+        },
       });
       const deferredFailures = await recentFailures(authorityFailureTime);
       expect(deferredFailures.map((failure) => failure.errorCode)).toEqual(["input_authority_unavailable", "invalid_output"]);
       expect(deferredFailures[0]).toMatchObject({ occurredAt: authorityFailureTime.toISOString(), attemptCount: 2 });
-
-      expect(
-        await prepareNextJournalRebuild({ db, now: beforeRetryTime }),
-      ).toBe(fixture.roomId);
-      expect(await claimJournalRebuildExtraction(fixture.roomId, {
-        db,
+      const heldStatus = await queryStenographerAdminStatus({
         now: beforeRetryTime,
-      })).toBeNull();
+        since: REBUILD_TIME,
+        until: beforeRetryTime,
+        includeAuthorityHolds: true,
+      }, db);
+      expect(heldStatus.disabledSourceOwnerRooms).toBe(1);
+      expect(heldStatus.current).toMatchObject({
+        dueRooms: 0,
+        retryingRooms: 0,
+        rebuildingRooms: 0,
+      });
+      expect(heldStatus.health).toBe("delayed");
+
+      for (let poll = 0; poll < 3; poll += 1) {
+        expect(
+          await prepareNextJournalRebuild({ db, now: beforeRetryTime }),
+        ).toBeNull();
+        expect(await claimJournalRebuildExtraction(fixture.roomId, {
+          db,
+          now: beforeRetryTime,
+        })).toBeNull();
+      }
+      const [heldBatch] = await db.select({
+        attemptCount: roomJournalBatches.attemptCount,
+      }).from(roomJournalBatches).where(eq(roomJournalBatches.id, claim!.batchId));
+      expect(heldBatch?.attemptCount).toBe(2);
 
       await db.update(users)
         .set({ disabledAt: null })
         .where(eq(users.id, fixture.userId));
+      const restoredStatus = await queryStenographerAdminStatus({
+        now: beforeRetryTime,
+        since: REBUILD_TIME,
+        until: beforeRetryTime,
+        includeAuthorityHolds: true,
+      }, db);
+      expect(restoredStatus.disabledSourceOwnerRooms).toBe(0);
+      expect(restoredStatus.current.rebuildingRooms).toBe(1);
       expect(
-        await prepareNextJournalRebuild({ db, now: retryTime }),
+        await prepareNextJournalRebuild({ db, now: beforeRetryTime }),
       ).toBe(fixture.roomId);
       const retry = await claimJournalRebuildExtraction(fixture.roomId, {
         db,
-        now: retryTime,
+        now: beforeRetryTime,
       });
       expect(retry).not.toBeNull();
       expect(retry?.batchId).toBe(claim?.batchId);

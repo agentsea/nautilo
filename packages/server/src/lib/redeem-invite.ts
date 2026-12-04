@@ -18,6 +18,7 @@ import {
   inviteRedemptions,
   serverAdmission,
   moderationAccessAllowedSql,
+  moderationBanAbsentSql,
   sql,
   invites,
   inviteTokenCondition,
@@ -33,6 +34,8 @@ import {
   groups,
   eq,
   ne,
+  or,
+  lt,
   and,
   asc,
   isNull,
@@ -1174,6 +1177,59 @@ export async function redeemInviteWithLogtoSub(
   }
 }
 
+type EnrollmentResumeCandidate = { inviteId: string; userId: string; handle: string };
+
+/** Look up the sole eligible redemption before a Human has an admitted session. */
+async function findEnrollmentResumeCandidate(
+  subject: string,
+  db: Pick<DirectDatabase, "select">,
+): Promise<EnrollmentResumeCandidate | null> {
+  const rows = await db.select({
+    inviteId: inviteRedemptions.inviteId,
+    userId: inviteRedemptions.userId,
+    handle: users.handle,
+  }).from(users)
+    .innerJoin(serverAdmission, eq(serverAdmission.userId, users.id))
+    .innerJoin(inviteRedemptions, eq(inviteRedemptions.userId, users.id))
+    .innerJoin(invites, eq(invites.id, inviteRedemptions.inviteId))
+    .where(and(
+      eq(users.externalId, subject),
+      isNull(users.server),
+      isNull(users.disabledAt),
+      eq(serverAdmission.admitted, false),
+      eq(serverAdmission.epoch, inviteRedemptions.boundAdmissionEpoch),
+      eq(inviteRedemptions.reviewState, "approved"),
+      isNull(inviteRedemptions.completedAt),
+      eq(invites.kind, "server"),
+      isNull(invites.revokedAt),
+      or(isNull(invites.expiresAt), sql`${invites.expiresAt} > statement_timestamp()`),
+      or(isNull(invites.maxUses), lt(invites.usedCount, invites.maxUses)),
+      moderationBanAbsentSql(sql`${users.id}`, sql`${invites.targetRoomId}`),
+    ))
+    // The second row is an ambiguity witness.
+    .limit(2);
+  const [candidate] = rows;
+  if (rows.length !== 1 || !candidate?.handle || !HANDLE_RE.test(candidate.handle)) return null;
+  return { ...candidate, handle: candidate.handle };
+}
+
+export async function lookupApprovedEnrollment(
+  subject: string,
+  db = getSharedDirectDb(),
+): Promise<{ inviteId: string; handle: string } | null> {
+  const candidate = await findEnrollmentResumeCandidate(subject, db);
+  return candidate && { inviteId: candidate.inviteId, handle: candidate.handle };
+}
+
+export async function completeApprovedEnrollment(
+  inviteId: string,
+  subject: string,
+  args: CompleteInviteProfileArgs,
+  deps: RedeemInviteSplitDeps,
+): Promise<CompleteInviteProfileResult> {
+  return completeBoundInviteProfile({ kind: "resume", inviteId }, subject, args, deps);
+}
+
 /**
  * M105/M260 — browser-mediated invite redemption, completion step.
  *
@@ -1195,68 +1251,91 @@ export async function completeInviteProfile(
   args: CompleteInviteProfileArgs,
   deps: RedeemInviteSplitDeps,
 ): Promise<CompleteInviteProfileResult> {
+  return completeBoundInviteProfile({ kind: "token", plaintextToken }, logtoSub, args, deps);
+}
+
+async function completeBoundInviteProfile(
+  authority: { kind: "token"; plaintextToken: string } | { kind: "resume"; inviteId: string },
+  logtoSub: string,
+  args: CompleteInviteProfileArgs,
+  deps: RedeemInviteSplitDeps,
+): Promise<CompleteInviteProfileResult> {
   let joinedExistingRoomId: string | undefined;
   const v = validateCompleteProfileArgs(args);
   if (v) {
     return { ok: false, httpStatus: 400, error: v, code: v };
   }
 
+  const db = deps.db ?? getSharedDirectDb();
+  const inviteCondition = authority.kind === "token"
+    ? inviteTokenCondition(authority.plaintextToken)
+    : eq(invites.id, authority.inviteId);
+  let inviteId: string;
+  let resumeUserId: string | undefined;
+  if (authority.kind === "resume") {
+    const candidate = await findEnrollmentResumeCandidate(logtoSub, db);
+    if (candidate?.inviteId !== authority.inviteId) {
+      return { ok: false, httpStatus: 404, error: "not_found", code: "not_found" };
+    }
+    inviteId = candidate.inviteId;
+    resumeUserId = candidate.userId;
+  } else {
+    const [inviteRow] = await db
+      .select()
+      .from(invites)
+      .where(inviteCondition)
+      .limit(1);
+    if (!inviteRow) {
+      return { ok: false, httpStatus: 404, error: "not_found", code: "not_found" };
+    }
+    const [userRow] = await db
+      .select({
+        id: users.id,
+        handle: users.handle,
+        externalId: users.externalId,
+      })
+      .from(users)
+      .where(eq(users.externalId, logtoSub))
+      .limit(1);
+    if (!userRow) {
+      return {
+        ok: false,
+        httpStatus: 409,
+        error: "not_bound",
+        code: "not_bound",
+      };
+    }
+    const [redemptionRow] = await db
+      .select({ completedAt: inviteRedemptions.completedAt, boundAdmissionEpoch: inviteRedemptions.boundAdmissionEpoch, completionAdmissionEpoch: inviteRedemptions.completionAdmissionEpoch })
+      .from(inviteRedemptions)
+      .where(
+        and(
+          eq(inviteRedemptions.inviteId, inviteRow.id),
+          eq(inviteRedemptions.userId, userRow.id),
+        ),
+      )
+      .limit(1);
+    if (!redemptionRow) {
+      return { ok: false, httpStatus: 409, error: "not_bound", code: "not_bound" };
+    }
+    const [actorRow] = await db
+      .select({ id: actors.id })
+      .from(actors)
+      .where(and(eq(actors.ownerId, userRow.id), eq(actors.kind, "user")))
+      .limit(1);
+    if (!actorRow) {
+      return {
+        ok: false,
+        httpStatus: 500,
+        error: "user_actor_invariant",
+        code: "user_actor_invariant",
+      };
+    }
 
-  const probeDb = deps.db ?? getSharedDirectDb();
-  const [inviteRow] = await probeDb
-    .select()
-    .from(invites)
-    .where(inviteTokenCondition(plaintextToken))
-    .limit(1);
-  if (!inviteRow) {
-    return { ok: false, httpStatus: 404, error: "not_found", code: "not_found" };
-  }
-  const [userRow] = await probeDb
-    .select({
-      id: users.id,
-      handle: users.handle,
-      externalId: users.externalId,
-    })
-    .from(users)
-    .where(eq(users.externalId, logtoSub))
-    .limit(1);
-  if (!userRow) {
-    return {
-      ok: false,
-      httpStatus: 409,
-      error: "not_bound",
-      code: "not_bound",
-    };
-  }
-  const [redemptionRow] = await probeDb
-    .select({ completedAt: inviteRedemptions.completedAt, boundAdmissionEpoch: inviteRedemptions.boundAdmissionEpoch, completionAdmissionEpoch: inviteRedemptions.completionAdmissionEpoch })
-    .from(inviteRedemptions)
-    .where(
-      and(
-        eq(inviteRedemptions.inviteId, inviteRow.id),
-        eq(inviteRedemptions.userId, userRow.id),
-      ),
-    )
-    .limit(1);
-  if (!redemptionRow) {
-    return { ok: false, httpStatus: 409, error: "not_bound", code: "not_bound" };
-  }
-  const [actorRow] = await probeDb
-    .select({ id: actors.id })
-    .from(actors)
-    .where(and(eq(actors.ownerId, userRow.id), eq(actors.kind, "user")))
-    .limit(1);
-  if (!actorRow) {
-    return {
-      ok: false,
-      httpStatus: 500,
-      error: "user_actor_invariant",
-      code: "user_actor_invariant",
-    };
-  }
-
-  if (inviteRow.revokedAt && redemptionRow.completedAt === null) {
-    return { ok: false, httpStatus: 410, error: "revoked", code: "revoked" };
+    if (inviteRow.revokedAt && redemptionRow.completedAt === null) {
+      return { ok: false, httpStatus: 410, error: "revoked", code: "revoked" };
+    }
+    inviteId = inviteRow.id;
   }
 
   // M107 Phase 2c: handle is set at bind time. complete-profile no
@@ -1264,13 +1343,12 @@ export async function completeInviteProfile(
   // compat 409 `handle_mismatch` against the body if needed. The transaction
   // below still asserts the post-bind invariant before using the handle.
 
-  const db = deps.db ?? getSharedDirectDb();
   try {
     const outcome = await db.transaction(async (tx) => {
       const [locked] = await tx
         .select()
         .from(invites)
-        .where(inviteTokenCondition(plaintextToken))
+        .where(inviteCondition)
         .for("update")
         .limit(1);
       if (!locked) throw new RedeemAbort(404, "not_found");
@@ -1280,7 +1358,19 @@ export async function completeInviteProfile(
         .where(eq(users.externalId, logtoSub))
         .for("update")
         .limit(1);
-      if (!user) throw new RedeemAbort(409, "not_bound");
+      if (!user) {
+        if (authority.kind === "resume") throw new RedeemAbort(404, "not_found");
+        throw new RedeemAbort(409, "not_bound");
+      }
+
+      if (authority.kind === "resume") {
+        // Approval, binding, and sanction writers share the Human/Invite
+        // locks. Recheck under those locks before publishing anything.
+        const candidate = await findEnrollmentResumeCandidate(logtoSub, tx);
+        if (candidate?.inviteId !== locked.id || candidate.userId !== user.id || candidate.userId !== resumeUserId) {
+          throw new RedeemAbort(404, "not_found");
+        }
+      }
 
       const [actor] = await tx
         .select({ id: actors.id })
@@ -1547,7 +1637,7 @@ export async function completeInviteProfile(
     });
 
     if (joinedExistingRoomId && !outcome.isIdempotent) {
-      await emitCompletedInviteMembership(deps, inviteRow.id, joinedExistingRoomId, outcome.newUserId, outcome.newActorId);
+      await emitCompletedInviteMembership(deps, inviteId, joinedExistingRoomId, outcome.newUserId, outcome.newActorId);
     }
 
     if (outcome.isClaim) {

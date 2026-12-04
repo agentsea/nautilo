@@ -875,7 +875,7 @@ function capabilityServiceAttemptRunner(
   operation: "search" | "extract",
 ) {
   return async <T>(callback: (input: { apiKey: string; recordProviderCost: ProviderCostRecorder }) => Promise<T>): Promise<T> => {
-    const service = await capability.openService("tavily");
+    const service = await (capability.openInlineTavily?.() ?? capability.openService("tavily"));
     return service.runAttempt(async ({ apiKey, usageFunding }) => {
       const attemptRecorder = await beginToolProviderCostAttempt(context,
         { provider: "tavily", operation, usageFunding });
@@ -1060,6 +1060,22 @@ Returns: A concise synthesis, cited sources, and bounded source-reading coverage
         excludeDomains: effectiveExcludeDomains,
       });
 
+      const synthesisAdmission = capabilityFunding && await runStage("synthesis_admission", async () => {
+        const selection = await capabilityFunding.resolveModel("webSearchSynthesis",
+          config.nautilo_web_search_model || undefined);
+        const admitted = await capabilityFunding.openModel(selection.modelId, "research");
+        if (admitted.fundingSession.workload !== "research"
+          && !admitted.fundingSession.capabilityFunding) {
+          throw new Error("Web search synthesis funding session has the wrong workload.");
+        }
+        return {
+          humanUserId: capabilityFunding.humanUserId,
+          modelId: selection.modelId,
+          fundingSession: admitted.fundingSession,
+        };
+      });
+      controller.signal.throwIfAborted();
+
       const createSearchFetcher = dependencies.createSearchFetcher ?? buildSearchFetcher;
       const searchAttempt = capabilityFunding
         ? capabilityServiceAttemptRunner(capabilityFunding, context, "search")
@@ -1182,22 +1198,15 @@ Returns: A concise synthesis, cited sources, and bounded source-reading coverage
       );
       const response = await runStage("synthesis", async () => {
         const messages = [new HumanMessage(synthesisPrompt)];
-        if (capabilityFunding) {
-          const selection = await capabilityFunding.resolveModel("webSearchSynthesis",
-            config.nautilo_web_search_model || undefined);
-          const admitted = await capabilityFunding.openModel(selection.modelId, "research");
-          if (admitted.fundingSession.workload !== "research"
-            && !admitted.fundingSession.capabilityFunding) {
-            throw new Error("Web search synthesis funding session has the wrong workload.");
-          }
+        if (synthesisAdmission) {
           const result = await runWithUsageContext(webSearchSynthesisUsageContext(context, humanUserId), () =>
-            (dependencies.invokeChatModelWithFallback ?? invokeChatModelWithFallback)(messages, [], selection.modelId,
-              capabilityFunding.humanUserId,
+            (dependencies.invokeChatModelWithFallback ?? invokeChatModelWithFallback)(messages, [], synthesisAdmission.modelId,
+              synthesisAdmission.humanUserId,
               typeof context?.["agentId"] === "string" ? context["agentId"] : null,
               null,
               { callbacks: [], signal: controller.signal },
-              { fundingHumanUserId: capabilityFunding.humanUserId,
-                fundingSession: admitted.fundingSession, reasoningOutput: false,
+              { fundingHumanUserId: synthesisAdmission.humanUserId,
+                fundingSession: synthesisAdmission.fundingSession, reasoningOutput: false,
                 ...(context?.["confidential"] === true ? { confidential: true } : {}),
                 modelFallbackMode: "none", sameModelRetryMode: "none", isolatedProgress: true }));
           return result.response;

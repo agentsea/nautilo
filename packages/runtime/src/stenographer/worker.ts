@@ -107,6 +107,7 @@ export class StenographerWorker {
   private inFlight: Promise<void> | null = null;
   private stopped = true;
   private activeController: AbortController | null = null;
+  private nextServiceStage = 0;
   private readonly logger: NonNullable<StenographerWorkerDeps["logger"]>;
 
   constructor(
@@ -175,61 +176,81 @@ export class StenographerWorker {
         await this.runIntent("next-output-repair", "output-repair",
           attempt => this.deps.operations.runNextOutputRepair!({now, attempt}), controller.signal);
       }
-      const rebuild = await this.runIntent(
-        "next-rebuild",
-        "rebuild",
-        (attempt) => this.deps.operations.runNextRebuild({ now, attempt }),
-        controller.signal,
-      );
-      if (rebuild.status === "prepared_rebuild") {
-        const extraction = await this.runIntent(
-          rebuild.roomId,
-          "rebuild",
-          (attempt) => this.deps.operations.runExtraction({
-            roomId: rebuild.roomId,
-            lane: "rebuild",
-            modelId: this.deps.resolveModelId(),
-            now,
-            attempt,
-          }),
-          controller.signal,
-        );
-        if (extraction.processed && extraction.status !== "waiting") return;
-      } else if (rebuild.processed && rebuild.status !== "waiting") return;
-
-      if (await this.runExtractionLane("live", now, controller.signal)) return;
-
-      await this.candidates.initializeHistorical({ now });
-      if (
-        await this.runExtractionLane("historical", now, controller.signal)
-        || this.stopped
-      ) return;
-
-      const conversion = await this.runIntent(
-        "legacy-conversion",
-        "conversion",
-        (attempt) => this.deps.operations.runLegacyConversion({ now, attempt }),
-        controller.signal,
-      );
-      if (conversion.processed && conversion.status !== "waiting") return;
-
-      for (const roomId of await this.candidates.compaction({ now })) {
-        const result = await this.runIntent(
-          roomId,
-          "compaction",
-          (attempt) => this.deps.operations.runCompaction({
-            roomId,
-            modelId: this.deps.resolveModelId(),
-            now,
-            attempt,
-          }),
-          controller.signal,
-        );
-        if (result.processed && result.status !== "waiting") return;
+      const stages = [
+        () => this.runRebuild(now, controller.signal),
+        () => this.runExtractionLane("live", now, controller.signal),
+        async () => {
+          await this.candidates.initializeHistorical({ now });
+          return this.runExtractionLane("historical", now, controller.signal);
+        },
+        () => this.runConversion(now, controller.signal),
+        () => this.runCompaction(now, controller.signal),
+      ] as const;
+      const startingStage = this.nextServiceStage % stages.length;
+      for (let offset = 0; offset < stages.length; offset += 1) {
+        const stage = (startingStage + offset) % stages.length;
+        if (await stages[stage]!()) {
+          this.nextServiceStage = (stage + 1) % stages.length;
+          return;
+        }
+        if (this.stopped) return;
       }
     } finally {
       if (this.activeController === controller) this.activeController = null;
     }
+  }
+
+  private async runRebuild(now: Date, signal: AbortSignal): Promise<boolean> {
+    const rebuild = await this.runIntent(
+      "next-rebuild",
+      "rebuild",
+      (attempt) => this.deps.operations.runNextRebuild({ now, attempt }),
+      signal,
+    );
+    if (rebuild.status === "prepared_rebuild") {
+      const extraction = await this.runIntent(
+        rebuild.roomId,
+        "rebuild",
+        (attempt) => this.deps.operations.runExtraction({
+          roomId: rebuild.roomId,
+          lane: "rebuild",
+          modelId: this.deps.resolveModelId(),
+          now,
+          attempt,
+        }),
+        signal,
+      );
+      return extraction.processed && extraction.status !== "waiting";
+    }
+    return rebuild.processed && rebuild.status !== "waiting";
+  }
+
+  private async runConversion(now: Date, signal: AbortSignal): Promise<boolean> {
+    const conversion = await this.runIntent(
+      "legacy-conversion",
+      "conversion",
+      (attempt) => this.deps.operations.runLegacyConversion({ now, attempt }),
+      signal,
+    );
+    return conversion.processed && conversion.status !== "waiting";
+  }
+
+  private async runCompaction(now: Date, signal: AbortSignal): Promise<boolean> {
+    for (const roomId of await this.candidates.compaction({ now })) {
+      const result = await this.runIntent(
+        roomId,
+        "compaction",
+        (attempt) => this.deps.operations.runCompaction({
+          roomId,
+          modelId: this.deps.resolveModelId(),
+          now,
+          attempt,
+        }),
+        signal,
+      );
+      if (result.processed && result.status !== "waiting") return true;
+    }
+    return false;
   }
 
   private async runExtractionLane(

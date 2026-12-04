@@ -76,6 +76,7 @@ import {
   type createContentAccessCoordinator,
 } from "@nautilo/trust";
 import {
+  writeMemoryAuditEventOnce,
   writeSecurityAuditEvent,
   type MemoryDeleteAuditEvent,
   type MemoryEditAuditEvent,
@@ -344,7 +345,7 @@ function wireMemoryAuditSink(): void {
   const auditLogPath = MEMORY_AUDIT_LOG_PATH;
   setMemoryAuditSink((evt) => {
     const common = {
-      ts: new Date().toISOString(),
+      ts: evt.occurredAt ?? new Date().toISOString(),
       actorId: evt.actorId,
       ip: evt.ip.length > 0 ? evt.ip : "unknown",
       userAgent: evt.userAgent,
@@ -362,14 +363,16 @@ function wireMemoryAuditSink(): void {
           action: evt.action ?? "unknown",
           ...common,
         } satisfies MemoryEditAuditEvent;
-        writeSecurityAuditEvent(auditLogPath, row);
+        if (evt.operationId && evt.ambiguousRedelivery) writeMemoryAuditEventOnce(auditLogPath, { ...row, operationId: evt.operationId });
+        else writeSecurityAuditEvent(auditLogPath, row);
       } else {
         const row = {
           kind: "memory.delete" as const,
           mode: evt.mode ?? "archive",
           ...common,
         } satisfies MemoryDeleteAuditEvent;
-        writeSecurityAuditEvent(auditLogPath, row);
+        if (evt.operationId && evt.ambiguousRedelivery) writeMemoryAuditEventOnce(auditLogPath, { ...row, operationId: evt.operationId });
+        else writeSecurityAuditEvent(auditLogPath, row);
       }
     } catch (err) {
       // Durable receipt recovery must not acknowledge an audit that was not written.

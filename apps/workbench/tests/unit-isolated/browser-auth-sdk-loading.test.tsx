@@ -2,6 +2,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, mock, test } from "
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { Window } from "happy-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
+import { fireEvent } from "@testing-library/react";
+import { ApiError, type ResumableEnrollment } from "@nautilo/api-client/browser";
 
 import type { AuthAPI } from "../../src/hooks/use-auth";
 
@@ -9,15 +12,19 @@ const BEARER = "browser-bearer";
 const priorGlobals: Record<string, unknown> = {};
 let happyWindow: Window;
 let root: Root | null = null;
+let rootHost: HTMLElement | null = null;
 let AuthProvider: (props: { children: ReactNode }) => ReactNode;
 let useAuth: () => AuthAPI;
+let EnrollmentResumeGate: (props: { children: ReactNode }) => ReactNode;
 let observedAuth: AuthAPI | null = null;
+let viewerAdmitted = true;
 let apiToken: string | null = null;
 let credentialGeneration = 0;
 let sdkAccessTokenCalls = 0;
 let sdkClaimsCalls = 0;
 let sdkSignOutCalls = 0;
 let sdkBearer: string | null = BEARER;
+let sdkSubject = "logto:alice";
 let sdkSignOutClearsBearer = true;
 let resolveSdkSignOut: (() => void) | null = null;
 let readBearerDuringTeardown = false;
@@ -43,11 +50,20 @@ const sdkState = {
   },
   getIdTokenClaims: async () => {
     sdkClaimsCalls += 1;
-    return { sub: "logto:alice", name: "Alice" };
+    return { sub: sdkSubject, name: "Current account" };
   },
 };
 
+const findEnrollment = mock(async (_bearer: string): Promise<ResumableEnrollment | null> => null);
+const finishEnrollment = mock(async (_bearer: string, _input: { inviteId: string; displayName: string; pin: string }) => ({
+  ok: true as const,
+  recoveryCodes: ["one-time-recovery-code"],
+  landingRoomId: "enrolled-room",
+}));
+
 const apiClient = {
+  getResumableEnrollment: findEnrollment,
+  completeResumedEnrollment: finishEnrollment,
   getToken: () => apiToken,
   getCredentialGeneration: () => credentialGeneration,
   setToken: (token: string | null) => {
@@ -69,8 +85,8 @@ const apiClient = {
     status: 200 as const,
     etag: "viewer-v1",
     body: {
-      sessionUserId: "user-alice",
-      sessionActorId: "actor-alice",
+      sessionUserId: viewerAdmitted ? "user-alice" : null,
+      sessionActorId: viewerAdmitted ? "actor-alice" : null,
       userIdentity: "alice@example.test",
       handle: "alice",
       displayName: "Alice",
@@ -88,6 +104,10 @@ const apiClient = {
 function Probe() {
   observedAuth = useAuth();
   return <div data-actor={observedAuth.viewer.sessionActorId ?? "guest"} />;
+}
+
+function WorkspaceProbe() {
+  return <div data-workspace-path={useLocation().pathname} />;
 }
 
 async function flush(): Promise<void> {
@@ -108,14 +128,26 @@ async function waitFor(assertion: () => void): Promise<void> {
   throw failure;
 }
 
-async function renderProvider(): Promise<void> {
-  const host = happyWindow.document.createElement("div");
-  happyWindow.document.body.replaceChildren(host);
-  root ??= createRoot(host);
+async function renderProvider(enrollmentGate = false): Promise<HTMLElement> {
+  if (!rootHost) {
+    rootHost = happyWindow.document.createElement("div") as unknown as HTMLElement;
+    happyWindow.document.body.replaceChildren(rootHost);
+    root = createRoot(rootHost);
+  }
   await act(async () => {
-    root?.render(<AuthProvider><Probe /></AuthProvider>);
+    root?.render(
+      <AuthProvider>
+        <Probe />
+        {enrollmentGate && (
+          <MemoryRouter>
+            <EnrollmentResumeGate><WorkspaceProbe /></EnrollmentResumeGate>
+          </MemoryRouter>
+        )}
+      </AuthProvider>,
+    );
     await flush();
   });
+  return rootHost;
 }
 
 beforeAll(async () => {
@@ -156,6 +188,7 @@ beforeAll(async () => {
   const auth = await import("../../src/hooks/use-auth");
   AuthProvider = auth.AuthProvider;
   useAuth = auth.useAuth;
+  ({ EnrollmentResumeGate } = await import("../../src/routes/enrollment-resume-gate"));
 });
 
 beforeEach(() => {
@@ -165,6 +198,7 @@ beforeEach(() => {
   sdkClaimsCalls = 0;
   sdkSignOutCalls = 0;
   sdkBearer = BEARER;
+  sdkSubject = "logto:alice";
   sdkSignOutClearsBearer = true;
   resolveSdkSignOut = null;
   readBearerDuringTeardown = false;
@@ -172,7 +206,12 @@ beforeEach(() => {
   apiToken = null;
   credentialGeneration = 0;
   observedAuth = null;
+  viewerAdmitted = true;
+  findEnrollment.mockReset();
+  findEnrollment.mockImplementation(async () => null);
+  finishEnrollment.mockClear();
   happyWindow.localStorage.clear();
+  happyWindow.sessionStorage.clear();
 });
 
 afterEach(async () => {
@@ -182,6 +221,7 @@ afterEach(async () => {
     await act(async () => root?.unmount());
     root = null;
   }
+  rootHost = null;
   happyWindow.document.body.replaceChildren();
 });
 
@@ -200,6 +240,7 @@ test("an authenticated SDK busy state keeps the same bearer and viewer identity"
   await waitFor(() => {
     expect(observedAuth?.viewer.sessionActorId).toBe("actor-alice");
   });
+  expect(findEnrollment).not.toHaveBeenCalled();
   const initialCredentialGeneration = observedAuth!.credentialGeneration;
   const initialViewerGeneration = observedAuth!.viewerGeneration;
   const accessCallsBeforeBusy = sdkAccessTokenCalls;
@@ -295,4 +336,214 @@ test("a swallowed sign-out failure releases the bearer fence for retry", async (
   });
   expect(recoveredBearer).toBe(BEARER);
   expect(sdkAccessTokenCalls).toBe(accessCallsAfterSignOut + 1);
+});
+
+async function submitEnrollmentProfile(host: HTMLElement): Promise<void> {
+  const { default: userEvent } = await import("@testing-library/user-event");
+  const user = userEvent.setup({ document: happyWindow.document as unknown as Document });
+  await user.type(host.querySelector("#invite-display-name")!, "Alice");
+  await user.type(host.querySelector("#invite-pin")!, "847291");
+  await user.type(host.querySelector("#invite-pin2")!, "847291");
+  await act(async () => {
+    fireEvent.submit(host.querySelector("form")!);
+  });
+}
+
+test("ordinary sign-in resumes approved setup without an invite handoff", async () => {
+  viewerAdmitted = false;
+  findEnrollment.mockResolvedValue({ inviteId: "approved-invite", handle: "alice" });
+  finishEnrollment.mockImplementationOnce(async () => {
+    viewerAdmitted = true;
+    return {
+      ok: true,
+      recoveryCodes: ["one-time-recovery-code"],
+      landingRoomId: "enrolled-room",
+    };
+  });
+
+  const host = await renderProvider(true);
+  await waitFor(() => {
+    expect(host.textContent).toContain("Finish your profile");
+    expect(host.textContent).toContain("Signed in as alice.");
+  });
+  expect(findEnrollment).toHaveBeenCalledWith(BEARER);
+  expect(sdkSignOutCalls).toBe(0);
+  expect(host.querySelector("[data-workspace-path]")).toBeNull();
+
+  await submitEnrollmentProfile(host);
+  await waitFor(() => {
+    expect(observedAuth?.viewer.sessionActorId).toBe("actor-alice");
+    expect(host.textContent).toContain("one-time-recovery-code");
+  });
+  expect(finishEnrollment).toHaveBeenCalledWith(BEARER, {
+    inviteId: "approved-invite",
+    displayName: "Alice",
+    pin: "847291",
+  });
+  expect(findEnrollment).toHaveBeenCalledTimes(1);
+
+  sdkBearer = "refreshed-alice-bearer";
+  await act(async () => observedAuth?.refreshViewer());
+  expect(host.textContent).toContain("one-time-recovery-code");
+
+  await act(async () => {
+    fireEvent.click(Array.from(host.querySelectorAll("button")).find(
+      (button) => button.textContent === "Continue",
+    )!);
+  });
+  expect(host.querySelector('[data-workspace-path="/rooms/enrolled-room"]')).not.toBeNull();
+  expect(host.textContent).not.toContain("one-time-recovery-code");
+});
+
+test("ineligible stale sessions retain automatic sign-out", async () => {
+  viewerAdmitted = false;
+  await renderProvider();
+  await waitFor(() => expect(sdkSignOutCalls).toBe(1));
+  expect(findEnrollment).toHaveBeenCalledWith(BEARER);
+  expect(observedAuth?.resumableEnrollment).toBeNull();
+});
+
+test("a failed resume lookup keeps the session available for retry", async () => {
+  await renderProvider();
+  await waitFor(() => expect(observedAuth?.viewer.sessionActorId).toBe("actor-alice"));
+  sdkBearer = "different-account-bearer";
+  viewerAdmitted = false;
+  findEnrollment.mockRejectedValue(new Error("network unavailable"));
+  await act(async () => observedAuth?.refreshViewer());
+  expect(findEnrollment).toHaveBeenCalledWith("different-account-bearer");
+  expect(sdkSignOutCalls).toBe(0);
+  expect(observedAuth?.viewer.sessionActorId).toBeNull();
+
+  const enrollment = { inviteId: "approved-invite", handle: "alice" };
+  findEnrollment.mockResolvedValue(enrollment);
+  await act(async () => observedAuth?.refreshViewer());
+  expect(observedAuth?.resumableEnrollment).toMatchObject(enrollment);
+  expect(sdkSignOutCalls).toBe(0);
+});
+
+test.each(["pending", "shown"] as const)("switching accounts discards %s recovery codes", async (phase) => {
+  viewerAdmitted = false;
+  findEnrollment.mockResolvedValue({ inviteId: "approved-invite", handle: "alice" });
+  const reply = { ok: true as const, recoveryCodes: ["alice-private-code"], landingRoomId: "alice-room" };
+  let releaseReply!: (value: typeof reply) => void;
+  finishEnrollment.mockImplementationOnce(() => new Promise((resolve) => {
+    releaseReply = resolve;
+  }));
+
+  const host = await renderProvider(true);
+  await waitFor(() => expect(host.textContent).toContain("Finish your profile"));
+  await submitEnrollmentProfile(host);
+  expect(finishEnrollment).toHaveBeenCalledTimes(1);
+
+  if (phase === "shown") {
+    viewerAdmitted = true;
+    await act(async () => { releaseReply(reply); });
+    await waitFor(() => expect(host.textContent).toContain("alice-private-code"));
+  }
+
+  sdkState.isAuthenticated = false;
+  sdkBearer = null;
+  await renderProvider(true);
+  await waitFor(() => expect(observedAuth?.session.state).toBe("signed-out"));
+
+  sdkState.isAuthenticated = true;
+  sdkBearer = "bob-bearer";
+  sdkSubject = "logto:bob";
+  viewerAdmitted = false;
+  findEnrollment.mockResolvedValue({ inviteId: "bob-invite", handle: "bob" });
+  await renderProvider(true);
+  await waitFor(() => expect(host.textContent).toContain("Signed in as bob."));
+
+  if (phase === "pending") {
+    await act(async () => { releaseReply(reply); });
+  }
+
+  expect(host.textContent).not.toContain("alice-private-code");
+  expect(host.querySelector<HTMLInputElement>("#invite-display-name")?.value).toBe("");
+  expect(host.querySelector<HTMLInputElement>("#invite-pin")?.value).toBe("");
+  expect(host.textContent).not.toContain("Setting up your account");
+});
+
+test("profile submission rechecks enrollment ownership after acquiring a different bearer", async () => {
+  viewerAdmitted = false;
+  findEnrollment.mockImplementation(async (bearer) => ({
+    inviteId: "shared-invite",
+    handle: bearer === BEARER ? "alice" : "bob",
+  }));
+  const host = await renderProvider(true);
+  await waitFor(() => expect(host.textContent).toContain("Signed in as alice."));
+
+  sdkBearer = "bob-bearer";
+  await submitEnrollmentProfile(host);
+
+  await waitFor(() => expect(findEnrollment).toHaveBeenCalledWith("bob-bearer"));
+  expect(finishEnrollment).not.toHaveBeenCalled();
+});
+
+test.each(["withdrawn", "replaced"] as const)("a %s enrollment is rediscovered after a definitive completion denial", async (change) => {
+  viewerAdmitted = false;
+  findEnrollment.mockResolvedValue({ inviteId: "old-invite", handle: "alice" });
+  finishEnrollment.mockImplementationOnce(async () => {
+    findEnrollment.mockResolvedValue(change === "withdrawn" ? null : { inviteId: "new-invite", handle: "alice" });
+    throw new ApiError(404, "not_found");
+  });
+  const host = await renderProvider(true);
+  await waitFor(() => expect(host.textContent).toContain("Finish your profile"));
+
+  await submitEnrollmentProfile(host);
+
+  await waitFor(() => {
+    expect(observedAuth?.resumableEnrollment?.inviteId ?? null).toBe(change === "withdrawn" ? null : "new-invite");
+  });
+  expect(findEnrollment).toHaveBeenCalledTimes(2);
+  expect(finishEnrollment).toHaveBeenCalledTimes(1);
+
+  if (change === "withdrawn") {
+    expect(host.querySelector("form")).toBeNull();
+  } else {
+    expect(host.querySelector<HTMLInputElement>("#invite-display-name")?.value).toBe("");
+    await submitEnrollmentProfile(host);
+    expect(finishEnrollment).toHaveBeenLastCalledWith(BEARER, {
+      inviteId: "new-invite",
+      displayName: "Alice",
+      pin: "847291",
+    });
+  }
+});
+
+test("a previous account's profile is hidden during discovery for a different bearer", async () => {
+  viewerAdmitted = false;
+  findEnrollment.mockResolvedValue({ inviteId: "shared-invite", handle: "alice" });
+  const host = await renderProvider(true);
+  await waitFor(() => expect(host.textContent).toContain("Signed in as alice."));
+
+  let releaseLookup!: (candidate: ResumableEnrollment) => void;
+  findEnrollment.mockImplementation(() => new Promise((resolve) => {
+    releaseLookup = resolve;
+  }));
+  sdkBearer = "bob-bearer";
+  await act(async () => { void observedAuth?.refreshViewer(); });
+  await waitFor(() => expect(findEnrollment).toHaveBeenCalledWith("bob-bearer"));
+  expect(host.textContent).not.toContain("Signed in as alice.");
+  expect(host.querySelector("form")).toBeNull();
+
+  await act(async () => { releaseLookup({ inviteId: "shared-invite", handle: "bob" }); });
+  await waitFor(() => expect(host.textContent).toContain("Signed in as bob."));
+});
+
+test("a transient completion failure leaves the confirmed profile available to retry", async () => {
+  viewerAdmitted = false;
+  findEnrollment.mockResolvedValue({ inviteId: "approved-invite", handle: "alice" });
+  finishEnrollment.mockRejectedValueOnce(new ApiError(503, "unavailable"));
+  const host = await renderProvider(true);
+  await waitFor(() => expect(host.textContent).toContain("Finish your profile"));
+
+  await submitEnrollmentProfile(host);
+  await waitFor(() => expect(host.querySelector('[role="alert"]')?.textContent).toContain("Please try again"));
+
+  expect(findEnrollment).toHaveBeenCalledTimes(1);
+  expect(host.querySelector<HTMLInputElement>("#invite-display-name")?.value).toBe("Alice");
+  await act(async () => { fireEvent.submit(host.querySelector("form")!); });
+  expect(finishEnrollment).toHaveBeenCalledTimes(2);
+  expect(host.textContent).toContain("one-time-recovery-code");
 });

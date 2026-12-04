@@ -1,9 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { runWithUsageContext } from "@nautilo/agent";
 import {
   actors,
   agents,
   and,
+  beginServiceLlmAttempt,
   createDirectDb,
   ensureDatabase,
   eq,
@@ -15,6 +17,7 @@ import {
   reflectionRecordPayloadRepresentations,
   reflectionRecordPublications,
   reflectionRecords,
+  roomEventRollups,
   roomEvents,
   roomJournalBatches,
   roomJournalModelRecoveries,
@@ -24,11 +27,15 @@ import {
   serverAdmission,
   sessionMessages,
   sessions,
+  settleServiceLlmAttempt,
   sql,
   users,
 } from "@nautilo/db";
 import { bootstrapTestDbInstance } from "@nautilo/db/testing";
-import type { DurableRecordEnvelope } from "@nautilo/reflection/durable";
+import type {
+  DurableModelExposureDependency,
+  DurableRecordEnvelope,
+} from "@nautilo/reflection/durable";
 import {
   encodeDurableRecordEnvelope,
   type PersonalMemoryEvidence,
@@ -48,6 +55,8 @@ import {
   failCompaction,
   failExtraction,
   historicalCandidateRoomIds,
+  REFLECTION_SEMANTIC_RUNTIME_POLICY_V1,
+  resolveCurrentOrdinaryExtractionCoordinates,
   resolveCurrentOrdinaryCompactionCoordinates,
   tryClaimCompactionRoom,
   tryClaimRoom,
@@ -55,10 +64,12 @@ import {
   type ExtractionClaim,
 } from "@nautilo/runtime";
 import { createStenographerMemoryFunding } from "../../src/lib/stenographer-memory-funding";
+import { personalMemoryOperationInputCommitment } from "../../src/lib/personal-memory-operation";
 import {
   classifyCurrentJournalRecoveryInputs,
   createPersonalMemoryEvidencePort,
   readCurrentOrdinaryMemoryEvidenceRecordWith,
+  readRetiredJournalMemoryEvidenceRecordWith,
 } from "../../src/lib/personal-memory-evidence-port";
 import { requestManualJournalRecovery } from "../../src/lib/request-manual-journal-recovery";
 
@@ -81,6 +92,9 @@ const TEST_EXTRACTOR_VERSION = "journal-recovery-fixture-v1";
 const BASE = new Date(Date.now() - 4 * 60_000);
 const MODEL = "fixture:journal-service";
 const RECOVERY_MODEL = "fixture:journal-recovery-service";
+const COMMITMENT_KEY = new Uint8Array(32).fill(29);
+const LEGACY_OVERSIZED_EVIDENCE =
+  `legacy oversized extraction boundary ${"x".repeat(16_000)}`;
 
 beforeAll(async () => {
   bootstrapTestDbInstance();
@@ -176,14 +190,142 @@ async function fixture(label: string): Promise<Fixture> {
   return value;
 }
 
+async function addLegacyOversizedExtractionRange(
+  f: Fixture,
+): Promise<Readonly<{
+  messageIds: readonly number[];
+  oversizedMessageIds: readonly number[];
+}>> {
+  const additional = await db.insert(sessionMessages).values([
+    ...Array.from({ length: 335 }, (_, index) => ({
+      sessionId: f.sessionId,
+      role: "assistant" as const,
+      content: `legacy optional assistant evidence ${index + 1} ${"s".repeat(70)}`,
+      createdAt: new Date(BASE.getTime() + 3_000 + index),
+    })),
+    ...Array.from({ length: 31 }, (_, index) => ({
+      sessionId: f.sessionId,
+      role: "user" as const,
+      content: `legacy current user evidence ${index + 1} ${"s".repeat(70)}`,
+      fingerprint: `fp:v1:human:${randomUUID()}`,
+      createdAt: new Date(BASE.getTime() + 4_000 + index),
+    })),
+  ]).returning({ id: sessionMessages.id });
+  const messageIds = [f.messageId, ...additional.map((message) => message.id)];
+  const oversizedMessageIds = [
+    f.messageId,
+    ...additional.slice(335, 341).map((message) => message.id),
+  ];
+  expect(messageIds).toHaveLength(367);
+  expect(oversizedMessageIds).toHaveLength(7);
+  return { messageIds, oversizedMessageIds };
+}
+
+function legacyOversizedExtractionClaim(
+  claim: ExtractionClaim,
+  oversizedMessageIds: readonly number[],
+): ExtractionClaim {
+  const oversized = new Set(oversizedMessageIds);
+  return {
+    ...claim,
+    plan: {
+      ...claim.plan,
+      sourceRows: claim.plan.sourceRows.map((row) =>
+        oversized.has(row.id)
+          ? { ...row, text: LEGACY_OVERSIZED_EVIDENCE }
+          : row
+      ),
+    },
+    sourceRows: claim.sourceRows.map((row) =>
+      oversized.has(row.id)
+        ? { ...row, text: LEGACY_OVERSIZED_EVIDENCE }
+        : row
+    ),
+  };
+}
+
+async function claimLegacyWholeExtractionRange(
+  f: Fixture,
+  messageIds: readonly number[],
+  now: Date,
+): Promise<ExtractionClaim | null> {
+  const [session] = await db.select({
+    messageSourceRevision: sessions.messageSourceRevision,
+  }).from(sessions).where(eq(sessions.id, f.sessionId));
+  if (!session) throw new Error("expected legacy fixture session");
+  const sourceAuthorityToken = createHash("md5")
+    .update(`${f.sessionId}:${session.messageSourceRevision}|`)
+    .digest("hex");
+  const through = messageIds.at(-1)!;
+  return tryClaimRoom(
+    db,
+    f.roomId,
+    now,
+    120_000,
+    "live",
+    async () => ({
+      ready: true,
+      checkpoint: {
+        cursorMessageId: 0,
+        upperBoundMessageId: through,
+        scannedThroughMessageId: through,
+        totalMessageCount: messageIds.length,
+        conversationalMessageCount: 32,
+        newestEligibleSourceAt: now.toISOString(),
+        completedThroughMessageId: through,
+        sourceAuthorityToken,
+      },
+    }),
+  );
+}
+
 type FundingOptions = Readonly<{
   afterOuterCheck?: () => Promise<void>;
+  dispatchSequence?: (dispatch: () => Promise<string>) => Promise<string>;
   observeCurrentEvidence?: (evidence: PersonalMemoryEvidence) => void;
   budget?: Readonly<{
     maxVisitedRecords: number;
     maxTraversalWork: number;
   }>;
 }>;
+
+type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+async function classifyTransactionalJournalInputs(
+  tx: Transaction,
+  dependencies: readonly DurableModelExposureDependency[],
+  roomId: string,
+  budget: Readonly<{ maxVisitedRecords: number; maxTraversalWork: number }>,
+) {
+  return classifyCurrentJournalRecoveryInputs({
+    dependencies,
+    budget,
+    ports: createPersonalMemoryEvidencePort({
+      db: tx,
+      selected: () => ({
+        selectedRepresentation: "ordinary",
+        migrationGeneration: 1,
+      }),
+      fingerprintProfileSoul: (profile) => [
+        profile.agentId,
+        profile.profileId,
+        profile.userId,
+        profile.soulRevision,
+        profile.soulFile,
+      ].join(":"),
+      readRecord: (dependency) =>
+        readCurrentOrdinaryMemoryEvidenceRecordWith(tx, dependency),
+      roomQueries: {
+        findRoomByNamespaceId: (namespaceId) =>
+          findRoomByNamespaceIdWith(tx, namespaceId),
+        getRoomWithAccess: (targetRoomId) =>
+          getRoomWithAccessWith(tx, targetRoomId),
+      },
+    }),
+    readRetiredJournalPredecessor: (dependency) =>
+      readRetiredJournalMemoryEvidenceRecordWith(tx, dependency, roomId),
+  });
+}
 
 function funding(
   createInvoker: () => (prompt: string) => Promise<string>,
@@ -224,36 +366,16 @@ function funding(
       }),
     },
     budget,
-    commitmentKey: new Uint8Array(32).fill(29),
+    commitmentKey: COMMITMENT_KEY,
     resolveServiceModel: () => MODEL,
     assertAvailable: () => Promise.resolve(),
-    classifyCurrentInputs: async (tx, dependencies) => {
-      const evidence = await classifyCurrentJournalRecoveryInputs({
+    classifyCurrentInputs: async (tx, dependencies, roomId) => {
+      const evidence = await classifyTransactionalJournalInputs(
+        tx,
         dependencies,
+        roomId,
         budget,
-        ports: createPersonalMemoryEvidencePort({
-          db: tx,
-          selected: () => ({
-            selectedRepresentation: "ordinary",
-            migrationGeneration: 1,
-          }),
-          fingerprintProfileSoul: (profile) => [
-            profile.agentId,
-            profile.profileId,
-            profile.userId,
-            profile.soulRevision,
-            profile.soulFile,
-          ].join(":"),
-          readRecord: (dependency) =>
-            readCurrentOrdinaryMemoryEvidenceRecordWith(tx, dependency),
-          roomQueries: {
-            findRoomByNamespaceId: (namespaceId) =>
-              findRoomByNamespaceIdWith(tx, namespaceId),
-            getRoomWithAccess: (roomId) =>
-              getRoomWithAccessWith(tx, roomId),
-          },
-        }),
-      });
+      );
       if (evidence !== null) fundingOptions.observeCurrentEvidence?.(evidence);
       return evidence;
     },
@@ -263,8 +385,11 @@ function funding(
         signal?.throwIfAborted();
         await options.assertCurrent?.();
         await fundingOptions.afterOuterCheck?.();
-        await options.beforeProviderDispatch?.();
-        return invoke(prompt);
+        const dispatch = async () => {
+          await options.beforeProviderDispatch?.(signal);
+          return invoke(prompt);
+        };
+        return fundingOptions.dispatchSequence?.(dispatch) ?? dispatch();
       };
     },
   });
@@ -310,11 +435,34 @@ async function recordUnknownAttempt(input: Readonly<{
   });
 }
 
+async function recordAmbiguousWire(input: Readonly<{
+  roomId: string;
+  callType?: "room_event_compaction";
+  operationId: string;
+  modelId: string;
+  at: Date;
+}>): Promise<void> {
+  await db.insert(llmUsageEvents).values({
+    roomId: input.roomId,
+    occurredAt: input.at,
+    callType: input.callType ?? "room_stenographer",
+    model: input.modelId,
+    provider: "fixture",
+    providerRoute: "fixture",
+    fundingKind: "service",
+    endpoint: "/v1/chat/completions",
+    attemptOutcome: "unknown",
+    costState: "unknown",
+    metadata: { operationId: input.operationId },
+  });
+}
+
 async function addNativeCompactionEvents(
   f: Fixture,
   sourceBatchId: string,
   startSequence: number,
   count: number,
+  statementPadding = 520,
 ): Promise<void> {
   const recordIds = Array.from({ length: count }, () => randomUUID());
   f.recordIds.push(...recordIds);
@@ -340,7 +488,7 @@ async function addNativeCompactionEvents(
           nativeJournalRecord(
             f,
             recordId,
-            `Synthetic compaction fact ${startSequence + index} ${"x".repeat(520)}`,
+            `Synthetic compaction fact ${startSequence + index} ${"x".repeat(statementPadding)}`,
           ),
         ),
         createdAt: BASE,
@@ -503,6 +651,114 @@ async function authorizeExtractionRecovery(
   return { claim, authorizedAt };
 }
 
+type FreshExtractionConsentOptions = Readonly<{
+  prepare?: (f: Fixture) => Promise<void>;
+  admitsFreshServiceInputs?: NonNullable<
+    Parameters<typeof requestManualJournalRecovery>[0]["admitsFreshServiceInputs"]
+  >;
+}>;
+
+async function authorizeFreshExtractionConsent(
+  label: string,
+  options: FreshExtractionConsentOptions = {},
+) {
+  const f = await fixture(`fresh-extraction-${label}`);
+  await options.prepare?.(f);
+  const claimedAt = new Date(Date.now() - 60_000);
+  const original = await tryClaimRoom(db, f.roomId, claimedAt)
+    ?? await tryClaimRoom(
+      db,
+      f.roomId,
+      new Date(claimedAt.getTime() + 1),
+    );
+  if (!original) throw new Error("expected original fresh extraction claim");
+  const dependencies = extractionModelExposureDependencies(original);
+  if (!dependencies?.length) {
+    throw new Error("expected exact fresh extraction dependencies");
+  }
+  const failedAt = new Date(claimedAt.getTime() + 1_000);
+  const oldInputCommitment = personalMemoryOperationInputCommitment({
+    commitmentKey: COMMITMENT_KEY,
+    operationKey: original.batchId,
+    role: "memorySummarization",
+    dependencies: undefined,
+  });
+  await db.update(roomJournalBatches).set({
+    status: "failed",
+    errorCode: "input_evidence_changed",
+    modelId: MODEL,
+    acceptedModelBinding: {
+      version: 1,
+      kind: "service",
+      role: "memorySummarization",
+      modelId: MODEL,
+      inputCommitment: oldInputCommitment,
+    },
+    startedAt: claimedAt,
+    lastErrorAt: failedAt,
+    lastErrorAttempt: original.attemptCount,
+    lastErrorModelId: MODEL,
+  }).where(eq(roomJournalBatches.id, original.batchId));
+  await db.update(roomJournalState).set({
+    leaseToken: null,
+    leaseExpiresAt: null,
+    extractionFailureCount: 1,
+    extractionRetryAfter: null,
+    lastExtractionErrorCode: "input_evidence_changed",
+    lastExtractionErrorAt: failedAt,
+  }).where(eq(roomJournalState.roomId, f.roomId));
+
+  const authorizedAt = new Date(failedAt.getTime() + 1_000);
+  const request: Parameters<typeof requestManualJournalRecovery>[0] = {
+    db,
+    now: authorizedAt,
+    observedThrough: authorizedAt,
+    authorizedBy: f.userId,
+    modelId: RECOVERY_MODEL,
+    commitCurrentInputs: (operationKey, currentDependencies) =>
+      personalMemoryOperationInputCommitment({
+        commitmentKey: COMMITMENT_KEY,
+        operationKey,
+        role: "memorySummarization",
+        dependencies: currentDependencies,
+      }),
+    admitsFreshServiceInputs: options.admitsFreshServiceInputs
+      ?? (async (_tx, currentDependencies) => {
+        expect(currentDependencies).toEqual(dependencies);
+        return true;
+      }),
+  };
+  expect(await requestManualJournalRecovery(request))
+    .toEqual({ queued: 1, held: 0 });
+  const [grant] = await db.select().from(roomJournalModelRecoveries).where(and(
+    eq(roomJournalModelRecoveries.roomId, f.roomId),
+    eq(roomJournalModelRecoveries.workKind, "extraction"),
+  ));
+  if (!grant?.authorizedInputDigest) {
+    throw new Error("expected fresh extraction recovery grant");
+  }
+  expect(grant).toMatchObject({
+    workId: original.batchId,
+    freshServiceInputs: true,
+    spentAt: null,
+    sourceChangedAt: null,
+  });
+  expect(grant.authorizedInputDigest).toMatch(/^[0-9a-f]{64}$/);
+  return { f, original, dependencies, failedAt, authorizedAt, request, grant };
+}
+
+async function neutralizeSyntheticFreshExtractionHold(
+  roomId: string,
+  batchId: string,
+): Promise<void> {
+  await db.update(roomJournalBatches).set({
+    errorCode: "input_authority_unavailable",
+  }).where(eq(roomJournalBatches.id, batchId));
+  await db.update(roomJournalState).set({
+    lastExtractionErrorCode: "input_authority_unavailable",
+  }).where(eq(roomJournalState.roomId, roomId));
+}
+
 async function authorizeCompactionRecovery(
   f: Fixture,
 ): Promise<{ claim: CompactionClaim; authorizedAt: Date }> {
@@ -602,6 +858,1585 @@ describe("manual Journal recovery on PostgreSQL", () => {
     expect((rejected as Error).message).toBe("Journal recovery authorizer is unavailable");
   });
 
+  test.each(["changed", "reverted"] as const)(
+    "requires current payer admission for a nonempty service binding with %s prewire evidence",
+    async (sourceState) => {
+      const f = await fixture(`typed-service-input-drift-${sourceState}`);
+      const otherAudience = await fixture(`typed-service-input-audience-${sourceState}`);
+      await db.insert(roomMembers).values({
+        roomId: f.roomId,
+        actorId: otherAudience.userActorId,
+        roomRole: "member",
+        joinedAt: BASE,
+      });
+      await db.update(rooms).set({
+        humanActorIds: [f.userActorId, otherAudience.userActorId],
+      }).where(eq(rooms.id, f.roomId));
+      const startedAt = new Date(Date.now() - 60_000);
+      const original = await tryClaimRoom(db, f.roomId, startedAt);
+      if (!original) throw new Error("expected original extraction claim");
+      const originalDependencies = extractionModelExposureDependencies(original);
+      if (!originalDependencies?.length) throw new Error("expected original extraction evidence");
+      let providerCalls = 0;
+      const fundingPorts = funding(() => async () => {
+        providerCalls++;
+        return "[]";
+      }, f.userId);
+      await fundingPorts.admitExtractionModel(original, originalDependencies);
+      await failExtraction({
+        db,
+        claim: original,
+        errorCode: "persistence",
+        modelId: MODEL,
+        now: startedAt,
+      });
+
+      const [contextBatch] = await db.insert(roomJournalBatches).values({
+        roomId: f.roomId,
+        fromMessageIdExclusive: 0,
+        throughMessageIdInclusive: f.messageId,
+        extractorVersion: TEST_EXTRACTOR_VERSION,
+        lane: "historical",
+        observationPublicationVersion: 2,
+        status: "completed",
+        attemptCount: 1,
+        operationCount: 1,
+        completedAt: BASE,
+        createdAt: BASE,
+      }).returning({ id: roomJournalBatches.id });
+      await addNativeCompactionEvents(f, contextBatch!.id, 1, 1);
+      const retryAt = new Date();
+      const retry = await tryClaimRoom(db, f.roomId, retryAt);
+      if (!retry) throw new Error("expected extraction retry");
+      const currentDependencies = extractionModelExposureDependencies(retry);
+      if (!currentDependencies?.length) throw new Error("expected revised extraction evidence");
+      expect(currentDependencies).not.toEqual(originalDependencies);
+      const adapter = createOrdinaryStenographerIntentAdapter({
+        db,
+        ...fundingPorts,
+        now: () => retryAt,
+        claimExtraction: async () => retry,
+        publishExtraction: async () => {
+          throw new Error("unapproved extraction must not publish");
+        },
+      });
+      const prepared = await adapter.prepareExtraction({
+        roomId: f.roomId,
+        lane: "live",
+        modelId: MODEL,
+        now: retryAt,
+        signal: new AbortController().signal,
+      });
+      expect(await prepared.publish({ revalidationToken: 1 }))
+        .toMatchObject({ status: "failed" });
+      expect(providerCalls).toBe(0);
+      const [durable] = await db.select({
+        errorCode: roomJournalBatches.errorCode,
+        binding: roomJournalBatches.acceptedModelBinding,
+      }).from(roomJournalBatches).where(eq(roomJournalBatches.id, retry.batchId));
+      expect(durable).toMatchObject({
+        errorCode: "input_evidence_changed",
+        binding: { kind: "service" },
+      });
+
+      if (sourceState === "reverted") {
+        await db.update(roomEvents).set({ status: "superseded" })
+          .where(eq(roomEvents.id, f.recordIds[0]!));
+      }
+      const coords = await db.transaction((tx) =>
+        resolveCurrentOrdinaryExtractionCoordinates(tx, f.roomId, retry.batchId)
+      );
+      const clickedDependencies = sourceState === "reverted"
+        ? originalDependencies
+        : currentDependencies;
+      expect(coords?.dependencies).toEqual(clickedDependencies);
+
+      const clickedAt = new Date();
+      const click: Parameters<typeof requestManualJournalRecovery>[0] = {
+        db,
+        now: clickedAt,
+        observedThrough: clickedAt,
+        authorizedBy: f.userId,
+        modelId: RECOVERY_MODEL,
+        commitCurrentInputs: (operationKey, dependencies) =>
+          personalMemoryOperationInputCommitment({
+            commitmentKey: COMMITMENT_KEY,
+            operationKey,
+            role: "memorySummarization",
+            dependencies,
+          }),
+        admitsFreshServiceInputs: async () => false,
+      };
+      expect(await requestManualJournalRecovery(click)).toEqual({ queued: 0, held: 1 });
+      expect(await tryClaimRoom(db, f.roomId, clickedAt)).toBeNull();
+      expect(await requestManualJournalRecovery({
+        ...click,
+        admitsFreshServiceInputs: async (tx, dependencies, roomId) => {
+          expect(roomId).toBe(f.roomId);
+          expect(dependencies).toEqual(clickedDependencies);
+          const evidence = await classifyTransactionalJournalInputs(
+            tx, dependencies, roomId, REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.budget.hierarchy,
+          );
+          return evidence?.kind === "service";
+        },
+      })).toEqual({ queued: 1, held: 0 });
+      const claim = await tryClaimRoom(db, f.roomId, clickedAt);
+      expect(claim?.requiresCurrentServicePayer).toBe(true);
+      if (!claim?.manualModelRecoveryId) throw new Error("expected a fresh extraction grant");
+      const claimedDependencies = extractionModelExposureDependencies(claim);
+      expect(claimedDependencies).toEqual(clickedDependencies);
+      const admitted = await fundingPorts.admitExtractionModel(claim, claimedDependencies);
+      await admitted.invoke("revised Journal evidence");
+      expect(providerCalls).toBe(1);
+    },
+  );
+
+  test("authorizes the exact legacy literal-unknown extraction before automatic relabel while leaving unrelated unknown retryable", async () => {
+    const prepareUnknown = async (
+      label: string,
+      commitment: "legacy-null" | "stale-nonempty",
+    ) => {
+      const f = await fixture(`literal-unknown-${label}`);
+      const claimedAt = new Date(Date.now() - 60_000);
+      const claim = await tryClaimRoom(db, f.roomId, claimedAt);
+      if (!claim) throw new Error("expected literal-unknown extraction claim");
+      const dependencies = extractionModelExposureDependencies(claim);
+      if (!dependencies?.length) {
+        throw new Error("expected literal-unknown extraction dependencies");
+      }
+      const failedAt = new Date(claimedAt.getTime() + 1_000);
+      const retryAt = new Date(failedAt.getTime() + 15_000);
+      const inputCommitment = personalMemoryOperationInputCommitment({
+        commitmentKey: COMMITMENT_KEY,
+        operationKey: claim.batchId,
+        role: "memorySummarization",
+        dependencies: commitment === "legacy-null"
+          ? undefined
+          : dependencies.map((dependency) => dependency.kind === "source"
+            ? { ...dependency, observedRevision: "prior" }
+            : dependency),
+      });
+      await db.update(roomJournalBatches).set({
+        status: "failed",
+        errorCode: "unknown",
+        attemptCount: 2,
+        acceptedModelBinding: {
+          version: 1,
+          kind: "service",
+          role: "memorySummarization",
+          modelId: MODEL,
+          inputCommitment,
+        },
+        startedAt: failedAt,
+        lastErrorAt: failedAt,
+        lastErrorAttempt: 2,
+        lastErrorModelId: MODEL,
+      }).where(eq(roomJournalBatches.id, claim.batchId));
+      await db.update(roomJournalState).set({
+        leaseToken: null,
+        leaseExpiresAt: null,
+        extractionFailureCount: 2,
+        extractionRetryAfter: retryAt,
+        lastExtractionErrorCode: "unknown",
+        lastExtractionErrorAt: failedAt,
+      }).where(eq(roomJournalState.roomId, f.roomId));
+      return { f, claim, dependencies, failedAt, retryAt };
+    };
+    const eligible = await prepareUnknown("eligible", "legacy-null");
+    const unrelated = await prepareUnknown("unrelated", "stale-nonempty");
+    const clickedAt = new Date(Math.max(
+      eligible.failedAt.getTime(),
+      unrelated.failedAt.getTime(),
+    ) + 1_000);
+    const assessment = await requestManualJournalRecovery({
+      db,
+      now: clickedAt,
+      observedThrough: clickedAt,
+      authorizedBy: eligible.f.userId,
+      modelId: RECOVERY_MODEL,
+      commitCurrentInputs: (operationKey, dependencies) =>
+        personalMemoryOperationInputCommitment({
+          commitmentKey: COMMITMENT_KEY,
+          operationKey,
+          role: "memorySummarization",
+          dependencies,
+        }),
+      admitsFreshServiceInputs: async (_tx, dependencies, roomId) => {
+        expect(roomId).toBe(eligible.f.roomId);
+        expect(dependencies).toEqual(eligible.dependencies);
+        return true;
+      },
+    });
+    expect(assessment).toEqual({ queued: 1, held: 1 });
+
+    const [eligibleBatch] = await db.select({
+      errorCode: roomJournalBatches.errorCode,
+      attemptCount: roomJournalBatches.attemptCount,
+    }).from(roomJournalBatches).where(eq(
+      roomJournalBatches.id,
+      eligible.claim.batchId,
+    ));
+    expect(eligibleBatch).toEqual({
+      errorCode: "input_evidence_changed",
+      attemptCount: 2,
+    });
+    const [grant] = await db.select().from(roomJournalModelRecoveries).where(and(
+      eq(roomJournalModelRecoveries.roomId, eligible.f.roomId),
+      eq(roomJournalModelRecoveries.workKind, "extraction"),
+    ));
+    expect(grant).toMatchObject({
+      workId: eligible.claim.batchId,
+      observedAttempt: 2,
+      observedFailureAt: eligible.failedAt,
+      freshServiceInputs: true,
+      spentAt: null,
+      sourceChangedAt: null,
+    });
+    expect(grant?.authorizedInputDigest).toMatch(/^[0-9a-f]{64}$/);
+
+    const [unrelatedBatch] = await db.select({
+      errorCode: roomJournalBatches.errorCode,
+      attemptCount: roomJournalBatches.attemptCount,
+    }).from(roomJournalBatches).where(eq(
+      roomJournalBatches.id,
+      unrelated.claim.batchId,
+    ));
+    expect(unrelatedBatch).toEqual({ errorCode: "unknown", attemptCount: 2 });
+    expect(await db.select().from(roomJournalModelRecoveries).where(eq(
+      roomJournalModelRecoveries.roomId,
+      unrelated.f.roomId,
+    ))).toHaveLength(0);
+    expect(await candidateRoomIds(
+      db,
+      new Date(unrelated.retryAt.getTime() + 1),
+    )).toContain(unrelated.f.roomId);
+
+    await neutralizeSyntheticFreshExtractionHold(
+      eligible.f.roomId,
+      eligible.claim.batchId,
+    );
+    await neutralizeSyntheticFreshExtractionHold(
+      unrelated.f.roomId,
+      unrelated.claim.batchId,
+    );
+  });
+
+  test("requires a fresh exact click before replaying a legacy oversized extraction whose fitted projection has 367 dependencies", async () => {
+    const f = await fixture("legacy-oversized-projection");
+    const range = await addLegacyOversizedExtractionRange(f);
+    const firstAt = new Date(Date.now() - 90_000);
+    const currentFirst = await claimLegacyWholeExtractionRange(
+      f,
+      range.messageIds,
+      firstAt,
+    );
+    if (!currentFirst) {
+      throw new Error("expected current legacy extraction claim");
+    }
+    const first = legacyOversizedExtractionClaim(
+      currentFirst,
+      range.oversizedMessageIds,
+    );
+    expect(first.sourceRows.map((row) => row.id)).toEqual([...range.messageIds]);
+    expect(extractionModelExposureDependencies(first)).toBeUndefined();
+    expect(extractionModelExposureDependencies(currentFirst)).toHaveLength(367);
+
+    let providerCalls = 0;
+    const firstWorker = createOrdinaryStenographerIntentAdapter({
+      ...funding(
+        () => async () => (providerCalls += 1, "[]"),
+        f.userId,
+      ),
+      db,
+      now: () => firstAt,
+      claimExtraction: async () => first,
+      publishExtraction: async () => {
+        throw new Error("oversized extraction must not publish");
+      },
+    });
+    const firstPrepared = await firstWorker.prepareExtraction({
+      roomId: f.roomId,
+      lane: "live",
+      modelId: MODEL,
+      now: firstAt,
+      signal: new AbortController().signal,
+    });
+    expect(await firstPrepared.publish({ revalidationToken: 1 }))
+      .toMatchObject({ status: "failed", processed: true });
+    expect(providerCalls).toBe(0);
+    const [oversizedFailure] = await db.select({
+      binding: roomJournalBatches.acceptedModelBinding,
+      attemptCount: roomJournalBatches.attemptCount,
+      errorCode: roomJournalBatches.errorCode,
+    }).from(roomJournalBatches).where(eq(roomJournalBatches.id, first.batchId));
+    expect(oversizedFailure).toMatchObject({
+      attemptCount: 1,
+      errorCode: "input_too_large",
+      binding: {
+        kind: "service",
+        role: "memorySummarization",
+        modelId: MODEL,
+      },
+    });
+
+    const fittedAt = new Date(firstAt.getTime() + 1_000);
+    const [afterOversized] = await db.select({
+      retryAfter: roomJournalState.extractionRetryAfter,
+    }).from(roomJournalState).where(eq(roomJournalState.roomId, f.roomId));
+    if (!afterOversized?.retryAfter) {
+      throw new Error("expected oversized extraction backoff");
+    }
+    // Reproduce the deployed row after the old worker rendered this newly
+    // fitted prompt: admission failed before the provider wire, was flattened
+    // to literal `unknown`, and received another ordinary retry time.
+    const legacyUnknownAt = new Date(fittedAt.getTime() + 1_000);
+    const legacyRetryAt = new Date(legacyUnknownAt.getTime() + 15_000);
+    await db.update(roomJournalBatches).set({
+      status: "failed",
+      errorCode: "unknown",
+      attemptCount: 2,
+      startedAt: legacyUnknownAt,
+      lastErrorAt: legacyUnknownAt,
+      lastErrorAttempt: 2,
+      lastErrorModelId: MODEL,
+    }).where(eq(roomJournalBatches.id, first.batchId));
+    await db.update(roomJournalState).set({
+      extractionFailureCount: 2,
+      extractionRetryAfter: legacyRetryAt,
+      lastExtractionErrorCode: "unknown",
+      lastExtractionErrorAt: legacyUnknownAt,
+    }).where(eq(roomJournalState.roomId, f.roomId));
+
+    const automaticAt = new Date(legacyRetryAt.getTime() + 1);
+    const automatic = await claimLegacyWholeExtractionRange(
+      f,
+      range.messageIds,
+      automaticAt,
+    );
+    if (!automatic) throw new Error("expected fitted automatic extraction claim");
+    const fittedDependencies = extractionModelExposureDependencies(automatic);
+    if (!fittedDependencies) {
+      throw new Error("expected fitted extraction dependencies");
+    }
+    expect(fittedDependencies).toHaveLength(367);
+    expect(fittedDependencies?.map((dependency) =>
+      dependency.kind === "source" ? dependency.logicalSourceRef : dependency.recordRef
+    )).toEqual(range.messageIds.map((id) => `message:${id}`));
+
+    const automaticWorker = createOrdinaryStenographerIntentAdapter({
+      ...funding(
+        () => async () => (providerCalls += 1, "[]"),
+        f.userId,
+      ),
+      db,
+      now: () => automaticAt,
+      claimExtraction: async () => automatic,
+      publishExtraction: async () => {
+        throw new Error("unapproved fitted extraction must not publish");
+      },
+    });
+    const automaticPrepared = await automaticWorker.prepareExtraction({
+      roomId: f.roomId,
+      lane: "live",
+      modelId: MODEL,
+      now: automaticAt,
+      signal: new AbortController().signal,
+    });
+    expect(await automaticPrepared.publish({ revalidationToken: 1 }))
+      .toMatchObject({ status: "failed", processed: true });
+    expect(providerCalls).toBe(0);
+    const [automaticFailure] = await db.select({
+      attemptCount: roomJournalBatches.attemptCount,
+      errorCode: roomJournalBatches.errorCode,
+      errorAt: roomJournalBatches.lastErrorAt,
+      errorModelId: roomJournalBatches.lastErrorModelId,
+    }).from(roomJournalBatches).where(eq(roomJournalBatches.id, first.batchId));
+    expect(automaticFailure).toMatchObject({
+      attemptCount: 3,
+      errorCode: "input_evidence_changed",
+      errorModelId: MODEL,
+    });
+    const [heldState] = await db.select({
+      retryAfter: roomJournalState.extractionRetryAfter,
+      errorCode: roomJournalState.lastExtractionErrorCode,
+    }).from(roomJournalState).where(eq(roomJournalState.roomId, f.roomId));
+    expect(heldState).toEqual({
+      retryAfter: null,
+      errorCode: "input_evidence_changed",
+    });
+    const [heldBatch] = await db.select({
+      binding: roomJournalBatches.acceptedModelBinding,
+    }).from(roomJournalBatches).where(eq(
+      roomJournalBatches.id,
+      first.batchId,
+    ));
+    expect(heldBatch?.binding?.inputCommitment).toBe(
+      personalMemoryOperationInputCommitment({
+        commitmentKey: COMMITMENT_KEY,
+        operationKey: first.batchId,
+        role: "memorySummarization",
+        dependencies: undefined,
+      }),
+    );
+    const [coordinateState] = await db.select({
+      cursor: roomJournalState.lastProcessedMessageId,
+      rebuildRequestedAt: roomJournalState.rebuildRequestedAt,
+      historicalStatus: roomJournalState.historicalBackfillStatus,
+      from: roomJournalBatches.fromMessageIdExclusive,
+      through: roomJournalBatches.throughMessageIdInclusive,
+      lane: roomJournalBatches.lane,
+    }).from(roomJournalBatches).innerJoin(
+      roomJournalState,
+      eq(roomJournalState.roomId, roomJournalBatches.roomId),
+    ).where(eq(roomJournalBatches.id, first.batchId));
+    expect(coordinateState).toMatchObject({
+      cursor: 0,
+      rebuildRequestedAt: null,
+      historicalStatus: "not_needed",
+      from: 0,
+      through: range.messageIds.at(-1),
+      lane: "live",
+    });
+    const heldCoordinates = await db.transaction((tx) =>
+      resolveCurrentOrdinaryExtractionCoordinates(
+        tx,
+        f.roomId,
+        first.batchId,
+      )
+    );
+    expect(heldCoordinates?.dependencies).toEqual(fittedDependencies);
+    const heldAt = automaticFailure?.errorAt ?? automaticAt;
+    const observedDependencies: Array<
+      readonly DurableModelExposureDependency[]
+    > = [];
+    const requestAt = (
+      now: Date,
+    ): Parameters<typeof requestManualJournalRecovery>[0] => ({
+      db,
+      now,
+      observedThrough: now,
+      authorizedBy: f.userId,
+      modelId: RECOVERY_MODEL,
+      commitCurrentInputs: (operationKey, dependencies) =>
+        personalMemoryOperationInputCommitment({
+          commitmentKey: COMMITMENT_KEY,
+          operationKey,
+          role: "memorySummarization",
+          dependencies,
+        }),
+      admitsFreshServiceInputs: async (_tx, dependencies) => {
+        expect(dependencies).toEqual(fittedDependencies);
+        observedDependencies.push(dependencies);
+        return true;
+      },
+    });
+
+    // A real ambiguous provider wire is not the legacy admission-only row and
+    // must continue to block replay even after an operator click.
+    const genuineUnknownAt = new Date(heldAt.getTime() + 1_000);
+    const [genuineUnknown] = await db.insert(llmUsageEvents).values({
+      roomId: f.roomId,
+      occurredAt: genuineUnknownAt,
+      callType: "room_stenographer",
+      model: MODEL,
+      provider: "fixture",
+      providerRoute: "fixture",
+      fundingKind: "service",
+      endpoint: "/v1/chat/completions",
+      attemptOutcome: "unknown",
+      costState: "unknown",
+      metadata: { operationId: first.batchId },
+    }).returning({ id: llmUsageEvents.id });
+    expect(await requestManualJournalRecovery(requestAt(genuineUnknownAt)))
+      .toEqual({ queued: 0, held: 1 });
+    expect(observedDependencies).toHaveLength(0);
+    expect(providerCalls).toBe(0);
+    await db.delete(llmUsageEvents).where(eq(
+      llmUsageEvents.id,
+      genuineUnknown!.id,
+    ));
+    expect(await db.select({
+      id: llmUsageEvents.id,
+      occurredAt: llmUsageEvents.occurredAt,
+      attemptOutcome: llmUsageEvents.attemptOutcome,
+      failureCode: llmUsageEvents.failureCode,
+      costState: llmUsageEvents.costState,
+      actualCostUsd: llmUsageEvents.actualCostUsd,
+      fundingKind: llmUsageEvents.fundingKind,
+      payerHumanId: llmUsageEvents.payerHumanId,
+      recoveryState: llmUsageEvents.recoveryState,
+    }).from(llmUsageEvents).where(and(
+      eq(llmUsageEvents.roomId, f.roomId),
+      sql`${llmUsageEvents.metadata}->>'operationId' = ${first.batchId}`,
+    ))).toEqual([]);
+
+    const authorizedAt = new Date(genuineUnknownAt.getTime() + 1_000);
+    const request = requestAt(authorizedAt);
+    const clicks = await Promise.all([
+      requestManualJournalRecovery(request),
+      requestManualJournalRecovery(request),
+    ]);
+    expect(observedDependencies).toHaveLength(2);
+    expect(clicks.reduce((sum, click) => sum + click.queued, 0)).toBe(1);
+    expect(clicks.reduce((sum, click) => sum + click.held, 0)).toBe(0);
+    expect(providerCalls).toBe(0);
+    const [grant] = await db.select().from(roomJournalModelRecoveries).where(and(
+      eq(roomJournalModelRecoveries.roomId, f.roomId),
+      eq(roomJournalModelRecoveries.workKind, "extraction"),
+    ));
+    expect(grant).toMatchObject({
+      spentAt: null,
+      sourceChangedAt: null,
+      freshServiceInputs: true,
+    });
+    const authorizedInputDigest = grant?.authorizedInputDigest;
+    expect(authorizedInputDigest).toMatch(/^[0-9a-f]{64}$/);
+    if (!authorizedInputDigest) {
+      throw new Error("expected authorized extraction input digest");
+    }
+
+    // Exact provider projection, not every stored Journal row, owns consent.
+    // This oversized rollup is omitted by packing and therefore cannot change
+    // the approved digest by itself.
+    await db.insert(roomEventRollups).values({
+      roomId: f.roomId,
+      throughEventSequence: 1,
+      content: "z".repeat(12_000),
+      sourceEventCount: 1,
+      modelId: MODEL,
+      compactorVersion: TEST_EXTRACTOR_VERSION,
+      createdAt: new Date(authorizedAt.getTime() + 1_000),
+    });
+    const omittedCoordinates = await db.transaction((tx) =>
+      resolveCurrentOrdinaryExtractionCoordinates(
+        tx,
+        f.roomId,
+        first.batchId,
+      )
+    );
+    expect(omittedCoordinates?.dependencies).toEqual(fittedDependencies);
+    expect(omittedCoordinates?.inputDigest).toBe(authorizedInputDigest);
+
+    // A newer fitting rollup is actually selected, so the same approval must
+    // be retired before any provider dispatch.
+    const changedAt = new Date(authorizedAt.getTime() + 2_000);
+    const [selectedRollup] = await db.insert(roomEventRollups).values({
+      roomId: f.roomId,
+      throughEventSequence: 2,
+      content: "Selected Journal context after approval",
+      sourceEventCount: 2,
+      modelId: MODEL,
+      compactorVersion: TEST_EXTRACTOR_VERSION,
+      createdAt: changedAt,
+    }).returning({ id: roomEventRollups.id });
+    const changedCoordinates = await db.transaction((tx) =>
+      resolveCurrentOrdinaryExtractionCoordinates(
+        tx,
+        f.roomId,
+        first.batchId,
+      )
+    );
+    const expectedChangedDependencies = changedCoordinates?.dependencies;
+    if (!expectedChangedDependencies) {
+      throw new Error("expected changed extraction dependencies");
+    }
+    expect(expectedChangedDependencies).toHaveLength(368);
+    expect(expectedChangedDependencies?.at(-1)).toMatchObject({
+      kind: "source",
+      sourceKind: "journal_rollup",
+      logicalSourceRef: `journal-rollup:${selectedRollup!.id}`,
+    });
+    const changedClaimAt = new Date(changedAt.getTime() + 1_000);
+    expect(await tryClaimRoom(db, f.roomId, changedClaimAt)).toBeNull();
+    expect(providerCalls).toBe(0);
+    const [changedGrant] = await db.select().from(roomJournalModelRecoveries)
+      .where(eq(roomJournalModelRecoveries.id, grant.id));
+    expect(changedGrant?.spentAt).toBeNull();
+    expect(changedGrant?.sourceChangedAt).toEqual(changedClaimAt);
+    expect(changedGrant?.replacementInputDigest).toMatch(/^[0-9a-f]{64}$/);
+    expect(changedGrant?.replacementInputDigest)
+      .not.toBe(changedGrant?.authorizedInputDigest);
+
+    const reauthorizedAt = new Date(changedClaimAt.getTime() + 1_000);
+    const reauthorization: Parameters<typeof requestManualJournalRecovery>[0] = {
+      ...request,
+      now: reauthorizedAt,
+      observedThrough: reauthorizedAt,
+      admitsFreshServiceInputs: async (_tx, dependencies) => {
+        expect(dependencies).toEqual(expectedChangedDependencies);
+        observedDependencies.push(dependencies);
+        return true;
+      },
+    };
+    const reauthorizationClicks = await Promise.all([
+      requestManualJournalRecovery(reauthorization),
+      requestManualJournalRecovery(reauthorization),
+    ]);
+    expect(observedDependencies).toHaveLength(4);
+    expect(reauthorizationClicks.reduce(
+      (sum, click) => sum + click.queued,
+      0,
+    )).toBe(1);
+    expect(reauthorizationClicks.reduce(
+      (sum, click) => sum + click.held,
+      0,
+    )).toBe(0);
+    expect(providerCalls).toBe(0);
+
+    const claimAt = new Date(reauthorizedAt.getTime() + 1_000);
+    const claims = await Promise.all([
+      tryClaimRoom(db, f.roomId, claimAt),
+      tryClaimRoom(db, f.roomId, claimAt),
+    ]);
+    const recovered = claims.find((claim) => claim !== null);
+    expect(claims.filter((claim) => claim !== null)).toHaveLength(1);
+    if (!recovered?.manualModelRecoveryId) {
+      throw new Error("expected one exact manual extraction recovery claim");
+    }
+    expect(extractionModelExposureDependencies(recovered))
+      .toEqual(expectedChangedDependencies);
+    const admitted = await funding(
+      () => async () => (providerCalls += 1, "[]"),
+      f.userId,
+    ).admitExtractionModel(recovered, expectedChangedDependencies);
+    await admitted.invoke("legacy fitted extraction prompt");
+    expect(providerCalls).toBe(1);
+    const [spent] = await db.select().from(roomJournalModelRecoveries).where(eq(
+      roomJournalModelRecoveries.id,
+      recovered.manualModelRecoveryId,
+    ));
+    expect(spent?.spentAt).not.toBeNull();
+    const replayed = await funding(
+      () => async () => (providerCalls += 1, "[]"),
+      f.userId,
+    ).admitExtractionModel(recovered, expectedChangedDependencies)
+      .then((model) => model.invoke("replayed exact recovery prompt"))
+      .then(() => undefined, (error: unknown) => error);
+    expect(replayed).toBeInstanceOf(Error);
+    expect(providerCalls).toBe(1);
+  }, 30_000);
+
+  async function beginRecoveryServiceAttempt(claim: ExtractionClaim) {
+    const attemptId = randomUUID();
+    const ownerToken = randomUUID();
+    await beginServiceLlmAttempt({
+      id: attemptId,
+      ownerToken,
+      roomId: claim.roomId,
+      callType: "room_stenographer",
+      model: RECOVERY_MODEL,
+      provider: "fixture",
+      providerRoute: "fixture",
+      endpoint: "/v1/chat/completions",
+      metadata: { operationId: claim.batchId },
+    });
+    return { attemptId, ownerToken };
+  }
+
+  test.each(["safe refusal", "edited source", "expired lease", "ambiguous receipt"] as const)(
+    "revalidates each transport after a service refusal between manual recovery dispatches with %s",
+    async (betweenSends) => {
+      const audience = await fixture("manual transport second Human");
+      const recovery = await authorizeFreshExtractionConsent(betweenSends, {
+        prepare: async (f) => {
+          await db.insert(roomMembers).values({
+            roomId: f.roomId,
+            actorId: audience.userActorId,
+            roomRole: "member",
+            joinedAt: BASE,
+          });
+          await db.update(rooms).set({
+            humanActorIds: [f.userActorId, audience.userActorId],
+          }).where(eq(rooms.id, f.roomId));
+        },
+      });
+      const claim = await tryClaimRoom(db, recovery.f.roomId, new Date());
+      if (!claim) throw new Error("expected fresh recovery claim");
+      let sends = 0;
+      let firstSpend: Date | null | undefined;
+      const readGrant = async () => (await db.select().from(roomJournalModelRecoveries)
+        .where(eq(roomJournalModelRecoveries.id, recovery.grant.id)))[0];
+      const admitted = await funding(
+        () => async () => { sends += 1; return "[]"; },
+        recovery.f.userId,
+        {
+          dispatchSequence: async (dispatch) => {
+            const first = await beginRecoveryServiceAttempt(claim);
+            await runWithUsageContext({
+              callType: "room_stenographer",
+              trackedAttemptId: first.attemptId,
+            }, dispatch);
+            await settleServiceLlmAttempt({
+              ...first,
+              outcome: "failed",
+              failureCode: "provider_refused",
+              costState: "actual",
+              actualCostUsd: 0,
+            });
+            firstSpend = (await readGrant())?.spentAt;
+            if (betweenSends === "edited source") {
+              expect(await db.transaction(tx => editCanonicalTranscriptMessageInTx(tx, {
+                messageId: recovery.f.messageId,
+                expectedRevision: 0,
+                content: "Synthetic evidence edited after first transport",
+                clearCryptoObjectId: true,
+                editedAt: new Date(),
+              }))).not.toBeNull();
+            } else if (betweenSends === "expired lease") {
+              await db.update(roomJournalState).set({ leaseExpiresAt: new Date() })
+                .where(eq(roomJournalState.roomId, claim.roomId));
+            } else if (betweenSends === "ambiguous receipt") {
+              await recordAmbiguousWire({
+                roomId: claim.roomId,
+                operationId: claim.batchId,
+                modelId: RECOVERY_MODEL,
+                at: new Date(),
+              });
+            }
+            const second = await beginRecoveryServiceAttempt(claim);
+            return runWithUsageContext({
+              callType: "room_stenographer",
+              trackedAttemptId: second.attemptId,
+            }, dispatch);
+          },
+        },
+      ).admitExtractionModel(claim, extractionModelExposureDependencies(claim));
+
+      if (betweenSends === "safe refusal") {
+        expect(await admitted.invoke("synthetic transport sequence")).toBe("[]");
+        expect(sends).toBe(2);
+      } else {
+        const rejected = await admitted.invoke("synthetic transport sequence")
+          .then(() => null, (error: unknown) => error);
+        expect(rejected).toBeInstanceOf(Error);
+        expect(sends).toBe(1);
+      }
+      expect(firstSpend).toBeInstanceOf(Date);
+      expect((await readGrant())?.spentAt).toEqual(firstSpend);
+      if (betweenSends === "safe refusal") {
+        const rejected = await admitted.invoke("second invocation")
+          .then(() => null, (error: unknown) => error);
+        expect(rejected).toBeInstanceOf(Error);
+        expect(sends).toBe(2);
+      }
+      await neutralizeSyntheticFreshExtractionHold(claim.roomId, claim.batchId);
+    },
+  );
+
+  test.each(["pre_wire_cancelled", "cancelled"] as const)(
+    "reclaims an expired manual claim after %s only when the ledger proves it was unsent",
+    async (failureCode) => {
+      const recovery = await authorizeFreshExtractionConsent(failureCode);
+      const claimedAt = new Date();
+      const revoked = await tryClaimRoom(db, recovery.f.roomId, claimedAt, 1);
+      if (!revoked) throw new Error("expected revoked manual recovery claim");
+      const attempt = await beginRecoveryServiceAttempt(revoked);
+      await settleServiceLlmAttempt({
+        ...attempt,
+        outcome: "cancelled",
+        failureCode,
+        ...(failureCode === "pre_wire_cancelled"
+          ? {
+              costState: "actual",
+              actualCostUsd: 0,
+              estimatedCostUsd: 0,
+              inputTokens: 0,
+              outputTokens: 0,
+              totalTokens: 0,
+              reasoningTokens: 0,
+              cachedInputTokens: 0,
+            }
+          : { costState: "unknown" }),
+      });
+      const reclaimed = await tryClaimRoom(db, revoked.roomId, new Date());
+      if (failureCode === "pre_wire_cancelled") {
+        expect(reclaimed).toMatchObject({
+          batchId: revoked.batchId,
+          manualModelRecoveryId: recovery.grant.id,
+        });
+        expect(reclaimed?.leaseToken).not.toBe(revoked.leaseToken);
+      } else {
+        expect(reclaimed).toBeNull();
+      }
+      const [grant] = await db.select().from(roomJournalModelRecoveries)
+        .where(eq(roomJournalModelRecoveries.id, recovery.grant.id));
+      expect(grant?.spentAt).toBeNull();
+      await neutralizeSyntheticFreshExtractionHold(revoked.roomId, revoked.batchId);
+    },
+  );
+
+  test("requires a fresh observation after legacy null-binding extraction inputs change", async () => {
+    const f = await fixture("legacy approval input drift");
+    const audience = await fixture("legacy approval second Human");
+    await db.insert(roomMembers).values({
+      roomId: f.roomId,
+      actorId: audience.userActorId,
+      roomRole: "member",
+      joinedAt: BASE,
+    });
+    await db.update(rooms).set({ humanActorIds: [f.userActorId, audience.userActorId] })
+      .where(eq(rooms.id, f.roomId));
+
+    const original = await tryClaimRoom(db, f.roomId, new Date(Date.now() - 10_000));
+    if (!original) throw new Error("expected original extraction");
+    const failedAt = new Date(Date.now() - 5_000);
+    await recordUnknownAttempt({
+      roomId: f.roomId,
+      operationId: original.batchId,
+      callType: "room_stenographer",
+      modelId: MODEL,
+      at: failedAt,
+    });
+    await failExtraction({
+      claim: original,
+      errorCode: "provider_outcome_unknown",
+      modelId: MODEL,
+      db,
+      now: failedAt,
+    });
+
+    const [failedBatch] = await db.select({
+      binding: roomJournalBatches.acceptedModelBinding,
+    }).from(roomJournalBatches).where(eq(roomJournalBatches.id, original.batchId));
+    expect(failedBatch?.binding).toBeNull();
+
+    const clickedAt = new Date(failedAt.getTime() + 1_000);
+    const request = {
+      db,
+      now: clickedAt,
+      observedThrough: clickedAt,
+      authorizedBy: f.userId,
+      modelId: RECOVERY_MODEL,
+      admitsFreshServiceInputs: async (
+        tx: Transaction,
+        dependencies: readonly DurableModelExposureDependency[],
+        roomId: string,
+      ) => (await classifyTransactionalJournalInputs(
+        tx,
+        dependencies,
+        roomId,
+        REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.budget.hierarchy,
+      ))?.kind === "service",
+    };
+    expect(await requestManualJournalRecovery(request)).toEqual({ queued: 1, held: 0 });
+    const readGrant = async () => (await db.select().from(roomJournalModelRecoveries)
+      .where(eq(roomJournalModelRecoveries.workId, original.batchId)))[0];
+    const originalGrant = await readGrant();
+    expect(originalGrant?.freshServiceInputs).toBe(false);
+    expect(originalGrant?.authorizedInputDigest).toMatch(/^[a-f0-9]{64}$/);
+
+    const [journalSource] = await db.insert(roomJournalBatches).values({
+      roomId: f.roomId,
+      fromMessageIdExclusive: 0,
+      throughMessageIdInclusive: f.messageId,
+      extractorVersion: TEST_EXTRACTOR_VERSION,
+      observationPublicationVersion: 2,
+      lane: "historical",
+      status: "completed",
+      attemptCount: 1,
+      completedAt: BASE,
+      createdAt: BASE,
+    }).returning({ id: roomJournalBatches.id });
+    await addNativeCompactionEvents(f, journalSource!.id, 1, 1, 32);
+
+    let sends = 0;
+    const fundingPorts = funding(() => async () => { sends += 1; return "[]"; }, f.userId);
+    const worker = createOrdinaryStenographerIntentAdapter({
+      ...fundingPorts,
+      db,
+      publishExtraction: async () => { throw new Error("unexpected publication"); },
+    });
+    await worker.prepareExtraction({
+      roomId: f.roomId,
+      lane: "live",
+      modelId: RECOVERY_MODEL,
+      now: new Date(),
+      signal: new AbortController().signal,
+    });
+    expect(sends).toBe(0);
+    const retired = await readGrant();
+    expect(retired?.spentAt).toBeNull();
+    expect(retired?.sourceChangedAt).toBeInstanceOf(Date);
+    const current = await db.transaction(tx =>
+      resolveCurrentOrdinaryExtractionCoordinates(tx, f.roomId, original.batchId)
+    );
+    expect(current?.inputDigest).toMatch(/^[a-f0-9]{64}$/);
+    expect(retired?.replacementInputDigest).toBe(current?.inputDigest);
+
+    const observedThrough = new Date(Date.now() + 1);
+    expect(await requestManualJournalRecovery({
+      ...request,
+      now: observedThrough,
+      observedThrough,
+    })).toEqual({ queued: 1, held: 0 });
+    const newGrant = await readGrant();
+    expect(newGrant?.authorizedInputDigest).toMatch(/^[a-f0-9]{64}$/);
+    expect(newGrant?.authorizedInputDigest).not.toEqual(originalGrant?.authorizedInputDigest);
+
+    const claimed = await tryClaimRoom(db, f.roomId, new Date(observedThrough.getTime() + 1));
+    if (!claimed?.manualModelRecoveryId) throw new Error("expected replacement approval");
+    const admitted = await fundingPorts.admitExtractionModel(
+      claimed,
+      extractionModelExposureDependencies(claimed),
+    );
+    expect(await admitted.invoke("synthetic replacement prompt")).toBe("[]");
+    expect(sends).toBe(1);
+    await neutralizeSyntheticFreshExtractionHold(f.roomId, original.batchId);
+  });
+
+  test("retires exact fresh extraction consent when an ambiguous wire appears after click but before claim", async () => {
+    const recovery = await authorizeFreshExtractionConsent("wire-before-claim");
+    const wireAt = new Date(recovery.authorizedAt.getTime() + 1_000);
+    await recordAmbiguousWire({
+      roomId: recovery.f.roomId,
+      operationId: recovery.original.batchId,
+      modelId: RECOVERY_MODEL,
+      at: wireAt,
+    });
+    const claimAt = new Date(wireAt.getTime() + 1_000);
+    expect(await tryClaimRoom(db, recovery.f.roomId, claimAt)).toBeNull();
+
+    const [retired] = await db.select().from(roomJournalModelRecoveries)
+      .where(eq(roomJournalModelRecoveries.id, recovery.grant.id));
+    expect(retired).toMatchObject({
+      spentAt: null,
+      sourceChangedAt: claimAt,
+      replacementInputDigest: recovery.grant.authorizedInputDigest,
+      claimLeaseToken: null,
+    });
+    const [batch] = await db.select({
+      status: roomJournalBatches.status,
+      errorCode: roomJournalBatches.errorCode,
+      attemptCount: roomJournalBatches.attemptCount,
+      binding: roomJournalBatches.acceptedModelBinding,
+    }).from(roomJournalBatches).where(eq(
+      roomJournalBatches.id,
+      recovery.original.batchId,
+    ));
+    expect(batch).toEqual({
+      status: "failed",
+      errorCode: "input_evidence_changed",
+      attemptCount: recovery.original.attemptCount,
+      binding: null,
+    });
+    const [state] = await db.select({
+      leaseToken: roomJournalState.leaseToken,
+      leaseExpiresAt: roomJournalState.leaseExpiresAt,
+      retryAfter: roomJournalState.extractionRetryAfter,
+      errorCode: roomJournalState.lastExtractionErrorCode,
+    }).from(roomJournalState).where(eq(
+      roomJournalState.roomId,
+      recovery.f.roomId,
+    ));
+    expect(state).toEqual({
+      leaseToken: null,
+      leaseExpiresAt: null,
+      retryAfter: null,
+      errorCode: "input_evidence_changed",
+    });
+    await neutralizeSyntheticFreshExtractionHold(
+      recovery.f.roomId,
+      recovery.original.batchId,
+    );
+  });
+
+  test("retires exact fresh extraction consent when an ambiguous wire appears after claim but before spend", async () => {
+    const recovery = await authorizeFreshExtractionConsent("wire-before-spend");
+    const claimAt = new Date(recovery.authorizedAt.getTime() + 1_000);
+    const claim = await tryClaimRoom(db, recovery.f.roomId, claimAt);
+    if (!claim?.manualModelRecoveryId) {
+      throw new Error("expected claimed exact fresh extraction consent");
+    }
+    let providerCalls = 0;
+    let recordedWire = false;
+    const wireAt = new Date();
+    const worker = createOrdinaryStenographerIntentAdapter({
+      ...funding(
+        () => async () => (providerCalls += 1, "[]"),
+        recovery.f.userId,
+        {
+          afterOuterCheck: async () => {
+            if (recordedWire) return;
+            recordedWire = true;
+            await recordAmbiguousWire({
+              roomId: recovery.f.roomId,
+              operationId: claim.batchId,
+              modelId: RECOVERY_MODEL,
+              at: wireAt,
+            });
+          },
+        },
+      ),
+      db,
+      now: () => wireAt,
+      claimExtraction: async () => claim,
+      publishExtraction: async () => {
+        throw new Error("ambiguous recovery must not publish");
+      },
+    });
+    const prepared = await worker.prepareExtraction({
+      roomId: recovery.f.roomId,
+      lane: "live",
+      modelId: RECOVERY_MODEL,
+      now: wireAt,
+      signal: new AbortController().signal,
+    });
+    expect(await prepared.publish({ revalidationToken: 1 }))
+      .toMatchObject({ status: "failed", processed: true });
+    expect(recordedWire).toBe(true);
+    expect(providerCalls).toBe(0);
+
+    const [retired] = await db.select().from(roomJournalModelRecoveries)
+      .where(eq(roomJournalModelRecoveries.id, recovery.grant.id));
+    expect(retired?.spentAt).toBeNull();
+    expect(retired?.sourceChangedAt).not.toBeNull();
+    expect(retired?.replacementInputDigest)
+      .toBe(recovery.grant.authorizedInputDigest);
+    const [durable] = await db.select({
+      status: roomJournalBatches.status,
+      errorCode: roomJournalBatches.errorCode,
+      attemptCount: roomJournalBatches.attemptCount,
+      binding: roomJournalBatches.acceptedModelBinding,
+      leaseToken: roomJournalState.leaseToken,
+      leaseExpiresAt: roomJournalState.leaseExpiresAt,
+      retryAfter: roomJournalState.extractionRetryAfter,
+    }).from(roomJournalBatches).innerJoin(
+      roomJournalState,
+      eq(roomJournalState.roomId, roomJournalBatches.roomId),
+    ).where(eq(roomJournalBatches.id, recovery.original.batchId));
+    expect(durable).toEqual({
+      status: "failed",
+      errorCode: "input_evidence_changed",
+      attemptCount: recovery.original.attemptCount,
+      binding: null,
+      leaseToken: null,
+      leaseExpiresAt: null,
+      retryAfter: null,
+    });
+    await neutralizeSyntheticFreshExtractionHold(
+      recovery.f.roomId,
+      recovery.original.batchId,
+    );
+  });
+
+  test("does not reclaim an expired fresh extraction grant after inputs change and revert before a new click", async () => {
+    const recovery = await authorizeFreshExtractionConsent("change-revert");
+    const startedAt = new Date(recovery.authorizedAt.getTime() + 1);
+    const leaseMs = 300;
+    const first = await tryClaimRoom(db, recovery.f.roomId, startedAt, leaseMs);
+    expect(first?.manualModelRecoveryId).toBe(recovery.grant.id);
+    const changedAt = new Date(startedAt.getTime() + leaseMs + 1);
+    const [rollup] = await db.insert(roomEventRollups).values({
+      roomId: recovery.f.roomId,
+      throughEventSequence: 1,
+      content: "Changed Journal context before claim",
+      sourceEventCount: 1,
+      modelId: MODEL,
+      compactorVersion: TEST_EXTRACTOR_VERSION,
+      createdAt: changedAt,
+    }).returning({ id: roomEventRollups.id });
+    const changedClaimAt = new Date(changedAt.getTime() + 1_000);
+    expect(await tryClaimRoom(db, recovery.f.roomId, changedClaimAt)).toBeNull();
+    const [changedGrant] = await db.select().from(roomJournalModelRecoveries)
+      .where(eq(roomJournalModelRecoveries.id, recovery.grant.id));
+    expect(changedGrant?.spentAt).toBeNull();
+    expect(changedGrant?.sourceChangedAt).toEqual(changedClaimAt);
+    expect(changedGrant?.replacementInputDigest)
+      .not.toBe(recovery.grant.authorizedInputDigest);
+
+    await db.delete(roomEventRollups).where(eq(roomEventRollups.id, rollup!.id));
+    const reverted = await db.transaction((tx) =>
+      resolveCurrentOrdinaryExtractionCoordinates(
+        tx,
+        recovery.f.roomId,
+        recovery.original.batchId,
+      )
+    );
+    expect(reverted?.inputDigest)
+      .toBe(recovery.grant.authorizedInputDigest ?? undefined);
+    const revertedAt = new Date(changedClaimAt.getTime() + 1_000);
+    expect(await tryClaimRoom(db, recovery.f.roomId, revertedAt)).toBeNull();
+    expect(await candidateRoomIds(db, revertedAt))
+      .not.toContain(recovery.f.roomId);
+
+    const [stale] = await db.select().from(roomJournalModelRecoveries)
+      .where(eq(roomJournalModelRecoveries.id, recovery.grant.id));
+    expect(stale).toMatchObject({
+      spentAt: null,
+      sourceChangedAt: changedClaimAt,
+      claimLeaseToken: null,
+    });
+    const [durable] = await db.select({
+      status: roomJournalBatches.status,
+      leaseToken: roomJournalState.leaseToken,
+      leaseExpiresAt: roomJournalState.leaseExpiresAt,
+    }).from(roomJournalBatches).innerJoin(
+      roomJournalState,
+      eq(roomJournalState.roomId, roomJournalBatches.roomId),
+    ).where(eq(roomJournalBatches.id, recovery.original.batchId));
+    expect(durable).toEqual({
+      status: "failed",
+      leaseToken: null,
+      leaseExpiresAt: null,
+    });
+    await neutralizeSyntheticFreshExtractionHold(
+      recovery.f.roomId,
+      recovery.original.batchId,
+    );
+  });
+
+  test("uses production evidence policy at click and spend for 362 Journal records plus 5 messages", async () => {
+    const otherAudience = await fixture("record-heavy-other-audience");
+    const clickEvidence: PersonalMemoryEvidence[] = [];
+    const runtimeBudget = REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.budget.hierarchy;
+    const recovery = await authorizeFreshExtractionConsent(
+      "record-heavy-payer-drift",
+      {
+        prepare: async (f) => {
+          await db.insert(roomMembers).values({
+            roomId: f.roomId,
+            actorId: otherAudience.userActorId,
+            roomRole: "member",
+            joinedAt: BASE,
+          });
+          await db.update(rooms).set({
+            humanActorIds: [f.userActorId, otherAudience.userActorId],
+          }).where(eq(rooms.id, f.roomId));
+          await db.insert(sessionMessages).values(Array.from(
+            { length: 4 },
+            (_, index) => ({
+              sessionId: f.sessionId,
+              role: "user" as const,
+              content: `Compact projected message ${index + 2}`,
+              fingerprint: `fp:v1:human:${randomUUID()}`,
+              createdAt: new Date(BASE.getTime() + 2_000 + index),
+            }),
+          ));
+          const [sourceBatch] = await db.insert(roomJournalBatches).values({
+            roomId: f.roomId,
+            fromMessageIdExclusive: 0,
+            throughMessageIdInclusive: f.messageId,
+            extractorVersion: TEST_EXTRACTOR_VERSION,
+            observationPublicationVersion: 2,
+            status: "completed",
+            attemptCount: 1,
+            operationCount: 0,
+            completedAt: BASE,
+            createdAt: BASE,
+          }).returning({ id: roomJournalBatches.id });
+          await addNativeCompactionEvents(f, sourceBatch!.id, 1, 362, 32);
+        },
+        admitsFreshServiceInputs: async (tx, dependencies, roomId) => {
+          const evidence = await classifyTransactionalJournalInputs(
+            tx,
+            dependencies,
+            roomId,
+            runtimeBudget,
+          );
+          if (evidence !== null) clickEvidence.push(evidence);
+          return evidence?.kind === "service";
+        },
+      },
+    );
+    expect(recovery.dependencies).toHaveLength(367);
+    expect(recovery.dependencies.filter((dependency) =>
+      dependency.kind === "record"
+    )).toHaveLength(362);
+    expect(recovery.dependencies.filter((dependency) =>
+      dependency.kind === "source" && dependency.sourceKind === "message"
+    )).toHaveLength(5);
+    expect(clickEvidence).toEqual([{ kind: "service", reason: "shared" }]);
+
+    const beforeDrift = await db.transaction((tx) =>
+      resolveCurrentOrdinaryExtractionCoordinates(
+        tx,
+        recovery.f.roomId,
+        recovery.original.batchId,
+      )
+    );
+    expect(beforeDrift?.inputDigest)
+      .toBe(recovery.grant.authorizedInputDigest ?? undefined);
+    const claimAt = new Date(recovery.authorizedAt.getTime() + 1_000);
+    const claim = await tryClaimRoom(db, recovery.f.roomId, claimAt);
+    if (!claim?.manualModelRecoveryId) {
+      throw new Error("expected record-heavy exact fresh extraction claim");
+    }
+
+    let providerCalls = 0;
+    const spendEvidence: PersonalMemoryEvidence[] = [];
+    const admitted = await funding(
+      () => async () => (providerCalls += 1, "[]"),
+      recovery.f.userId,
+      {
+        budget: runtimeBudget,
+        observeCurrentEvidence: (evidence) => spendEvidence.push(evidence),
+      },
+    ).admitExtractionModel(claim, recovery.dependencies);
+    await admitted.invoke("record-heavy fresh extraction prompt");
+    expect(providerCalls).toBe(1);
+    expect(spendEvidence).toContainEqual({ kind: "service", reason: "shared" });
+    const [spent] = await db.select().from(roomJournalModelRecoveries)
+      .where(eq(roomJournalModelRecoveries.id, recovery.grant.id));
+    expect(spent?.spentAt).not.toBeNull();
+    expect(spent?.sourceChangedAt).toBeNull();
+  }, 30_000);
+
+  test("retires stable-digest fresh extraction consent when payer changes from service to human", async () => {
+    const otherAudience = await fixture("payer-drift-other-audience");
+    const clickEvidence: PersonalMemoryEvidence[] = [];
+    const runtimeBudget = REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.budget.hierarchy;
+    const recovery = await authorizeFreshExtractionConsent(
+      "stable-digest-payer-drift",
+      {
+        prepare: async (f) => {
+          await db.insert(roomMembers).values({
+            roomId: f.roomId,
+            actorId: otherAudience.userActorId,
+            roomRole: "member",
+            joinedAt: BASE,
+          });
+          await db.update(rooms).set({
+            humanActorIds: [f.userActorId, otherAudience.userActorId],
+          }).where(eq(rooms.id, f.roomId));
+        },
+        admitsFreshServiceInputs: async (tx, dependencies, roomId) => {
+          const evidence = await classifyTransactionalJournalInputs(
+            tx,
+            dependencies,
+            roomId,
+            runtimeBudget,
+          );
+          if (evidence !== null) clickEvidence.push(evidence);
+          return evidence?.kind === "service";
+        },
+      },
+    );
+    expect(clickEvidence).toEqual([{ kind: "service", reason: "shared" }]);
+    const beforeDrift = await db.transaction((tx) =>
+      resolveCurrentOrdinaryExtractionCoordinates(
+        tx,
+        recovery.f.roomId,
+        recovery.original.batchId,
+      )
+    );
+    const claimAt = new Date(recovery.authorizedAt.getTime() + 1_000);
+    const claim = await tryClaimRoom(db, recovery.f.roomId, claimAt);
+    if (!claim?.manualModelRecoveryId) {
+      throw new Error("expected stable-digest fresh extraction claim");
+    }
+
+    let providerCalls = 0;
+    let changedAudience = false;
+    const spendEvidence: PersonalMemoryEvidence[] = [];
+    const worker = createOrdinaryStenographerIntentAdapter({
+      ...funding(
+        () => async () => (providerCalls += 1, "[]"),
+        recovery.f.userId,
+        {
+          budget: runtimeBudget,
+          observeCurrentEvidence: (evidence) => spendEvidence.push(evidence),
+          afterOuterCheck: async () => {
+            if (changedAudience) return;
+            changedAudience = true;
+            await db.delete(roomMembers).where(and(
+              eq(roomMembers.roomId, recovery.f.roomId),
+              eq(roomMembers.actorId, otherAudience.userActorId),
+            ));
+            await db.update(rooms).set({
+              humanActorIds: [recovery.f.userActorId],
+            }).where(eq(rooms.id, recovery.f.roomId));
+          },
+        },
+      ),
+      db,
+      now: () => new Date(),
+      claimExtraction: async () => claim,
+      publishExtraction: async () => {
+        throw new Error("payer-drifted extraction must not publish");
+      },
+    });
+    const prepared = await worker.prepareExtraction({
+      roomId: recovery.f.roomId,
+      lane: "live",
+      modelId: RECOVERY_MODEL,
+      now: new Date(),
+      signal: new AbortController().signal,
+    });
+    expect(await prepared.publish({ revalidationToken: 1 }))
+      .toMatchObject({ status: "failed", processed: true });
+    expect(changedAudience).toBe(true);
+    expect(providerCalls).toBe(0);
+    expect(spendEvidence).toContainEqual({
+      kind: "human",
+      humanUserId: recovery.f.userId,
+    });
+    const afterDrift = await db.transaction((tx) =>
+      resolveCurrentOrdinaryExtractionCoordinates(
+        tx,
+        recovery.f.roomId,
+        recovery.original.batchId,
+      )
+    );
+    expect(afterDrift?.inputDigest).toBe(beforeDrift?.inputDigest);
+    const [retired] = await db.select().from(roomJournalModelRecoveries)
+      .where(eq(roomJournalModelRecoveries.id, recovery.grant.id));
+    expect(retired?.spentAt).toBeNull();
+    expect(retired?.sourceChangedAt).not.toBeNull();
+    expect(retired?.replacementInputDigest)
+      .toBe(recovery.grant.authorizedInputDigest);
+    await neutralizeSyntheticFreshExtractionHold(
+      recovery.f.roomId,
+      recovery.original.batchId,
+    );
+  });
+
+  test("lets a legacy extraction grant cover its observed receipt", async () => {
+    const covered = await fixture("legacy-extraction-observed-receipt");
+    const coveredRecovery = await authorizeExtractionRecovery(covered);
+    const [coveredGrant] = await db.select().from(roomJournalModelRecoveries)
+      .where(eq(
+        roomJournalModelRecoveries.id,
+        coveredRecovery.claim.manualModelRecoveryId!,
+      ));
+    expect(coveredGrant).toMatchObject({
+      freshServiceInputs: false,
+      spentAt: null,
+      sourceChangedAt: null,
+    });
+    let coveredCalls = 0;
+    const coveredModel = await funding(
+      () => async () => (coveredCalls += 1, "[]"),
+      covered.userId,
+    ).admitExtractionModel(
+      coveredRecovery.claim,
+      extractionModelExposureDependencies(coveredRecovery.claim),
+    );
+    await coveredModel.invoke("covered legacy extraction receipt");
+    expect(coveredCalls).toBe(1);
+    const [spentCoveredGrant] = await db.select({
+      spentAt: roomJournalModelRecoveries.spentAt,
+    }).from(roomJournalModelRecoveries).where(eq(
+      roomJournalModelRecoveries.id,
+      coveredRecovery.claim.manualModelRecoveryId!,
+    ));
+    expect(spentCoveredGrant?.spentAt).not.toBeNull();
+  });
+
+  test.each(["unclaimed", "expired claim", "before dispatch"] as const)(
+    "requires a new click with the new model after a late receipt for a legacy extraction grant with %s",
+    async (leaseState) => {
+      const late = await fixture(`legacy-extraction-late-receipt-${leaseState}`);
+      const originalAt = new Date(Date.now() - 20_000);
+      const original = await tryClaimRoom(db, late.roomId, originalAt);
+      if (!original) throw new Error("expected legacy late-receipt extraction claim");
+      await funding(() => async () => "unused", late.userId)
+        .admitExtractionModel(
+          original,
+          extractionModelExposureDependencies(original),
+        );
+      const failedAt = new Date(originalAt.getTime() + 1_000);
+      await recordUnknownAttempt({
+        roomId: late.roomId,
+        callType: "room_stenographer",
+        operationId: original.batchId,
+        modelId: MODEL,
+        at: failedAt,
+      });
+      await failExtraction({
+        claim: original,
+        errorCode: "provider_outcome_unknown",
+        modelId: MODEL,
+        db,
+        now: failedAt,
+      });
+      const clickedAt = new Date(failedAt.getTime() + 1_000);
+      expect(await requestManualJournalRecovery({
+        db,
+        now: clickedAt,
+        observedThrough: failedAt,
+        authorizedBy: late.userId,
+        modelId: RECOVERY_MODEL,
+      })).toEqual({ queued: 1, held: 0 });
+      const [lateGrant] = await db.select().from(roomJournalModelRecoveries)
+        .where(and(
+          eq(roomJournalModelRecoveries.roomId, late.roomId),
+          eq(roomJournalModelRecoveries.workKind, "extraction"),
+        ));
+      expect(lateGrant).toMatchObject({
+        freshServiceInputs: false,
+        spentAt: null,
+        sourceChangedAt: null,
+      });
+      const earlierClaim = leaseState === "unclaimed" ? null : await tryClaimRoom(
+        db, late.roomId, new Date(clickedAt.getTime() + 1),
+        leaseState === "expired claim" ? 300 : undefined,
+      );
+      if (leaseState !== "unclaimed") expect(earlierClaim?.manualModelRecoveryId).toBe(lateGrant?.id);
+      const lateReceiptAt = new Date(clickedAt.getTime() + 1_000);
+      await recordAmbiguousWire({
+        roomId: late.roomId,
+        operationId: original.batchId,
+        modelId: RECOVERY_MODEL,
+        at: lateReceiptAt,
+      });
+      if (leaseState === "before dispatch") {
+        if (!earlierClaim) throw new Error("expected a live recovery claim");
+        let sends = 0;
+        const admitted = await funding(() => async () => (sends++, "[]"), late.userId)
+          .admitExtractionModel(earlierClaim, extractionModelExposureDependencies(earlierClaim));
+        const blocked = await admitted.invoke("legacy extraction").catch((error: unknown) => error);
+        expect(blocked).toBeInstanceOf(Error);
+        expect(sends).toBe(0);
+      } else {
+        expect(await tryClaimRoom(
+          db, late.roomId, new Date(lateReceiptAt.getTime() + 1_000),
+        )).toBeNull();
+      }
+      expect(await db.select().from(roomJournalModelRecoveries).where(eq(
+        roomJournalModelRecoveries.id,
+        lateGrant!.id,
+      ))).toHaveLength(0);
+      const [lateDurable] = await db.select({
+        status: roomJournalBatches.status,
+        errorCode: roomJournalBatches.errorCode,
+        attemptCount: roomJournalBatches.attemptCount,
+        leaseToken: roomJournalState.leaseToken,
+        leaseExpiresAt: roomJournalState.leaseExpiresAt,
+        retryAfter: roomJournalState.extractionRetryAfter,
+      }).from(roomJournalBatches).innerJoin(
+        roomJournalState,
+        eq(roomJournalState.roomId, roomJournalBatches.roomId),
+      ).where(eq(roomJournalBatches.id, original.batchId));
+      expect(lateDurable).toEqual({
+        status: "failed",
+        errorCode: "provider_outcome_unknown",
+        attemptCount: original.attemptCount,
+        leaseToken: null,
+        leaseExpiresAt: null,
+        retryAfter: null,
+      });
+      const newTarget = "fixture:journal-recovery-new-service";
+      const nextClickAt = new Date(lateReceiptAt.getTime() + 2_000);
+      const nextClick = {
+        db,
+        now: nextClickAt,
+        observedThrough: clickedAt,
+        authorizedBy: late.userId,
+        modelId: newTarget,
+      };
+      expect(await requestManualJournalRecovery(nextClick))
+        .toEqual({ queued: 0, held: 1 });
+      expect(await tryClaimRoom(db, late.roomId, nextClickAt)).toBeNull();
+      expect(await requestManualJournalRecovery({
+        ...nextClick,
+        observedThrough: nextClickAt,
+      })).toEqual({ queued: 1, held: 0 });
+      const newClaim = await tryClaimRoom(db, late.roomId, nextClickAt);
+      expect(newClaim?.manualRecoveryModelId).toBe(newTarget);
+      if (!newClaim?.manualModelRecoveryId) throw new Error("expected a new legacy extraction grant");
+      let lateCalls = 0;
+      const newModel = await funding(
+        () => async () => (lateCalls += 1, "[]"),
+        late.userId,
+      ).admitExtractionModel(newClaim, extractionModelExposureDependencies(newClaim));
+      await newModel.invoke("legacy extraction with a newly observed receipt and target");
+      expect(lateCalls).toBe(1);
+    },
+  );
+
+  test("lets a legacy compaction grant cover its observed receipt but retires it for a later pre-spend receipt", async () => {
+    const covered = await fixture("legacy-compaction-observed-receipt");
+    const coveredRecovery = await authorizeCompactionRecovery(covered);
+    const [coveredGrant] = await db.select().from(roomJournalModelRecoveries)
+      .where(eq(
+        roomJournalModelRecoveries.id,
+        coveredRecovery.claim.manualModelRecoveryId!,
+      ));
+    expect(coveredGrant).toMatchObject({
+      freshServiceInputs: false,
+      spentAt: null,
+      sourceChangedAt: null,
+    });
+    let coveredCalls = 0;
+    const coveredModel = await funding(
+      () => async () => (coveredCalls += 1, "compaction result"),
+      covered.userId,
+    ).admitCompactionModel(
+      coveredRecovery.claim,
+      compactionModelExposureDependencies(coveredRecovery.claim),
+    );
+    await coveredModel.invoke("covered legacy compaction receipt");
+    expect(coveredCalls).toBe(1);
+    const [spentCoveredGrant] = await db.select({
+      spentAt: roomJournalModelRecoveries.spentAt,
+    }).from(roomJournalModelRecoveries).where(eq(
+      roomJournalModelRecoveries.id,
+      coveredRecovery.claim.manualModelRecoveryId!,
+    ));
+    expect(spentCoveredGrant?.spentAt).not.toBeNull();
+
+    const late = await fixture("legacy-compaction-late-receipt");
+    const lateRecovery = await authorizeCompactionRecovery(late);
+    const [lateGrant] = await db.select().from(roomJournalModelRecoveries)
+      .where(eq(
+        roomJournalModelRecoveries.id,
+        lateRecovery.claim.manualModelRecoveryId!,
+      ));
+    expect(lateGrant).toMatchObject({
+      freshServiceInputs: false,
+      spentAt: null,
+      sourceChangedAt: null,
+    });
+    const lateReceiptAt = new Date(lateRecovery.authorizedAt.getTime() + 2_000);
+    await recordUnknownAttempt({
+      roomId: late.roomId,
+      callType: "room_event_compaction",
+      operationId: lateRecovery.claim.modelOperationId,
+      modelId: RECOVERY_MODEL,
+      at: lateReceiptAt,
+    });
+    let lateCalls = 0;
+    const worker = createOrdinaryStenographerIntentAdapter({
+      ...funding(
+        () => async () => (lateCalls += 1, "compaction result"),
+        late.userId,
+      ),
+      db,
+      claimExtraction: async () => null,
+      claimCompaction: async () => lateRecovery.claim,
+      prepareNextRebuild: async () => null,
+      publishExtraction: async () => ({ published: true, eventsWritten: 0 }),
+    });
+    const prepared = await worker.prepareCompaction({
+      roomId: late.roomId,
+      modelId: RECOVERY_MODEL,
+      now: lateReceiptAt,
+      signal: new AbortController().signal,
+    });
+    expect(await prepared.publish({ revalidationToken: 1 }))
+      .toMatchObject({ status: "failed", processed: true });
+    expect(lateCalls).toBe(0);
+    expect(await db.select().from(roomJournalModelRecoveries).where(eq(
+      roomJournalModelRecoveries.id,
+      lateRecovery.claim.manualModelRecoveryId!,
+    ))).toHaveLength(0);
+    const [lateState] = await db.select({
+      leaseToken: roomJournalState.compactionLeaseToken,
+      leaseExpiresAt: roomJournalState.compactionLeaseExpiresAt,
+      retryAfter: roomJournalState.compactionRetryAfter,
+      errorCode: roomJournalState.lastCompactionErrorCode,
+    }).from(roomJournalState).where(eq(roomJournalState.roomId, late.roomId));
+    expect(lateState).toEqual({
+      leaseToken: null,
+      leaseExpiresAt: null,
+      retryAfter: null,
+      errorCode: "provider_outcome_unknown",
+    });
+    await db.update(roomJournalState).set({
+      lastCompactionErrorCode: "input_authority_unavailable",
+    }).where(eq(roomJournalState.roomId, late.roomId));
+  });
+
   test("recovers a legacy null-binding extraction and observation-fences it", async () => {
     const f = await fixture("extraction");
     const claimedAt = new Date(Date.now() - 60_000);
@@ -623,6 +2458,9 @@ describe("manual Journal recovery on PostgreSQL", () => {
       authorizedBy: f.userId, modelId: RECOVERY_MODEL };
     expect(await requestManualJournalRecovery(request)).toEqual({ queued: 1, held: 0 });
     expect(await requestManualJournalRecovery(request)).toEqual({ queued: 0, held: 0 });
+    // Simulate a grant persisted before the exact input digest was recorded.
+    await db.update(roomJournalModelRecoveries).set({ authorizedInputDigest: null })
+      .where(eq(roomJournalModelRecoveries.workId, claim.batchId));
     const recovered = await tryClaimRoom(db, f.roomId, new Date(request.now.getTime() + 1_000));
     expect(recovered?.manualModelRecoveryId).toBeString();
     let calls = 0;
@@ -890,14 +2728,19 @@ describe("manual Journal recovery on PostgreSQL", () => {
       expect(calls).toBe(0);
       const [retired] = await db.select({
         spentAt: roomJournalModelRecoveries.spentAt,
+        sourceChangedAt: roomJournalModelRecoveries.sourceChangedAt,
       }).from(roomJournalModelRecoveries).where(eq(
         roomJournalModelRecoveries.id,
         claim.manualModelRecoveryId!,
       ));
+      expect(retired?.spentAt).toBeNull();
       if (mutation === "delete") {
-        expect(retired).toBeUndefined();
-      } else {
-        expect(retired?.spentAt).toBeNull();
+        expect(retired?.sourceChangedAt).toBeInstanceOf(Date);
+        const [state] = await db.select({
+          leaseToken: roomJournalState.leaseToken,
+          leaseExpiresAt: roomJournalState.leaseExpiresAt,
+        }).from(roomJournalState).where(eq(roomJournalState.roomId, f.roomId));
+        expect(state).toEqual({ leaseToken: null, leaseExpiresAt: null });
       }
 
       const repeated = await admitted.invoke("synthetic extraction prompt")
@@ -1255,8 +3098,8 @@ describe("manual Journal recovery on PostgreSQL", () => {
 
       const scheduledAt = new Date(invalidAt.getTime() + 60_000);
       const scheduledCandidates = lane === "live"
-        ? await candidateRoomIds(db, scheduledAt)
-        : await historicalCandidateRoomIds(db, scheduledAt);
+        ? await candidateRoomIds(db, scheduledAt, 100)
+        : await historicalCandidateRoomIds(db, scheduledAt, 100);
       expect(scheduledCandidates).not.toContain(f.roomId);
       expect(await tryClaimRoom(
         db,
@@ -1276,8 +3119,8 @@ describe("manual Journal recovery on PostgreSQL", () => {
       });
       expect(click.queued).toBeGreaterThanOrEqual(1);
       const clickedCandidates = lane === "live"
-        ? await candidateRoomIds(db, scheduledAt)
-        : await historicalCandidateRoomIds(db, scheduledAt);
+        ? await candidateRoomIds(db, scheduledAt, 100)
+        : await historicalCandidateRoomIds(db, scheduledAt, 100);
       expect(clickedCandidates).toContain(f.roomId);
       const rearmed = await tryClaimRoom(
         db,
@@ -1778,16 +3621,81 @@ describe("manual Journal recovery on PostgreSQL", () => {
     expect(claim.requiresCurrentServicePayer).toBe(true);
     expect(claim.manualRecoveryModelId).toBe(payerReauthorized.modelId);
     expect(claim.modelOperationId).not.toBe(coordinates.workId);
+    const wireAt = new Date(payerReauthorizedAt.getTime() + 1);
     let calls = 0;
+    const adapter = createOrdinaryStenographerIntentAdapter({
+      db,
+      ...funding(() => async () => (calls += 1, "result"), f.userId, {
+        afterOuterCheck: async () => {
+          await recordAmbiguousWire({
+            roomId: f.roomId,
+            callType: "room_event_compaction",
+            operationId: claim.modelOperationId,
+            modelId: payerReauthorized.modelId,
+            at: wireAt,
+          });
+        },
+      }),
+      now: () => wireAt,
+      claimCompaction: async () => claim,
+      publishExtraction: async () => {
+        throw new Error("compaction must not publish an extraction");
+      },
+    });
+    const prepared = await adapter.prepareCompaction({
+      roomId: f.roomId,
+      modelId: payerReauthorized.modelId,
+      now: wireAt,
+      signal: new AbortController().signal,
+    });
+    expect(await prepared.publish({ revalidationToken: 1 }))
+      .toMatchObject({ status: "failed" });
+    expect(calls).toBe(0);
+    const [lateSpend] = await db.select().from(roomJournalModelRecoveries)
+      .where(eq(roomJournalModelRecoveries.id, claim.manualModelRecoveryId!));
+    expect(lateSpend).toMatchObject({
+      spentAt: null,
+      replacementInputDigest: lateSpend?.authorizedInputDigest,
+    });
+    expect(lateSpend?.sourceChangedAt).not.toBeNull();
+    const [durable] = await db.select({
+      leaseToken: roomJournalState.compactionLeaseToken,
+      leaseExpiresAt: roomJournalState.compactionLeaseExpiresAt,
+      failureCount: roomJournalState.compactionFailureCount,
+      errorAt: roomJournalState.lastCompactionErrorAt,
+    }).from(roomJournalState).where(eq(roomJournalState.roomId, f.roomId));
+    expect(durable).toEqual({
+      leaseToken: null,
+      leaseExpiresAt: null,
+      failureCount: claim.attemptCount - 1,
+      errorAt: failedAt,
+    });
+
+    const nextClickAt = new Date(Math.max(Date.now(), wireAt.getTime()) + 1);
+    const nextClick = {
+      ...fresh,
+      now: nextClickAt,
+      observedThrough: nextClickAt,
+    };
+    expect(await tryClaimCompactionRoom(db, f.roomId, nextClickAt)).toBeNull();
+    expect(await requestManualJournalRecovery({
+      ...nextClick,
+      admitsFreshServiceInputs: async () => false,
+    })).toEqual({ queued: 0, held: 1 });
+    expect(await tryClaimCompactionRoom(db, f.roomId, nextClickAt)).toBeNull();
+    expect(await requestManualJournalRecovery(nextClick))
+      .toEqual({ queued: 1, held: 0 });
+    const newClaim = await tryClaimCompactionRoom(db, f.roomId, nextClickAt);
+    expect(newClaim?.requiresCurrentServicePayer).toBe(true);
+    if (!newClaim?.manualModelRecoveryId) throw new Error("expected a fresh compaction grant");
     const admitted = await funding(
-      () => async () => { calls++; return "result"; },
+      () => async () => (calls += 1, "result"),
       f.userId,
-    )
-      .admitCompactionModel(claim, compactionModelExposureDependencies(claim));
+    ).admitCompactionModel(newClaim, compactionModelExposureDependencies(newClaim));
     await admitted.invoke("compaction fixture");
     expect(calls).toBe(1);
     const [spent] = await db.select().from(roomJournalModelRecoveries)
-      .where(eq(roomJournalModelRecoveries.id, claim.manualModelRecoveryId!));
+      .where(eq(roomJournalModelRecoveries.id, newClaim.manualModelRecoveryId));
     expect(spent?.spentAt).not.toBeNull();
     expect(spent?.targetModelId).toBe(payerReauthorized.modelId);
     expect(spent?.authorizedInputDigest).toBeString();
@@ -1990,16 +3898,32 @@ describe("manual Journal recovery on PostgreSQL", () => {
     ));
     expect(stillLegacy?.binding).toBeNull();
 
-    await db.update(users).set({ disabledAt: new Date() })
+    const disabledAt = new Date(firstClaimAt.getTime() + 2);
+    await db.update(users).set({ disabledAt })
       .where(eq(users.id, exact.f.userId));
-    const rejection = await funding(
-      () => async () => "must not dispatch",
-      exact.f.userId,
-    ).admitExtractionModel(
-      reclaimed as ExtractionClaim,
-      extractionModelExposureDependencies(reclaimed as ExtractionClaim),
-    ).then(() => undefined, (error: unknown) => error);
-    expect(rejection).toBeInstanceOf(Error);
+    let providerCalls = 0;
+    const deniedWorker = createOrdinaryStenographerIntentAdapter({
+      ...funding(
+        () => async () => (providerCalls += 1, "[]"),
+        exact.f.userId,
+      ),
+      db,
+      now: () => disabledAt,
+      claimExtraction: async () => reclaimed as ExtractionClaim,
+      publishExtraction: async () => {
+        throw new Error("authority-denied extraction must not publish");
+      },
+    });
+    const denied = await deniedWorker.prepareExtraction({
+      roomId: exact.f.roomId,
+      lane: "live",
+      modelId: RECOVERY_MODEL,
+      now: disabledAt,
+      signal: new AbortController().signal,
+    });
+    expect(await denied.publish({ revalidationToken: 1 }))
+      .toMatchObject({ status: "failed", processed: true });
+    expect(providerCalls).toBe(0);
     const [unspent] = await db.select({
       spentAt: roomJournalModelRecoveries.spentAt,
     }).from(roomJournalModelRecoveries).where(eq(
@@ -2007,5 +3931,43 @@ describe("manual Journal recovery on PostgreSQL", () => {
       first.manualModelRecoveryId,
     ));
     expect(unspent?.spentAt).toBeNull();
+    const [authorityHold] = await db.select({
+      errorCode: roomJournalState.lastExtractionErrorCode,
+      leaseExpiresAt: roomJournalState.leaseExpiresAt,
+      retryAfter: roomJournalState.extractionRetryAfter,
+    }).from(roomJournalState).where(eq(
+      roomJournalState.roomId,
+      exact.f.roomId,
+    ));
+    expect(authorityHold?.errorCode).toBe("input_authority_unavailable");
+    expect(authorityHold?.retryAfter).toBeNull();
+    if (!authorityHold?.leaseExpiresAt) {
+      throw new Error("expected parked recovery lease");
+    }
+    const resumedAt = new Date(authorityHold.leaseExpiresAt.getTime() + 1);
+    expect(await candidateRoomIds(db, resumedAt))
+      .not.toContain(exact.f.roomId);
+
+    // Authority recovery is operational, not a new consent decision. Once the
+    // same owner is available, the parked unspent grant resumes after its lease
+    // without another Recover click or stale-input reauthorization.
+    await db.update(users).set({ disabledAt: null })
+      .where(eq(users.id, exact.f.userId));
+    expect(await candidateRoomIds(db, resumedAt, 100))
+      .toContain(exact.f.roomId);
+    const resumed = await tryClaimRoom(db, exact.f.roomId, resumedAt);
+    expect(resumed).toMatchObject({
+      batchId: exact.claim.batchId,
+      manualModelRecoveryId: first.manualModelRecoveryId,
+    });
+    expect(providerCalls).toBe(0);
+    const [reusedGrant] = await db.select({
+      spentAt: roomJournalModelRecoveries.spentAt,
+      sourceChangedAt: roomJournalModelRecoveries.sourceChangedAt,
+    }).from(roomJournalModelRecoveries).where(eq(
+      roomJournalModelRecoveries.id,
+      first.manualModelRecoveryId,
+    ));
+    expect(reusedGrant).toEqual({ spentAt: null, sourceChangedAt: null });
   }, 30_000);
 });

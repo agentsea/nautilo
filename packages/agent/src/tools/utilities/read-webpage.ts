@@ -712,7 +712,7 @@ export function createReadWebpageTool(context?: ToolContext): DynamicStructuredT
     const runTavilyAttempt = capabilityFunding ? async <T>(callback: (input: {
       apiKey: string; recordProviderCost: ProviderCostRecorder;
     }) => Promise<T>): Promise<T> => {
-      const service = await capabilityFunding.openService("tavily");
+      const service = await (capabilityFunding.openInlineTavily?.() ?? capabilityFunding.openService("tavily"));
       return service.runAttempt(async ({ apiKey, usageFunding }) => {
         const attemptRecorder = await beginToolProviderCostAttempt(context,
           { provider: "tavily", operation: "extract", usageFunding });

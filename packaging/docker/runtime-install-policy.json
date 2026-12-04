@@ -8,6 +8,7 @@
     "@langchain/langgraph-checkpoint",
     "@langchain/openai",
     "body-parser",
+    "cross-spawn",
     "hono",
     "jose",
     "proxy-addr",
@@ -15,9 +16,20 @@
   ],
   "runtimeOnlyOverrides": {
     "brace-expansion": "5.0.11",
-    "zod": "4.6.7"
+    "zod": "4.6.7",
+    "ws": "8.23.0"
   },
   "reviewedExceptions": [
+    {
+      "kind": "runtime-only-override",
+      "name": "ws",
+      "reason": "Keep every production WebSocket dependency on the supported patched 8.23.0 release, including nested Engine.IO clients, without changing older major versions outside the server closure."
+    },
+    {
+      "kind": "root-override",
+      "name": "cross-spawn",
+      "reason": "Keep process spawning on the supported patched 7.1.0 release throughout the production dependency closure."
+    },
     {
       "kind": "runtime-only-override",
       "name": "zod",

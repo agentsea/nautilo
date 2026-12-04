@@ -2036,6 +2036,8 @@ const reviewedBridgeProductConsumerInventory = [
   "packages/reflection-bridge/tests/unit/protected-record-crypto.test.ts -> @nautilo/lattice-bridge/server",
   // Native protected Stenographer publication reuses the reviewed
   // Wave-10 transform/open boundaries through the Reflection bridge owner.
+  // Cold proofs check the live representation policy before opening ordinary evidence.
+  "packages/reflection-bridge/src/server/postgres-cold-authority-proof.ts -> @nautilo/lattice-bridge",
   "packages/reflection-bridge/src/server/postgres-protected-stenographer-converter.ts -> @nautilo/lattice-bridge",
   "packages/reflection-bridge/src/server/protected-stenographer-record-attachment.ts -> @nautilo/lattice-bridge/server",
   "packages/reflection-bridge/tests/unit/postgres-protected-stenographer-converter.test.ts -> @nautilo/lattice-bridge",

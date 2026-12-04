@@ -696,6 +696,7 @@ export function authRoutes(app: FastifyInstance, deps: AuthRouteDeps) {
       deps.strictShadowPolicyReader ?? currentStrictShadowPolicy
     )();
     const runWithFunding = async (
+      protectedTurn: boolean,
       checkpointSaver?: EncryptedCheckpointSaver,
     ): Promise<Value> => {
       const context = resumeFundingScope.getStore();
@@ -734,6 +735,7 @@ export function authRoutes(app: FastifyInstance, deps: AuthRouteDeps) {
         roomId: scope.roomId,
         agentId: fundingAgentId,
         entrypoint: "foreground.main",
+        ...(protectedTurn ? { protectedTurn: true } : {}),
         prior,
       });
       if (!funding) throw new Error("Saved funding is unavailable");
@@ -799,9 +801,9 @@ export function authRoutes(app: FastifyInstance, deps: AuthRouteDeps) {
               ? withLiveShadowCheckpointSaver({
                   logicalThreadId: prepared.graphThreadId,
                   session,
-                  work: runWithFunding,
+                  work: (checkpointSaver) => runWithFunding(true, checkpointSaver),
                 })
-              : runWithFunding(),
+              : runWithFunding(true),
           }).catch((error: unknown) => {
             if (error instanceof Error && error.message === "protected_memory_approval_expired") {
               approvalFailure.value = new Error("protected_memory_approval_expired");
@@ -839,7 +841,7 @@ export function authRoutes(app: FastifyInstance, deps: AuthRouteDeps) {
     ) {
       throw new StrictShadowDispatchError(enforcement.result);
     }
-    return runWithFunding();
+    return runWithFunding(false);
   }
 
   // Called inside runProtectedForegroundResume, after fresh custody admission.

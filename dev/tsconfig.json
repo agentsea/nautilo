@@ -6,6 +6,8 @@
     "scripts/test-community-moderation.ts",
     "testing/synthetic-fixture-email.ts",
     "tests/repo-invariants/synthetic-fixture-email.test.ts",
+    "tests/repo-invariants/cross-spawn-security-floor.test.ts",
+    "tests/repo-invariants/ws-security-floor.test.ts",
     "scripts/generate-application-catalogue.ts",
     "probes/*.ts",
     "qualification/harnesses/*.ts",

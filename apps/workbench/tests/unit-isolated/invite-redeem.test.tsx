@@ -121,7 +121,7 @@ afterAll(() => {
 
 describe("InviteRedeem (ordinary invitations only)", () => {
   test("turns Invite state-machine errors into recovery copy", async () => {
-    const { humanizeApiError } = await import("../../src/routes/invite-redeem");
+    const { humanizeApiError } = await import("../../src/routes/enrollment-profile");
     expect(
       humanizeApiError(
         new ApiError(409, "target_room_unavailable"),

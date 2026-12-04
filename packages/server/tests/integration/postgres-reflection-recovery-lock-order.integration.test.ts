@@ -7,6 +7,7 @@ import {
   eq,
   inArray,
   memoryRecoveryRuns,
+  memoryRecoveryDeferredItems,
   reflectionRecords,
   reflectionRecordSemanticWork,
 } from "@nautilo/db";
@@ -622,7 +623,7 @@ test("a partially bound existing grant stays one family across page selection an
     }),
     pageAvailable: async () => true,
     pageSize: 1,
-    pollMs: 1_000,
+    pollMs: 1,
     lockTimeoutMs: 100,
     onError: () => {},
     recover: {
@@ -715,14 +716,14 @@ test("a partially bound existing grant stays one family across page selection an
     expect(calls.reflection).toBe(reflectionCallsBefore + 1);
     expect(calls.memory).toBe(memoryCallsBefore);
     expect(contended?.progress?.reflection).toMatchObject({
-      state: "assessed",
-      queued: 1,
-      held: 0,
-      after: predecessor,
+      state: "assessed", queued: 1, held: 0, after: `recovery:${spentRecoveryIds[1]}`, isolate: true,
       pages: (beforeContention?.progress?.reflection?.pages ?? 0) + 1,
     });
-    // The coordinator persisted the contention round without moving the seed,
-    // then gives the lower-round Memory lane its promised turn.
+    expect(await db.select().from(memoryRecoveryDeferredItems)
+      .where(eq(memoryRecoveryDeferredItems.requestId, requestId))).toMatchObject([{
+        processor: "reflection", after: predecessor, candidate: `recovery:${spentRecoveryIds[1]}`,
+      }]);
+    // The scanner moves past the locked family and keeps its original visit for replay.
     expect(await promptly(coordinator.processNextPage(requestId))).toBe(true);
     expect(calls.memory).toBe(memoryCallsBefore + 1);
 

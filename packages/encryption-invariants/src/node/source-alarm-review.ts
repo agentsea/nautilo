@@ -1,3 +1,4 @@
+import { REVIEWED_ENROLLMENT_RESUME_SOURCE_ALARMS } from "../../baseline/reviewed-enrollment-resume";
 import { CHATGPT_PLAN_SOURCE_ALARMS } from "../../baseline/reviewed-chatgpt-plan-coverage";
 import { MINDSWAPPER_CREDENTIAL_SOURCE_ALARMS } from "../../baseline/reviewed-mindswapper-credential-boundaries";
 import { BOLTER_NATIVE_STORAGE_ALARMS } from "../../baseline/reviewed-bolter-native-storage";
@@ -417,7 +418,8 @@ export const CURRENT_SOURCE_ALARM_REVIEWS: readonly SourceAlarmReview[] = review
   .filter((review) =>
     !SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS.has(review.locator)
   )
-  .concat(REVIEWED_MAIN_2026_11_30_SOURCE_ALARMS);
+  .concat(REVIEWED_MAIN_2026_11_30_SOURCE_ALARMS)
+  .concat(REVIEWED_ENROLLMENT_RESUME_SOURCE_ALARMS);
 
 const LOCATOR_PATTERN =
   /^(?<path>[^#]+)#(?<kind>[a-z_]+):(?<signature>[0-9a-f]{16}):(?<occurrence>[1-9][0-9]*)$/u;

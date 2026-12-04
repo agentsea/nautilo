@@ -34,6 +34,11 @@ export class PersonalMemoryEvidenceChangedError extends Error {
   constructor() { super("Memory input evidence or current authority changed"); }
 }
 
+/** The accepted operation names a different exact dependency projection. */
+export class MemoryOperationInputCommitmentChangedError extends PersonalMemoryEvidenceChangedError {
+  override name = "MemoryOperationInputCommitmentChangedError";
+}
+
 /**
  * Eligibility for one actual Memory prompt. Follow complete model exposure as
  * well as semantic support/children; never infer ancestry from a Room or owner.

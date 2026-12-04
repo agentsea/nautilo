@@ -422,7 +422,7 @@ describe("GitHub Actions cost controls", () => {
       if (!text.includes("~/.bun/install/cache")) continue;
       const parsed = await workflow(name);
       expect(parsed.env?.["BUN_VERSION"], `${name} must own its Bun version`).toBe(
-        "1.4.4",
+        "1.4.5",
       );
       for (const line of text.split("\n")) {
         if (line.includes("key:") && line.includes("-bun-")) {
@@ -518,7 +518,7 @@ describe("GitHub Actions cost controls", () => {
         `${JSON.stringify({
           name: "actions-cost-transit-fixture",
           private: true,
-          packageManager: "bun@1.4.4",
+          packageManager: "bun@1.4.5",
           workspaces: ["packages/*"],
         })}\n`,
       );

@@ -40,8 +40,8 @@ Versions are release pins, not upstream-latest claims.
 | Component | Exact version or revision | Canonical source | License | Shipped scope |
 | --- | --- | --- | --- | --- |
 | [Electron](https://github.com/electron/electron) | 43.8.3 | Electron | MIT | Desktop shell (and its Chromium/Node.js runtime components). |
-| [Bun](https://github.com/oven-sh/bun) | 1.4.4 | Bun | MIT | Desktop: both macOS architectures are vendored under `Contents/Resources/bun`. |
-| [Bun](https://github.com/oven-sh/bun) | 1.4.4 | Bun | MIT | Server image base, digest-pinned in `packaging/docker/Dockerfile`. |
+| [Bun](https://github.com/oven-sh/bun) | 1.4.5 | Bun | MIT | Desktop: both macOS architectures are vendored under `Contents/Resources/bun`. |
+| [Bun](https://github.com/oven-sh/bun) | 1.4.5 | Bun | MIT | Server image base, digest-pinned in `packaging/docker/Dockerfile`. |
 | [OpenAI Codex app-server](https://github.com/openai/codex) | 0.146.0 (`rust-v0.146.0`) | OpenAI Codex | Apache-2.0 | Desktop external Codex runtime package. |
 | [OpenAI Codex apply-patch extraction](https://github.com/openai/codex/tree/3389fa554e953d07a12a34f5681aae46f17958f8) | 3389fa554e953d07a12a34f5681aae46f17958f8 | OpenAI Codex | Apache-2.0 | Server and desktop `nautilo-apply-patch` runtime; Nautilo-modified extracted source. |
 | [OOMOL OpenConnector](https://github.com/oomol-lab/open-connector) | 1.4.1 (`1bfdc0343057303d2993bcff44d0d5821ea658fd`) | OOMOL | Apache-2.0 | Compose-managed connected-app runtime; Nautilo-modified derivative source. |
@@ -75,7 +75,7 @@ Versions are release pins, not upstream-latest claims.
 
 ### Desktop Bun notices
 
-The Desktop package retains Bun 1.4.4's exact upstream notice under
+The Desktop package retains Bun 1.4.5's exact upstream notice under
 `Contents/Resources/bun/LICENSE-bun.txt`. Its source revision and SHA-256 are
 recorded in `apps/desktop/licenses/bun/manifest.json`. Bun's own MIT declaration
 does not describe every linked component: that upstream notice also identifies
@@ -167,6 +167,7 @@ compact where every listed member shares the same version and license.
 | [Lexical](https://github.com/facebook/lexical) packages via [MDXEditor](https://github.com/mdx-editor/editor) | 0.35.0 / 4.0.4 | Meta / MDXEditor | MIT / MIT | Workbench Markdown and HTML text editors. |
 | [parse5](https://github.com/inikulin/parse5) | 8.0.1 | parse5 contributors | MIT | Workbench HTML text source mapping and inert edit previews. |
 | [assistant-ui](https://github.com/assistant-ui/assistant-ui) packages | core 0.2.20; React/Markdown 0.14.5–0.14.26; React Lexical 0.2.4 | assistant-ui | MIT | Workbench. |
+| [remark-breaks](https://github.com/remarkjs/remark-breaks) / [mdast-util-newline-to-break](https://github.com/syntax-tree/mdast-util-newline-to-break) | 4.0.0 / 2.0.0 | unified collective | MIT | Workbench human message rendering. |
 | [Shiki](https://github.com/shikijs/shiki) engine, languages, and themes | 4.0.2 | Shiki | MIT | Workbench syntax highlighting. |
 | [xterm.js](https://github.com/xtermjs/xterm.js) / [TanStack Virtual](https://github.com/TanStack/virtual) | 6.0.0 + fit 0.11.0 / 3.13.24 | xterm.js / TanStack | MIT / MIT | Workbench. |
 | [Three.js](https://github.com/mrdoob/three.js) / [video.js](https://github.com/videojs/video.js) | 0.183.2 / 8.23.9 | three.js / Video.js | MIT / Apache-2.0 | Workbench media/UI. |
@@ -177,7 +178,7 @@ compact where every listed member shares the same version and license.
 | [Mozilla Readability](https://github.com/mozilla/readability) / [Turndown](https://github.com/mixmark-io/turndown) | 0.6.0 / 7.2.4 | Mozilla / mixmark-io | Apache-2.0 / MIT | Desktop content extraction. |
 | [linkedom](https://github.com/WebReflection/linkedom) / [diff](https://github.com/kpdecker/jsdiff) | 0.18.12–0.18.13 / 9.0.0 | WebReflection / kpdecker | ISC / BSD-3-Clause | Desktop and server. |
 | [file-type](https://github.com/sindresorhus/file-type) / [fflate](https://github.com/101arrowz/fflate) / [dotenv](https://github.com/motdotla/dotenv) | 22.0.1 / 0.8.3 / 16.6.1 | Sindre Sorhus / 101arrowz / motdotla | MIT / MIT / BSD-2-Clause | Server runtime. |
-| [ws](https://github.com/websockets/ws) / [pino](https://github.com/pinojs/pino) / [cron-parser](https://github.com/harrisiirak/cron-parser) | 8.21.2 / 10.3.1 / 5.5.0 | websockets / pinojs / harrisiiirak | MIT / MIT / MIT | Desktop and server. |
+| [ws](https://github.com/websockets/ws) / [pino](https://github.com/pinojs/pino) / [cron-parser](https://github.com/harrisiirak/cron-parser) | 8.21.2 and 8.23.0 / 10.3.1 / 5.5.0 | websockets / pinojs / harrisiiirak | MIT / MIT / MIT | Desktop and server; server production WebSocket dependencies use 8.23.0. |
 
 The lockfiles additionally record every transitive package required by the
 listed dependencies (including platform-specific optional packages). They are
@@ -189,7 +190,7 @@ upstream material in addition to this index.
 ## Container operating-system and image closure
 
 The final Nautilo server image is based on
-[oven/bun:1.4.4](https://hub.docker.com/r/oven/bun), pinned by immutable
+[oven/bun:1.4.5](https://hub.docker.com/r/oven/bun), pinned by immutable
 digest in `packaging/docker/Dockerfile`. It installs `tini`, `ca-certificates`,
 `tar`, the current `libicuNN` and browser shared libraries selected from the
 base distribution, and PostgreSQL client binaries (17, plus copied 16

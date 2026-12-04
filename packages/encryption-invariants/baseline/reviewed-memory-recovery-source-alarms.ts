@@ -3,6 +3,14 @@ import type { SourceAlarmReview } from "../src/node/source-alarm-review";
 export const REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS:
   readonly SourceAlarmReview[] = [
   {
+    locator: "packages/server/src/app.ts#log_emitter:792992874340ea2f:1",
+    owner: "packages/server",
+    closure: "reviewed_exclusion",
+    exclusionId: "exclusion.memory-recovery.foreground-effect-recovery-warning",
+    reason:
+      "This exact warning emits only a fixed foreground-effect recovery failure literal. It receives no receipt, Memory, effect payload, Room, Human, model, provider, request, credential, exception, or generated content.",
+  },
+  {
     locator: "packages/server/src/app.ts#log_emitter:4653f2598ab1da64:1",
     owner: "packages/server",
     closure: "reviewed_exclusion",
@@ -27,6 +35,22 @@ export const REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS:
     exclusionId: "exclusion.memory-recovery.manual-assessment-warning",
     reason:
       "This exact warning emits a fixed manual-recovery assessment-failure literal plus only the closed processor discriminator stenographer, reflection, memory, or worker. It includes no request UUID, operator, Room, Record, work, model, provider, response, credential, error object, prompt, content, or model output.",
+  },
+  {
+    locator: "packages/server/src/lib/memory-review-runtime.ts#log_emitter:0b61bd7468613846:1",
+    owner: "packages/server",
+    closure: "reviewed_exclusion",
+    exclusionId: "exclusion.memory-recovery.checkpoint-row-reconciliation-warning",
+    reason:
+      "This exact warning emits only a fixed checkpoint-reconciliation failure literal. It receives no checkpoint bytes, row identity, Job, Room, Human, model, provider, credential, exception, or content.",
+  },
+  {
+    locator: "packages/server/src/lib/memory-review-runtime.ts#log_emitter:89b81c36ea23316a:1",
+    owner: "packages/server",
+    closure: "reviewed_exclusion",
+    exclusionId: "exclusion.memory-recovery.checkpoint-scan-reconciliation-warning",
+    reason:
+      "This exact warning emits only a fixed checkpoint-reconciliation scan failure literal. It receives no checkpoint bytes, row identity, Job, Room, Human, model, provider, credential, exception, or content.",
   },
   {
     locator: "packages/server/src/routes/reflection-status.ts#log_emitter:a90c23f4818770fe:3",

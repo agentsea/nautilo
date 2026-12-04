@@ -131,7 +131,7 @@ export async function requestManualReviewRecovery(input: Readonly<{
   observedThrough: Date;
   authorizedBy: string;
   modelId: string;
-  page?: { after: string | null; limit: number };
+  page?: { after: string | null; limit: number; onCandidate?(cursor: string): void };
   enabledByDefault: boolean;
   maintenanceAccepting: (tx: Tx, now: Date) => Promise<boolean>;
 }>): Promise<{ queued: number; held: number; nextCursor?: string }> {
@@ -212,6 +212,7 @@ export async function requestManualReviewRecovery(input: Readonly<{
     let held = 0;
     const lockedScopes = new Map<string, Turn[]>();
     for (const candidate of candidates) {
+      input.page?.onCandidate?.(candidate.id);
       if (!candidate.attemptId) continue;
       const candidateScope = JSON.stringify([
         candidate.sessionId, candidate.agentId, candidate.ownerId, candidate.accessScope,
@@ -323,6 +324,10 @@ export async function requestManualReviewRecovery(input: Readonly<{
         await tx.update(memoryReviewTurns).set({
           acceptedModelBinding: binding,
           retryAt: null,
+          // A capacity hold remains inert for a repeated same-model click.
+          // Reaching this branch proves a materially fresh model or source
+          // authorization, so the exact batch may be measured again.
+          holdFingerprint: null,
         }).where(and(
           sql`${memoryReviewTurns.id} = ANY(${sql.param(turnIds)}::uuid[])`,
           eq(memoryReviewTurns.attemptId, blockedAttemptId),

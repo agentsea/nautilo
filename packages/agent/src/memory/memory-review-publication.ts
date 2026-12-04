@@ -179,10 +179,20 @@ export async function publishPreparedMemoryReview(tx: MemoryReviewTransaction, p
 }
 
 /** At-least-once effect delivery: consumers identify repeats by the stable operation ID. */
-export async function deliverMemoryReviewEffect(effect: MemoryReviewEffect): Promise<void> {
+export async function deliverMemoryReviewEffect(
+  effect: MemoryReviewEffect,
+  options: {
+    ambiguousRedelivery?: boolean;
+    occurredAt?: string;
+    beforeAudit?: () => Promise<void>;
+  } = {},
+): Promise<void> {
   if (effect.changeKind) await deliverAuthoredMemorySemanticChange({ memoryId: effect.memoryId,
     changeKind: effect.changeKind, changeRef: `memory-change:stable:${effect.operationId}` });
-  deliverMemoryAudit({ ...effect.audit, operationId: effect.operationId });
+  await options.beforeAudit?.();
+  deliverMemoryAudit({ ...effect.audit, operationId: effect.operationId,
+    ...(options.ambiguousRedelivery ? { ambiguousRedelivery: true } : {}),
+    ...(options.occurredAt === undefined ? {} : { occurredAt: options.occurredAt }) });
 }
 
 /** Reuse canonical Room locks and Namespace containment; never trust a captured envelope at commit. */

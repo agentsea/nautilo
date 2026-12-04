@@ -139,6 +139,7 @@ describe("admin.stenographerStatus HTTP contract", () => {
         ...SAMPLE,
         unresolvedProviderOutcomes: 1,
         staleAuthorizedSourceRooms: 2,
+        disabledSourceOwnerRooms: 3,
       }), {
         status: 200,
         headers: { "content-type": "application/json" },
@@ -152,11 +153,13 @@ describe("admin.stenographerStatus HTTP contract", () => {
     const status = await client.admin.stenographerStatus.get({
       includeRecovery: true,
       includeRecoverySources: true,
+      includeAuthorityHolds: true,
     });
 
     expect(status.staleAuthorizedSourceRooms).toBe(2);
+    expect(status.disabledSourceOwnerRooms).toBe(3);
     expect(seenUrl).toBe(
-      "http://127.0.0.1:9/api/admin/stenographer-status?recovery=1&sources=1",
+      "http://127.0.0.1:9/api/admin/stenographer-status?recovery=1&sources=1&holds=1",
     );
   });
 

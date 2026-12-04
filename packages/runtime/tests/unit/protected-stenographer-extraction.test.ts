@@ -3,7 +3,14 @@ import type {
   ProcessorTransformInput,
   ProcessorTransformOutput,
 } from "@nautilo/lattice-crypto";
-import { encodeMessagePayloadV2 } from "@nautilo/lattice-bridge";
+import {
+  encodeMessagePayloadV2,
+  encodeRoomEventPayloadV1,
+  type RoomEventPayloadV1,
+} from "@nautilo/lattice-bridge";
+import type {
+  DurableModelExposureDependency,
+} from "@nautilo/reflection/durable";
 import { decodeDurableRecordEnvelope } from "@nautilo/reflection-bridge/server";
 
 import {
@@ -45,6 +52,54 @@ function fixture() {
   return { bindings, opened };
 }
 
+function oversizedJournalFixture() {
+  const state = fixture();
+  for (let sequence = 1; sequence <= 240; sequence += 1) {
+    const eventId =
+      `40000000-0000-4000-8000-${sequence.toString().padStart(12, "0")}`;
+    const payload: RoomEventPayloadV1 = {
+      eventId,
+      roomId: ROOM_ID,
+      namespaceId: NAMESPACE_ID,
+      sequence,
+      kind: "fact",
+      statement: `journal event ${sequence}: ${"x".repeat(320)}`,
+      supersedesEventId: null,
+      resolvesEventId: null,
+      sourceMessageIds: [11],
+      sourceBatchId: BATCH_ID,
+      batchLocalOrdinal: sequence - 1,
+      extractorVersion: "m241-v1",
+      createdAt: CREATED_AT,
+    };
+    const objectId = `journal-event-object-${sequence}`;
+    state.bindings.push({
+      kind: "event",
+      objectId,
+      status: "active",
+      binding: {
+        eventId,
+        roomId: ROOM_ID,
+        namespaceId: NAMESPACE_ID,
+        sequence,
+        kind: "fact",
+        supersedesEventId: null,
+        resolvesEventId: null,
+        sourceMessageIds: [11],
+        sourceBatchId: BATCH_ID,
+        batchLocalOrdinal: sequence - 1,
+        extractorVersion: "m241-v1",
+        createdAt: CREATED_AT,
+      },
+    });
+    state.opened.push({
+      objectId,
+      plaintext: encodeRoomEventPayloadV1(payload),
+    });
+  }
+  return state;
+}
+
 function publicationPort(
   calls: string[],
   durableSnapshots: string[],
@@ -75,6 +130,88 @@ function publicationPort(
 }
 
 describe("protected Stenographer extraction", () => {
+  test("publishes an oversized journal rebuild with only actually exposed event ancestry", async () => {
+    const state = oversizedJournalFixture();
+    const prompts: string[] = [];
+    let admittedDependencies: readonly DurableModelExposureDependency[]
+      | undefined;
+    const calls: string[] = [];
+    const result = await runProtectedStenographerExtraction({
+      signal: new AbortController().signal,
+      capability: {
+        openInputs: () => Promise.resolve(state.opened),
+        publishOutputs: (outputs) => {
+          calls.push(`crypto:${outputs.length}`);
+          return Promise.resolve();
+        },
+      },
+      work: {
+        requestId: "request-oversized-journal",
+        workId: "stenographer-work-oversized-journal",
+        workIdentityHash: new Uint8Array(32).fill(1),
+        descriptorHash: new Uint8Array(32).fill(2),
+        sourceBindingFingerprint:
+          fingerprintProtectedStenographerSourceBindings(state.bindings),
+        requiresContentRecheck: false,
+        roomId: ROOM_ID,
+        namespaceId: NAMESPACE_ID,
+        sourceBatchId: BATCH_ID,
+        rebuildGeneration: 7,
+        fromMessageIdExclusive: 10,
+        throughMessageIdInclusive: 11,
+        extractorVersion: "m241-v1",
+        createdAt: CREATED_AT,
+        bindings: state.bindings,
+        outputSlots: [],
+      },
+      resolveParticipantDisplays: () => Promise.resolve([{
+        participantId: "human-alice",
+        displayLabel: "Alice",
+      }]),
+      admitModel: ({ dependencies }) => {
+        admittedDependencies = dependencies;
+        return Promise.resolve({
+          modelId: "bound-model",
+          assertCurrent: () => Promise.resolve(),
+          invoke: (prompt) => {
+            prompts.push(prompt);
+            return Promise.resolve(JSON.stringify({
+              operations: prompts.length === 1
+                ? [{
+                    op: "resolve",
+                    eventSequence: "E1",
+                    statement: "Attempt to target omitted context.",
+                    sourceMessageIds: ["M1"],
+                  }]
+                : [],
+            }));
+          },
+        });
+      },
+      publication: publicationPort(calls, []),
+    });
+
+    expect(result).toEqual({ status: "completed", outputCount: 0 });
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0]).not.toContain("E1 | fact |");
+    expect(prompts[0]).toContain("E240 | fact |");
+    const logicalRefs = (admittedDependencies ?? []).map((dependency) =>
+      dependency.kind === "source" ? dependency.logicalSourceRef : undefined
+    );
+    expect(logicalRefs).not.toContain(
+      "journal-event:40000000-0000-4000-8000-000000000001",
+    );
+    expect(logicalRefs).toContain(
+      "journal-event:40000000-0000-4000-8000-000000000240",
+    );
+    expect(calls).toEqual([
+      "reserve",
+      "crypto:0",
+      "mark",
+      "attach",
+    ]);
+  });
+
   test("admits the exact opened prompt before dispatch and retains its ancestry", async () => {
     const state = fixture();
     let published: Uint8Array | undefined;

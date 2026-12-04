@@ -7,6 +7,39 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Allow inline web search and webpage extraction in eligible ChatGPT
+  subscription conversations using separately authorized Tavily credentials.
+  Protected approval resumes keep inline Tavily disabled, and funded web search
+  checks synthesis eligibility before contacting search providers.
+
+- After joining approval, signing in to Workbench resumes unfinished profile and PIN setup, including in a fresh browser without the original invitation link.
+
+- Reflection can rebuild missing access evidence for a replacement record before
+  retrying the organizer that depends on it. Recovery checks the current audience
+  before using the record.
+
+- Stenographer pauses a Journal extraction when its previously accepted inputs
+  no longer match. Recover can authorize one service-funded attempt for the
+  current inputs after a source edit or a previously oversized extraction.
+  Journal recovery rechecks access and approval before a provider fallback.
+  A provider receipt that arrives after approval pauses the affected attempt
+  before another call can be sent.
+
+- Show single line breaks in messages people send on Desktop and in the browser,
+  while keeping Markdown formatting.
+
+- Update the server and Relay WebSocket client to ws 8.23.0 and keep nested
+  production WebSocket dependencies on the same patched release.
+
+- Reflection can verify an intact oversized Room message or Memory entry without
+  sending its body to a model. Journal rebuilds can advance when older events
+  fill the prompt. Stenographer shows when extraction is waiting for a disabled
+  source owner and resumes eligible work when access returns.
+
+- Find text in the visual HTML editor, including labels in inline charts. Use Select element and the trash button to remove a link, figure, or enclosing group, with Undo.
+
+- Update process-spawning dependencies to the patched cross-spawn 7.1.0 release.
+
 - Delete a heading with the HTML text editor’s trash button and restore it with Undo.
 
 - Open Markdown containing numeric comparisons such as `<1%` in the rich-text
@@ -20,6 +53,11 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 - Update the server's pinned headless Chrome runtime to stable 158.0.8127.88
   on both Linux architectures, preserving complete browser payloads and licenses.
+
+- Memory recovery continues in other Rooms and on independent turns when one
+  source is missing or a Room is busy. Reflection can resume large access checks
+  after a restart. Server Admin shows the last recovery request alongside current
+  progress and outstanding holds for each processor.
 
 - Recover background Journal, Reflection, and Memory review work automatically
   when it is safe to retry. In Server Admin → Memory, **Recover all memory** lets

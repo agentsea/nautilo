@@ -1273,6 +1273,30 @@ export const reflectionRecordSemanticWork = pgTable(
   ],
 ).enableRLS();
 
+/**
+ * Generation-scoped scratch cells for an ordinary cold authority proof. Only
+ * the live semantic work lease may modify them. Cells are authenticated and
+ * encrypted; neither a frontier nor a completed cell grants access.
+ */
+export const reflectionRecordColdProofCells = pgTable(
+  "reflection_record_cold_proof_cells",
+  {
+    rootRecordId: text("root_record_id").notNull()
+      .references(() => reflectionRecordSemanticWork.recordId, { onDelete: "cascade" }),
+    generation: integer("generation").notNull(),
+    kind: text("kind", { enum: ["state", "frame", "visit", "observation", "path", "coordinate", "leaf", "source", "chunk", "readset"] }).notNull(),
+    cellKey: text("cell_key").notNull(),
+    sealedValue: bytea("sealed_value").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.rootRecordId, table.generation, table.kind, table.cellKey] }),
+    check("reflection_record_cold_proof_generation_positive", sql`${table.generation} > 0`),
+    index("idx_reflection_record_cold_proof_expiry").on(table.expiresAt),
+    productPolicy("reflection_record_cold_proof_cells"),
+  ],
+).enableRLS();
+
 /** Rebuildable complete terminal-authority closure and opaque reverse index. */
 export const reflectionRecordAuthorityClosure = pgTable(
   "reflection_record_authority_closure",
@@ -1784,6 +1808,7 @@ export const REFLECTION_RECORD_TABLES = Object.freeze([
   reflectionRecordSourceChangeRepairs,
   reflectionRecordDependencyChangeRepairs,
   reflectionRecordSemanticWork,
+  reflectionRecordColdProofCells,
   reflectionRecordAuthorityClosure,
   reflectionRecordAuthorityProjections,
   reflectionRecordAuthorityAlternatives,

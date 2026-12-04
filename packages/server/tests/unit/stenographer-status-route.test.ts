@@ -187,7 +187,10 @@ describe("GET /api/admin/stenographer-status", () => {
     const { app: recoveryApp } = buildApp({
       queryStatus: async input => ({
         ...statusFixture(),
-        ...(input.includeRecovery ? { unresolvedProviderOutcomes: 1 } : {}),
+        ...(input.includeRecovery ? {
+          unresolvedProviderOutcomes: 1,
+          changedInputHolds: 2,
+        } : {}),
       }),
     });
     const response = await recoveryApp.inject({
@@ -195,7 +198,10 @@ describe("GET /api/admin/stenographer-status", () => {
       headers: { "x-test-user": AUTHORIZED },
     });
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toMatchObject({ unresolvedProviderOutcomes: 1 });
+    expect(response.json()).toMatchObject({
+      unresolvedProviderOutcomes: 1,
+      changedInputHolds: 2,
+    });
   });
 
   test("exposes stale recovery sources only with both recovery opt-ins", async () => {
@@ -232,6 +238,24 @@ describe("GET /api/admin/stenographer-status", () => {
       includeRecovery: true,
       includeRecoverySources: true,
     });
+  });
+
+  test("only returns disabled-owner holds to clients requesting them", async () => {
+    const { app: recoveryApp } = buildApp({
+      queryStatus: async () => ({ ...statusFixture(), disabledSourceOwnerRooms: 2 }),
+    });
+    for (const [query, expected] of [
+      ["?recovery=1&sources=1", undefined],
+      ["?holds=1", undefined],
+      ["?recovery=1&holds=1", 2],
+    ] as const) {
+      const response = await recoveryApp.inject({
+        method: "GET", url: `/api/admin/stenographer-status${query}`,
+        headers: { "x-test-user": AUTHORIZED },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.json<StenographerAdminStatus>().disabledSourceOwnerRooms).toBe(expected);
+    }
   });
 
   test("rejects non-contract identity/content fields from the repository", async () => {

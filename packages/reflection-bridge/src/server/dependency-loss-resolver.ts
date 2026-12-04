@@ -62,6 +62,22 @@ export interface DeclaredInheritedMemorySourceReadPort {
   >;
 }
 
+/**
+ * Repairs authority only for an exact, already-opened canonical replacement.
+ * The owner decides whether the selected representation can safely bootstrap
+ * that projection; an unavailable result never grants read authority.
+ */
+export interface ExactReplacementAuthorityReadinessPort {
+  ensureCurrentAuthority(input: Readonly<{
+    recordRef: string;
+    processingGeneration: number;
+    signal?: AbortSignal;
+  }>): Promise<
+    | Readonly<{ status: "ready" | "unavailable" }>
+    | Readonly<{ status: "waiting"; retryAt: number }>
+  >;
+}
+
 /** Payload-free lifecycle coordinate used when an obsolete protected body cannot open. */
 export interface GroundedDependencyRecordStatePort {
   readState(recordRef: string): Promise<
@@ -268,6 +284,7 @@ implements GroundedDependencyLossPort {
     eligibility: ProjectedAuthorityEligibility;
     source: CanonicalRecordSourceReadPort;
     inheritedMemorySource?: DeclaredInheritedMemorySourceReadPort;
+    replacementAuthority?: ExactReplacementAuthorityReadinessPort;
     invalidation: RecordSourceInvalidationPort;
     statements: GroundedDependencyStatementPort;
   }>) {}
@@ -296,6 +313,31 @@ implements GroundedDependencyLossPort {
     >();
     let lost = 0;
     let recomputeWithoutHistoricalExposure = false;
+    let hasUnrenderableSemanticSupport = false;
+    const replacementAuthorityReadiness = new Map<
+      string,
+      ReturnType<ExactReplacementAuthorityReadinessPort["ensureCurrentAuthority"]>
+    >();
+
+    const ensureReplacementAuthority = (
+      record: DurableRecordEnvelope,
+    ): ReturnType<ExactReplacementAuthorityReadinessPort["ensureCurrentAuthority"]> => {
+      const owner = this.ports.replacementAuthority;
+      if (owner === undefined) return Promise.resolve({ status: "unavailable" });
+      const identity = `${record.recordRef}\0${record.processingGeneration}`;
+      const retained = replacementAuthorityReadiness.get(identity);
+      if (retained !== undefined) return retained;
+      if (replacementAuthorityReadiness.size >= input.maxVisitedRecords) {
+        return Promise.resolve({ status: "unavailable" });
+      }
+      const pending = owner.ensureCurrentAuthority({
+        recordRef: record.recordRef,
+        processingGeneration: record.processingGeneration,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      });
+      replacementAuthorityReadiness.set(identity, pending);
+      return pending;
+    };
 
     const validateCurrentRecord = async (
       exposure: Extract<DurableModelExposureDependency, { kind: "record" }>,
@@ -469,15 +511,27 @@ implements GroundedDependencyLossPort {
     ): Promise<
       | { readonly status: "available"; readonly record: DurableRecordEnvelope; readonly replaced: boolean }
       | { readonly status: "lost" }
-      | Extract<GroundedDependencyLossDecision, {status: "unavailable"}>
+      | Extract<GroundedDependencyLossDecision, {status: "unavailable" | "waiting"}>
     > => {
       const opened = await openCanonicalCurrentRecord(recordRef, expectedGeneration);
       if (opened.status !== "available") return opened;
-      const eligible = await this.ports.eligibility.check({
+      let eligible = await this.ports.eligibility.check({
         recordRef: opened.record.recordRef,
         invocationAudience: input.binding.invocationAudience,
       });
       if (eligible.status === "eligible") return opened;
+      if (opened.replaced) {
+        const recovery = await ensureReplacementAuthority(opened.record);
+        if (recovery.status === "waiting") return recovery;
+        if (recovery.status === "ready") {
+          input.signal?.throwIfAborted();
+          eligible = await this.ports.eligibility.check({
+            recordRef: opened.record.recordRef,
+            invocationAudience: input.binding.invocationAudience,
+          });
+          if (eligible.status === "eligible") return opened;
+        }
+      }
       const evidence = opened.replaced && this.ports.recordState !== undefined
         ? await diagnoseCurrentDependencyCycle({
             recordState: this.ports.recordState,
@@ -539,6 +593,23 @@ implements GroundedDependencyLossPort {
       if (exact.status === "changed") {
         await this.ports.invalidation.admit({ dependency, reason: "changed" });
         return "lost";
+      }
+      if (exact.status === "verified") {
+        // The source owner proved this exact coordinate is still intact without
+        // returning a body beyond the model-input bound. That is sufficient to
+        // settle an otherwise unchanged repair. A structural source cannot
+        // ground a replacement unless its content is actually presented; an
+        // exposure-only source is omitted if some independent loss requires a
+        // fresh replacement from the remaining renderable structural support.
+        if (semanticSupport) {
+          hasUnrenderableSemanticSupport = true;
+          exposureIdentities.add(identity);
+          if (!remainingSourceDependencies.some(
+            (source) => source.sourceKind === dependency.sourceKind
+              && source.logicalSourceRef === dependency.logicalSourceRef,
+          )) remainingSourceDependencies.push(dependency);
+        }
+        return "available";
       }
       if (semanticSupport && !remainingSourceDependencies.some(
         (source) => source.sourceKind === dependency.sourceKind
@@ -667,6 +738,7 @@ implements GroundedDependencyLossPort {
           : undefined,
       );
       if (current.status === "unavailable") return current;
+      if (current.status === "waiting") return current;
       if (current.status === "lost") { lost += 1; continue; }
       if (current.replaced) lost += 1;
       retainRecord(current.record, true);
@@ -712,6 +784,7 @@ implements GroundedDependencyLossPort {
     ) return recomputeWithoutHistoricalExposure
       ? { status: "unavailable" }
       : { status: "total_loss" };
+    if (hasUnrenderableSemanticSupport) return { status: "unavailable" };
     for (const revalidate of evidenceRevalidations.values()) {
       input.signal?.throwIfAborted();
       if (!await revalidate(input.binding.invocationAudience)) {

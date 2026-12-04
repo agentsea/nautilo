@@ -1,4 +1,3 @@
-import type { HtmlDeletableBlockKind } from "./html-text-model";
 import type { HtmlPageLinkTarget } from "./html-page-links";
 import { useEffect, useId, useRef, type KeyboardEvent } from "react";
 import { Bold, Italic, Link as LinkIcon, Redo2, Superscript, Trash2, Underline, Undo2, type LucideIcon } from "lucide-react";
@@ -23,7 +22,7 @@ type HtmlFormattingToolbarProps = {
   canRedo: boolean;
   onUndo: () => void;
   onRedo: () => void;
-  deletableKind: HtmlDeletableBlockKind | null;
+  deletableKind: string | null;
   onDeleteBlock: () => void;
   selection: HtmlFormattingSelection;
   onToggle: (mark: HtmlFormattingMark) => void;
