@@ -215,7 +215,7 @@ export function createDirectDatabaseOrdinaryRoomSourceQueries(
         input.roomId,
         input.namespaceId,
       );
-      if (row === null || row.content === null) return null;
+      if (row === null || row.content === null || row.sourceUserDisabledAt !== null) return null;
       return { ...row, content: row.content };
     },
   });
