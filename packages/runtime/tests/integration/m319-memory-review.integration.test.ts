@@ -903,6 +903,88 @@ describe("M319 durable Memory processing on PostgreSQL", () => {
     }
   });
 
+  test.each(["clean", "previous wire", "uncorrelated wire", "previous grant", "published", "covered peer", "edited", "edited at cutoff", "funding bound"] as const)(
+    "a legacy missing-source batch releases independently verifiable siblings only under fresh admission: %s",
+    async (condition) => {
+      const thread = `${threadId}:legacy-source:${randomUUID()}`;
+      const [session] = await db.insert(sessions).values({ threadId: thread, ownerId: userId, agentId, roomId }).returning();
+      additionalSessionIds.push(session!.id);
+      const messages = [];
+      for (let n = 0; n < 3; n++) messages.push(await admitFor(session!.id, thread, randomUUID()));
+      const turns = await db.select().from(memoryReviewTurns).where(eq(memoryReviewTurns.sessionId, session!.id))
+        .orderBy(memoryReviewTurns.firstMessageId);
+      const [missing, gap, intact] = turns;
+      const attemptId = randomUUID();
+      const attempted = new Date(Date.now() + 1000);
+      const now = new Date(attempted.getTime() + 1000);
+      await db.update(memoryReviewTurns).set({ lastAttemptAt: attempted }).where(eq(memoryReviewTurns.sessionId, session!.id));
+      await db.update(memoryReviewTurns).set({
+        attemptId, failurePhase: "input", failureCode: "source_changed", retryAt: attempted,
+      }).where(inArray(memoryReviewTurns.id, [missing!.id, intact!.id]));
+      await db.update(memoryReviewTurns).set({ sourceIds: [-1] }).where(eq(memoryReviewTurns.id, missing!.id));
+      if (condition === "previous wire" || condition === "uncorrelated wire") {
+        await db.insert(llmUsageEvents).values({
+          roomId, callType: "memory_review", model: "fixture:prior", provider: "fixture",
+          fundingKind: "service", providerRoute: "surplus", providerRequestId: randomUUID(),
+          endpoint: "/v1/chat/completions", attemptOutcome: "succeeded", costState: "pending",
+          metadata: condition === "previous wire" ? { workId: gap!.generationId, attemptId: randomUUID() } : {},
+        });
+      } else if (condition === "previous grant") {
+        await db.insert(memoryReviewModelRecoveries).values({
+          workId: gap!.generationId, headTurnId: gap!.id, blockedAttemptId: randomUUID(),
+          authorizedBy: userId, authorizedAt: attempted, spentAt: attempted, turnIds: turns.map(turn => turn.id),
+        });
+      } else if (condition === "published") {
+        await db.insert(memoryReviewReceipts).values({
+          id: randomUUID(), workId: intact!.generationId, actorId, ownerId: userId, agentId,
+          modelId: "fixture:prior", outcome: "published", counts: { created: 0, replaced: 0, promoted: 0, demoted: 0 },
+          effects: [], durationMs: 0,
+        });
+      } else if (condition === "covered peer") {
+        const peerTurnId = randomUUID();
+        await admitFor(session!.id, thread, peerTurnId);
+        const [peer] = await db.select().from(memoryReviewTurns).where(eq(memoryReviewTurns.turnId, peerTurnId));
+        const [receipt] = await db.insert(memoryReviewReceipts).values({
+          id: randomUUID(), workId: peer!.generationId, actorId, ownerId: userId, agentId,
+          modelId: "fixture:prior", outcome: "published", counts: { created: 0, replaced: 0, promoted: 0, demoted: 0 },
+          effects: [], durationMs: 0,
+        }).returning({ id: memoryReviewReceipts.id });
+        await db.update(memoryReviewTurns).set({ state: "covered", receiptId: receipt!.id, lastAttemptAt: attempted })
+          .where(eq(memoryReviewTurns.id, peer!.id));
+      } else if (condition === "edited" || condition === "edited at cutoff") {
+        await db.update(sessionMessages).set({
+          editRevision: 1, editedAt: condition === "edited at cutoff" ? attempted : now,
+        }).where(eq(sessionMessages.id, messages[2]!));
+      } else if (condition === "funding bound") {
+        await db.update(memoryReviewTurns).set({ acceptedModelBinding: { kind: "service", modelId: "fixture:prior" } })
+          .where(eq(memoryReviewTurns.id, intact!.id));
+      }
+      try {
+        expect(await repo.claimNext({ now })).toBeNull();
+        const fresh = await repo.claimNext({ now });
+        if (condition === "clean") {
+          expect(fresh?.turnIds).toEqual([gap!.id, intact!.id]);
+          expect(fresh?.modelRecovery).toBeUndefined();
+          expect(await repo.hasAcceptedModelBinding(fresh!)).toBe(false);
+          const input = await repo.load(fresh!);
+          expect(input.reviewSegments.map(turn => turn.sourceIds)).toEqual([[messages[1]!], [messages[2]!]]);
+          const proposal: PreparedMemoryReview = { envelope, speakerUserId: userId, operations: [], snapshots: [] };
+          expect(await repo.publish({ claim: fresh!, proposal, modelId: "fixture:no-change", now, durationMs: 0 })).toBe("published");
+        } else {
+          expect(fresh).toBeNull();
+          const [kept] = await db.select().from(memoryReviewTurns).where(eq(memoryReviewTurns.id, intact!.id));
+          expect(kept).toMatchObject({ attemptId, failureCode: "source_changed", receiptId: null });
+        }
+        const [held] = await db.select().from(memoryReviewTurns).where(eq(memoryReviewTurns.id, missing!.id));
+        expect(held).toMatchObject({ attemptId, failureCode: "source_changed", receiptId: null });
+      } finally {
+        await db.delete(llmUsageEvents).where(and(eq(llmUsageEvents.roomId, roomId), eq(llmUsageEvents.model, "fixture:prior")));
+        await db.delete(memoryReviewReceipts).where(inArray(memoryReviewReceipts.workId, turns.map(turn => turn.generationId)));
+        await db.delete(memoryReviewTurns).where(eq(memoryReviewTurns.sessionId, session!.id));
+      }
+    },
+  );
+
   test("a hung earliest effect is recovered by one of two workers without a late duplicate audit", async () => {
     const firstReceiptId = randomUUID();
     const secondReceiptId = randomUUID();

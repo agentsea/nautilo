@@ -369,6 +369,66 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
     }));
   }
 
+  private async releaseIntactSourceSiblings(tx: Tx, head: Turn, scope: readonly Turn[], now: Date) {
+    // Old input-load failures marked the whole attempt, even when only one
+    // turn was missing a source. A turn already released between two members
+    // prevents the later member from becoming a claim head for its own recheck.
+    const attemptAt = head.lastAttemptAt;
+    if (head.attemptId === null || attemptAt === null) return;
+    const members = scope.filter(turn => turn.attemptId === head.attemptId);
+    if (members.length < 2 || members.some(turn =>
+      turn.failurePhase !== "input" || turn.failureCode !== "source_changed"
+      || turn.acceptedModelBinding !== null || turn.roomId !== head.roomId
+      || turn.actorId !== head.actorId || turn.threadId !== head.threadId
+      || turn.lastAttemptAt?.getTime() !== attemptAt.getTime()
+      || (turn.state !== "completed" && turn.state !== "interrupted")
+    )) return;
+    const siblings = members.filter(turn => turn.id !== head.id && turn.retryAt !== null && turn.retryAt <= now);
+    if (siblings.length === 0) return;
+
+    // Include already-released turns from that reservation in the history
+    // check. A previous approval or model outcome cannot become fresh work
+    // under a different head merely because the membership became noncontiguous.
+    const original = scope.filter(turn => turn.lastAttemptAt?.getTime() === attemptAt.getTime());
+    if (original.some(turn => turn.acceptedModelBinding !== null
+      || turn.attemptId !== null && turn.attemptId !== head.attemptId)) return;
+    const firstCreatedAt = original.reduce((earliest, turn) => turn.createdAt < earliest ? turn.createdAt : earliest, head.createdAt);
+    const workIds = sql.param(original.map(turn => turn.generationId));
+    const turnIds = sql.param(original.map(turn => turn.id));
+    const [history] = await tx.execute<{ blocked: boolean }>(sql`
+      SELECT EXISTS (SELECT 1 FROM ${memoryReviewTurns}
+        WHERE session_id = ${head.sessionId} AND agent_id = ${head.agentId} AND owner_id = ${head.ownerId}
+          AND access_scope = ${head.accessScope} AND receipt_id IS NOT NULL
+          AND (attempt_id = ${head.attemptId} OR last_attempt_at = ${attemptAt.toISOString()}))
+      OR EXISTS (SELECT 1 FROM ${memoryReviewModelRecoveries}
+        WHERE work_id = ANY(${workIds}::uuid[]) OR turn_ids && ${turnIds}::uuid[]
+          OR blocked_attempt_id = ${head.attemptId} OR recovery_attempt_id = ${head.attemptId})
+      OR EXISTS (SELECT 1 FROM ${memoryReviewReceipts}
+        WHERE (work_id = ANY(${workIds}::uuid[]) OR id = ${head.attemptId})
+          AND NOT (outcome='failed' AND phase IS NOT DISTINCT FROM 'input' AND code IS NOT DISTINCT FROM 'source_changed'))
+      OR EXISTS (SELECT 1 FROM ${llmUsageEvents}
+        WHERE call_type='memory_review' AND (metadata->>'attemptId' = ${head.attemptId}
+          OR metadata->>'workId' = ANY(${workIds}::text[])
+          OR (room_id = ${head.roomId} AND occurred_at >= ${firstCreatedAt.toISOString()}
+            AND (metadata->>'attemptId' IS NULL OR metadata->>'workId' IS NULL)))) AS blocked
+    `);
+    if (history?.blocked !== false) return;
+
+    const intact: string[] = [];
+    for (const turn of siblings) {
+      if (await readMemoryReviewSourceRevisionSnapshot(tx, {
+        head: turn, turns: [turn], observedThrough: attemptAt, rejectAtObservedThrough: true,
+      })) intact.push(turn.id);
+    }
+    if (intact.length > 0) {
+      await tx.update(memoryReviewTurns).set({
+        attemptId: null, retryAt: null, failurePhase: null, failureCode: null,
+        holdFingerprint: null, updatedAt: now,
+      }).where(and(inArray(memoryReviewTurns.id, intact), eq(memoryReviewTurns.attemptId, head.attemptId),
+        isNull(memoryReviewTurns.receiptId)));
+    }
+  }
+
   private async holdInvalidSources(
     tx: Tx,
     invalid: readonly { turn: Turn; fingerprint: string }[],
@@ -712,6 +772,7 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
             updatedAt: now,
           }).where(and(eq(memoryReviewTurns.id, head.id), isNull(memoryReviewTurns.receiptId)));
         } else {
+          await this.releaseIntactSourceSiblings(tx, head, scopeTurns, now);
           const fingerprint = invalid[0]!.fingerprint;
           await tx.update(memoryReviewTurns).set({
             retryAt: new Date(now.getTime() + this.policy.retryMs),
