@@ -7,6 +7,7 @@ import type {
 
 import {
   SelectedRoomLocalSourceAdapter,
+  createDirectDatabaseOrdinaryRoomSourceQueries,
   createHmacOrdinarySourceFingerprintPort,
   type OrdinaryMemorySourceRow,
   type OrdinaryRoomSourceQueryPort,
@@ -280,6 +281,17 @@ describe("selected Room-local Memory and Message source adapter", () => {
     expect(await adapter().open({
       candidate: { ...candidate, updatedAtCoordinate: "2026-08-14T10:00:00.864696Z" },
     })).toEqual({ status: "stale" });
+  });
+
+  test("refuses noncanonical Journal UUIDs before querying native events", async () => {
+    const origin = createDirectDatabaseOrdinaryRoomSourceQueries({
+      select() { throw new Error("Unexpected database read"); },
+    } as never).isCurrentJournalOrigin!;
+    const id = "4fd73c1d-9175-415b-9430-c333117eba4e";
+    for (const invalid of ["event:opaque", id.toUpperCase(), `{${id}}`, id.replaceAll("-", ""), `${id} `]) {
+      expect(await origin({ recordRef: invalid, roomId: id, sourceOwnedKind: "journal_event:fact" })).toBe(false);
+      expect(await origin({ recordRef: id, roomId: invalid, sourceOwnedKind: "journal_event:fact" })).toBe(false);
+    }
   });
 
   test("only verifies a declared Journal message at its immutable origin", async () => {

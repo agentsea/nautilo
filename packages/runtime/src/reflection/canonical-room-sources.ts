@@ -1,6 +1,10 @@
 import { createHash, createHmac } from "node:crypto";
 
 import {
+  and,
+  eq,
+  isNotNull,
+  roomEvents,
   findReflectionMemorySourceWith,
   findReflectionMessageSourceWith,
   sql,
@@ -31,6 +35,7 @@ import type { CanonicalRoomEvidenceBindingPort } from "./canonical-product-autho
 const MEMORY_SOURCE_KIND = "memory";
 const MESSAGE_SOURCE_KIND = "message";
 const MEMORY_REF = /^memory:([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/iu;
+const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const MESSAGE_REF = /^message:([1-9][0-9]*)$/u;
 
 export interface OrdinaryMemorySourceRow {
@@ -215,13 +220,18 @@ export function createDirectDatabaseOrdinaryRoomSourceQueries(
     async isCurrentJournalOrigin(
       { recordRef, roomId, sourceOwnedKind }: Parameters<NonNullable<OrdinaryRoomSourceQueryPort["isCurrentJournalOrigin"]>>[0],
     ) {
-      const result = await db.execute(sql`
-        SELECT 1 FROM room_events
-         WHERE record_id = ${recordRef} AND id::text = record_id
-           AND room_id = ${roomId} AND ('journal_event:' || kind) = ${sourceOwnedKind}
-           AND status = 'active' AND projection_kind = 'native' AND native_attached_at IS NOT NULL
-      `);
-      return rowsFromExecute(result).length === 1;
+      if (!CANONICAL_UUID.test(recordRef) || !CANONICAL_UUID.test(roomId)) return false;
+      const [event] = await db.select({ kind: roomEvents.kind })
+        .from(roomEvents)
+        .where(and(
+          eq(roomEvents.id, recordRef),
+          eq(roomEvents.recordId, recordRef),
+          eq(roomEvents.roomId, roomId),
+          eq(roomEvents.status, "active"),
+          eq(roomEvents.projectionKind, "native"),
+          isNotNull(roomEvents.nativeAttachedAt),
+        ));
+      return event !== undefined && sourceOwnedKind === `journal_event:${event.kind}`;
     },
     async readMessage(
       input: Parameters<OrdinaryRoomSourceQueryPort["readMessage"]>[0],
