@@ -58,6 +58,7 @@ import {
   claimNextExtraction,
   failExtraction,
   prepareNextJournalRebuild,
+  renewStenographerProviderLease,
   tryClaimRoom,
 } from "../../src/stenographer/repository";
 import {
@@ -249,6 +250,90 @@ async function initializeFixtureJournal(fixture: Fixture): Promise<void> {
 }
 
 describe("M230 Room-journal rebuild (live Postgres)", () => {
+  test("compaction renewal cannot revive a lease that expired while waiting for a competing poll", async () => {
+    const fixture = await makeFixture("slow-compaction-lock");
+    try {
+      await initializeFixtureJournal(fixture);
+      const token = randomUUID();
+      const expiry = new Date(Date.now() + 10_000);
+      const claim = { roomId: fixture.roomId, leaseToken: token, providerLease: { durationMs: 1_500, expiresAt: expiry } };
+      await db.update(roomJournalState).set({ compactionLeaseToken: token, compactionLeaseExpiresAt: expiry })
+        .where(eq(roomJournalState.roomId, claim.roomId));
+      expect(await renewStenographerProviderLease(db, claim)).toBe(true);
+      expect((await readState(claim.roomId))?.leaseExpiresAt).toBeNull();
+
+      const expiresWhileLocked = new Date(Date.now() + 180);
+      let pending: Promise<boolean> | undefined;
+      await db.transaction(async tx => {
+        await tx.update(roomJournalState).set({ compactionLeaseExpiresAt: expiresWhileLocked })
+          .where(eq(roomJournalState.roomId, claim.roomId));
+        pending = renewStenographerProviderLease(db, claim);
+        await new Promise(resolve => setTimeout(resolve, 300));
+      });
+      expect(await pending).toBe(false);
+      expect((await readState(claim.roomId))?.compactionLeaseExpiresAt?.getTime()).toBe(expiresWhileLocked.getTime());
+    } finally { await cleanupFixture(fixture); }
+  });
+
+  test.each(["live", "reclaimed", "interrupted", "never dispatched"] as const)(
+    "a slow ordinary Journal provider call with a %s lease cannot duplicate or revive work", async scenario => {
+      const fixture = await makeFixture("slow-provider");
+      const leaseMs = 900;
+      const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+      try {
+        await initializeFixtureJournal(fixture);
+        const claim = await tryClaimRoom(db, fixture.roomId, new Date(), leaseMs, "live");
+        if (!claim?.providerLease) throw new Error("missing live test claim");
+        const initialDeadline = claim.providerLease.expiresAt;
+        const otherToken = randomUUID();
+        const controller = new AbortController();
+        let calls = 0;
+        let published = 0;
+        const adapter = createOrdinaryStenographerIntentAdapter({
+          db, claimExtraction: async () => claim,
+          admitExtractionModel: async () => ({
+            modelId: "test",
+            assertCurrent: async () => {
+              const state = await readState(claim.roomId);
+              if (state?.leaseToken !== claim.leaseToken || !state.leaseExpiresAt || state.leaseExpiresAt <= new Date()) {
+                throw new Error("lease lost before publication");
+              }
+            },
+            invoke: async (_prompt, signal, onDispatch) => {
+              if (scenario !== "never dispatched") { onDispatch?.(); calls++; }
+              if (scenario === "interrupted") controller.abort();
+              if (scenario === "reclaimed") {
+                await db.update(roomJournalState).set({ leaseToken: otherToken, leaseExpiresAt: new Date(Date.now() + 15_000) })
+                  .where(eq(roomJournalState.roomId, claim.roomId));
+              }
+              await pause(Math.max(0, initialDeadline.getTime() - Date.now()) + leaseMs / 2);
+              if (scenario === "live") {
+                const current = await readState(claim.roomId);
+                expect(current?.leaseToken).toBe(claim.leaseToken);
+                expect(current?.leaseExpiresAt?.getTime()).toBeGreaterThan(Date.now());
+                expect(await tryClaimRoom(db, claim.roomId, new Date(), leaseMs, "live")).toBeNull();
+              }
+              signal?.throwIfAborted();
+              return JSON.stringify({ operations: [] });
+            },
+          }),
+          publishExtraction: async input => { published++; return publisher.publishExtraction(input); },
+        });
+        const prepared = await adapter.prepareExtraction({ roomId: claim.roomId, lane: "live",
+          modelId: "test", now: new Date(), signal: controller.signal });
+        const result = await prepared.publish({ revalidationToken: 1 });
+        const state = await readState(claim.roomId);
+        expect(calls).toBe(scenario === "never dispatched" ? 0 : 1);
+        expect(published).toBe(scenario === "live" ? 1 : 0);
+        expect(result.status === "completed").toBe(scenario === "live");
+        expect(state?.lastProcessedMessageId).toBe(scenario === "live" ? fixture.messageId : 0);
+        if (scenario === "reclaimed") expect(state?.leaseToken).toBe(otherToken);
+        if (scenario === "interrupted") expect(state?.lastExtractionErrorCode).toBe("provider_outcome_unknown");
+        expect(await renewStenographerProviderLease(db, claim)).toBe(false);
+      } finally { await cleanupFixture(fixture); }
+    },
+  );
+
   test.each([
     ["openai:gpt-5.6-sol", "openai", "venice:test-model", "provider_refused", false],
     ["venice:test-model", "venice", "openai:gpt-5.6-sol", "provider_refused", false],

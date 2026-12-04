@@ -98,6 +98,7 @@ export interface ExtractionClaim {
   roomId: string;
   ownerId: string;
   leaseToken: string;
+  providerLease?: Readonly<{ durationMs: number; expiresAt: Date }>;
   attemptCount: number;
   /** Durable job state proves the previous provider result was rejected before publication. */
   previousModelResultKnownNonusable?: true;
@@ -122,6 +123,7 @@ export interface CompactionClaim {
   roomId: string;
   ownerId: string;
   leaseToken: string;
+  providerLease?: Readonly<{ durationMs: number; expiresAt: Date }>;
   attemptCount: number;
   modelOperationId: string;
   acceptedPlan: Extract<
@@ -2091,6 +2093,7 @@ export async function tryClaimRoom(
         roomId,
         ownerId: state.owner_id,
         leaseToken,
+        providerLease: { durationMs: leaseMs, expiresAt: leaseExpiresAt },
         attemptCount: asNumber(batch.attempt_count),
       ...(previousModelResultKnownNonusable
         ? { previousModelResultKnownNonusable: true as const }
@@ -2299,6 +2302,29 @@ export async function prepareNextJournalRebuild(
     if (prepared) return candidate.room_id;
   }
   return null;
+}
+
+/** Renewal locks the holder first and tests the wall clock after lock acquisition.
+ * A request waiting on another poll cannot resuscitate an expired lease. */
+export async function renewStenographerProviderLease(
+  db: DirectDatabase,
+  claim: Pick<ExtractionClaim, "roomId" | "leaseToken" | "providerLease"> & { readonly batchId?: string },
+): Promise<boolean> {
+  if (!claim.providerLease) return false;
+  const extraction = "batchId" in claim;
+  const token = extraction ? sql`lease_token` : sql`compaction_lease_token`;
+  const expires = extraction ? sql`lease_expires_at` : sql`compaction_lease_expires_at`;
+  const duration = claim.providerLease.durationMs;
+  return db.transaction(async tx => {
+    await tx.execute(sql`SELECT set_config('lock_timeout', ${String(Math.max(1, Math.floor(duration / 3)))}, true)`);
+    const rows = await tx.execute(sql`WITH holder AS MATERIALIZED (
+      SELECT room_id FROM room_journal_state WHERE room_id=${claim.roomId} AND ${token}=${claim.leaseToken} FOR UPDATE
+    ) UPDATE room_journal_state state
+      SET ${expires}=GREATEST(${expires}, clock_timestamp()+${duration}::double precision * interval '1 millisecond')
+      FROM holder WHERE state.room_id=holder.room_id AND ${token}=${claim.leaseToken} AND ${expires}>clock_timestamp()
+      RETURNING state.room_id`);
+    return rows.length === 1;
+  });
 }
 
 export async function claimJournalRebuildExtraction(
@@ -3735,6 +3761,7 @@ export async function tryClaimCompactionRoom(
         roomId,
         ownerId: state.owner_id,
         leaseToken,
+        providerLease: { durationMs: leaseMs, expiresAt: new Date(now.getTime() + leaseMs) },
         attemptCount: asNumber(state.compaction_failure_count) + 1,
         modelOperationId,
         acceptedPlan: claimPlan,

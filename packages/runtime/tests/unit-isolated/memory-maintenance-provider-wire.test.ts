@@ -160,7 +160,11 @@ describe("Journal and Reflection Surplus billing boundary", () => {
     test(`${lane.name} persists one successful marketplace settlement`, async () => {
       const expected = `${lane.name} synthetic result`;
       const transport = wire("success", expected);
-      const result = await invoker(lane, transport.fetchImpl)("Process synthetic maintenance input");
+      const phases: string[] = [];
+      const result = await invoker(lane, transport.fetchImpl, async () => { phases.push("authorized"); })(
+        "Process synthetic maintenance input", undefined, () => { phases.push("dispatched"); },
+      );
+      expect(phases).toEqual(["authorized", "dispatched"]);
 
       expect(result).toBe(expected);
       expect(transport.calls).toHaveLength(1);
@@ -240,7 +244,9 @@ describe("direct provider maintenance wires", () => {
           callType: lane.callType, operationId: lane.operationId,
           invocationPolicy: { maximumElapsedMs: 5_000, modelFallbackMode: "none", sameModelRetryMode: "none" },
         });
-        expect(await invoke("Synthetic maintenance evidence")).toBe(result);
+        let dispatched = 0;
+        expect(await invoke("Synthetic maintenance evidence", undefined, () => { dispatched++; })).toBe(result);
+        expect(dispatched).toBe(1);
         expect(endpoints).toEqual([provider === "openai" ? "api.openai.com" : "api.venice.ai"]);
         expect(directBegins).toHaveLength(1);
         expect(directBegins[0]).toMatchObject({ userId: null, roomId: "synthetic-room", callType: lane.callType });

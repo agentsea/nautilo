@@ -63,10 +63,17 @@ export function createRoomSideModelInvoker(opts: {
   /** Final live fence at the direct or marketplace provider-attempt seam. */
   beforeProviderDispatch?: (signal?: AbortSignal) => Promise<void>;
   assertCurrent?: () => Promise<void>;
-}): (prompt: string, signal?: AbortSignal) => Promise<string> {
-  return async (prompt, signal) => {
+}): (prompt: string, signal?: AbortSignal, onDispatch?: () => void) => Promise<string> {
+  return async (prompt, signal, onDispatch) => {
     if (signal?.aborted) throw new Error("room_side_model_aborted");
     await opts.assertCurrent?.();
+    const beforeProviderDispatch = onDispatch === undefined ? opts.beforeProviderDispatch : async (wireSignal?: AbortSignal) => {
+      // Routing can wait past the original authorization. Recheck before a
+      // recovery guard spends its one approved attempt.
+      await opts.assertCurrent?.();
+      await opts.beforeProviderDispatch?.(wireSignal);
+      onDispatch();
+    };
     try {
       const { response } = await runBackgroundModelInvocation({
         usage: {
@@ -95,9 +102,7 @@ export function createRoomSideModelInvoker(opts: {
               ...(opts.allowUnpinnedSurplusRetry === true
                 ? { allowUnpinnedSurplusRetry: true as const }
                 : {}),
-              ...(opts.beforeProviderDispatch === undefined ? {} : {
-                beforeProviderDispatch: opts.beforeProviderDispatch,
-              }),
+              ...(beforeProviderDispatch === undefined ? {} : { beforeProviderDispatch }),
               ...(opts.surplusFetchImpl === undefined ? {} : {
                 surplusFetchImpl: opts.surplusFetchImpl,
               }),
