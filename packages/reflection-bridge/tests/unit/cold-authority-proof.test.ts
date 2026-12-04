@@ -96,6 +96,56 @@ test("shared subgraphs are read once and cycles and contradictory shared coordin
     expect(f.opened.get("base")).toBe(1);
   }
 });
+test("dense exact proofs reuse compact coordinates across slices and still reject a stale exposure", async () => {
+  async function run(compact: boolean, stale: boolean) {
+    const nodes: ColdProofObservation[] = [];
+    for (let i = 0; i < 64; i++) {
+      nodes.push(node(String(i), { exposures: nodes.map(n => expose(n.recordRef)) }));
+    }
+    const root = node("root", { exposures: nodes.map(n => expose(n.recordRef)) });
+    if (stale) root.exposures = [...root.exposures.slice(0, -1), expose("63", 2)];
+    const proof = fixture([...nodes, root]);
+    const get = proof.cells.get.bind(proof.cells);
+    // Model the production transaction-local cache. A cache miss decodes
+    // the complete sealed value again after the next durable checkpoint.
+    const cached = new Map<string, unknown>();
+    let observationBytes = 0;
+    proof.cells.get = async <T>(kind: Parameters<ColdProofCells["get"]>[0], ref: string) => {
+      const key = JSON.stringify([kind, ref]);
+      if (cached.has(key)) return cached.get(key) as T | null;
+      const value = await get<T>(kind, ref);
+      if (kind === "observation" && value) observationBytes += JSON.stringify(value).length;
+      cached.set(key, value);
+      return value;
+    };
+    const set = proof.cells.set.bind(proof.cells);
+    proof.cells.set = async (kind, ref, value) => {
+      cached.set(JSON.stringify([kind, ref]), value);
+      await set(kind, ref, value);
+    };
+    if (compact) proof.cells.prefetch = async coordinates => {
+      for (const [kind, ref] of coordinates) await proof.cells.get(kind, ref);
+    };
+    for (let slice = 0; slice < 200; slice++) {
+      cached.clear();
+      const result = await proof.poll(32);
+      if (result !== "progress" && result !== "waiting") {
+        return { result, handles: proof.installed.get("root"), observationBytes, opened: [...proof.opened.values()] };
+      }
+    }
+    throw new Error("Dense proof exceeded its slice budget");
+  }
+  const original = await run(false, false);
+  const compact = await run(true, false);
+  expect(original.result).toBe("installed");
+  expect(compact.result).toBe("installed");
+  expect(compact.handles).toEqual(original.handles);
+  expect(compact.opened).toEqual(Array<number>(65).fill(1));
+  expect(compact.observationBytes).toBeLessThan(original.observationBytes / 3);
+  const changed = await run(true, true);
+  expect(changed.result).toBe("unavailable");
+  expect(changed.handles).toBeUndefined();
+});
 test("final authorized leaves equal a reference traversal with shared structural and model-exposure inputs", async () => {
   const input = [
     node("root", { direct:["d"], declared:["a","b","c","d"], children:["left","right"] }),

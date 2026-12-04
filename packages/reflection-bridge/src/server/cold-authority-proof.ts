@@ -34,6 +34,11 @@ export interface ColdProofObservation {
   } | null;
 }
 
+// These routing coordinates are part of the immutable record stamp. Changes
+// to historical authority projections never modify them during a refresh.
+type ColdEdge = Pick<ColdProofObservation, "recordRef" | "lifecycle" | "generation" | "declared" | "successor">;
+const edgeKey = (ref: string) => JSON.stringify(["edge-v1", ref]);
+
 export type ColdCellKind = "state" | "frame" | "visit" | "observation" | "path" | "coordinate" | "leaf" | "source" | "chunk" | "readset";
 export interface ColdProofCells {
   /** Read previously sealed cells into this transaction’s cache without observing new records. */
@@ -105,13 +110,13 @@ function same(a: readonly string[], b: readonly string[]): boolean {
   const right = [...b].sort();
   return a.length === b.length && [...a].sort().every((v, i) => v === right[i]);
 }
-function coordinateMatches(node: ColdProofObservation, exposure: RecordExposure): boolean {
+function coordinateMatches(node: ColdEdge, exposure: RecordExposure): boolean {
   return same(node.declared, exposure.terminalAuthorityLeafHandles)
     && (node.lifecycle === "current" ? node.generation === exposure.observedProcessingGeneration
       : (node.lifecycle === "superseded" || node.lifecycle === "resolved")
         && node.generation === exposure.observedProcessingGeneration + 1);
 }
-function exactSuccessor(node: ColdProofObservation): boolean {
+function exactSuccessor(node: ColdEdge): boolean {
   return node.successor !== null && node.successor.predecessorRecordRef === node.recordRef
     && ((node.lifecycle === "superseded" && node.successor.relation === "supersedes")
       || (node.lifecycle === "resolved" && node.successor.relation === "resolves"));
@@ -152,6 +157,20 @@ export async function advanceColdAuthorityProof(
     await cells.set("observation", ref, node);
     state.observations++;
     return node;
+  };
+  const readEdge = async (ref: string): Promise<ColdEdge | null> => {
+    if (!cells.prefetch) return read(ref);
+    const id = edgeKey(ref);
+    const cached = await cells.get<ColdEdge>("state", id);
+    if (cached) return cached;
+    const node = await read(ref);
+    if (!node) return null;
+    // Dense journals revisit the same edge thousands of times. Avoid
+    // decoding the target's full list of exposures just to check its identity.
+    const {recordRef, lifecycle, generation, declared, successor} = node;
+    const edge = {recordRef, lifecycle, generation, declared, successor};
+    await cells.set("state", id, edge);
+    return edge;
   };
   const readLeaf = async (handle: string) => {
     type Leaf = NonNullable<Awaited<ReturnType<ColdProofCells["leaf"]>>>;
@@ -285,19 +304,20 @@ export async function advanceColdAuthorityProof(
       const keys: [ColdCellKind, string][] = [];
       for (const next of node.exposures.slice(exposureIndex, exposureIndex + 16)) {
         const ref = next.recordRef;
-        keys.push(["observation", ref], ["visit", visitKey(scope, ref)]);
+        keys.push(["state", edgeKey(ref)], ["visit", visitKey(scope, ref)]);
         if (state.history) keys.push(["coordinate", key(scope.root, ref)], ["visit", exposureClosureKey(ref)]);
         else keys.push(["visit", key(ref, ref)]);
       }
       await cells.prefetch(keys);
     }
-    const child = await read(target);
+    const child = await readEdge(target);
     if (child === null) return "unavailable";
     if (exposure && !coordinateMatches(child, exposure)) return "unavailable";
     if (child.lifecycle !== "current") {
       if (!exactSuccessor(child)) {
         if (structural && target === node.children[frame.index] && child.lifecycle === "sunset" && child.successor === null) {
-          await services.repairSunset?.(node, child);
+          const observation = await read(target);
+          if (observation) await services.repairSunset?.(node, observation);
         }
         return "unavailable";
       }
@@ -316,7 +336,9 @@ export async function advanceColdAuthorityProof(
           await cells.set("frame", id, frame);
           continue;
         }
-        const current = child.historical;
+        const observation = await read(target);
+        if (!observation) return "unavailable";
+        const current = observation.historical;
         if (current && !["current", "dirty", "reconciling"].includes(current.state)) return "unavailable";
         if (await cells.get("visit", key(target, target)) !== "complete") {
           // A previously materialized projection still requires the inherited
