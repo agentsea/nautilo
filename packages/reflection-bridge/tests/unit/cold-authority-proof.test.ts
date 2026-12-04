@@ -132,6 +132,65 @@ test("final installation rejects a changed source or record before any partial p
   }
 });
 
+function historical(ref: string, overrides: Partial<ColdProofObservation> = {}) {
+  return node(ref, {
+    lifecycle: "superseded", generation: 2,
+    successor: { predecessorRecordRef: ref, successorRecordRef: "successor", relation: "supersedes" },
+    historical: { state: "current", handles: ["leaf"], alternatives: [audience] }, ...overrides,
+  });
+}
+
+test("repeated historical scopes reuse exact exposure-only closures under one proof", async () => {
+  const old = Array.from({length: 24}, (_, i) => historical(`old-${i}`, { exposures: [expose("shared")] }));
+  const graph = [node("root", { exposures: old.map(item => expose(item.recordRef)) }),
+    ...old, node("shared", { exposures: Array.from({length: 80}, (_, i) => expose(`child-${i}`)) }),
+    ...Array.from({length: 80}, (_, i) => node(`child-${i}`))];
+  const state = fixture(graph);
+  // A full walk of the eighty outgoing edges in every historic scope would
+  // require more than nineteen hundred steps before any installation.
+  let outcome;
+  for (let i = 0; i < 32 && (outcome === undefined || outcome === "progress"); i++) outcome = await state.poll(32);
+  expect(outcome).toBe("installed");
+  expect(state.installed.get("root")).toEqual(["leaf"]);
+  expect(state.opened.size).toBe(graph.length);
+});
+
+for (const variant of ["witness", "missing", "contradiction"] as const) {
+  test(`a retired structural coordinate is discharged only by an exact exposure reachable in that scope: ${variant}`, async () => {
+    // The second scope traverses the structural child before its witness.
+    // A reused closure hides the nested witness until the exact-coordinate pass.
+    const f = fixture([
+      node("root", { exposures: [expose("old-a"), expose("old-b")] }),
+      historical("old-a", { exposures: [expose("shared")] }),
+      historical("old-b", { children: ["retired-x"], exposures: [expose("shared", variant === "contradiction" ? 2 : 1)] }),
+      node("shared", { exposures: [expose(variant === "missing" ? "retired-y" : "retired-x")] }),
+      historical("retired-x"), historical("retired-y"),
+    ]);
+    expect(await f.finish(1)).toBe(variant === "witness" ? "installed" : "unavailable");
+    expect(f.installed.has("root")).toBe(variant === "witness");
+  });
+}
+test("retired projection audience and sealed original records are rechecked after historical reuse", async () => {
+  const graph = [
+    node("root", { exposures: [expose("old-a"), expose("old-b")] }),
+    historical("old-a", { exposures: [expose("shared")] }),
+    historical("old-b", { exposures: [expose("shared")] }), node("shared"),
+  ];
+  const denied = fixture(graph.map(n => n.recordRef === "old-b"
+    ? { ...n, historical: { state: "current" as const, handles: ["leaf"], alternatives: [{...audience, humanRefs: ["other"]}] } } : n));
+  expect(await denied.finish(2)).toBe("unavailable");
+  expect(denied.installed.size).toBe(0);
+  for (const cause of ["record", "leaf"] as const) {
+    const f = fixture(graph);
+    // First visit checkpoints just before the final installer.
+    expect(await f.poll()).toBe("progress");
+    if (cause === "record") f.graph.set("shared", node("shared", { stamp: "changed" }));
+    else f.revoke();
+    expect(await f.finish()).toBe("changed");
+    expect(f.installed.size).toBe(0);
+  }
+});
+
 test("stored cells seal exactly 256 KiB and split the next byte with tamper-checked reassembly", async () => {
   const { createHmacAuthorityProjectionCheckpointPort } = await import("../../src/server/authority-commitment");
   const { sealColdProofCell, openColdProofCell } = await import("../../src/server/cold-proof-cell-codec");

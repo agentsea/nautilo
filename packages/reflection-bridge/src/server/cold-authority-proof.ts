@@ -66,6 +66,8 @@ interface Scope {
   depth: number;
   /** Retired structural nodes must have an exact exposure somewhere in this historical scope. */
   missingCoordinates: number;
+  reusedExposureClosure?: boolean;
+  verifyAllCoordinates?: boolean;
 }
 interface State {
   main: Scope;
@@ -81,11 +83,17 @@ interface Frame {
   handles: string[];
   following: string | null;
   sourceIndex: number;
+  exposureOnly?: boolean;
   leafIndex: number;
   audience?: EffectiveAudienceAlternative;
   access?: MaterializedAccessAudience;
 }
 const key = (...parts: (string | number)[]) => JSON.stringify(parts);
+// These keys share the proof's sealed claim/generation domain. They never
+// authorize a second parent, lease or installation.
+const exposureClosureKey = (ref: string) => key(1, "exposure-only", ref);
+const visitKey = (scope: Scope, ref: string) =>
+  scope.verifyAllCoordinates ? key(1, "all-coordinates", scope.root, ref) : key(scope.root, ref);
 const frameKey = (scope: Scope) => key(scope.root, scope.depth);
 function same(a: readonly string[], b: readonly string[]): boolean {
   const right = [...b].sort();
@@ -172,8 +180,17 @@ export async function advanceColdAuthorityProof(
       if (state.history === null && node.lifecycle !== "current") return "unavailable";
       frame.handles = [...new Set(node.direct)];
       if (frame.handles.some(h => !node.declared.includes(h))) return "unavailable";
-      await cells.set("visit", key(scope.root, node.recordRef), "active");
+      frame.exposureOnly = state.history !== null && node.children.length === 0;
+      await cells.set("visit", visitKey(scope, node.recordRef), "active");
       frame.index = 0;
+      if (frame.exposureOnly && scope.depth === 0
+        && await cells.get("visit", exposureClosureKey(node.recordRef)) === true) {
+        // This Record was an exact nested exposure in a previous historical
+        // scope. Its own projection still needs its audience and installation.
+        frame.handles = [...node.declared];
+        frame.index = node.exposures.length;
+        frame.sourceIndex = node.sources.length;
+      }
       await cells.set("frame", id, frame);
       continue;
     }
@@ -215,12 +232,23 @@ export async function advanceColdAuthorityProof(
         continue;
       }
       if (!same(frame.handles, node.declared)) return "unavailable";
-      await cells.set("visit", key(scope.root, node.recordRef), "complete");
+      if (frame.exposureOnly) await cells.set("visit", exposureClosureKey(node.recordRef), true);
+      await cells.set("visit", visitKey(scope, node.recordRef), "complete");
       if (scope.depth > 0) {
         scope.depth--;
         continue;
       }
+      if (scope.missingCoordinates !== 0 && scope.reusedExposureClosure && !scope.verifyAllCoordinates) {
+        // A structural edge elsewhere in this scope might take its exact
+        // retired-generation witness from an edge inside a reused closure.
+        // Revisit edges once with fresh visit keys. Keep the original coordinate
+        // cells and count. Only an actual exact exposure can discharge a need.
+        state.history = { ...initialScope(scope.root), missingCoordinates: scope.missingCoordinates, verifyAllCoordinates: true };
+        await cells.set("frame", frameKey(state.history), initialFrame(scope.root));
+        continue;
+      }
       if (scope.missingCoordinates !== 0 || node.declared.length === 0) return "unavailable";
+      if (scope.verifyAllCoordinates) await cells.set("visit", key(scope.root, node.recordRef), "complete");
       if (!frame.audience || frame.audience.humanRefs.length === 0) return "unavailable";
       if (state.history !== null && node.historical?.state === "current") {
         if (!same(node.declared, node.historical.handles)) return "unavailable";
@@ -296,9 +324,14 @@ export async function advanceColdAuthorityProof(
         await cells.set("coordinate", k, "needed");
       }
     }
-    const visited = await cells.get<"active" | "complete">("visit", key(scope.root, target));
+    const visited = await cells.get<"active" | "complete">("visit", visitKey(scope, target));
     if (visited === "active") return "unavailable";
-    if (visited === "complete") {
+    const historyClosure = state.history !== null
+      && await cells.get("visit", exposureClosureKey(target)) === true;
+    const reuse = historyClosure && !scope.verifyAllCoordinates && visited !== "complete";
+    if (visited === "complete" || reuse) {
+      if (!historyClosure) frame.exposureOnly = false;
+      if (reuse) scope.reusedExposureClosure = true;
       if (!accepted(child.declared)) return "unavailable";
       await cells.set("frame", id, frame);
     } else {
