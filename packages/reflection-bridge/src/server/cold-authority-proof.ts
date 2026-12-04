@@ -63,6 +63,8 @@ export interface ColdProofStore {
     owner: DurableSleepClaim,
     target: Readonly<{ recordRef: string; processingGeneration: number }>,
     visit: (cells: ColdProofCells) => Promise<ColdProofResult>,
+    /** The native traversal may be replayed on a fresh snapshot before its first publication. */
+    options?: Readonly<{ replayableTraversal: true }>,
   ): Promise<ColdProofResult>;
 }
 export type ColdProofResult = "installed" | "progress" | "waiting" | "unavailable" | "changed";

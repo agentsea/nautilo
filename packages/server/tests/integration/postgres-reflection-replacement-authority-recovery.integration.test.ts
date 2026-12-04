@@ -36,6 +36,7 @@ import {
 } from "@nautilo/reflection-bridge/server";
 import {
   createCanonicalRecordAccessAudience,
+  createRecordProductPostgresConnection,
   createCanonicalSameRoomBindingPorts,
   REFLECTION_SEMANTIC_RUNTIME_POLICY_V1,
 } from "@nautilo/runtime";
@@ -257,8 +258,29 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
     const accessAudiences = createCanonicalRecordAccessAudience({ db });
     const searchCommitments = createHmacRecordSearchCommitmentPort(key);
     const eligibility = new ProjectedAuthorityEligibility({ projections, accessAudiences });
+    const isolationSeen = new Set<string>();
+    const installationLevels: string[] = [];
+    let inspectIsolation = false;
+    let beforeSerializableInstall: (() => Promise<void>) | undefined;
+    const productionConnection = createRecordProductPostgresConnection(db);
+    const proofHandle = await verifyRecordProductPostgresHandle({
+      query: productionConnection.query.bind(productionConnection),
+      async transaction(use, options) {
+        if (!inspectIsolation) return productionConnection.transaction(use, options);
+        if (options.isolationLevel === "serializable") await beforeSerializableInstall?.();
+        return productionConnection.transaction(async tx => {
+          const [setting] = await tx.query<{level: string}>("SELECT current_setting('transaction_isolation') AS level");
+          const level = setting!.level;
+          isolationSeen.add(level);
+          return use({query(statement, parameters) {
+            if (/insert into "reflection_record_authority_projections"/i.test(statement)) installationLevels.push(level);
+            return tx.query(statement, parameters);
+          }});
+        }, options);
+      },
+    });
     const newWorker = () => new PostgresColdAuthorityProof({
-      handle,
+      handle: proofHandle,
       selection,
       key,
       commitments: authorityCommitments,
@@ -351,12 +373,12 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
     const readiness = new DurableRecordSemanticReadiness({
       coldProof: {
         run: (claim, visit) => coldProof.run(claim, visit),
-        runExactReplacement: (claim, target, visit) => coldProof.runExactReplacement(claim, target,
+        runExactReplacement: (claim, target, visit, options) => coldProof.runExactReplacement(claim, target,
           cells => visit({ ...cells, async install(input) {
             const result = await cells.install(input);
             if (result === "installed") await afterInstall?.();
             return result;
-          } })),
+          } }), options),
       },
       commitments: searchCommitments,
       repository,
@@ -569,6 +591,23 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
     expect(await projections.readCurrent(sharedTarget.recordRef)).toBeNull();
     expect(providerCalls).toBe(1);
     await db.update(users).set({disabledAt: null}).where(eq(users.id, identity.ownerId));
+    // Revoke between the repeatable-read scratch snapshot and its fresh
+    // serializable publication. Earlier checked inputs must grant nothing.
+    inspectIsolation = true;
+    let revokedAtHandoff = false;
+    beforeSerializableInstall = async () => {
+      beforeSerializableInstall = undefined;
+      revokedAtHandoff = true;
+      await db.update(users).set({disabledAt: new Date()}).where(eq(users.id, identity.ownerId));
+    };
+    for (let poll = 0; poll < 32 && !revokedAtHandoff; poll++) {
+      expect((await prove()).status).not.toBe("ready");
+    }
+    expect(revokedAtHandoff).toBe(true);
+    expect(await projections.readCurrent(sharedTarget.recordRef)).toBeNull();
+    expect(installationLevels).toEqual([]);
+    expect(isolationSeen).toEqual(new Set(["repeatable read", "serializable"]));
+    await db.update(users).set({disabledAt: null}).where(eq(users.id, identity.ownerId));
     // Stop the worker after it has applied the real projection CAS, but
     // before the surrounding transaction can commit. Its expired lease must
     // roll back that publication as well as the new proof checkpoint.
@@ -603,6 +642,8 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
       installed = result.status === "ready";
     }
     expect(installed).toBe(true);
+    expect(installationLevels.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(installationLevels)).toEqual(new Set(["serializable"]));
     for (const parent of [first, resumed, ...parents.slice(2)]) {
       expect(await readiness.ensureExactReplacementAuthority(parent, sharedTarget)).toEqual({status: "ready"});
     }

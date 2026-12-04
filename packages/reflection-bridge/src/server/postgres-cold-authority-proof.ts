@@ -28,6 +28,8 @@ function transactionConflict(error: unknown): boolean {
     && (error.code === "40001" || error.code === "40P01" || error.code === "55P03");
 }
 
+class NeedsSerializableInstallation extends Error {}
+
 export class PostgresColdAuthorityProof implements ColdProofStore {
   constructor(private readonly options: Readonly<{
     handle: RecordProductPostgresHandle;
@@ -64,13 +66,15 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
     owner: DurableSleepClaim,
     target: Readonly<{ recordRef: string; processingGeneration: number }>,
     visit: (cells: ColdProofCells) => Promise<ColdProofResult>,
+    options?: Readonly<{ replayableTraversal: true }>,
   ): Promise<ColdProofResult> {
     if (
       target.recordRef.trim().length === 0
       || !Number.isSafeInteger(target.processingGeneration)
       || target.processingGeneration < 1
     ) return Promise.resolve("unavailable");
-    return this.#run(owner, target, visit, true);
+    const scratchOnly = options?.replayableTraversal === true && owner.recordRef !== target.recordRef;
+    return this.#run(owner, target, visit, true, scratchOnly);
   }
 
   async #run(
@@ -78,6 +82,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
     target: Readonly<{ recordRef: string; processingGeneration: number }>,
     visit: (cells: ColdProofCells) => Promise<ColdProofResult>,
     delegated: boolean,
+    scratchOnly = false,
   ): Promise<ColdProofResult> {
     const { handle, selection, key, commitments, sourceFingerprints } = this.options;
     if (selection.selectedRepresentation !== "ordinary" || claim.logicalObjectRef !== claim.recordRef) return "unavailable";
@@ -367,6 +372,9 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
             return current && !current.external ? { handle, stamp: current.stamp, audience: current.audience } : null;
           },
           async install(input) {
+            // Scratch transactions cannot publish. Roll back their last slice
+            // and reopen all fences and evidence on a serializable snapshot.
+            if (scratchOnly) throw new NeedsSerializableInstallation();
             // The canonical installer acquires this same advisory lock and
             // inserts rows referencing the Record. Skip a busy candidate so
             // an unrelated semantic item can finish while the lock is held.
@@ -474,8 +482,11 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
         } else await executeTypedRecordProductQuery(tx, db.delete(table).where(scope));
         if ((await executeTypedRecordProductQuery(tx, db.select({ id: work.recordId }).from(work).where(live))).length !== 1) throw new LostClaim();
         return result;
-      }, { isolationLevel: "serializable" });
+      }, { isolationLevel: scratchOnly ? "repeatable read" : "serializable" });
     } catch (error) {
+      if (scratchOnly && error instanceof NeedsSerializableInstallation) {
+        return this.#run(claim, target, visit, delegated);
+      }
       if (error instanceof LostClaim || transactionConflict(error)) return "waiting";
       // A competing serializable snapshot can win the first manifest insert
       // before this snapshot sees it. Only this scheduling constraint is retryable.

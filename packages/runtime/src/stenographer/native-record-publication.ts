@@ -47,11 +47,10 @@ export function createRecordProductPostgresConnection(
     query: direct.query.bind(direct),
     async transaction<Result>(
       callback: (transaction: RecordProductPostgresExecutor) => Promise<Result>,
-      options: Readonly<{ isolationLevel: "serializable" | "read committed" }>,
+      options: Readonly<{ isolationLevel: "serializable" | "repeatable read" | "read committed" }>,
     ): Promise<Result> {
-      const isolation = options.isolationLevel === "serializable"
-        ? "serializable"
-        : "read committed";
+      const isolation = options.isolationLevel === "repeatable read" ? "repeatable read"
+        : options.isolationLevel === "serializable" ? "serializable" : "read committed";
       return await db.$client.begin(`isolation level ${isolation}`, (transaction) =>
         callback(executor(transaction))) as Result;
     },

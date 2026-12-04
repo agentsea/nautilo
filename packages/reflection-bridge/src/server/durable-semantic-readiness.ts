@@ -147,7 +147,7 @@ implements DurableSemanticReadinessPort {
       }
     };
     const advance = () => delegated
-      ? proof.runExactReplacement!(owner, target, visitReplacement)
+      ? proof.runExactReplacement!(owner, target, visitReplacement, { replayableTraversal: true })
       : proof.run(owner, visit);
     // Returning to the parent resolver reopens all preceding exposures. Do a
     // bounded amount of useful work while its lease is live. Each transaction

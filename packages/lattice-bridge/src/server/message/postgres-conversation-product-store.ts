@@ -3263,9 +3263,9 @@ export class PostgresConversationProductStore
         input.signal?.throwIfAborted();
         if (!live) throw new Error("Message publication transaction is closed");
       };
-      const assertIsolation = (options?: Readonly<{isolationLevel: "serializable" | "read committed"}>): void => {
-        if (options?.isolationLevel === "serializable" && isolationLevel !== "serializable") {
-          throw new TypeError("Message publication cannot weaken requested serializable authority");
+      const assertIsolation = (options?: Parameters<PostgresJsBridgeConnection["transactionOnce"]>[1]): void => {
+        if (options && options.isolationLevel !== "read committed" && isolationLevel === "read committed") {
+          throw new TypeError(`Message publication cannot weaken requested ${options.isolationLevel} authority`);
         }
       };
       const scopedConnection: PostgresJsBridgeConnection = {
