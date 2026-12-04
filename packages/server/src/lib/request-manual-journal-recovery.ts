@@ -256,6 +256,7 @@ async function queueCandidate(
     }
 
     let binding: ReturnType<typeof serviceBinding>;
+    let restoreFailureModel = false;
     let acceptedBindingWasNull = false;
     let failureCode: "provider_outcome_unknown" | "input_evidence_changed" | "invalid_output" | "unknown";
     let failureAt: Date | null;
@@ -294,8 +295,22 @@ async function queueCandidate(
         || batch.attemptCount !== candidate.observedAttempt
         || (batch.lastErrorAttempt !== candidate.observedAttempt
           && !legacyPredispatchUnknown)
-        || batch.lastErrorAt?.getTime() !== candidate.observedFailureAt.getTime()
-        || batch.lastErrorModelId === null) return "held";
+        || batch.lastErrorAt?.getTime() !== candidate.observedFailureAt.getTime()) return "held";
+      binding = serviceBinding(batch.acceptedModelBinding);
+      let attributedModel = batch.lastErrorModelId;
+      if (attributedModel === null) {
+        // A crash after the first wire response can leave no failure stamp.
+        // The next automatic claim stops before dispatch and stamps its own
+        // start. Attribute this exact shape only from unanimous service usage.
+        if (batch.errorCode !== "provider_outcome_unknown" || !binding
+          || batch.attemptCount < 2 || batch.lastErrorAttempt !== batch.attemptCount
+          || batch.startedAt?.getTime() !== candidate.observedFailureAt.getTime()
+          || !await hasOnlyServiceAttempts(tx, candidate, binding.modelId, candidate.observedFailureAt)) {
+          return "held";
+        }
+        attributedModel = binding.modelId;
+        restoreFailureModel = true;
+      }
       if (batch.errorCode === "invalid_output") {
         const [spentRecovery] = batch.startedAt === null || batch.lastErrorAt === null
           ? []
@@ -306,7 +321,7 @@ async function queueCandidate(
                 eq(roomJournalModelRecoveries.workKind, "extraction"),
                 eq(roomJournalModelRecoveries.workId, candidate.workId),
                 eq(roomJournalModelRecoveries.rebuildGeneration, candidate.rebuildGeneration),
-                eq(roomJournalModelRecoveries.targetModelId, batch.lastErrorModelId),
+                eq(roomJournalModelRecoveries.targetModelId, attributedModel),
                 eq(roomJournalModelRecoveries.claimedAt, batch.startedAt),
                 isNotNull(roomJournalModelRecoveries.claimLeaseToken),
                 isNotNull(roomJournalModelRecoveries.spentAt),
@@ -316,11 +331,10 @@ async function queueCandidate(
               .for("update", { of: roomJournalModelRecoveries });
         if (!spentRecovery) return "held";
       }
-      binding = serviceBinding(batch.acceptedModelBinding);
       acceptedBindingWasNull = batch.acceptedModelBinding === null;
       failureCode = batch.errorCode;
       failureAt = batch.lastErrorAt;
-      failureModelId = batch.lastErrorModelId;
+      failureModelId = attributedModel;
       const currentCursor = batch.lane === "live"
         ? state.lastProcessedMessageId
         : state.historicalBackfillStatus === "pending"
@@ -556,6 +570,11 @@ async function queueCandidate(
       callType: candidate.workKind === "extraction" ? "room_stenographer" : "room_event_compaction",
       occurredAfter: input.observedThrough,
     }, tx)).decision === "block_unknown") return "held";
+    if (restoreFailureModel) {
+      // Late-receipt cancellation restores this original service model.
+      await tx.update(roomJournalBatches).set({ lastErrorModelId: failureModelId })
+        .where(and(eq(roomJournalBatches.id, candidate.workId), isNull(roomJournalBatches.lastErrorModelId)));
+    }
     const authorization = {
       observedThrough: input.observedThrough,
       authorizedAt: input.observedThrough,

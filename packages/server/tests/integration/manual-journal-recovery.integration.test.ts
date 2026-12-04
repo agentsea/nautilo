@@ -4052,4 +4052,46 @@ describe("manual Journal recovery on PostgreSQL", () => {
     ));
     expect(reusedGrant).toEqual({ spentAt: null, sourceChangedAt: null });
   }, 30_000);
+  test("recovers a pre-dispatch stop with no failure model only from matching service usage", async () => {
+    for (const mode of ["matching", "personal", "mixed", "other-model", "different-time"] as const) {
+      const f = await fixture(`missing-failure-model-${mode}`);
+      const started = new Date(Date.now() - 20_000);
+      const claim = await tryClaimRoom(db, f.roomId, started);
+      if (!claim) throw new Error("expected original Journal batch");
+      await funding(() => async () => "unused", f.userId)
+        .admitExtractionModel(claim, extractionModelExposureDependencies(claim));
+      await recordUnknownAttempt({
+        roomId: f.roomId, callType: "room_stenographer", operationId: claim.batchId,
+        modelId: mode === "other-model" ? RECOVERY_MODEL : MODEL,
+        fundingKind: mode === "personal" ? "personal" : "service", payerHumanId: f.userId,
+        at: new Date(started.getTime() + 1000),
+      });
+      if (mode === "mixed") {
+        await recordUnknownAttempt({
+          roomId: f.roomId, callType: "room_stenographer", operationId: claim.batchId,
+          modelId: MODEL, fundingKind: "personal", payerHumanId: f.userId,
+          at: new Date(started.getTime() + 1500),
+        });
+      }
+      const stopped = new Date(started.getTime() + 2000);
+      await db.update(roomJournalBatches).set({
+        status: "failed", errorCode: "provider_outcome_unknown", attemptCount: 2,
+        lastErrorAttempt: 2, lastErrorModelId: null, lastErrorAt: stopped,
+        startedAt: mode === "different-time" ? started : stopped,
+      }).where(eq(roomJournalBatches.id, claim.batchId));
+      await db.update(roomJournalState).set({ leaseToken: null, leaseExpiresAt: null })
+        .where(eq(roomJournalState.roomId, f.roomId));
+
+      await requestManualJournalRecovery({
+        db, now: stopped, observedThrough: stopped, authorizedBy: f.userId, modelId: RECOVERY_MODEL,
+      });
+      const grants = await db.select().from(roomJournalModelRecoveries)
+        .where(eq(roomJournalModelRecoveries.workId, claim.batchId));
+      const [batch] = await db.select({ model: roomJournalBatches.lastErrorModelId })
+        .from(roomJournalBatches).where(eq(roomJournalBatches.id, claim.batchId));
+      expect(grants.length).toBe(mode === "matching" ? 1 : 0);
+      expect(batch?.model).toBe(mode === "matching" ? MODEL : null);
+    }
+  });
+
 });
