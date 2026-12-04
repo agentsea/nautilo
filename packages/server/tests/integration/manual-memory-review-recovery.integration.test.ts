@@ -3,7 +3,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import {
   agents, compareAndSwapEncryptionTransitionPolicy, createDirectDb, eq,
   getEncryptionTransitionPolicy, inArray, llmUsageEvents,
-  memoryReviewModelRecoveries, memoryReviewReceipts, memoryReviewTurns,
+  MEMORY_REVIEW_AUTHOR_DELETED, memoryReviewModelRecoveries, memoryReviewReceipts, memoryReviewTurns,
   namespaces, rooms, sessionMessages, sessions, users,
 } from "@nautilo/db";
 import { bootstrapTestDbInstance } from "@nautilo/db/testing";
@@ -99,6 +99,7 @@ test("manual Memory review recovery durably deduplicates explicit service retrie
     { scope: "newer", binding: binding("N"), code: "invalid_proposal", phase: "model", at: newerFailureAt },
     { scope: "edited-after-click", binding: binding("E"), code: "invalid_proposal", phase: "model", at: failedAt },
     { scope: "deleted-after-click", binding: binding("X"), code: "invalid_proposal", phase: "model", at: failedAt },
+    { scope: "author-deleted", binding: null, code: "source_changed", phase: "input", at: failedAt },
     { scope: "multi-gap", binding: binding("G"), code: "provider_outcome_unknown", phase: "model", at: failedAt },
     { scope: "multi-gap", binding: binding("J"), code: "provider_outcome_unknown", phase: "model", at: failedAt },
   ].map((value, index) => ({
@@ -136,6 +137,8 @@ test("manual Memory review recovery durably deduplicates explicit service retrie
     await db.update(sessionMessages).set({ content: "Edited", editRevision: 1, editedAt: now })
       .where(eq(sessionMessages.id, edited.firstMessageId));
     await db.delete(sessionMessages).where(eq(sessionMessages.id, deleted.firstMessageId));
+    const excluded = fixtures.find(value => value.scope === "author-deleted")!;
+    await db.delete(sessionMessages).where(eq(sessionMessages.id, excluded.firstMessageId));
     await db.insert(memoryReviewTurns).values(turns.map(value => ({
       id: value.id,
       generationId: value.generationId,
@@ -155,6 +158,7 @@ test("manual Memory review recovery durably deduplicates explicit service retrie
       acceptedModelBinding: value.binding as MemoryOperationBinding | null,
       attemptId: value.attemptId,
       failurePhase: value.phase,
+      holdFingerprint: value.scope === "author-deleted" ? MEMORY_REVIEW_AUTHOR_DELETED : null,
       failureCode: value.code,
       completedAt: value.at,
       lastAttemptAt: value.at,

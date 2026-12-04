@@ -1,9 +1,24 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, not, sql, type SQLWrapper } from "drizzle-orm";
 import type { DirectDatabase } from "../config/direct-database";
 import { memoryReviewTurns } from "../schema/memory-review";
 import { sessionMessages, sessions } from "../schema/sessions";
 import { agentScopes } from "../schema/agent-scopes";
 import { acquireRoomWriteLock } from "./room-lock";
+
+/** A terminal input-only gap. Older workers still skip the author-deleted
+ * reservation using their existing source_changed handling. No publication or
+ * review receipt is fabricated, and failure receipts keep the original reason. */
+export const MEMORY_REVIEW_AUTHOR_DELETED = "source-deleted:author:v1";
+export function memoryReviewAuthorDeletedSql(turn: Readonly<Record<
+  "state" | "receiptId" | "attemptId" | "failureCode" | "failurePhase" |
+  "holdFingerprint" | "acceptedModelBinding" | "retryAt" | "leaseUntil", SQLWrapper
+>> = memoryReviewTurns) {
+  return sql<boolean>`(${turn.holdFingerprint} = ${MEMORY_REVIEW_AUTHOR_DELETED}
+    AND ${turn.failureCode} = 'source_changed' AND ${turn.failurePhase} = 'input'
+    AND ${turn.state} IN ('interrupted','completed') AND ${turn.attemptId} IS NOT NULL
+    AND ${turn.acceptedModelBinding} IS NULL AND ${turn.receiptId} IS NULL
+    AND ${turn.leaseUntil} IS NULL AND ${turn.retryAt} IS NULL) IS TRUE`;
+}
 
 export type MemoryReviewAdmission = {
   ownerId: string;
@@ -64,6 +79,9 @@ export async function admitMemoryReviewSourceInTx(tx: Tx, input: SourceInput): P
         AND coalesce(existing_human.human_turn_id, existing_human.fingerprint, 'message:' || existing_human.id::text) = candidate.key
     )
   )`;
+  // Only new sources reopen an author-deleted generation. Keep its absent
+  // coordinates out of later reviews just as we do for a published generation.
+  const terminal = sql`(${memoryReviewTurns.receiptId} IS NOT NULL OR ${memoryReviewAuthorDeletedSql()})`;
   const fencedModelResult = sql`${memoryReviewTurns.receiptId} IS NULL
     AND ${memoryReviewTurns.failureCode} = 'provider_outcome_unknown'`;
   await tx.insert(memoryReviewTurns).values({
@@ -74,11 +92,12 @@ export async function admitMemoryReviewSourceInTx(tx: Tx, input: SourceInput): P
   }).onConflictDoUpdate({
     target: [memoryReviewTurns.sessionId, memoryReviewTurns.agentId, memoryReviewTurns.ownerId, memoryReviewTurns.accessScope, memoryReviewTurns.turnId],
     set: {
-      generationId: sql`CASE WHEN ${memoryReviewTurns.receiptId} IS NOT NULL THEN gen_random_uuid() ELSE ${memoryReviewTurns.generationId} END`,
-      sourceIds: sql`CASE WHEN ${memoryReviewTurns.receiptId} IS NOT NULL THEN ${incoming} ELSE ${mergedIds} END`,
-      firstMessageId: sql`CASE WHEN ${memoryReviewTurns.receiptId} IS NOT NULL THEN ${sourceIds[0]} ELSE least(${memoryReviewTurns.firstMessageId}, ${sourceIds[0]}) END`,
-      hasHuman: sql`CASE WHEN ${memoryReviewTurns.receiptId} IS NOT NULL THEN excluded.has_human ELSE ${memoryReviewTurns.hasHuman} + excluded.has_human END`,
+      generationId: sql`CASE WHEN ${terminal} THEN gen_random_uuid() ELSE ${memoryReviewTurns.generationId} END`,
+      sourceIds: sql`CASE WHEN ${terminal} THEN ${incoming} ELSE ${mergedIds} END`,
+      firstMessageId: sql`CASE WHEN ${terminal} THEN ${sourceIds[0]} ELSE least(${memoryReviewTurns.firstMessageId}, ${sourceIds[0]}) END`,
+      hasHuman: sql`CASE WHEN ${terminal} THEN excluded.has_human ELSE ${memoryReviewTurns.hasHuman} + excluded.has_human END`,
       receiptId: null, leaseUntil: null, retryAt: null,
+      holdFingerprint: sql`CASE WHEN ${memoryReviewAuthorDeletedSql()} THEN NULL ELSE ${memoryReviewTurns.holdFingerprint} END`,
       attemptId: sql`CASE WHEN ${fencedModelResult} THEN ${memoryReviewTurns.attemptId} ELSE NULL END`,
       failureCode: sql`CASE WHEN ${fencedModelResult} THEN ${memoryReviewTurns.failureCode} ELSE NULL END`,
       failurePhase: sql`CASE WHEN ${fencedModelResult} THEN ${memoryReviewTurns.failurePhase} ELSE NULL END`,
@@ -126,6 +145,6 @@ export async function markMemoryReviewTurnInTx(tx: Tx, input: {
   }).where(and(
     ...(input.reviewTurnId ? [eq(memoryReviewTurns.id, input.reviewTurnId)] : []),
     eq(memoryReviewTurns.threadId, input.threadId), eq(memoryReviewTurns.agentId, input.agentId),
-    eq(memoryReviewTurns.turnId, input.turnId), sql`${memoryReviewTurns.receiptId} IS NULL`,
+    eq(memoryReviewTurns.turnId, input.turnId), not(memoryReviewAuthorDeletedSql()), sql`${memoryReviewTurns.receiptId} IS NULL`,
   ));
 }

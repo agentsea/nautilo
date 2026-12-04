@@ -1,9 +1,9 @@
 import {
   acquireEncryptionConsumptionFence, and, asc, eq, gt, inArray, isNotNull, isNull, memoryReviewModelRecoveries,
-  getServerContextConfig, memoryReviewReceipts, memoryReviewTurns, users, type DirectDatabase,
+  getServerContextConfig, memoryReviewAuthorDeletedSql, memoryReviewReceipts, memoryReviewTurns, users, type DirectDatabase,
 } from "@nautilo/db";
 import { memoryReviewOrdinaryPolicyAvailable, readMemoryReviewSourceRevisionSnapshot } from "@nautilo/runtime";
-import { notExists, sql } from "drizzle-orm";
+import { not, notExists, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { parseMemoryOperationBinding, type MemoryOperationBinding } from "@nautilo/types";
 
@@ -171,7 +171,7 @@ export async function requestManualReviewRecovery(input: Readonly<{
       eq(predecessor.ownerId, memoryReviewTurns.ownerId),
       eq(predecessor.accessScope, memoryReviewTurns.accessScope),
       eq(predecessor.attemptId, memoryReviewTurns.attemptId),
-      isNull(predecessor.receiptId),
+      isNull(predecessor.receiptId), not(memoryReviewAuthorDeletedSql(predecessor)),
       sql`(${predecessor.firstMessageId}, ${predecessor.id}) <
         (${memoryReviewTurns.firstMessageId}, ${memoryReviewTurns.id})`,
     ));
@@ -181,7 +181,7 @@ export async function requestManualReviewRecovery(input: Readonly<{
       eq(blockingPredecessor.agentId, memoryReviewTurns.agentId),
       eq(blockingPredecessor.ownerId, memoryReviewTurns.ownerId),
       eq(blockingPredecessor.accessScope, memoryReviewTurns.accessScope),
-      isNull(blockingPredecessor.receiptId),
+      isNull(blockingPredecessor.receiptId), not(memoryReviewAuthorDeletedSql(blockingPredecessor)),
       sql`(${blockingPredecessor.firstMessageId}, ${blockingPredecessor.id}) <
         (${memoryReviewTurns.firstMessageId}, ${memoryReviewTurns.id})`,
       sql`NOT (${blockingPredecessor.failureCode} IS NOT DISTINCT FROM 'provider_outcome_unknown'
@@ -202,6 +202,7 @@ export async function requestManualReviewRecovery(input: Readonly<{
       isNotNull(memoryReviewTurns.failureCode),
       isNotNull(memoryReviewTurns.attemptId),
       inArray(memoryReviewTurns.state, ["completed", "interrupted"]),
+      not(memoryReviewAuthorDeletedSql()),
       input.page?.after ? gt(memoryReviewTurns.id, input.page.after) : undefined,
       notExists(prior),
       notExists(priorBarrier),
@@ -224,6 +225,7 @@ export async function requestManualReviewRecovery(input: Readonly<{
           eq(memoryReviewTurns.agentId, candidate.agentId),
           eq(memoryReviewTurns.ownerId, candidate.ownerId),
           eq(memoryReviewTurns.accessScope, candidate.accessScope),
+          not(memoryReviewAuthorDeletedSql()),
           isNull(memoryReviewTurns.receiptId),
         )).orderBy(asc(memoryReviewTurns.firstMessageId), asc(memoryReviewTurns.id)).for("update");
         lockedScopes.set(candidateScope, scopeTurns);

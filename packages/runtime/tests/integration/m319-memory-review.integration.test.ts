@@ -6,8 +6,8 @@ import {
   actors, agents, rooms, roomMembers, namespaces, profiles, sessions, sessionMessages, users,
   compareAndSwapEncryptionTransitionPolicy, cryptoObjects, getEncryptionTransitionPolicy,
   groups, groupMembers, memoryReviewTurns, memoryReviewReceipts, memoryReviewModelRecoveries,
-  memoryReviewEffectDeliveries, llmUsageEvents,
-  admitMemoryReviewSourceInTx, markMemoryReviewTurnInTx, retryFailedMemoryReviews,
+  memoryReviewEffectDeliveries, llmUsageEvents, messageDeletionReceipts, MEMORY_REVIEW_AUTHOR_DELETED,
+  admitMemoryReviewSourceInTx, markMemoryReviewTurnInTx, queryMemoryReviewStatus, retryFailedMemoryReviews,
   getSharedDirectDb, and, desc, eq, inArray, sql,
 } from "@nautilo/db";
 import { bootstrapTestDbInstance } from "@nautilo/db/testing";
@@ -980,6 +980,96 @@ describe("M319 durable Memory processing on PostgreSQL", () => {
       } finally {
         await db.delete(llmUsageEvents).where(and(eq(llmUsageEvents.roomId, roomId), eq(llmUsageEvents.model, "fixture:prior")));
         await db.delete(memoryReviewReceipts).where(inArray(memoryReviewReceipts.workId, turns.map(turn => turn.generationId)));
+        await db.delete(memoryReviewTurns).where(eq(memoryReviewTurns.sessionId, session!.id));
+      }
+    },
+  );
+
+  test.each(["author", "no receipt", "different room", "different actor", "different owner",
+    "moderator", "earlier receipt", "partial deletion", "prior grant", "prior usage", "prior publication"] as const)(
+    "conclude an input-only hold only for confirmed author deletions: %s",
+    async condition => {
+      const thread = `${threadId}:deletion:${randomUUID()}`;
+      const [session] = await db.insert(sessions).values({ threadId: thread, ownerId: userId, agentId, roomId }).returning();
+      additionalSessionIds.push(session!.id);
+      const turnId = randomUUID();
+      const sourceId = await admitFor(session!.id, thread, turnId);
+      const survivor = condition === "partial deletion" ? await admitFor(session!.id, thread, turnId) : null;
+      const [turn] = await db.select().from(memoryReviewTurns).where(eq(memoryReviewTurns.turnId, turnId));
+      const workId = turn!.generationId;
+      const attemptId = randomUUID();
+      const pending = new Date(Date.now() + 1000);
+      const now = new Date(pending.getTime() + 1000);
+      try {
+        await db.transaction(async tx => {
+          await deleteMessageHardInTx(tx, sourceId);
+          if (condition !== "no receipt") await tx.insert(messageDeletionReceipts).values({
+            operationId: randomUUID(), roomId: condition === "different room" ? randomUUID() : roomId, messageId: sourceId,
+            ...(condition === "earlier receipt" && { committedAt: sql`date_trunc('milliseconds', now())` }),
+            actorUserId: condition === "different owner" ? randomUUID() : userId,
+            actorId: condition === "different actor" ? randomUUID() : actorId,
+            source: "room_message", authority: condition === "moderator" ? "room_owner" : "author", outcome: "deleted",
+          });
+          // Even a stale deletion receipt cannot exclude a currently present source.
+          if (survivor !== null) await tx.insert(messageDeletionReceipts).values({
+            operationId: randomUUID(), roomId, messageId: survivor, actorUserId: userId,
+            actorId, source: "room_message", authority: "author", outcome: "deleted",
+          });
+          await tx.update(memoryReviewTurns).set({
+            state: "interrupted", attemptId, lastAttemptAt: pending, failurePhase: "input",
+            failureCode: "source_changed", retryAt: pending,
+            ...(condition === "earlier receipt" && {
+              createdAt: sql`date_trunc('milliseconds', now()) + interval '1 microsecond'`,
+            }),
+          }).where(eq(memoryReviewTurns.id, turn!.id));
+          if (condition === "prior grant") await tx.insert(memoryReviewModelRecoveries).values({
+            workId, headTurnId: turn!.id, authorizedBy: userId, authorizedAt: pending,
+            blockedAttemptId: attemptId, turnIds: [turn!.id],
+          });
+          if (condition === "prior publication") await tx.insert(memoryReviewReceipts).values({
+            id: randomUUID(), workId, actorId, ownerId: userId, agentId, modelId: "test:prior",
+            outcome: "published", counts: { created: 0, replaced: 0, promoted: 0, demoted: 0 }, effects: [], durationMs: 0,
+          });
+          if (condition === "prior usage") await tx.insert(llmUsageEvents).values({
+            roomId, callType: "memory_review", model: "test:deleted", provider: "fixture",
+            fundingKind: "service", providerRoute: "surplus", providerRequestId: randomUUID(),
+            endpoint: "/v1/chat/completions", attemptOutcome: "succeeded", costState: "pending",
+            metadata: { workId, attemptId },
+          });
+        });
+        const readStatus = () => queryMemoryReviewStatus(db, {
+          since: pending, until: now, now, threshold: 2, enabled: true, includeRecovery: true,
+          model: { available: true, id: "test:review", provider: "fixture", source: "conductor" },
+          encryption: { available: true, mode: "ordinary" },
+        });
+        const before = condition === "author" ? await readStatus() : null;
+        expect(await repo.claimNext({ now })).toBeNull();
+        const [saved] = await db.select().from(memoryReviewTurns).where(eq(memoryReviewTurns.id, turn!.id));
+        expect(saved).toMatchObject({
+          state: "interrupted", failureCode: "source_changed",
+          generationId: workId, receiptId: null, acceptedModelBinding: null, attemptId,
+        });
+        if (condition !== "author") {
+          expect(saved?.holdFingerprint).not.toBe(MEMORY_REVIEW_AUTHOR_DELETED);
+          return;
+        }
+        expect(saved).toMatchObject({ holdFingerprint: MEMORY_REVIEW_AUTHOR_DELETED, retryAt: null, leaseUntil: null });
+        const status = await readStatus();
+        expect(status.current.caughtUp).toBe(before!.current.caughtUp + 1);
+        expect(status.heldTurns?.sourceChanged).toBe(before!.heldTurns?.sourceChanged);
+        expect(status.lastSuccessfulReviewAt).toBe(before!.lastSuccessfulReviewAt);
+        expect(await db.select().from(memoryReviewReceipts).where(eq(memoryReviewReceipts.workId, workId))).toHaveLength(0);
+        await db.transaction(tx => markMemoryReviewTurnInTx(tx, { threadId: thread, agentId, turnId, state: "completed" }));
+        const [afterLateMark] = await db.select().from(memoryReviewTurns).where(eq(memoryReviewTurns.id, turn!.id));
+        expect(afterLateMark).toMatchObject({ state: "interrupted", holdFingerprint: MEMORY_REVIEW_AUTHOR_DELETED });
+        const later = await admitFor(session!.id, thread, turnId);
+        const [resumed] = await db.select().from(memoryReviewTurns).where(eq(memoryReviewTurns.id, turn!.id));
+        expect(resumed).toMatchObject({ state: "completed", sourceIds: [later], attemptId: null, receiptId: null, hasHuman: 1 });
+        expect(resumed?.generationId).not.toBe(workId);
+      } finally {
+        await db.delete(llmUsageEvents).where(and(eq(llmUsageEvents.roomId, roomId), eq(llmUsageEvents.model, "test:deleted")));
+        await db.delete(memoryReviewReceipts).where(eq(memoryReviewReceipts.workId, workId));
+        await db.delete(messageDeletionReceipts).where(inArray(messageDeletionReceipts.messageId, turn!.sourceIds));
         await db.delete(memoryReviewTurns).where(eq(memoryReviewTurns.sessionId, session!.id));
       }
     },

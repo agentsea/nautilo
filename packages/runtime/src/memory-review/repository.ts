@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { AIMessage, HumanMessage, SystemMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages";
 import {
-  acquireEncryptionConsumptionFence, and, asc, desc, lt, eq, inArray, isNull, sql,
+  acquireEncryptionConsumptionFence, and, asc, desc, lt, eq, inArray, isNull, notExists, gte, sql,
   getSharedDirectDb, memoryReviewTurns, acquireRoomWriteLock,
-  llmUsageEvents, memoryReviewEffectDeliveries, memoryReviewModelRecoveries, memoryReviewReceipts, sessionMessages, users,
+  llmUsageEvents, messageDeletionReceipts, MEMORY_REVIEW_AUTHOR_DELETED, memoryReviewEffectDeliveries, memoryReviewModelRecoveries, memoryReviewReceipts, sessionMessages, users,
   hasOnlyRefusedServiceAttempts, hasSettledServiceMemoryReview,
   KNOWN_NONUSABLE_MEMORY_REVIEW_FAILURES, resolveModelAttemptReplaySafety,
   type DirectDatabase,
@@ -369,29 +369,51 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
     }));
   }
 
-  private async releaseIntactSourceSiblings(tx: Tx, head: Turn, scope: readonly Turn[], now: Date) {
+  private async allSourcesDeletedByAuthor(tx: Tx, head: Turn) {
+    if (!head.sourceIds.length
+      || head.sourceIds.some(id => !Number.isSafeInteger(id) || id <= 0)) return false;
+    const deleted = await tx.select({ actorId: messageDeletionReceipts.actorId })
+      .from(messageDeletionReceipts).where(and(
+        inArray(messageDeletionReceipts.messageId, head.sourceIds),
+        eq(messageDeletionReceipts.roomId, head.roomId),
+        eq(messageDeletionReceipts.actorUserId, head.ownerId),
+        eq(messageDeletionReceipts.source, "room_message"),
+        eq(messageDeletionReceipts.authority, "author"),
+        eq(messageDeletionReceipts.outcome, "deleted"),
+        // Keep PostgreSQL's microsecond precision at the admission boundary.
+        gte(messageDeletionReceipts.committedAt, sql`(SELECT created_at FROM ${memoryReviewTurns}
+          WHERE id = ${head.id})`),
+        notExists(tx.select({ id: sessionMessages.id }).from(sessionMessages)
+          .where(eq(sessionMessages.id, messageDeletionReceipts.messageId))),
+      )).for("share");
+    return deleted.length === head.sourceIds.length && deleted.every(row => row.actorId === head.actorId);
+  }
+
+  private async recheckUnboundSourceFailure(tx: Tx, head: Turn, scope: readonly Turn[], now: Date) {
     // Old input-load failures marked the whole attempt, even when only one
     // turn was missing a source. A turn already released between two members
     // prevents the later member from becoming a claim head for its own recheck.
     const attemptAt = head.lastAttemptAt;
-    if (head.attemptId === null || attemptAt === null) return;
+    if (head.attemptId === null || attemptAt === null) return false;
     const members = scope.filter(turn => turn.attemptId === head.attemptId);
-    if (members.length < 2 || members.some(turn =>
+    if (members.some(turn =>
       turn.failurePhase !== "input" || turn.failureCode !== "source_changed"
       || turn.acceptedModelBinding !== null || turn.roomId !== head.roomId
       || turn.actorId !== head.actorId || turn.threadId !== head.threadId
       || turn.lastAttemptAt?.getTime() !== attemptAt.getTime()
       || (turn.state !== "completed" && turn.state !== "interrupted")
-    )) return;
+    )) return false;
     const siblings = members.filter(turn => turn.id !== head.id && turn.retryAt !== null && turn.retryAt <= now);
-    if (siblings.length === 0) return;
+
+    const authorDeleted = siblings.length === members.length - 1 && await this.allSourcesDeletedByAuthor(tx, head);
+    if (!authorDeleted && !siblings.length) return false;
 
     // Include already-released turns from that reservation in the history
     // check. A previous approval or model outcome cannot become fresh work
     // under a different head merely because the membership became noncontiguous.
     const original = scope.filter(turn => turn.lastAttemptAt?.getTime() === attemptAt.getTime());
     if (original.some(turn => turn.acceptedModelBinding !== null
-      || turn.attemptId !== null && turn.attemptId !== head.attemptId)) return;
+      || turn.attemptId !== null && turn.attemptId !== head.attemptId)) return false;
     const firstCreatedAt = original.reduce((earliest, turn) => turn.createdAt < earliest ? turn.createdAt : earliest, head.createdAt);
     const workIds = sql.param(original.map(turn => turn.generationId));
     const turnIds = sql.param(original.map(turn => turn.id));
@@ -412,7 +434,7 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
           OR (room_id = ${head.roomId} AND occurred_at >= ${firstCreatedAt.toISOString()}
             AND (metadata->>'attemptId' IS NULL OR metadata->>'workId' IS NULL)))) AS blocked
     `);
-    if (history?.blocked !== false) return;
+    if (history?.blocked !== false) return false;
 
     const intact: string[] = [];
     for (const turn of siblings) {
@@ -427,6 +449,15 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
       }).where(and(inArray(memoryReviewTurns.id, intact), eq(memoryReviewTurns.attemptId, head.attemptId),
         isNull(memoryReviewTurns.receiptId)));
     }
+
+    // Conclude only the deleted turn. Other members still awaiting a source
+    // recheck retain their original reservation and chronology.
+    if (!authorDeleted || intact.length !== members.length - 1) return false;
+    await tx.update(memoryReviewTurns).set({
+      retryAt: null, leaseUntil: null, holdFingerprint: MEMORY_REVIEW_AUTHOR_DELETED, updatedAt: now,
+    }).where(and(eq(memoryReviewTurns.id, head.id), eq(memoryReviewTurns.attemptId, head.attemptId),
+      isNull(memoryReviewTurns.receiptId)));
+    return true;
   }
 
   private async holdInvalidSources(
@@ -772,7 +803,7 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
             updatedAt: now,
           }).where(and(eq(memoryReviewTurns.id, head.id), isNull(memoryReviewTurns.receiptId)));
         } else {
-          await this.releaseIntactSourceSiblings(tx, head, scopeTurns, now);
+          if (await this.recheckUnboundSourceFailure(tx, head, scopeTurns, now)) return null;
           const fingerprint = invalid[0]!.fingerprint;
           await tx.update(memoryReviewTurns).set({
             retryAt: new Date(now.getTime() + this.policy.retryMs),

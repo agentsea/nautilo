@@ -1,4 +1,7 @@
 import { sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
+import { memoryReviewTurns } from "../schema/memory-review";
+import { memoryReviewAuthorDeletedSql } from "./memory-review";
 import {
   memoryAdminStatusSchema, memoryRetryResponseSchema,
   MEMORY_REVIEW_AUTOMATIC_RETRY_CODES, MEMORY_REVIEW_MANUAL_RETRY_CODES,
@@ -24,11 +27,14 @@ export function buildMemoryReviewStatusQuery(input: MemoryReviewStatusInput) {
   const since = input.since.toISOString();
   const until = input.until.toISOString();
   return sql`
-    WITH turns AS (
-      SELECT t.*, (receipt_id IS NULL AND attempt_id IS NOT NULL AND state IN ('completed','interrupted')
+    WITH observed AS (
+      SELECT t.*, ${memoryReviewAuthorDeletedSql(alias(memoryReviewTurns, "t"))} AS author_deleted
+      FROM memory_review_turns t
+    ), turns AS (
+      SELECT t.*, (NOT author_deleted AND receipt_id IS NULL AND attempt_id IS NOT NULL AND state IN ('completed','interrupted')
         AND (lease_until IS NULL OR lease_until <= ${now}::timestamptz)
         AND failure_code IN ('provider_outcome_unknown','source_changed','input_too_large')) IS TRUE AS isolated_hold
-      FROM memory_review_turns t
+      FROM observed t
     ), held_sources AS MATERIALIZED (
       SELECT session_id, agent_id, owner_id, access_scope, first_message_id, id, source.value AS source_id
       FROM turns CROSS JOIN LATERAL jsonb_array_elements(source_ids) source
@@ -43,8 +49,8 @@ export function buildMemoryReviewStatusQuery(input: MemoryReviewStatusInput) {
     ), ranges AS (
       SELECT t.*,
         min(first_message_id) FILTER (WHERE state IN ('pending','awaiting') OR (
-          failure_code IS NOT NULL AND NOT isolated_hold)
-          OR (state IN ('completed','interrupted') AND EXISTS (
+          failure_code IS NOT NULL AND NOT author_deleted AND NOT isolated_hold)
+          OR (NOT author_deleted AND state IN ('completed','interrupted') AND EXISTS (
             SELECT 1 FROM held_sources h WHERE (h.session_id,h.agent_id,h.owner_id,h.access_scope) = (t.session_id,t.agent_id,t.owner_id,t.access_scope)
               AND (h.first_message_id,h.id) < (t.first_message_id,t.id)
               AND EXISTS (
@@ -55,25 +61,25 @@ export function buildMemoryReviewStatusQuery(input: MemoryReviewStatusInput) {
           PARTITION BY session_id, agent_id, owner_id, access_scope, review_segment
           ORDER BY first_message_id, id ROWS UNBOUNDED PRECEDING
         ) AS completed_position,
-        max(completed_at) FILTER (WHERE state IN ('completed','interrupted')) OVER (
+        max(completed_at) FILTER (WHERE NOT author_deleted AND state IN ('completed','interrupted')) OVER (
           PARTITION BY session_id, agent_id, owner_id, access_scope, review_segment
           ORDER BY first_message_id, id ROWS UNBOUNDED PRECEDING
         ) AS prefix_completed_at
       FROM segmented t
     ), segment_scopes AS (
       SELECT session_id, agent_id, owner_id, access_scope, review_segment,
-        count(*) FILTER (WHERE state <> 'covered') AS pending,
+        count(*) FILTER (WHERE NOT author_deleted AND state <> 'covered') AS pending,
         coalesce(sum(has_human) FILTER (WHERE state = 'completed' AND failure_code IS NULL
           AND (barrier IS NULL OR first_message_id < barrier)), 0) AS ready,
-        coalesce(bool_or(state <> 'covered' AND attempt_id IS NOT NULL AND lease_until > ${now}::timestamptz), false) AS processing,
-        bool_or(state <> 'covered' AND failure_code IS NOT NULL
+        coalesce(bool_or(NOT author_deleted AND state <> 'covered' AND attempt_id IS NOT NULL AND lease_until > ${now}::timestamptz), false) AS processing,
+        bool_or(NOT author_deleted AND state <> 'covered' AND failure_code IS NOT NULL
           AND NOT (failure_code = ANY(${sql.param(MEMORY_REVIEW_MANUAL_RETRY_CODES)}::text[]))) AS unsafe_failure,
-        bool_or(state <> 'covered' AND failure_code IS NOT NULL
+        bool_or(NOT author_deleted AND state <> 'covered' AND failure_code IS NOT NULL
           AND (hold_fingerprint IS NOT NULL OR NOT (failure_code = ANY(${sql.param(MEMORY_REVIEW_AUTOMATIC_RETRY_CODES)}::text[])))) AS blocked_failure,
-        bool_or(state <> 'covered' AND hold_fingerprint IS NULL AND failure_code = ANY(${sql.param(MEMORY_REVIEW_MANUAL_RETRY_CODES)}::text[])) AS safe_failure,
-        bool_or(state IN ('completed','interrupted') AND first_message_id > barrier) AS blocked_range,
-        max(retry_at) FILTER (WHERE state <> 'covered' AND failure_code IS NOT NULL) AS retry_at,
-        min(prefix_completed_at) FILTER (WHERE state IN ('completed','interrupted')
+        bool_or(NOT author_deleted AND state <> 'covered' AND hold_fingerprint IS NULL AND failure_code = ANY(${sql.param(MEMORY_REVIEW_MANUAL_RETRY_CODES)}::text[])) AS safe_failure,
+        bool_or(NOT author_deleted AND state IN ('completed','interrupted') AND first_message_id > barrier) AS blocked_range,
+        max(retry_at) FILTER (WHERE NOT author_deleted AND state <> 'covered' AND failure_code IS NOT NULL) AS retry_at,
+        min(prefix_completed_at) FILTER (WHERE NOT author_deleted AND state IN ('completed','interrupted')
           AND completed_position >= ${input.threshold}
           AND (barrier IS NULL OR first_message_id < barrier)) AS due_since,
         min(created_at) AS tracked_since,
