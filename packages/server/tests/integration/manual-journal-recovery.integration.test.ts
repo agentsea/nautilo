@@ -2250,8 +2250,13 @@ describe("manual Journal recovery on PostgreSQL", () => {
     // The old worker accepted a different set of visible rows. The later
     // operator approved the current rows, but did not reauthorize a changed input.
     await db.update(roomJournalBatches).set({
-      acceptedModelBinding: sql`jsonb_set(${roomJournalBatches.acceptedModelBinding}, '{inputCommitment}',
-        to_jsonb(${personalMemoryOperationInputCommitment({ commitmentKey: COMMITMENT_KEY, operationKey: claim.batchId, role: "memorySummarization", dependencies: undefined })}::text))`,
+      acceptedModelBinding: {
+        version: 1, kind: "service", role: "memorySummarization", modelId: RECOVERY_MODEL,
+        inputCommitment: personalMemoryOperationInputCommitment({
+          commitmentKey: COMMITMENT_KEY, operationKey: claim.batchId,
+          role: "memorySummarization", dependencies: undefined,
+        }),
+      },
     }).where(eq(roomJournalBatches.id, claim.batchId));
     let calls = 0;
     const worker = createOrdinaryStenographerIntentAdapter({
