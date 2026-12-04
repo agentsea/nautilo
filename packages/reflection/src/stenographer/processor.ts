@@ -16,19 +16,32 @@ export const EXTRACTION_CONTRACT = `
 [Required output]
 Return one JSON object only:
 {"operations":[
-  {"op":"append","kind":"decision|commitment|goal|state_change|fact|preference_or_norm|open_question|risk","statement":"...","sourceMessageIds":["M1"]},
-  {"op":"supersede","eventSequence":"E1","kind":"...","statement":"...","sourceMessageIds":["M2"]},
-  {"op":"resolve","eventSequence":"E1","statement":"...","sourceMessageIds":["M3"]}
+  {"op":"append","kind":"decision|commitment|goal|state_change|fact|preference_or_norm|open_question|risk","statement":"...","sourceMessageIds":["<shown M reference>"]},
+  {"op":"supersede","eventSequence":"<shown active E reference>","kind":"...","statement":"...","sourceMessageIds":["<shown M reference>"]},
+  {"op":"resolve","eventSequence":"<shown active E reference>","statement":"...","sourceMessageIds":["<shown M reference>"]}
 ]}
 Zero operations is normal. Return at most five. Statements must be concise,
 source-grounded, and at most 500 Unicode code points. Use only M/E references
-shown below. Never repeat transcript text verbatim when a concise semantic
+from the new evidence rows and individually shown active events respectively.
+Resolve or supersede each active event at most once per response. Never repeat transcript text verbatim when a concise semantic
 statement suffices. Greetings, acknowledgements, jokes, raw reasoning, verbose
 tool output, and ephemeral coordination normally produce no event.
 P references are prior context only and must never appear in sourceMessageIds.
 `.trim();
 const EXTRACTION_REPAIR_INSTRUCTION =
   "Your previous response was invalid. Return a corrected JSON object only.";
+
+// The mapping adapter can supply arbitrary diagnostic text. Only these known
+// validation codes may enter a model prompt.
+const extractionFailureCodes = [
+  "invalid_json", "schema", "statement", "duplicate_source", "source_not_visible",
+  "source_cross_room", "source_out_of_batch", "event_not_visible", "event_not_active",
+  "event_cross_room", "event_reused",
+] as const;
+function extractionRepairInstruction(reason: string): string {
+  const code = extractionFailureCodes.find((candidate) => candidate === reason);
+  return code ? `${EXTRACTION_REPAIR_INSTRUCTION} Failed check: ${code}.` : EXTRACTION_REPAIR_INSTRUCTION;
+}
 
 export const COMPACTION_CONTRACT = `
 Return one JSON object only: {"content":"<cumulative room journal rollup>"}.
@@ -89,8 +102,8 @@ export async function runStenographerExtraction(input: {
       ? { validateProposal: input.validateProposal }
       : {}),
     ...(input.allowOutputRepair === false ? {} : {
-      repair: () => input.invoke(
-        `${EXTRACTION_CONTRACT}\n\n${EXTRACTION_REPAIR_INSTRUCTION}\n\n${projection.prompt}`,
+      repair: (_invalid, failure) => input.invoke(
+        `${EXTRACTION_CONTRACT}\n\n${extractionRepairInstruction(failure.reason)}\n\n${projection.prompt}`,
         input.signal,
       ),
     }),
@@ -196,9 +209,8 @@ export function planStenographerCompaction(input: {
 
 /** One projection owner for pre-dispatch admission and the actual prompt. */
 export function prepareStenographerExtractionEvidence(snapshot: StenographerExtractionSnapshot) {
-  const maximumPrefixCodePoints = countCodePoints(
-    `${EXTRACTION_CONTRACT}\n\n${EXTRACTION_REPAIR_INSTRUCTION}\n\n`,
-  );
+  const maximumPrefixCodePoints = countCodePoints(`${EXTRACTION_CONTRACT}\n\n\n\n`)
+    + Math.max(...extractionFailureCodes.map((code) => countCodePoints(extractionRepairInstruction(code))));
   return projectStenographerEvidence({
     priorRows: snapshot.priorRows,
     rows: snapshot.rows,

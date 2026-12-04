@@ -98,6 +98,23 @@ describe("shared Stenographer extraction", () => {
     });
   });
 
+  test("distinguishes historical events from transition targets and keeps arbitrary diagnostics private", async () => {
+    const prompts: string[] = [];
+    const result = await runStenographerExtraction({
+      snapshot: { ...snapshot, visibleEvents: [{
+        localReference: "E73", kind: "fact", statement: "An earlier decision.", active: false,
+      }] },
+      invoke: async (prompt) => {
+        prompts.push(prompt);
+        return JSON.stringify({ operations: [] });
+      },
+      validateProposal: () => ({ ok: false, reason: "private adapter diagnostic" }),
+    });
+    expect(result).toEqual({ ok: false, errorCode: "invalid_output", attempts: 2 });
+    expect(prompts[0]).toContain("E73 | fact | inactive | An earlier decision.");
+    expect(prompts[1]).not.toContain("private adapter diagnostic");
+  });
+
   test("reports only rows and journal context actually disclosed by projection", () => {
     const projected = projectStenographerEvidence({
       rows: [
@@ -191,7 +208,7 @@ describe("shared Stenographer extraction", () => {
       },
     });
     expect(result).toMatchObject({ ok: true, attempts: 2 });
-    expect(prompts[1]).toContain("previous response was invalid");
+    expect(prompts[1]).toContain("Failed check: source_cross_room.");
     expect(signals).toEqual([controller.signal, controller.signal]);
   });
 
@@ -292,7 +309,8 @@ describe("shared Stenographer extraction", () => {
     expect(result.inputCodePoints).toBeLessThanOrEqual(80_000);
     expect(countCodePoints(prompts[0]!)).toBeLessThanOrEqual(80_000);
     expect(countCodePoints(prompts[1]!)).toBeLessThanOrEqual(80_000);
-    expect(prompts[0]).not.toContain("E1 | fact |");
+    expect(prompts[0]).not.toMatch(/\bE1\b/);
+    expect(prompts[1]).toContain("Failed check: event_not_visible.");
     expect(prompts[0]).toContain("E368 | fact |");
     expect(result.modelExposure?.visibleEventReferences).not.toContain("E1");
     expect(result.modelExposure?.visibleEventReferences).toContain("E368");

@@ -269,7 +269,7 @@ export function projectStenographerEvidence(input: {
   const projectedJournalEvents: ProjectedJournalEvent[] =
     (input.visibleEvents ?? []).map((event) => {
       const rendered = redactRawUuids(
-        `${event.localReference} | ${event.kind} | ${event.statement}`,
+        `${event.localReference} | ${event.kind} | ${event.active ? "active" : "inactive"} | ${event.statement}`,
       );
       return {
         localReference: event.localReference,
