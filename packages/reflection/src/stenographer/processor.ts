@@ -183,7 +183,11 @@ export async function runStenographerCompaction(input: {
   }
   const repair = first.oversizedCodePoints === undefined
     ? "Your previous response was invalid. Return corrected JSON only."
-    : `Your previous summary contained ${first.oversizedCodePoints} Unicode code points. Aim for ${Math.floor(EVENT_ROLLUP_MAX_CHARS / 2)}. Combine related events into short statements and prioritize outstanding decisions and commitments. Return corrected JSON only.`;
+    : [
+      `Your previous summary contained ${first.oversizedCodePoints} Unicode code points. Aim for ${Math.floor(EVENT_ROLLUP_MAX_CHARS / 2)}.`,
+      "Write 400 to 600 words in total. Use at most ten topic groups, each with one or two short sentences.",
+      "Summarize what is true now for each topic. Combine related events and name the decisions, owners, deadlines and open questions that still matter. Return corrected JSON only.",
+    ].join(" ");
   const second = parseCompactionResponse(
     await input.invoke(
       `${COMPACTION_CONTRACT}\n\n${repair}\n\n${input.prompt}`,

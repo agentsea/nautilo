@@ -355,6 +355,8 @@ describe("shared Stenographer compaction", () => {
     expect(result).toMatchObject({ ok: true, attempts: 2, content: "Concise supported fact." });
     expect(prompts[1]).toContain("19455 Unicode code points");
     expect(prompts[1]).toContain("6000");
+    expect(prompts[1]).toContain("400 to 600 words");
+    expect(prompts[1]).toContain("ten topic groups");
     expect(prompts[1]!.endsWith(evidence)).toBe(true);
     expect(prompts[1]).not.toContain("🪐");
   });
