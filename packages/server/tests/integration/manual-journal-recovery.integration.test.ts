@@ -3075,10 +3075,10 @@ describe("manual Journal recovery on PostgreSQL", () => {
     30_000,
   );
 
-  test.each(["live", "historical"] as const)(
-    "holds a spent manual %s invalid response until a new explicit recovery click",
-    async (lane) => {
-      const f = await fixture(`manual-invalid-${lane}`);
+  test.each([["live", false], ["historical", false], ["live", true]] as const)(
+    "holds a spent manual %s invalid response until a new explicit recovery click (unrelated room delay: %s)",
+    async (lane, unrelatedDelay) => {
+      const f = await fixture(`manual-invalid-${lane}-${unrelatedDelay}`);
       if (lane === "historical") {
         await db.update(roomJournalState).set({
           historicalBackfillStatus: "pending",
@@ -3197,6 +3197,12 @@ describe("manual Journal recovery on PostgreSQL", () => {
       )).toBeNull();
 
       const clickedAt = new Date(invalidAt.getTime() + 1_000);
+      if (unrelatedDelay) {
+        await db.update(roomJournalState).set({
+          lastExtractionErrorAt: new Date(invalidAt.getTime() + 1),
+          extractionRetryAfter: scheduledAt,
+        }).where(eq(roomJournalState.roomId, f.roomId));
+      }
       const click = await requestManualJournalRecovery({
         db,
         now: clickedAt,
@@ -3208,11 +3214,18 @@ describe("manual Journal recovery on PostgreSQL", () => {
       const clickedCandidates = lane === "live"
         ? await candidateRoomIds(db, clickedAt, 100)
         : await historicalCandidateRoomIds(db, clickedAt, 100);
-      expect(clickedCandidates).toContain(f.roomId);
+      if (unrelatedDelay) {
+        expect(clickedCandidates).not.toContain(f.roomId);
+        const [state] = await db.select({ retry: roomJournalState.extractionRetryAfter })
+          .from(roomJournalState).where(eq(roomJournalState.roomId, f.roomId));
+        expect(state?.retry).toEqual(scheduledAt);
+      } else {
+        expect(clickedCandidates).toContain(f.roomId);
+      }
       const rearmed = await tryClaimRoom(
         db,
         f.roomId,
-        clickedAt,
+        unrelatedDelay ? scheduledAt : clickedAt,
         120_000,
         lane,
       );

@@ -7,7 +7,10 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
-- Stenographer distinguishes active events from historical context and tells the model which validation check failed when an extraction repair is allowed.
+- Stenographer accepts a model's numeric event sequence after checking the
+  referenced event is visible and active. Extraction repair identifies the
+  failed check. A newly approved Journal retry can run immediately when the
+  rejected response was the cause of the delay.
 
 - Memory review can resume an oversized turn when the configured service model gains enough capacity, and independent turns can proceed past a rejected proposal. Direct gateways with native tool calling can require an explicit review decision.
 
