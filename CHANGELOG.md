@@ -7,6 +7,8 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Memory review can resume an oversized turn when the configured service model gains enough capacity, and independent turns can proceed past a rejected proposal. Direct gateways with native tool calling can require an explicit review decision.
+
 - After joining approval, signing in to Workbench resumes unfinished profile and PIN setup, including in a fresh browser without the original invitation link.
 
 - Reflection can rebuild missing access evidence for a replacement record before
