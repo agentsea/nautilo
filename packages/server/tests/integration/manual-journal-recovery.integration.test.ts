@@ -16,6 +16,7 @@ import {
   reflectionRecordPayloadRepresentationHeads,
   reflectionRecordPayloadRepresentations,
   reflectionRecordPublications,
+  reflectionRecordSuccessors,
   reflectionRecords,
   roomEventRollups,
   roomEvents,
@@ -543,6 +544,7 @@ function nativeJournalRecord(
   f: Fixture,
   recordId: string,
   statement: string,
+  modelExposureDependencies: readonly DurableModelExposureDependency[] = [],
 ): DurableRecordEnvelope {
   return {
     recordRef: recordId,
@@ -562,7 +564,7 @@ function nativeJournalRecord(
         policyVersion: "manual-journal-recovery-fixture-v1",
       },
       terminalAuthorityLeafHandles: [f.namespaceId],
-      modelExposureDependencies: [],
+      modelExposureDependencies,
     },
   };
 }
@@ -572,6 +574,7 @@ async function rewriteNativeRecordRepresentation(
   recordId: string,
   statement: string,
   now: Date,
+  exposure?: readonly DurableModelExposureDependency[],
 ): Promise<void> {
   await db.transaction(async (tx) => {
     await tx.insert(reflectionRecordPayloadRepresentations).values({
@@ -580,7 +583,7 @@ async function rewriteNativeRecordRepresentation(
       representationGeneration: 2,
       payloadVersion: 1,
       plaintextPayloadBytes: encodeDurableRecordEnvelope(
-        nativeJournalRecord(f, recordId, statement),
+        nativeJournalRecord(f, recordId, statement, exposure),
       ),
       createdAt: now,
     });
@@ -817,6 +820,55 @@ async function authorizeCompactionRecovery(
 }
 
 describe("manual Journal recovery on PostgreSQL", () => {
+  test.each(["superseded", "resolved"] as const)(
+    "verifies a %s Journal predecessor only beneath a current prompt record",
+    async (lifecycle) => {
+      const f = await fixture(`nested-${lifecycle}`);
+      const [sourceBatch] = await db.insert(roomJournalBatches).values({
+        roomId: f.roomId,
+        fromMessageIdExclusive: 0,
+        throughMessageIdInclusive: f.messageId,
+        extractorVersion: TEST_EXTRACTOR_VERSION,
+        status: "completed",
+        completedAt: BASE,
+      }).returning({ id: roomJournalBatches.id });
+      await addNativeCompactionEvents(f, sourceBatch!.id, 1, 3);
+      const [root, predecessor, successor] = f.recordIds;
+      const dependency = (recordRef: string) => ({
+        kind: "record" as const,
+        recordRef,
+        observedProcessingGeneration: 1,
+        terminalAuthorityLeafHandles: [f.namespaceId],
+      });
+      const prompt = dependency(root!);
+      const ancestor = dependency(predecessor!);
+      await rewriteNativeRecordRepresentation(f, root!, "current fact", BASE, [ancestor]);
+
+      await db.transaction(async (tx) => {
+        const classify = (
+          dependencies: readonly DurableModelExposureDependency[],
+          roomId = f.roomId,
+        ) => classifyTransactionalJournalInputs(
+          tx, dependencies, roomId, REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.budget.hierarchy,
+        );
+        expect(await classify([{ ...ancestor, observedProcessingGeneration: 2 }])).toBeNull();
+
+        await tx.update(reflectionRecords).set({ lifecycle, processingGeneration: 2 })
+          .where(eq(reflectionRecords.recordId, ancestor.recordRef));
+        expect(await classify([prompt])).toBeNull();
+
+        await tx.insert(reflectionRecordSuccessors).values({
+          predecessorRecordId: ancestor.recordRef,
+          successorRecordId: successor!,
+          relation: lifecycle === "superseded" ? "supersedes" : "resolves",
+        });
+        expect(await classify([prompt])).toEqual({ kind: "service", reason: "incomplete" });
+        expect(await classify([prompt], randomUUID())).toBeNull();
+        expect(await classify([prompt, ancestor])).toBeNull();
+      });
+    },
+  );
+
   test("reports active unknown provider outcomes until each journal lane recovers", async () => {
     const room = await fixture("Recovery dashboard");
     const currentHolds = async () => (await queryStenographerAdminStatus({

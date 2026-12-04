@@ -7,6 +7,7 @@ import {
 import {
   and,
   eq,
+  inArray,
   findReflectionEnabledHumanOwnersWith,
   findReflectionLegacyJournalEventSourceWith,
   findReflectionMemoryNamespaceIdsWith,
@@ -144,9 +145,18 @@ type MemoryEvidenceRecordDependency = Extract<
  * keeps a manual Journal dispatch proof on its already-held transaction rather
  * than re-entering the shared pool through the long-lived Reflection runtime.
  */
-export async function readCurrentOrdinaryMemoryEvidenceRecordWith(
+export function readCurrentOrdinaryMemoryEvidenceRecordWith(
   db: ReflectionSourceReader,
   dependency: MemoryEvidenceRecordDependency,
+) {
+  // A nested predecessor must go through its room and successor proof.
+  return readOrdinaryMemoryEvidenceRecordWith(db, dependency, ["current"]);
+}
+
+async function readOrdinaryMemoryEvidenceRecordWith(
+  db: ReflectionSourceReader,
+  dependency: MemoryEvidenceRecordDependency,
+  lifecycles: ("current" | "superseded" | "resolved")[],
 ) {
   const rows = await db.select({
     recordRef: reflectionRecords.recordId,
@@ -186,6 +196,7 @@ export async function readCurrentOrdinaryMemoryEvidenceRecordWith(
     .where(and(
       eq(reflectionRecords.recordId, dependency.recordRef),
       eq(reflectionRecords.disposition, "available"),
+      inArray(reflectionRecords.lifecycle, lifecycles),
     ))
     .limit(2);
   if (rows.length !== 1) return null;
@@ -225,9 +236,10 @@ export async function readRetiredJournalMemoryEvidenceRecordWith(
   dependency: MemoryEvidenceRecordDependency,
   roomId: string,
 ) {
-  const record = await readCurrentOrdinaryMemoryEvidenceRecordWith(
+  const record = await readOrdinaryMemoryEvidenceRecordWith(
     db,
     dependency,
+    ["superseded", "resolved"],
   );
   if (record === null
     || (record.lifecycle !== "superseded" && record.lifecycle !== "resolved")
