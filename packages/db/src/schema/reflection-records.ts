@@ -22,6 +22,9 @@ import {
   type AnyPgColumn,
 } from "drizzle-orm/pg-core";
 
+/** SQL-visible deadline for work requiring fresh-assessment support in a mixed-version deployment. */
+export const REFLECTION_FRESH_ASSESSMENT_PARKED_AT = "9999-12-31T00:00:00.000Z";
+
 export const REFLECTION_RECORD_BYTE_LIMITS = Object.freeze({
   portableId: 128,
   payload: 256 * 1_024,
@@ -174,6 +177,7 @@ export const REFLECTION_RECORD_SEMANTIC_WORK_FAILURE_DETAILS = Object.freeze([
   "parent_conflict_storage_unavailable",
   "publication_source_unavailable",
   "publication_evidence_unavailable",
+  "assessment_requires_organizer",
   "publication_validation_unavailable",
   "publication_budget_exhausted",
   "publication_integrity_unavailable",
@@ -839,6 +843,57 @@ export const reflectionRecordSemanticWorkAdmissions = pgTable(
   ],
 ).enableRLS();
 
+/** One newly authorized assessment of a current native Record. The previous
+ * operation, observed membership and settled charge survive later coalescing
+ * of the mutable work row. A recorded family is an observation at click time. */
+export const reflectionRecordFreshAssessments = pgTable(
+  "reflection_record_fresh_assessments",
+  {
+    recoveryId: uuid("recovery_id").primaryKey(),
+    recordId: text("record_id").notNull(),
+    sourceGeneration: integer("source_generation").notNull(),
+    freshGeneration: integer("fresh_generation").notNull(),
+    originalBinding: jsonb("original_binding").$type<Extract<MemoryOperationBinding, { kind: "service" }>>().notNull(),
+    originalState: text("original_state").notNull(),
+    originalReason: text("original_reason").notNull(),
+    observedFamily: jsonb("observed_family").$type<readonly {
+      recordRef: string; generation: number; state: string; reason: string;
+    }[]>().notNull(),
+    usageEventId: uuid("usage_event_id").notNull(),
+    originalCharge: jsonb("original_charge").$type<Readonly<Record<string, string>>>().notNull(),
+    sourceFingerprint: text("source_fingerprint").notNull(),
+    authorizedBy: uuid("authorized_by").notNull(),
+    observedThrough: timestamp("observed_through", { withTimezone: true }).notNull(),
+    authorizedAt: timestamp("authorized_at", { withTimezone: true }).notNull(),
+  },
+  table => [
+    unique("reflection_fresh_assessment_target").on(table.recordId, table.sourceGeneration),
+    check("reflection_fresh_assessment_generations", sql`${table.sourceGeneration} > 0 AND ${table.freshGeneration} = ${table.sourceGeneration} + 1`),
+    check("reflection_fresh_assessment_shape", sql`(
+      ${table.sourceFingerprint} ~ '^[0-9a-f]{64}$' AND ${table.observedThrough} <= ${table.authorizedAt}
+      AND jsonb_typeof(${table.originalBinding}) = 'object' AND ${table.originalBinding}->'version' = '1'::jsonb
+      AND ${table.originalBinding}->>'kind' = 'service' AND ${table.originalBinding}->>'role' = 'memoryReflection'
+      AND jsonb_typeof(${table.originalBinding}->'modelId') = 'string' AND length(trim(${table.originalBinding}->>'modelId')) > 0
+      AND ${table.originalBinding}->>'inputCommitment' ~ '^hmac-sha256:[A-Za-z0-9_-]{43}$'
+      AND (${table.originalBinding} - ARRAY['version','kind','role','modelId','inputCommitment']) = '{}'::jsonb
+      AND jsonb_typeof(${table.originalCharge}) = 'object'
+      AND ${table.originalCharge} ?& ARRAY['operationId','provider','route','providerRequestId','modelId','actualCostUsd','settledAtEpochSeconds']
+      AND (${table.originalCharge} - ARRAY['operationId','provider','route','providerRequestId','modelId','actualCostUsd','settledAtEpochSeconds']) = '{}'::jsonb
+      AND NOT jsonb_path_exists(${table.originalCharge}, '$.* ? (@.type() != "string" || @ == "")')
+      AND ${table.originalCharge}->>'operationId' = ('reflection:' || (${table.originalBinding}->>'inputCommitment') || ':primary')
+      AND ${table.originalCharge}->>'modelId' = ${table.originalBinding}->>'modelId'
+      AND ${table.originalCharge}->>'actualCostUsd' ~ '^[0-9]+([.][0-9]+)?$'
+      AND ${table.originalCharge}->>'settledAtEpochSeconds' ~ '^[0-9]+([.][0-9]+)?$'
+      AND jsonb_typeof(${table.observedFamily}) = 'array' AND jsonb_array_length(${table.observedFamily}) BETWEEN 2 AND 8
+      AND NOT jsonb_path_exists(${table.observedFamily}, '$[*] ? (@.type() != "object" || !exists(@.recordRef) || @.recordRef.type() != "string" || @.recordRef == "" || !exists(@.generation) || @.generation.type() != "number" || @.generation < 1 || !exists(@.state) || (@.state != "quarantined" && @.state != "complete") || !exists(@.reason) || (@.reason != "authority_unavailable" && @.reason != "provider_outcome_unknown" && @.reason != "completed" && @.reason != "already_covered" && @.reason != "record_lifecycle_obsolete"))')
+      AND NOT jsonb_path_exists(${table.observedFamily}, '$[*].keyvalue() ? (@.key != "recordRef" && @.key != "generation" && @.key != "state" && @.key != "reason")')
+      AND ${table.observedFamily} @> jsonb_build_array(jsonb_build_object('recordRef',${table.recordId},'generation',${table.sourceGeneration},'state',${table.originalState},'reason',${table.originalReason}))
+      AND ((${table.originalState} = 'complete' AND ${table.originalReason} = 'provider_outcome_unknown')
+        OR (${table.originalState} = 'quarantined' AND ${table.originalReason} = 'authority_unavailable'))) IS TRUE`),
+    productPolicy("reflection_record_fresh_assessments"),
+  ],
+).enableRLS();
+
 /**
  * Durable, content-free cursor for one authored-source change. Canonical
  * source mutation and product semantic admission cannot share a role-bound
@@ -1247,6 +1302,14 @@ export const reflectionRecordSemanticWork = pgTable(
       table.attemptCount,
       table.dueSince,
     ),
+    index("idx_reflection_fresh_assessment_diagnostics").on(table.recordId).where(sql`
+      ${table.stage}='organization' AND ${table.changeReason}='created' AND ${table.leaseToken} IS NULL
+      AND ${table.organizerProposalCheckpoint} IS NULL AND (
+        (${table.acceptedModelBinding}->>'kind'='service' AND (
+          (${table.state}='quarantined' AND ${table.failureCode}='authority_unavailable')
+          OR (${table.state}='complete' AND ${table.completedGeneration}=${table.generation}
+            AND ${table.completionOutcome}='provider_outcome_unknown')))
+        OR (${table.manualRecoveryId} IS NOT NULL AND ${table.state}='quarantined'))`),
     index("idx_reflection_record_semantic_work_manual_recovery_family")
       .on(
         sql`(${reflectionManualRecoveryFamilyKeySql(table)})`,
@@ -1805,6 +1868,7 @@ export const REFLECTION_RECORD_TABLES = Object.freeze([
   reflectionRecordPublications,
   reflectionRecordSourceDependencyIndex,
   reflectionRecordSemanticWorkAdmissions,
+  reflectionRecordFreshAssessments,
   reflectionRecordSourceChangeRepairs,
   reflectionRecordDependencyChangeRepairs,
   reflectionRecordSemanticWork,

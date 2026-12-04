@@ -92,6 +92,7 @@ describe("agent-role-grants SQL shape — public contract preserved", () => {
       "reflection_record_search_projections",
       "reflection_record_semantic_work",
       "reflection_record_semantic_work_admissions",
+      "reflection_record_fresh_assessments",
       "reflection_record_dependency_change_repairs",
       "reflection_record_source_change_repairs",
       "reflection_record_source_dependency_index",

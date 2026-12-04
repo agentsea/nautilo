@@ -5,7 +5,7 @@ import type {
 import { asc, desc, isNotNull, sql } from "drizzle-orm";
 import type { DirectDatabase } from "../config/direct-database";
 import { getSharedDirectDb } from "../config/database";
-import { reflectionRecordSemanticWork } from "../schema/reflection-records";
+import { REFLECTION_FRESH_ASSESSMENT_PARKED_AT, reflectionRecordSemanticWork } from "../schema/reflection-records";
 import { retiredReflectionProviderOutcomeSql } from "./reflection-recovery-diagnostics";
 
 const DELAYED_OVERDUE_MS = 60_000;
@@ -161,7 +161,15 @@ export async function queryReflectionAdminStatus(
   const until = input.until.toISOString();
   const summaryRows = rows<SummaryRow>(await db.execute(sql`
     WITH work AS (
-      SELECT *, ${retiredReflectionProviderOutcomeSql()} AS retired_provider_outcome FROM reflection_record_semantic_work
+      SELECT *, ${retiredReflectionProviderOutcomeSql()} AS retired_provider_outcome,
+        (manual_recovery_id IS NOT NULL AND
+          (next_attempt_at = ${REFLECTION_FRESH_ASSESSMENT_PARKED_AT}::timestamptz
+            OR recover_after = ${REFLECTION_FRESH_ASSESSMENT_PARKED_AT}::timestamptz)
+          AND EXISTS (SELECT 1 FROM reflection_record_fresh_assessments assessment
+            WHERE assessment.recovery_id=reflection_record_semantic_work.manual_recovery_id
+              AND assessment.record_id=reflection_record_semantic_work.record_id
+              AND assessment.fresh_generation=reflection_record_semantic_work.generation)) IS TRUE AS parked_assessment
+      FROM reflection_record_semantic_work
     ), projection AS (
       SELECT
         count(*) FILTER (
@@ -238,7 +246,7 @@ export async function queryReflectionAdminStatus(
         WHERE (
           state IN ('due', 'checkpointed', 'deferred')
           AND next_attempt_at <= ${now}
-        ) OR (state = 'claimed' AND lease_expires_at <= ${now})
+        ) OR parked_assessment OR (state = 'claimed' AND lease_expires_at <= ${now})
           OR (state = 'quarantined' AND recover_after <= ${now})
       ) AS oldest_overdue_at,
       count(*) FILTER (WHERE stage = 'authority_projection')::integer
@@ -261,7 +269,7 @@ export async function queryReflectionAdminStatus(
       max(completed_at) FILTER (
         WHERE completion_outcome <> 'provider_outcome_unknown'
       ) AS last_completed_at,
-      min(recover_after) FILTER (
+      min(CASE WHEN parked_assessment THEN ${now}::timestamptz ELSE recover_after END) FILTER (
         WHERE state = 'quarantined' AND recover_after < 'infinity'::timestamptz
       ) AS next_recovery_at
     FROM projection LEFT JOIN work ON true

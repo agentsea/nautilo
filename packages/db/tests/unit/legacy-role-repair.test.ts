@@ -12,6 +12,15 @@ import {
 } from "../../src/utils/legacy-role-repair";
 
 describe("legacy-role-repair SQL builders", () => {
+  test("restores append-only Reflection evidence after the broad ownership grant", () => {
+    const repair = buildAppRoleOwnershipRepairSql();
+    const blanket = repair.indexOf("GRANT ALL PRIVILEGES ON ALL TABLES");
+    const revoke = repair.indexOf("REVOKE ALL PRIVILEGES ON TABLE public.reflection_record_fresh_assessments FROM nautilo");
+    const grant = repair.indexOf("GRANT SELECT, INSERT ON TABLE public.reflection_record_fresh_assessments TO nautilo");
+    expect(blanket).toBeGreaterThan(-1);
+    expect(revoke).toBeGreaterThan(blanket);
+    expect(grant).toBeGreaterThan(revoke);
+  });
   test("vector extension repair is idempotent and fails clearly without pgvector", () => {
     const sql = buildVectorExtensionRepairSql();
 
