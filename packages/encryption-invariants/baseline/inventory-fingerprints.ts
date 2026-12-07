@@ -28,10 +28,10 @@ export const SOURCE_ALARM_BASELINE = {
 // Reflection adds a fresh-assessment ledger, checkpoint ownership and wake indexes.
 // Migrations 0412–0413 add an immutable disabled-owner retirement audit and account transition fence.
 export const MIGRATION_TREE_BASELINE = {
-  "migrations": 416,
-  "snapshots": 387,
-  "tip": 415,
-  "sha256": "01e2f71318a1cb15f16bcfbf80a878bc8435bd00d0704599aeb7bd8836bede6f"
+  "migrations": 417,
+  "snapshots": 388,
+  "tip": 416,
+  "sha256": "19c0f88d2d5ccaf2fcdeac54421d679f7d3aaa68fd7ac6025306487cb9adbd22"
 } as const;
 
 /**
@@ -114,12 +114,12 @@ export const MIGRATION_TREE_BASELINE = {
 // its active provider lease under the matching Room token.
 // Settled sunset closures claim and complete existing work without touching content or billing.
 export const DATABASE_WRITER_BASELINE = {
-  "count": 1800,
-  "insert": 559,
+  "count": 1801,
+  "insert": 560,
   "update": 1019,
   "delete": 203,
   "unresolved": 19,
-  "sha256": "25130ea10dd841605f5d73785c9c2110bb1a3c6a322be0ff9d21eec72eeb01cb"
+  "sha256": "a084ede9d8b3bfdf51480e6d06e543780aeeb68fb575d84fb5ee547a5b6c3b80"
 } as const;
 
 /**

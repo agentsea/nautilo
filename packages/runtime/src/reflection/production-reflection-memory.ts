@@ -1,3 +1,4 @@
+import { readSummaryRecoveryFingerprint, type SummaryRecoveryCheck, type SummaryRecoveryPreview } from "@nautilo/reflection-bridge/server";
 import { getExternalRoomPolicy } from "@nautilo/trust";
 import { log } from "@nautilo/logger";
 import { createHmac } from "node:crypto";
@@ -195,6 +196,7 @@ function sameAuthorityLeaves(
 }
 
 export interface ProductionReflectionMemoryRuntime {
+  readonly previewSingleSummary: SummaryRecoveryPreview;
   readonly readMemoryEvidenceRecord: (dependency: MemoryEvidenceRecordDependency) => Promise<DurableRecordEnvelope | null>;
   readonly readHistoricalOrganizerEvidenceRecord: (dependency: MemoryEvidenceRecordDependency) => Promise<DurableRecordEnvelope | null>;
   readonly readHistoricalJournalEvidenceRecord: (dependency: MemoryEvidenceRecordDependency) => Promise<DurableRecordEnvelope | null>;
@@ -240,6 +242,7 @@ export interface ProductionReflectionMemoryInput {
     }>): Promise<void>;
   }>;
   readonly resolveModelId: () => string;
+  readonly summaryServicePayer?: (dependencies: readonly DurableModelExposureDependency[]) => Promise<boolean>;
   readonly recoverProviderRefusals?: (input: { now: Date; limit: number; signal: AbortSignal }) => Promise<void>;
   readonly admitMemoryModel?: (
     request: AdmitReflectionMemoryModelRequest,
@@ -442,7 +445,13 @@ export async function createProductionReflectionMemoryRuntime(
   const semanticCommitments = createHmacRecordSemanticCommitmentPort(
     input.commitmentKey,
   );
+  const sourceFingerprints = createHmacOrdinarySourceFingerprintPort(input.commitmentKey);
+  const coldSourceFingerprints = { memory: (row: Parameters<typeof sourceFingerprints.memory>[0]) => sourceFingerprints.memory(row), profileSoul: createHmacProfileSoulFingerprint(input.commitmentKey) };
+  const summaryRecoveryCheck: SummaryRecoveryCheck = (tx, recordRef, dependencies) =>
+    input.selection.selectedRepresentation !== "ordinary" ? Promise.resolve(null)
+      : readSummaryRecoveryFingerprint(tx, recordRef, dependencies, input.commitmentKey, coldSourceFingerprints);
   const semanticWork = new PostgresSemanticWorkStore({
+    summaryRecoveryCheck,
     handle,
     commitments: semanticCommitments,
     leaseMilliseconds: REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.leaseMilliseconds,
@@ -517,7 +526,7 @@ export async function createProductionReflectionMemoryRuntime(
       if (reserved.reserved) workerHolder.current?.wakeup(1);
     },
   };
-  const sourceFingerprints = createHmacOrdinarySourceFingerprintPort(input.commitmentKey);
+
   const sources = new SelectedRoomLocalSourceAdapter({
     selection: input.selection,
     bindings: bindings.evidence,
@@ -820,8 +829,9 @@ export async function createProductionReflectionMemoryRuntime(
       }
       const hasOperatorAttempt = claims.some(claim => claim.operatorAuthorizedAttempt);
       const manualAttempt = hasOperatorAttempt
-        ? await semanticWork.consumeManualProviderAttempt(claims)
+        ? await semanticWork.consumeManualProviderAttempt(claims, { dependencies, wireKind })
         : "not_applicable";
+      if (manualAttempt === "evidence_changed") throw new DurableSleepOrganizationUnavailableError();
       if (
         hasOperatorAttempt
         && (
@@ -856,7 +866,10 @@ export async function createProductionReflectionMemoryRuntime(
         ...(admitted.fundingSession === undefined
           ? {}
           : { fundingSession: admitted.fundingSession }),
-        assertCurrent: assertInvocationCurrent,
+        assertCurrent: async () => {
+          await assertInvocationCurrent();
+          if (claims[0]?.singleSummaryRecovery) await semanticWork.assertSummaryDispatchCurrent(claims[0], dependencies);
+        },
       })(prompt, signal);
       try {
         await assertInvocationCurrent();
@@ -1045,10 +1058,7 @@ export async function createProductionReflectionMemoryRuntime(
     selection: input.selection,
     key: input.commitmentKey,
     commitments: authorityReconciliation.commitments,
-    sourceFingerprints: {
-      memory: row => sourceFingerprints.memory(row),
-      profileSoul: createHmacProfileSoulFingerprint(input.commitmentKey),
-    },
+    sourceFingerprints: coldSourceFingerprints,
   });
   const readinessPorts = {
     commitments: searchCommitments,
@@ -1429,6 +1439,14 @@ export async function createProductionReflectionMemoryRuntime(
     });
   };
   return {
+    async previewSingleSummary(tx, recordRef, generation) {
+      if (input.selection.selectedRepresentation !== "ordinary") return null;
+      const loaded = await semantic.loadOrganizerView({recordRef, logicalObjectRef: recordRef, generation, changeReason: "scheduled_review"});
+      if (loaded.status !== "ready") return null;
+      const dependencies = loaded.view.modelExposureDependencies;
+      if (!dependencies?.length || !await input.summaryServicePayer?.(dependencies)) return null;
+      return summaryRecoveryCheck(tx, recordRef, dependencies);
+    },
     async readMemoryEvidenceRecord(dependency) {
       const context = await contextForRecord(dependency.recordRef);
       if (context === null || context.opened.processingGeneration !== dependency.observedProcessingGeneration

@@ -19,7 +19,7 @@ Baseline debt blocks applicable release claims.
 
 | Surface | Observed | Classified | Reviewed debt links | Baseline debt |
 |---|---:|---:|---:|---:|
-| db | 3859 | 3265 | 126 | 767 |
+| db | 3873 | 3279 | 126 | 767 |
 | file | 20 | 4 | 2 | 14 |
 | wire | 1489 | 434 | 322 | 733 |
 | cache | 7 | 0 | 0 | 7 |
@@ -40,25 +40,25 @@ Baseline debt blocks applicable release claims.
 | source | Reviewed alarm exclusions | 497 |
 | source | Unmapped alarms | 0 |
 | source | Scan exclusions | 16 |
-| schema | Objects | 251 |
-| schema | Tables | 250 |
+| schema | Objects | 252 |
+| schema | Tables | 251 |
 | schema | Views | 1 |
-| schema | Columns | 3427 |
-| migrations | Files | 416 |
-| migrations | Snapshots | 387 |
-| migrations | Tail index | 415 |
-| migrations | Tree fingerprint | `01e2f71318a1cb15f16bcfbf80a878bc8435bd00d0704599aeb7bd8836bede6f` |
-| migrations | Current tables | 250 |
-| migrations | Current columns | 3421 |
-| migrations | Historical created tables | 266 |
+| schema | Columns | 3440 |
+| migrations | Files | 417 |
+| migrations | Snapshots | 388 |
+| migrations | Tail index | 416 |
+| migrations | Tree fingerprint | `19c0f88d2d5ccaf2fcdeac54421d679f7d3aaa68fd7ac6025306487cb9adbd22` |
+| migrations | Current tables | 251 |
+| migrations | Current columns | 3434 |
+| migrations | Historical created tables | 267 |
 | migrations | Historical dropped tables | 21 |
-| database writers | Total | 1800 |
-| database writers | Inserts | 559 |
+| database writers | Total | 1801 |
+| database writers | Inserts | 560 |
 | database writers | Updates | 1019 |
 | database writers | Deletes | 203 |
 | database writers | Unresolved SQL | 19 |
 | database writers | Raw SQL | 177 |
-| database writers | Fingerprint | `25130ea10dd841605f5d73785c9c2110bb1a3c6a322be0ff9d21eec72eeb01cb` |
+| database writers | Fingerprint | `a084ede9d8b3bfdf51480e6d06e543780aeeb68fb575d84fb5ee547a5b6c3b80` |
 | database writers | Audit errors | 0 |
 | DTO | Observations | 936 |
 | DTO | Declarations | 936 |
@@ -91,7 +91,7 @@ Baseline debt blocks applicable release claims.
 | protected | 275 |
 | server_encrypted | 2 |
 | server_readable | 15 |
-| bounded_metadata | 3293 |
+| bounded_metadata | 3307 |
 | public | 19 |
 | operator_secret | 55 |
 | device_local | 27 |
@@ -2907,6 +2907,20 @@ Baseline debt blocks applicable release claims.
 | `db.main-2026-08-13-merged.public-reflection-records-structural-height` | db | `public.reflection_records.structural_height` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/unit/reflection-record-schema.test.ts`<br>`packages/db/tests/unit/migration-0159-m257-reflection-records.test.ts` |
 | `db.main-2026-08-13-merged.public-reflection-records-updated-at` | db | `public.reflection_records.updated_at` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/unit/reflection-record-schema.test.ts`<br>`packages/db/tests/unit/migration-0159-m257-reflection-records.test.ts` |
 | `db.main-2026-08-13-merged.public-reflection-records` | db | `public.reflection_records` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/unit/reflection-record-schema.test.ts`<br>`packages/db/tests/unit/migration-0159-m257-reflection-records.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.single-summary.14` | db | `public.reflection_summary_recoveries.authorized_at` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.single-summary.12` | db | `public.reflection_summary_recoveries.authorized_by` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.single-summary.9` | db | `public.reflection_summary_recoveries.charge_fingerprint` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.single-summary.13` | db | `public.reflection_summary_recoveries.observed_through` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.single-summary.8` | db | `public.reflection_summary_recoveries.original_binding` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.single-summary.3` | db | `public.reflection_summary_recoveries.record_id` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.single-summary.2` | db | `public.reflection_summary_recoveries.recovery_id` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.single-summary.11` | db | `public.reflection_summary_recoveries.service_model_id` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.single-summary.6` | db | `public.reflection_summary_recoveries.sibling_generation` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.single-summary.5` | db | `public.reflection_summary_recoveries.sibling_id` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.single-summary.10` | db | `public.reflection_summary_recoveries.source_fingerprint` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.single-summary.4` | db | `public.reflection_summary_recoveries.source_generation` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.single-summary.7` | db | `public.reflection_summary_recoveries.usage_event_id` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.db.manual-memory-recovery.single-summary.1` | db | `public.reflection_summary_recoveries` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.public.relay-tokens.device-group-id` | db | `public.relay_tokens.device_group_id` | bounded_metadata | packages/server | not_applicable | `packages/encryption-invariants/tests/integration/wave-4-security-decisions.test.ts` |
 | `db.public.relay-tokens.device-management-id` | db | `public.relay_tokens.device_management_id` | bounded_metadata | packages/server | not_applicable | `packages/encryption-invariants/tests/integration/wave-4-security-decisions.test.ts` |
 | `db.main-2026-08-04.remote-controller-bindings.actor-id` | db | `public.remote_controller_bindings.actor_id` | bounded_metadata | packages/db | not_applicable | `packages/server/tests/integration/remote-control-pairing-store.integration.test.ts` |

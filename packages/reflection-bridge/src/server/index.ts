@@ -49,3 +49,6 @@ export * from "./postgres-ordinary-stenographer-journal";
 export { PostgresGroundedDependencyRecordState } from "./postgres-dependency-record-state";
 
 export * from "./personal-memory-evidence";
+
+export { readSummaryRecoveryFingerprint } from "./summary-recovery-evidence";
+export type { SummaryRecoveryCheck, SummaryRecoveryPreview } from "./single-summary-recovery";

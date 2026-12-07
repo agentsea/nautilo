@@ -14,6 +14,7 @@ import {
   queryReflectionAdminStatus,
   reflectionRecordDependencies,
   reflectionRecordFreshAssessments,
+  reflectionSummaryRecoveries,
   reflectionRecordAuthorityProjections,
   reflectionRecordAuthorityClosure,
   reflectionRecordAuthorityAlternatives,
@@ -42,6 +43,8 @@ import { disabledReflectionSemanticSchedulerStatus, reflectionModelOperationId, 
 import {
   PostgresSemanticWorkStore,
   encodeDurableRecordEnvelope,
+  readSummaryRecoveryFingerprint,
+  type SummaryRecoveryCheck,
   stenographerMessageObservationFingerprint,
   createHmacRecordSemanticCommitmentPort,
   verifyRecordProductPostgresHandle,
@@ -1538,6 +1541,369 @@ test.each([
         { isolationLevel: "read committed" },
       )
       .catch((error: unknown) => error);
+    expect(result).toBe(rollback);
+  },
+);
+
+test.each([
+  "success",
+  "edit",
+  "delete",
+  "disabled owner",
+  "changed sibling",
+  "unknown charge",
+  "active sibling",
+  "no access at click",
+  "changed prompt",
+  "repair",
+  "post-spend edit",
+] as const)(
+  "one new Reflection wire for only the unpaid replacement of a paid pair: %s",
+  async (scenario) => {
+    const rollback = new Error("rollback singleton fixture");
+    const result = await createPostgresJsCanonicalBridgeConnection(db)
+      .transaction(async (tx, executor) => {
+        const owner = randomUUID(),
+          operator = randomUUID(),
+          room = randomUUID(),
+          namespace = randomUUID();
+        const session = randomUUID(),
+          target = randomUUID(),
+          sibling = randomUUID(),
+          leaf = randomUUID();
+        const start = new Date(),
+          observed = new Date(+start + 10000),
+          now = new Date(+observed + 1);
+        const key = randomBytes(32),
+          text = "Verified original source",
+          modelId = "openai:regression";
+        const binding = {
+          version: 1,
+          kind: "service",
+          role: "memoryReflection",
+          modelId,
+          inputCommitment: `hmac-sha256:${randomBytes(32).toString("base64url")}`,
+        } as const;
+        await tx
+          .insert(users)
+          .values(
+            [owner, operator].map((id) => ({
+              id,
+              email: id + "@integration.test",
+              name: "Test owner",
+            })),
+          );
+        await tx
+          .insert(serverAdmission)
+          .values({ userId: owner, admitted: true });
+        await tx
+          .insert(namespaces)
+          .values({ id: namespace, scope: "private", label: "Test namespace" });
+        const [actor] = await tx
+          .insert(actors)
+          .values({ ownerId: owner, displayName: "Test owner", kind: "user" })
+          .returning({ id: actors.id });
+        await tx
+          .insert(rooms)
+          .values({
+            id: room,
+            namespaceId: namespace,
+            type: "private",
+            ownerId: owner,
+            label: "Test room",
+            graphThreadId: room,
+            humanActorIds: [actor!.id],
+          });
+        await tx
+          .insert(roomMembers)
+          .values({ roomId: room, actorId: actor!.id, roomRole: "admin" });
+        await tx
+          .insert(sessions)
+          .values({
+            id: session,
+            ownerId: owner,
+            roomId: room,
+            threadId: session,
+          });
+        const [msg] = await tx
+          .insert(sessionMessages)
+          .values({ sessionId: session, content: text, role: "user" })
+          .returning({ id: sessionMessages.id });
+        const source = {
+          sourceKind: "message",
+          logicalSourceRef: `message:${msg!.id}`,
+          observedRevision: "0",
+          observedContentFingerprint: stenographerMessageObservationFingerprint(
+            { messageId: msg!.id, editRevision: 0, content: text },
+          ),
+          terminalAuthorityLeafHandle: namespace,
+          authorityBearing: true,
+        };
+        const exposure = [
+          {
+            kind: "record" as const,
+            recordRef: target,
+            observedProcessingGeneration: 1,
+            terminalAuthorityLeafHandles: [namespace],
+          },
+        ];
+        for (const id of [leaf, target, sibling]) {
+          const height = id === leaf ? 0 : 1;
+          await tx
+            .insert(reflectionRecords)
+            .values({
+              recordId: id,
+              lifecycle: "current",
+              structuralHeight: height,
+              producerPolicyVersion: "test",
+              processingGeneration: 1,
+              createdAt: start,
+              updatedAt: start,
+            });
+          const bytes = encodeDurableRecordEnvelope({
+            recordRef: id,
+            lifecycle: "current",
+            structuralHeight: height,
+            processingGeneration: 1,
+            semantic: {
+              posture: "derived",
+              statement: "Synthetic fact",
+              observedContentFingerprint: "fixture:" + id,
+              childRecordRefs: height ? [leaf] : [],
+              producer: { producerRef: "test", policyVersion: "test" },
+              anchors: [{ anchorRef: room, kind: "room", role: "origin" }],
+              sourceDependencies: height ? [] : [source],
+              modelExposureDependencies: height
+                ? [
+                    {
+                      kind: "record",
+                      recordRef: leaf,
+                      observedProcessingGeneration: 1,
+                      terminalAuthorityLeafHandles: [namespace],
+                    },
+                  ]
+                : [{ kind: "source", ...source }],
+              terminalAuthorityLeafHandles: [namespace],
+            },
+          });
+          await tx
+            .insert(reflectionRecordPayloadRepresentations)
+            .values({
+              recordId: id,
+              representation: "ordinary",
+              representationGeneration: 1,
+              plaintextPayloadBytes: bytes,
+            });
+          await tx
+            .insert(reflectionRecordPayloadRepresentationHeads)
+            .values({
+              recordId: id,
+              representation: "ordinary",
+              currentRepresentationGeneration: 1,
+            });
+          await tx
+            .insert(reflectionRecordAuthorityProjections)
+            .values({
+              recordId: id,
+              projectionGeneration: 1,
+              sourceChangeGeneration: 1,
+              processingState: "current",
+              current: true,
+              audienceSetCommitment: randomBytes(32),
+              computedAt: start,
+              updatedAt: start,
+            });
+          if (id === leaf) continue;
+          await tx
+            .insert(reflectionRecordSemanticWork)
+            .values({
+              recordId: id,
+              generation: 1,
+              stage: "organization",
+              changeReason: "scheduled_review",
+              acceptedModelBinding: binding,
+              acceptedModelBindingGeneration: 1,
+              startedAt: start,
+              dueSince: start,
+              createdAt: start,
+              updatedAt: start,
+              ...(id === target || scenario === "active sibling"
+                ? {
+                    state: "quarantined" as const,
+                    failureCode: "publication_unavailable",
+                    failureDetail:
+                      id === target
+                        ? "publication_plan_stale"
+                        : "publication_plan_invalid",
+                    recoverAfter: new Date("2099-01-01"),
+                    attemptCount: 8,
+                    quarantineRound: 1,
+                  }
+                : {
+                    state: "complete" as const,
+                    completedGeneration: 1,
+                    completionOutcome: "completed",
+                    completedAt: start,
+                  }),
+            });
+        }
+        const [charge] = await tx
+          .insert(llmUsageEvents)
+          .values({
+            roomId: room,
+            model: modelId,
+            provider: "venice",
+            providerRoute: "surplus",
+            fundingKind: "service",
+            callType: "room_reflection",
+            endpoint: "/v1/chat/completions",
+            providerRequestId: randomUUID(),
+            attemptOutcome:
+              scenario === "unknown charge" ? "unknown" : "succeeded",
+            costState: scenario === "unknown charge" ? "unknown" : "actual",
+            actualCostUsd: scenario === "unknown charge" ? null : "0.000265",
+            settledAt: start,
+            updatedAt: start,
+            occurredAt: start,
+            metadata: {
+              operationId: reflectionModelOperationId(binding, "primary"),
+            },
+          })
+          .returning();
+        const check: SummaryRecoveryCheck = (tx, id, deps) =>
+          readSummaryRecoveryFingerprint(tx, id, deps, key, {
+            memory: () => {
+              throw Error("unexpected Memory");
+            },
+            profileSoul: () => {
+              throw Error("unexpected profile");
+            },
+          });
+        const handle = await verifyRecordProductPostgresHandle({
+          query: executor.query.bind(executor),
+          transaction: (use) => use(executor),
+        });
+        const store = new PostgresSemanticWorkStore({
+          handle,
+          commitments: createHmacRecordSemanticCommitmentPort(key),
+          clock: () => now,
+          summaryRecoveryCheck: check,
+        });
+        const click = () =>
+          store.requestManualProviderRecovery({
+            now,
+            observedThrough: observed,
+            authorizedBy: operator,
+            modelId,
+            previewSingleSummary: (tx, id) => check(tx, id, exposure),
+          });
+        const row = (id: string) =>
+          tx
+            .select()
+            .from(reflectionRecordSemanticWork)
+            .where(eq(reflectionRecordSemanticWork.recordId, id));
+        const siblingBefore = await row(sibling);
+        if (scenario === "no access at click")
+          await tx
+            .update(users)
+            .set({ disabledAt: start })
+            .where(eq(users.id, owner));
+        const eligible = ![
+          "active sibling",
+          "unknown charge",
+          "no access at click",
+        ].includes(scenario);
+        expect((await click()).queued).toBe(eligible ? 1 : 0);
+        expect((await click()).queued).toBe(0);
+        const audit = await tx
+          .select()
+          .from(reflectionSummaryRecoveries)
+          .where(eq(reflectionSummaryRecoveries.recordId, target));
+        expect(audit).toHaveLength(eligible ? 1 : 0);
+        expect(await row(sibling)).toEqual(siblingBefore);
+        if (eligible) {
+          expect(audit[0]).toMatchObject({
+            siblingId: sibling,
+            siblingGeneration: 1,
+            sourceGeneration: 1,
+            usageEventId: charge!.id,
+            authorizedBy: operator,
+          });
+          for (const stage of [
+            "authority_projection",
+            "search_projection",
+          ] as const) {
+            const c = await store.claimNext();
+            if (c.status !== "claimed" || c.claim.recordRef !== target)
+              throw Error("missing fresh generation");
+            expect(
+              (
+                await store.checkpoint({
+                  claim: c.claim,
+                  completedStage: stage,
+                })
+              ).status,
+            ).toBe("accepted");
+          }
+          const c = await store.claimNext();
+          if (c.status !== "claimed" || c.claim.stage !== "organization")
+            throw Error("missing organizer");
+          expect(c.claim.singleSummaryRecovery).toBe(audit[0]!.recoveryId);
+          await store.bindAcceptedModelOperation([c.claim], async () => ({
+            ...binding,
+            inputCommitment: `hmac-sha256:${randomBytes(32).toString("base64url")}`,
+          }));
+          const edit = () =>
+            tx
+              .update(sessionMessages)
+              .set({ content: "Source changed", editRevision: 1 })
+              .where(eq(sessionMessages.id, msg!.id));
+          if (scenario === "edit") await edit();
+          if (scenario === "delete")
+            await tx
+              .delete(sessionMessages)
+              .where(eq(sessionMessages.id, msg!.id));
+          if (scenario === "disabled owner")
+            await tx
+              .update(users)
+              .set({ disabledAt: now })
+              .where(eq(users.id, owner));
+          if (scenario === "changed sibling")
+            await tx
+              .update(reflectionRecords)
+              .set({ lifecycle: "sunset", processingGeneration: 2 })
+              .where(eq(reflectionRecords.recordId, sibling));
+          let calls = 0;
+          const deps = scenario === "changed prompt" ? [] : exposure;
+          const send = async () => {
+            const grant = await store.consumeManualProviderAttempt([c.claim], {
+              dependencies: deps,
+              wireKind: scenario === "repair" ? "repair" : "primary",
+            });
+            if (grant !== "consumed") return;
+            if (scenario === "post-spend edit") await edit();
+            await store.assertSummaryDispatchCurrent(c.claim, deps);
+            calls++;
+          };
+          if (scenario === "post-spend edit")
+            expect(await send().catch((error: unknown) => error)).toBeInstanceOf(Error);
+          else await send();
+          await send();
+          expect(calls).toBe(scenario === "success" ? 1 : 0);
+          expect((await row(target))[0]!.manualRecoverySpentAt !== null).toBe(
+            ["success", "post-spend edit"].includes(scenario),
+          );
+        }
+        expect(await row(sibling)).toEqual(siblingBefore);
+        expect(
+          await tx
+            .select()
+            .from(llmUsageEvents)
+            .where(eq(llmUsageEvents.roomId, room)),
+        ).toEqual([charge!]);
+        throw rollback;
+      })
+      .catch((e: unknown) => e);
     expect(result).toBe(rollback);
   },
 );

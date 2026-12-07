@@ -843,6 +843,34 @@ export const reflectionRecordSemanticWorkAdmissions = pgTable(
   ],
 ).enableRLS();
 
+/** One service-funded replacement for the unfinished member of a settled pair. */
+export const reflectionSummaryRecoveries = pgTable("reflection_summary_recoveries", {
+  recoveryId: uuid("recovery_id").primaryKey(),
+  recordId: text("record_id").notNull(),
+  sourceGeneration: integer("source_generation").notNull(),
+  siblingId: text("sibling_id").notNull(),
+  siblingGeneration: integer("sibling_generation").notNull(),
+  usageEventId: uuid("usage_event_id").notNull().unique(),
+  originalBinding: jsonb("original_binding").$type<Extract<MemoryOperationBinding, {kind: "service"}>>().notNull(),
+  chargeFingerprint: text("charge_fingerprint").notNull(),
+  sourceFingerprint: text("source_fingerprint").notNull(),
+  serviceModelId: text("service_model_id").notNull(),
+  authorizedBy: uuid("authorized_by").notNull(),
+  observedThrough: timestamp("observed_through", { withTimezone: true }).notNull(),
+  authorizedAt: timestamp("authorized_at", { withTimezone: true }).notNull(),
+}, table => [
+  unique("reflection_summary_recovery_target").on(table.recordId, table.sourceGeneration),
+  check("reflection_summary_recovery_shape", sql`(${table.recordId} <> ${table.siblingId}
+    AND ${table.sourceGeneration} > 0 AND ${table.siblingGeneration} > 0
+    AND ${table.observedThrough} <= ${table.authorizedAt}
+    AND ${table.sourceFingerprint} ~ '^[0-9a-f]{64}$' AND ${table.chargeFingerprint} ~ '^[0-9a-f]{64}$'
+    AND length(trim(${table.serviceModelId})) > 0 AND ${table.originalBinding}->>'kind' = 'service'
+    AND ${table.originalBinding}->>'role' = 'memoryReflection'
+    AND ${table.originalBinding}->>'inputCommitment' ~ '^hmac-sha256:[A-Za-z0-9_-]{43}$') IS TRUE`),
+  pgPolicy("reflection_summary_recovery_read", { for: "select", to: nautiloProductRole, using: sql`true` }),
+  pgPolicy("reflection_summary_recovery_insert", { for: "insert", to: nautiloProductRole, withCheck: sql`true` }),
+]).enableRLS();
+
 /** One newly authorized assessment of a current native Record. The previous
  * operation, observed membership and settled charge survive later coalescing
  * of the mutable work row. A recorded family is an observation at click time. */
@@ -1884,6 +1912,7 @@ export const REFLECTION_RECORD_TABLES = Object.freeze([
   reflectionRecordSourceDependencyIndex,
   reflectionRecordSemanticWorkAdmissions,
   reflectionRecordFreshAssessments,
+  reflectionSummaryRecoveries,
   reflectionRecordSourceChangeRepairs,
   reflectionRecordDependencyChangeRepairs,
   reflectionRecordSemanticWork,

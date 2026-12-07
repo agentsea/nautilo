@@ -36,6 +36,7 @@ const TABLES_ADDED_SINCE_THE_PRIOR_MIGRATION_ASSERTION = [
   "public.message_deletion_receipts",
   "public.reflection_record_cold_proof_cells",
   "public.reflection_record_fresh_assessments",
+  "public.reflection_summary_recoveries",
   "public.memory_recovery_deferred_items",
   "public.memory_review_effect_deliveries",
   "public.memory_recovery_runs",
@@ -322,11 +323,11 @@ describe("migration inventory", () => {
     expect(inventory.missingSnapshotIndices).toContain(6);
     expect(inventory.missingSnapshotIndices).toContain(118);
     expect(inventory.latestSnapshotIndex).toBe(MIGRATION_TREE_BASELINE.tip);
-    expect(inventory.currentTables).toHaveLength(250);
+    expect(inventory.currentTables).toHaveLength(251);
     const currentTableLocators = new Set(
       inventory.currentTables.map((table) => table.locator),
     );
-    expect(TABLES_ADDED_SINCE_THE_PRIOR_MIGRATION_ASSERTION).toHaveLength(38);
+    expect(TABLES_ADDED_SINCE_THE_PRIOR_MIGRATION_ASSERTION).toHaveLength(39);
     for (const locator of TABLES_ADDED_SINCE_THE_PRIOR_MIGRATION_ASSERTION) {
       expect(currentTableLocators).toContain(locator);
     }
@@ -337,8 +338,8 @@ describe("migration inventory", () => {
       schema: "public",
       name: "session_messages",
     });
-    expect(inventory.currentColumns).toHaveLength(3421);
-    expect(inventory.currentConstraints).toHaveLength(956);
+    expect(inventory.currentColumns).toHaveLength(3434);
+    expect(inventory.currentConstraints).toHaveLength(959);
     expect(inventory.currentConstraints).toContainEqual({
       locator: "public.actors#foreign_key:actors_owner_id_users_id_fk",
       tableLocator: "public.actors",
@@ -350,7 +351,7 @@ describe("migration inventory", () => {
       onDelete: "cascade",
       onUpdate: "no action",
     });
-    expect(inventory.historicalCreatedTables).toHaveLength(266);
+    expect(inventory.historicalCreatedTables).toHaveLength(267);
     expect(inventory.historicalDroppedTables).toEqual([
       "public.collaboration_sessions",
       "public.grant_domain_envelope_acknowledgements",
@@ -565,6 +566,7 @@ describe("migration inventory", () => {
       { path: "0413_guard_disabled_owner_retirement.sql", sha256: "d3334930cf6466f3f483c929f0cd79bbdc3777eed5f3bc20c3bb8e60eef32cac" },
       { path: "0414_journal_disabled_owner_retirement.sql", sha256: "3286149b067aecfcbb9aab0f1acea4f275ffcca453c520a5668baf0068c68eb6" },
       { path: "0415_guard_journal_disabled_owner_retirement.sql", sha256: "567aa6d85a46ec32e593b668b0327f033c09795e60733020b13b5a1d31126710" },
+      { path: "0416_reflection_summary_recovery.sql", sha256: "206e7108a7759a94a699226d3dc357ff8f6dd949fa6edbc460989da336971ccb" },
     ]);
 
     const comparison = compareSchemaAndMigrationInventory(

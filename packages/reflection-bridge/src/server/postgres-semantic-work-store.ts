@@ -1,3 +1,4 @@
+import { prepareSingleSummaryRecovery, verifySingleSummarySpend, type SummaryRecoveryCheck, type SummaryRecoveryPreview } from "./single-summary-recovery";
 import { SHARED_PROOF_QUEUE_GRACE_SECONDS } from "./cold-authority-proof";
 import { checkFreshReflectionClaim } from "./fresh-reflection-assessment-claim";
 import { createHmac, randomUUID } from "node:crypto";
@@ -26,6 +27,7 @@ import {
   reflectionRecordSemanticWork,
   reflectionRecordSemanticWorkAdmissions,
   reflectionRecordFreshAssessments,
+  reflectionSummaryRecoveries,
   REFLECTION_FRESH_ASSESSMENT_PARKED_AT,
   reflectionRecordSearchProjections,
   reflectionRecordSourceChangeRepairs,
@@ -55,6 +57,7 @@ import {
   DurableSleepOrganizationUnavailableError,
 } from "@nautilo/reflection";
 import type {
+  DurableModelExposureDependency,
   DurableRecordPublication,
   DurableSourceDependency,
 } from "@nautilo/reflection/durable";
@@ -970,6 +973,7 @@ export class PostgresSemanticWorkStore
       clock?: () => Date;
       leaseMilliseconds?: number;
       retryMilliseconds?: number;
+      summaryRecoveryCheck?: SummaryRecoveryCheck;
     }>,
   ) {
     assertVerifiedRecordProductPostgresHandle(options.handle);
@@ -1000,6 +1004,7 @@ export class PostgresSemanticWorkStore
     page?: Readonly<{ after: string | null; limit: number; onCandidate?(cursor: string): void }>;
     provenRefusedRecordRefs?: readonly string[];
     onlyProvenRefusals?: boolean;
+    previewSingleSummary?: SummaryRecoveryPreview;
   }>): Promise<Readonly<{
     queued: number;
     held: number;
@@ -1211,7 +1216,7 @@ export class PostgresSemanticWorkStore
         updated_at: work.updatedAt,
         // A new assessment cannot enter a legacy recovery branch on a later click.
         prior_assessment: sql<boolean>`EXISTS (SELECT 1 FROM ${reflectionRecordFreshAssessments} prior_assessment
-          WHERE prior_assessment.record_id=${work.recordId} AND prior_assessment.fresh_generation=${work.generation})`.as("prior_assessment"),
+          WHERE prior_assessment.record_id=${work.recordId} AND prior_assessment.fresh_generation=${work.generation}) OR EXISTS (SELECT 1 FROM ${reflectionSummaryRecoveries} sr WHERE sr.record_id=${work.recordId} AND sr.source_generation=${work.generation}-1)`.as("prior_assessment"),
         observed_for_assessment: sql<boolean>`${work.updatedAt} <= ${input.observedThrough}::timestamptz AND ${reflectionRecords.updatedAt} <= ${input.observedThrough}::timestamptz`.as("observed_for_assessment"),
         state: work.state,
         waiting_reason: work.waitingReason,
@@ -1469,14 +1474,16 @@ export class PostgresSemanticWorkStore
           })));
         const ordinaryRecovery = family.every(safeFreshCalculation)
           && freshFamilyKeys.size === 1 && !freshFamilyKeys.has(null);
-        const assessments = ordinaryRecovery || input.onlyProvenRefusals
+        const summary = ordinaryRecovery || input.onlyProvenRefusals ? null
+          : await prepareSingleSummaryRecovery(tx, family, unsafeRecords, input.observedThrough, input.previewSingleSummary);
+        const assessments = summary || ordinaryRecovery || input.onlyProvenRefusals
           ? [] : await prepareFreshReflectionAssessments(tx, family, unsafeRecords, input.observedThrough);
-        if (!ordinaryRecovery && assessments.length === 0) continue;
+        if (!ordinaryRecovery && !summary && assessments.length === 0) continue;
         const ordinaryRecoveryId = ordinaryRecovery ? randomUUID() : null;
-        if (!ordinaryRecovery) frozen += family.length - assessments.length;
+        if (!ordinaryRecovery) frozen += family.length - assessments.length - (summary ? 1 : 0);
         for (const row of family) {
           const assessment = assessments.find(value => value.recordId === row.record_id);
-          if (!ordinaryRecovery && !assessment) continue;
+          if (!ordinaryRecovery && !assessment && summary?.recordId !== row.record_id) continue;
           const recoveryId = ordinaryRecoveryId ?? randomUUID();
           const recordRef = row.record_id;
           const sourceGeneration = row.generation;
@@ -1496,6 +1503,11 @@ export class PostgresSemanticWorkStore
           }, true);
           if (!admitted.admitted || admitted.generation !== sourceGeneration + 1) {
             throw new Error("Reflection manual recovery admission lost its generation fence");
+          }
+          if (summary) {
+            await executeTypedRecordProductQuery(tx, recordProductTypedDb.insert(reflectionSummaryRecoveries)
+              .values({ ...summary, recoveryId, sourceGeneration, authorizedBy: input.authorizedBy,
+                authorizedAt, observedThrough: input.observedThrough, serviceModelId: input.modelId }));
           }
           if (assessment) {
             await executeTypedRecordProductQuery(tx, recordProductTypedDb.insert(reflectionRecordFreshAssessments)
@@ -2321,7 +2333,11 @@ export class PostgresSemanticWorkStore
                   CASE WHEN work.manual_recovery_id IS NOT NULL THEN (
                     SELECT a.recovery_id FROM reflection_record_fresh_assessments a
                     WHERE a.record_id = work.record_id AND a.fresh_generation = work.generation
-                  ) END AS fresh_assessment_id`,
+                  ) END AS fresh_assessment_id,
+                  CASE WHEN work.manual_recovery_id IS NOT NULL THEN EXISTS (
+                    SELECT 1 FROM reflection_summary_recoveries a WHERE a.record_id=work.record_id
+                      AND a.source_generation=work.generation-1 AND a.recovery_id=work.manual_recovery_id
+                  ) END AS single_summary_recovery`,
         [
           now,
           MAXIMUM_ATTEMPTS,
@@ -2393,6 +2409,7 @@ export class PostgresSemanticWorkStore
           stage: stage as DurableSleepClaim["stage"],
           leaseToken: rowString(row, "lease_token"),
           modelBatchFamilyKey,
+          ...(row["single_summary_recovery"] === true && typeof manualRecoveryId === "string" ? { singleSummaryRecovery: manualRecoveryId } : {}),
           ...(typeof freshAssessmentId === "string" ? { freshAssessmentId } : {}),
           ...(manualRecoveryId == null || freshAssessmentId != null ? {} : { operatorAuthorizedAttempt: true as const }),
           timing: {
@@ -2698,6 +2715,15 @@ export class PostgresSemanticWorkStore
     }, { isolationLevel: "serializable" });
   }
 
+  async assertSummaryDispatchCurrent(claim: DurableSleepClaim, dependencies: readonly DurableModelExposureDependency[] | undefined) {
+    const id = claim.singleSummaryRecovery;
+    if (!id) throw new DurableSleepOrganizationUnavailableError();
+    const current = await this.options.handle.transaction(tx =>
+      verifySingleSummarySpend(tx, id, [claim.recordRef], dependencies, this.options.summaryRecoveryCheck, true, true),
+      { isolationLevel: "repeatable read" });
+    if (!current) throw new DurableSleepOrganizationUnavailableError();
+  }
+
   /**
    * Consume one operator-authorized provider attempt at the last durable
    * boundary before dispatch. Binding a model is deliberately separate: a
@@ -2710,7 +2736,8 @@ export class PostgresSemanticWorkStore
    */
   async consumeManualProviderAttempt(
     claims: readonly DurableSleepClaim[],
-  ): Promise<"not_applicable" | "consumed" | "blocked"> {
+    exposure?: Readonly<{dependencies: readonly DurableModelExposureDependency[] | undefined; wireKind: "primary" | "repair"}>,
+  ): Promise<"not_applicable" | "consumed" | "blocked" | "evidence_changed"> {
     if (claims.length === 0) throw new TypeError("Reflection model batch cannot be empty");
     const sorted = [...claims].sort((left, right) =>
       left.recordRef.localeCompare(right.recordRef)
@@ -2795,6 +2822,8 @@ export class PostgresSemanticWorkStore
           || binding.modelId !== row.manual_recovery_service_model_id
         ) return "blocked";
       }
+      if (!await verifySingleSummarySpend(tx, recoveryId, sorted.map(claim => claim.recordRef),
+        exposure?.dependencies, this.options.summaryRecoveryCheck, exposure?.wireKind === "primary")) return "evidence_changed";
       for (const claim of sorted) {
         const consumed = await executeTypedRecordProductQuery(tx,
           recordProductTypedDb.update(reflectionRecordSemanticWork)

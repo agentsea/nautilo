@@ -144,6 +144,10 @@ const JOURNAL_FIELDS = [
   "work_kind",
 ] as const;
 
+const SUMMARY_TABLE = "public.reflection_summary_recoveries";
+const SUMMARY_FIELDS = ["recovery_id","record_id","source_generation","sibling_id","sibling_generation",
+  "usage_event_id","original_binding","charge_fingerprint","source_fingerprint","service_model_id",
+  "authorized_by","observed_through","authorized_at"] as const;
 const ASSESSMENT_TABLE = "public.reflection_record_fresh_assessments";
 const ASSESSMENT_FIELDS = [
   "recovery_id", "record_id", "source_generation", "fresh_generation", "original_binding",
@@ -326,6 +330,15 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
       plaintextReason: writer.reason,
     }),
   ),
+  ...metadataEntries({
+    id: "db.manual-memory-recovery.single-summary", table: SUMMARY_TABLE, fields: SUMMARY_FIELDS, includeTable: true,
+    owner: "packages/reflection-bridge",
+    readers: ["packages/reflection-bridge/src/server/single-summary-recovery.ts"],
+    writers: ["packages/reflection-bridge/src/server/postgres-semantic-work-store.ts"],
+    retention: "Immutable operator and billing evidence survives subsequent Record generations.",
+    tests: ["packages/server/tests/integration/manual-reflection-recovery.integration.test.ts"],
+    reason: "Record and sibling identifiers and generations, original service binding and usage identifier, selected service model, operator and timestamps, a charge digest and a keyed equality digest of the approved source and access versions.",
+  }),
   ...metadataEntries({
     id: "db.manual-memory-recovery.fresh-assessment",
     table: ASSESSMENT_TABLE,
@@ -629,6 +642,8 @@ export const MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS = [
   RETIREMENT_TABLE,
   ...RETIREMENT_FIELDS.map(field => `${RETIREMENT_TABLE}.${field}`),
   ...PROOF_WAIT_FIELDS.map(field => `${REFLECTION_TABLE}.${field}`),
+  SUMMARY_TABLE,
+  ...SUMMARY_FIELDS.map(field => `${SUMMARY_TABLE}.${field}`),
   ASSESSMENT_TABLE,
   ...ASSESSMENT_FIELDS.map(field => `${ASSESSMENT_TABLE}.${field}`),
   RUN_TABLE,

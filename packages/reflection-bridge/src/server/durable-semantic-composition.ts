@@ -276,7 +276,7 @@ export type CrossRoomOrganizerPublicationPlanningResult =
  */
 export interface CrossRoomOrganizerPartitionPort {
   augment(input: Readonly<{
-    claim: DurableSleepClaim;
+    claim: Pick<DurableSleepClaim, "recordRef" | "logicalObjectRef" | "generation" | "changeReason">;
     changed: DurableRecordEnvelope;
     binding: SameRoomSemanticBinding;
     queryEmbedding: RecordEmbeddingV1;
@@ -432,7 +432,7 @@ implements DurableSleepSemanticPort {
   }
 
   async loadOrganizerView(
-    claim: DurableSleepClaim,
+    claim: Pick<DurableSleepClaim, "recordRef" | "logicalObjectRef" | "generation" | "changeReason">,
     signal?: AbortSignal,
   ): Promise<DurableSleepOrganizerViewResult> {
     const now = this.ports.now ?? performance.now.bind(performance);

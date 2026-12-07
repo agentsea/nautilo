@@ -111,6 +111,8 @@ export interface DurableSleepClaim {
   readonly modelBatchFamilyKey?: string;
   /** The operator authorized one fresh provider attempt for this held work. */
   readonly operatorAuthorizedAttempt?: true;
+  /** Recovery of one unfinished summary sharing an earlier paid result. */
+  readonly singleSummaryRecovery?: string;
   /** A new singleton assessment of current evidence following a mixed paid batch. */
   readonly freshAssessmentId?: string;
   /** Durable admission and first-claim coordinates for exact queue/service time. */
