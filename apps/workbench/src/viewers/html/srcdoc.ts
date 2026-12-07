@@ -1,5 +1,5 @@
 /**
- * D121 P4 trade-off: DOMPurify is intentionally omitted for v1; iframe sandbox
+ * DOMPurify is intentionally omitted for v1; iframe sandbox
  * plus CSP are the primary perimeter. If we add sanitization later, wire it
  * immediately before `buildSrcdoc` returns.
  */
@@ -25,12 +25,10 @@ function runtimeScriptTag(runtime: string): string {
 }
 
 /**
- * P4.7 default theme block. Injected BEFORE any user `<head>` content so
+ * Default theme block. Injected BEFORE any user `<head>` content so
  * authored `<style>` rules win (later same-specificity selectors override
  * earlier). Targets only `html, body` — never anything inside — so `<nw-*>`
- * Lit components and authored content render unchanged. Prevents the dark-
- * theme-bleed-through that made Jeannie's first authored artifact look
- * empty on a dark workbench (2026-05-13 live verification).
+ * Lit components and authored content render unchanged. Keeps document text legible in a dark workbench.
  */
 const DEFAULT_BODY_THEME =
   `<style>html,body{background:#ffffff;color:#0f172a;margin:0;}` +
@@ -63,6 +61,7 @@ export function buildSrcdoc(
   csp: string,
   runtime?: string,
   trustedScripts: string[] = [],
+  findId?: string,
 ): string {
   const trimmed = htmlContent.trim();
   const lower = trimmed.toLowerCase();
@@ -75,6 +74,10 @@ export function buildSrcdoc(
     `<meta charset="utf-8">`,
     `<meta http-equiv="Content-Security-Policy" content="${cspAttr}">`,
     DEFAULT_BODY_THEME,
+    ...(findId ? [
+      `<meta name="nautilo-reader-find" content="${escapeHtmlAttributeValue(findId)}">`,
+      "<style>::highlight(nautilo-reader-find){background-color:#ffcf48;color:#171717}</style>",
+    ] : []),
     ...(runtime && runtime.length > 0 ? [runtimeScriptTag(runtime)] : []),
     ...extraScripts.map((script) => runtimeScriptTag(script)),
   ].join("");

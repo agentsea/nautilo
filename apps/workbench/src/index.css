@@ -476,7 +476,7 @@ select:focus-visible,
 }
 
 /* ─────────────────────────────────────────────────────────────
-   D087 UX pass — subtle, unobtrusive scrollbars.
+   Subtle, unobtrusive scrollbars.
 
    Chromium / Electron's default scrollbar is chunky and obeys the
    OS "Always show scrollbars" setting, which on macOS with that
@@ -579,7 +579,7 @@ select:focus-visible,
   animation: typing-bounce 1.2s ease-in-out infinite;
 }
 
-/* D212 P5 — reaction pill entrance: playful pop + float-and-settle.
+/* Reaction pill entrance: playful pop + float-and-settle.
    Applied (via the `reaction-pill-pop` class) ONLY to a just-arrived
    reaction; existing reactions on rehydrate/scroll render statically. */
 @keyframes reaction-pill-pop {
@@ -605,7 +605,7 @@ select:focus-visible,
   transform-origin: center bottom;
 }
 
-/* D212 follow-up — emoji-only messages feel more like a native chat sticker:
+/* Emoji-only messages feel more like a native chat sticker:
    big glyph, same transcript flow, one-shot pop/settle on arrival. */
 @keyframes emoji-message-pop {
   0% {
@@ -642,7 +642,7 @@ select:focus-visible,
   }
 }
 
-/* D513 — ephemeral, route-local focus emphasis for a Human-clicked guide. */
+/* Ephemeral, route-local focus emphasis for a Human-clicked guide. */
 .genie-ui-target-spotlight {
   outline: 3px solid var(--accent);
   outline-offset: 4px;
@@ -657,4 +657,9 @@ select:focus-visible,
 
 @keyframes genie-ui-target-spotlight {
   50% { box-shadow: 0 0 0 6px color-mix(in oklab, var(--accent) 28%, transparent); }
+}
+
+::highlight(nautilo-reader-find) {
+  background-color: #ffcf48;
+  color: #171717;
 }
