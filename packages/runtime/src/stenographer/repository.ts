@@ -35,6 +35,7 @@ import {
   sessionMessages,
   sessions,
   sql,
+  journalSourceOutsideOwnerRetirement,
   stenographerDisabledSourceAuthorityReady,
   type DirectDatabase,
   type StenographerExtractionLaneScanProgress,
@@ -526,6 +527,7 @@ async function reconstructExactExtractionSourceWindow(
         lte(sessionMessages.id, input.fromMessageIdExclusive),
         eq(sessionMessages.role, "user"),
         inArray(sessionMessages.fingerprint, currentFingerprints),
+        journalSourceOutsideOwnerRetirement(sessions.roomId, sessionMessages.id),
       ));
     for (const match of matches) {
       if (match.fingerprint !== null) priorFingerprints.add(match.fingerprint);
@@ -1188,6 +1190,7 @@ async function loadPriorContextRows(
       LEFT JOIN actors ua ON ua.owner_id = s.owner_id AND ua.kind = 'user'
       WHERE s.room_id = ${input.roomId}
         AND sm.id <= ${input.cursorMessageIdInclusive}
+        AND ${journalSourceOutsideOwnerRetirement(sql`s.room_id`, sql`sm.id`)}
         AND sm.transcript_origin = 'main'
         AND sm.role IN ('user', 'assistant', 'tool')
         AND (sm.metadata->>'originatedBy') IS DISTINCT FROM 'task' AND (sm.metadata->>'originatedBy') IS DISTINCT FROM 'connected_web_operation'
@@ -1462,7 +1465,8 @@ export async function advanceExtractionMetadataScan(
         .where(and(eq(sessions.roomId, roomId),
           lte(sessionMessages.id, progress.scannedThroughMessageId),
           eq(sessionMessages.role, "user"),
-          inArray(sessionMessages.fingerprint, fingerprints)));
+          inArray(sessionMessages.fingerprint, fingerprints),
+          journalSourceOutsideOwnerRetirement(sessions.roomId, sessionMessages.id)));
       for (const match of matches) {
         if (match.fingerprint !== null) priorFingerprints.add(match.fingerprint);
       }

@@ -19,9 +19,9 @@ Baseline debt blocks applicable release claims.
 
 | Surface | Observed | Classified | Reviewed debt links | Baseline debt |
 |---|---:|---:|---:|---:|
-| db | 3845 | 3251 | 126 | 767 |
+| db | 3859 | 3265 | 126 | 767 |
 | file | 20 | 4 | 2 | 14 |
-| wire | 1488 | 433 | 322 | 733 |
+| wire | 1489 | 434 | 322 | 733 |
 | cache | 7 | 0 | 0 | 7 |
 | processor | 22 | 7 | 3 | 12 |
 | log | 5 | 0 | 0 | 5 |
@@ -40,28 +40,28 @@ Baseline debt blocks applicable release claims.
 | source | Reviewed alarm exclusions | 497 |
 | source | Unmapped alarms | 0 |
 | source | Scan exclusions | 16 |
-| schema | Objects | 250 |
-| schema | Tables | 249 |
+| schema | Objects | 251 |
+| schema | Tables | 250 |
 | schema | Views | 1 |
-| schema | Columns | 3414 |
-| migrations | Files | 414 |
-| migrations | Snapshots | 385 |
-| migrations | Tail index | 413 |
-| migrations | Tree fingerprint | `4948848f6f539273460d18f13bcc68722891b93696925460575f068703559186` |
-| migrations | Current tables | 249 |
-| migrations | Current columns | 3408 |
-| migrations | Historical created tables | 265 |
+| schema | Columns | 3427 |
+| migrations | Files | 416 |
+| migrations | Snapshots | 387 |
+| migrations | Tail index | 415 |
+| migrations | Tree fingerprint | `01e2f71318a1cb15f16bcfbf80a878bc8435bd00d0704599aeb7bd8836bede6f` |
+| migrations | Current tables | 250 |
+| migrations | Current columns | 3421 |
+| migrations | Historical created tables | 266 |
 | migrations | Historical dropped tables | 21 |
-| database writers | Total | 1797 |
-| database writers | Inserts | 558 |
-| database writers | Updates | 1017 |
+| database writers | Total | 1800 |
+| database writers | Inserts | 559 |
+| database writers | Updates | 1019 |
 | database writers | Deletes | 203 |
 | database writers | Unresolved SQL | 19 |
 | database writers | Raw SQL | 177 |
-| database writers | Fingerprint | `6f388e3e9cd65e11b6e1d57bdf115110c988ea1e069fddadb0f10f05b57ff5bf` |
+| database writers | Fingerprint | `25130ea10dd841605f5d73785c9c2110bb1a3c6a322be0ff9d21eec72eeb01cb` |
 | database writers | Audit errors | 0 |
-| DTO | Observations | 935 |
-| DTO | Declarations | 935 |
+| DTO | Observations | 936 |
+| DTO | Declarations | 936 |
 | DTO | Arbitrary payload leaves | 549 |
 | DTO | Audit errors | 0 |
 | activation | Reachable references | 0 |
@@ -91,7 +91,7 @@ Baseline debt blocks applicable release claims.
 | protected | 275 |
 | server_encrypted | 2 |
 | server_readable | 15 |
-| bounded_metadata | 3278 |
+| bounded_metadata | 3293 |
 | public | 19 |
 | operator_secret | 55 |
 | device_local | 27 |
@@ -3019,6 +3019,20 @@ Baseline debt blocks applicable release claims.
 | `db.manual-memory-recovery.journal.19` | db | `public.room_journal_model_recoveries.work_id` | bounded_metadata | packages/runtime | not_applicable | `packages/server/tests/integration/manual-journal-recovery.integration.test.ts`<br>`packages/server/tests/unit/request-manual-journal-recovery.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.manual-memory-recovery.journal.20` | db | `public.room_journal_model_recoveries.work_kind` | bounded_metadata | packages/runtime | not_applicable | `packages/server/tests/integration/manual-journal-recovery.integration.test.ts`<br>`packages/server/tests/unit/request-manual-journal-recovery.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.manual-memory-recovery.journal.1` | db | `public.room_journal_model_recoveries` | bounded_metadata | packages/runtime | not_applicable | `packages/server/tests/integration/manual-journal-recovery.integration.test.ts`<br>`packages/server/tests/unit/request-manual-journal-recovery.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.journal-owner-retirement.12` | db | `public.room_journal_owner_retirements.authorized_by` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/manual-journal-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.journal-owner-retirement.2` | db | `public.room_journal_owner_retirements.batch_id` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/manual-journal-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.journal-owner-retirement.9` | db | `public.room_journal_owner_retirements.disabled_at` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/manual-journal-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.journal-owner-retirement.5` | db | `public.room_journal_owner_retirements.from_message_id_exclusive` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/manual-journal-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.journal-owner-retirement.8` | db | `public.room_journal_owner_retirements.owner_id` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/manual-journal-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.journal-owner-retirement.13` | db | `public.room_journal_owner_retirements.policy_version` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/manual-journal-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.journal-owner-retirement.11` | db | `public.room_journal_owner_retirements.preview_commitment` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/manual-journal-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.journal-owner-retirement.4` | db | `public.room_journal_owner_retirements.rebuild_generation` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/manual-journal-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.journal-owner-retirement.14` | db | `public.room_journal_owner_retirements.retired_at` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/manual-journal-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.journal-owner-retirement.3` | db | `public.room_journal_owner_retirements.room_id` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/manual-journal-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.journal-owner-retirement.10` | db | `public.room_journal_owner_retirements.source_commitment` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/manual-journal-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.journal-owner-retirement.7` | db | `public.room_journal_owner_retirements.source_ids` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/manual-journal-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.journal-owner-retirement.6` | db | `public.room_journal_owner_retirements.through_message_id_inclusive` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/manual-journal-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.journal-owner-retirement.1` | db | `public.room_journal_owner_retirements` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/manual-journal-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.main-2026-08-14-m267.public-room-journal-record-cutover-activated-at` | db | `public.room_journal_record_cutover.activated_at` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/unit/migration-0168-m267-stenographer-record-cutover.test.ts` |
 | `db.main-2026-08-14-m267.public-room-journal-record-cutover-created-at` | db | `public.room_journal_record_cutover.created_at` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/unit/migration-0168-m267-stenographer-record-cutover.test.ts` |
 | `db.main-2026-08-14-m267.public-room-journal-record-cutover-cutover-version` | db | `public.room_journal_record_cutover.cutover_version` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/unit/migration-0168-m267-stenographer-record-cutover.test.ts` |
@@ -3530,6 +3544,7 @@ Baseline debt blocks applicable release claims.
 | `wire.main-2026-08-11.bounded-7` | wire | `http:request_response:POST /api/acp/harnesses/:harnessId/readiness` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/unit-isolated/setup-keys.test.ts` |
 | `wire.main-2026-08-20.bounded-http-request-response-post-api-admin-encryption-transition-response-body` | wire | `http:request_response:POST /api/admin/encryption-transition#response.body` | bounded_metadata | packages/server | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-08-20-security.test.ts` |
 | `wire.main-2026-08-20.bounded-http-request-response-post-api-admin-encryption-transition` | wire | `http:request_response:POST /api/admin/encryption-transition` | bounded_metadata | packages/server | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-08-20-security.test.ts` |
+| `wire.manual-memory-recovery.journal-owner-retirement` | wire | `http:request_response:POST /api/admin/journal-owner-retirement` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/unit/memory-status-route.test.ts` |
 | `wire.manual-memory-recovery.owner-retirement` | wire | `http:request_response:POST /api/admin/memory-owner-retirement` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/unit/memory-status-route.test.ts` |
 | `wire.manual-memory-recovery.2` | wire | `http:request_response:POST /api/admin/memory-recovery` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/unit/memory-status-route.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `main.2026-09-05.landing.metadata.93` | wire | `http:request_response:POST /api/admin/memory-retry` | bounded_metadata | packages/server | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-09-05-landing-security.test.ts`<br>`packages/db/tests/unit/memory-review-status.test.ts`<br>`packages/runtime/tests/unit/memory-review-repository.test.ts` |

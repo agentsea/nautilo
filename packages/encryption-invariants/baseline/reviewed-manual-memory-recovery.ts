@@ -8,6 +8,7 @@ const POST_RECOVERY_ROUTE =
 const MEMORY_STATUS_ROUTE =
   "http:request_response:GET /api/admin/memory-status";
 
+const JOURNAL_RETIREMENT_ROUTE = "http:request_response:POST /api/admin/journal-owner-retirement";
 const OWNER_RETIREMENT_ROUTE = "http:request_response:POST /api/admin/memory-owner-retirement";
 
 const REVIEWED_MANUAL_RECOVERY_DTO_LOCATORS = new Set([
@@ -15,6 +16,7 @@ const REVIEWED_MANUAL_RECOVERY_DTO_LOCATORS = new Set([
   POST_RECOVERY_ROUTE,
   MEMORY_STATUS_ROUTE,
   OWNER_RETIREMENT_ROUTE,
+  JOURNAL_RETIREMENT_ROUTE,
   "http:request_response:GET /api/admin/reflection-status",
   "http:request_response:GET /api/admin/stenographer-status",
 ]);
@@ -66,8 +68,8 @@ export const REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS:
     observationId: "wire.http.request.response.get.api.admin.stenographer.status.v9h5bb",
     locator: "http:request_response:GET /api/admin/stenographer-status",
     structuralSignatures: [
-      "request.query:{holds?:string;recovery?:string;sources?:string}",
-      "response.body:{changedInputHolds?:number;compaction:{awaitingRooms:number;lastCompletedAt?:string;oldestOverdueMs:number;processingRooms:number;retryingRooms:number;staleLeases:number};current:{accumulatingRooms:number;caughtUpRooms:number;dueRooms:number;eligibleRooms:number;historicalCompletedRooms:number;historicalPendingRooms:number;oldestOverdueMs:number;processingRooms:number;rebuildingRooms:number;retryingRooms:number;staleLeases:number};disabledSourceOwnerRooms?:number;generatedAt:string;health:\"degraded\"|\"delayed\"|\"healthy\";journal:{projectedBodyCodePointsMax?:number;projectedBodyCodePointsP50?:number;projectedBodyCodePointsP95?:number};last24h:{completedExtractionBatches:number;eventsWritten:number;extractionBatchesWithErrors:number;extractionDurationP50Ms?:number;extractionDurationP95Ms?:number;retriedExtractionBatches:number;zeroEventExtractionBatches:number};recentFailures:{attemptCount:number;errorCode:\"input_authority_unavailable\"|\"input_evidence_changed\"|\"input_too_large\"|\"invalid_output\"|\"lease_lost\"|\"persistence\"|\"provider\"|\"provider_outcome_unknown\"|\"timeout\"|\"unknown\";modelId?:string;occurredAt:string;stage:\"compaction\"|\"extraction\"}[];staleAuthorizedSourceRooms?:number;unresolvedProviderOutcomes?:number;window:{since:string;until:string}}",
+      "request.query:{holds?:string;recovery?:string;retirements?:string;sources?:string}",
+      "response.body:{changedInputHolds?:number;compaction:{awaitingRooms:number;lastCompletedAt?:string;oldestOverdueMs:number;processingRooms:number;retryingRooms:number;staleLeases:number};current:{accumulatingRooms:number;caughtUpRooms:number;dueRooms:number;eligibleRooms:number;historicalCompletedRooms:number;historicalPendingRooms:number;oldestOverdueMs:number;processingRooms:number;rebuildingRooms:number;retryingRooms:number;staleLeases:number};disabledSourceOwnerRooms?:number;generatedAt:string;health:\"degraded\"|\"delayed\"|\"healthy\";journal:{projectedBodyCodePointsMax?:number;projectedBodyCodePointsP50?:number;projectedBodyCodePointsP95?:number};last24h:{completedExtractionBatches:number;eventsWritten:number;extractionBatchesWithErrors:number;extractionDurationP50Ms?:number;extractionDurationP95Ms?:number;retriedExtractionBatches:number;zeroEventExtractionBatches:number};recentFailures:{attemptCount:number;errorCode:\"input_authority_unavailable\"|\"input_evidence_changed\"|\"input_too_large\"|\"invalid_output\"|\"lease_lost\"|\"persistence\"|\"provider\"|\"provider_outcome_unknown\"|\"timeout\"|\"unknown\";modelId?:string;occurredAt:string;stage:\"compaction\"|\"extraction\"}[];retiredOwnerWindows?:number;staleAuthorizedSourceRooms?:number;unresolvedProviderOutcomes?:number;window:{since:string;until:string}}",
       "response.body:{error:string}",
     ],
     arbitraryPayloads: [],
@@ -79,6 +81,12 @@ export const REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS:
       "response.body:{commitment:string;count:number}",
       "response.body:{error:string}",
     ],
+    arbitraryPayloads: [],
+  },
+  {
+    observationId: "wire.http.request.response.post.api.admin.journal.owner.retirement.bakk4r",
+    locator: JOURNAL_RETIREMENT_ROUTE,
+    structuralSignatures: ["response.body:{commitment:string;count:number}", "response.body:{error:string}"],
     arbitraryPayloads: [],
   },
 ];
@@ -94,6 +102,10 @@ export function reviewedManualRecoveryDtoReplacements(
   ];
 }
 
+const JOURNAL_RETIREMENT_TABLE = "public.room_journal_owner_retirements";
+const JOURNAL_RETIREMENT_FIELDS = ["batch_id", "room_id", "rebuild_generation", "from_message_id_exclusive",
+  "through_message_id_inclusive", "source_ids", "owner_id", "disabled_at", "source_commitment", "preview_commitment",
+  "authorized_by", "policy_version", "retired_at"] as const;
 const RETIREMENT_TABLE = "public.memory_review_owner_retirements";
 const RETIREMENT_FIELDS = ["generation_id", "turn_id", "attempt_id", "owner_id", "disabled_at", "source_commitment",
   "preview_commitment", "policy_version", "authorized_by", "retired_at"] as const;
@@ -327,6 +339,15 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
     includeTable: true,
   }),
   ...metadataEntries({
+    id: "journal-owner-retirement", table: JOURNAL_RETIREMENT_TABLE, fields: JOURNAL_RETIREMENT_FIELDS, includeTable: true,
+    owner: "packages/server",
+    readers: ["packages/server/src/lib/disabled-owner-journal-retirement.ts", "packages/db/src/queries/stenographer-disabled-source-authority.ts", "packages/db/src/queries/stenographer-status.ts"],
+    writers: ["packages/server/src/lib/disabled-owner-journal-retirement.ts"],
+    retention: "Immutable across later account changes and Room rebuild generations.",
+    tests: ["packages/server/tests/integration/manual-journal-recovery.integration.test.ts"],
+    reason: "Administrative receipt for an exact ordinary Journal batch and its source IDs, Room and generation, disabled Human, operator, timestamps, and equality commitments to source and billing metadata.",
+  }),
+  ...metadataEntries({
     id: "owner-retirement", table: RETIREMENT_TABLE, fields: RETIREMENT_FIELDS, includeTable: true, owner: "packages/server",
     readers: ["packages/server/src/lib/disabled-owner-review-retirement.ts", "packages/db/src/queries/memory-review-status.ts"],
     writers: ["packages/server/src/lib/disabled-owner-review-retirement.ts"],
@@ -344,6 +365,14 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
   }),
   {
     id: "wire.manual-memory-recovery.owner-retirement", surface: "wire", locator: OWNER_RETIREMENT_ROUTE, owner: "packages/server",
+    readers: ["packages/server/src/routes/memory-status.ts"], writers: ["packages/server/src/routes/memory-status.ts"],
+    migrationState: "not_applicable", retention: "Administrative request lifetime.",
+    testEvidence: ["packages/server/tests/unit/memory-status-route.test.ts"], classification: "bounded_metadata",
+    metadataAllowlist: ["action","commitment","count","error"],
+    plaintextReason: "An authorized operator submits a closed action and an optional SHA-256 cohort commitment. The response identifies only the cohort commitment and a count.",
+  },
+  {
+    id: "wire.manual-memory-recovery.journal-owner-retirement", surface: "wire", locator: JOURNAL_RETIREMENT_ROUTE, owner: "packages/server",
     readers: ["packages/server/src/routes/memory-status.ts"], writers: ["packages/server/src/routes/memory-status.ts"],
     migrationState: "not_applicable", retention: "Administrative request lifetime.",
     testEvidence: ["packages/server/tests/unit/memory-status-route.test.ts"], classification: "bounded_metadata",
@@ -595,6 +624,8 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
 ];
 
 export const MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS = [
+  JOURNAL_RETIREMENT_TABLE,
+  ...JOURNAL_RETIREMENT_FIELDS.map(field => `${JOURNAL_RETIREMENT_TABLE}.${field}`),
   RETIREMENT_TABLE,
   ...RETIREMENT_FIELDS.map(field => `${RETIREMENT_TABLE}.${field}`),
   ...PROOF_WAIT_FIELDS.map(field => `${REFLECTION_TABLE}.${field}`),

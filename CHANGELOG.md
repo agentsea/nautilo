@@ -7,6 +7,8 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Administrators can separately retire verified live Journal windows for disabled source owners. The action preserves messages and billing records, records the operator and exact source range, and lets independent inputs proceed without sending the retired messages as context.
+
 - Recover all memory can close quarantined Reflection jobs for permanently retired records after verifying the original paid receipt and checking for unfinished publication and access work.
 
 - Server operators can preview and retire eligible Memory reviews held for disabled owners. Retirement preserves the sources and records who confirmed it.

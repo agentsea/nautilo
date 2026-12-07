@@ -11,6 +11,7 @@ import {
   eq,
   inArray,
   llmUsageEvents,
+  messageDeletionReceipts,
   namespaces,
   queryStenographerAdminStatus,
   reflectionRecordPayloadRepresentationHeads,
@@ -22,6 +23,7 @@ import {
   roomEvents,
   roomJournalBatches,
   roomJournalModelRecoveries,
+  roomJournalOwnerRetirements,
   roomJournalState,
   roomMembers,
   rooms,
@@ -72,6 +74,8 @@ import {
   readCurrentOrdinaryMemoryEvidenceRecordWith,
   readRetiredJournalMemoryEvidenceRecordWith,
 } from "../../src/lib/personal-memory-evidence-port";
+import { retireDisabledOwnerJournalWindows } from "../../src/lib/disabled-owner-journal-retirement";
+import { StaleOwnerRetirementPreview } from "../../src/lib/disabled-owner-review-retirement";
 import { requestManualJournalRecovery } from "../../src/lib/request-manual-journal-recovery";
 
 type Db = ReturnType<typeof createDirectDb>;
@@ -4145,4 +4149,307 @@ describe("manual Journal recovery on PostgreSQL", () => {
     }
   });
 
+});
+
+test("audited Journal retirement skips only an unchanged disabled-owner window and preserves independent future inputs", async () => {
+  const f = await fixture("journal-owner-retirement");
+  const active = await fixture("journal-retirement-operator");
+  const rollback = new Error("rollback synthetic retirement");
+  const result = await db
+    .transaction(async (tx) => {
+      const now = new Date();
+      const [batch] = await tx
+        .insert(roomJournalBatches)
+        .values({
+          roomId: f.roomId,
+          fromMessageIdExclusive: 0,
+          throughMessageIdInclusive: f.messageId,
+          extractorVersion: TEST_EXTRACTOR_VERSION,
+          status: "failed",
+          attemptCount: 1200,
+          errorCode: "input_authority_unavailable",
+          lastErrorAttempt: 1200,
+          lastErrorAt: now,
+          startedAt: BASE,
+        })
+        .returning();
+      await tx
+        .update(roomJournalState)
+        .set({
+          lastExtractionErrorCode: "input_authority_unavailable",
+          lastExtractionErrorAt: now,
+          extractionFailureCount: 1200,
+        })
+        .where(eq(roomJournalState.roomId, f.roomId));
+      await tx.update(users).set({ disabledAt: now }).where(eq(users.id, f.userId));
+      const preview = () => retireDisabledOwnerJournalWindows(tx, active.userId);
+      const run = (token: string) => retireDisabledOwnerJournalWindows(tx, active.userId, token);
+      const initial = await preview();
+      expect(initial.count).toBe(1);
+      await tx
+        .insert(messageDeletionReceipts)
+        .values({
+          operationId: randomUUID(),
+          roomId: f.roomId,
+          messageId: f.messageId,
+          actorUserId: f.userId,
+          actorId: f.userActorId,
+          source: "room_message",
+          authority: "author",
+          outcome: "deleted",
+        });
+      expect((await preview()).count).toBe(0);
+      await tx.delete(messageDeletionReceipts).where(eq(messageDeletionReceipts.messageId, f.messageId));
+      await tx
+        .update(sessionMessages)
+        .set({ editRevision: 1, editedAt: now })
+        .where(eq(sessionMessages.id, f.messageId));
+      expect((await preview()).count).toBe(0);
+      expect(await run(initial.commitment).catch((e: unknown) => e)).toBeInstanceOf(StaleOwnerRetirementPreview);
+      await tx
+        .update(sessionMessages)
+        .set({ editRevision: 0, editedAt: null })
+        .where(eq(sessionMessages.id, f.messageId));
+      await tx
+        .update(roomJournalState)
+        .set({ leaseToken: randomUUID(), leaseExpiresAt: new Date(Date.now() + 60_000) })
+        .where(eq(roomJournalState.roomId, f.roomId));
+      expect((await preview()).count).toBe(0);
+      await tx
+        .update(roomJournalState)
+        .set({ leaseToken: null, leaseExpiresAt: null })
+        .where(eq(roomJournalState.roomId, f.roomId));
+      const [unknown] = await tx
+        .insert(llmUsageEvents)
+        .values({
+          roomId: f.roomId,
+          callType: "room_stenographer",
+          model: MODEL,
+          provider: "fixture",
+          providerRoute: "fixture",
+          fundingKind: "service",
+          endpoint: "/v1/chat/completions",
+          attemptOutcome: "unknown",
+          costState: "unknown",
+          metadata: { operationId: batch!.id },
+        })
+        .returning({ id: llmUsageEvents.id });
+      expect((await preview()).count).toBe(0);
+      await tx.delete(llmUsageEvents).where(eq(llmUsageEvents.id, unknown!.id));
+      await tx.update(users).set({ disabledAt: null }).where(eq(users.id, f.userId));
+      expect((await preview()).count).toBe(0);
+      await tx
+        .update(users)
+        .set({ disabledAt: new Date(now.valueOf() + 1) })
+        .where(eq(users.id, f.userId));
+      expect(await run(initial.commitment).catch((e: unknown) => e)).toBeInstanceOf(StaleOwnerRetirementPreview);
+      const [laterSession] = await tx
+        .insert(sessions)
+        .values({
+          roomId: f.roomId,
+          ownerId: active.userId,
+          agentId: f.agentId,
+          personaId: "owner",
+          threadId: randomUUID(),
+          channel: "electron",
+        })
+        .returning({ id: sessions.id });
+      const [mixed] = await tx
+        .insert(sessionMessages)
+        .values({ sessionId: laterSession!.id, role: "user", content: "synthetic later input" })
+        .returning();
+      expect((await preview()).count).toBe(0);
+      await tx.delete(sessionMessages).where(eq(sessionMessages.id, mixed!.id));
+      const clean = await preview();
+      expect(clean.count).toBe(1);
+      expect(await run(clean.commitment)).toEqual(clean);
+      expect(await run(clean.commitment)).toEqual(clean);
+      expect((await preview()).count).toBe(0);
+      expect(
+        await tx
+          .select()
+          .from(roomJournalOwnerRetirements)
+          .where(eq(roomJournalOwnerRetirements.batchId, batch!.id)),
+      ).toMatchObject([{ authorizedBy: active.userId, sourceIds: [f.messageId], policyVersion: 1 }]);
+      expect(await tx.select().from(roomJournalBatches).where(eq(roomJournalBatches.id, batch!.id))).toEqual([
+        batch!,
+      ]);
+      expect(
+        await tx
+          .select({ id: sessionMessages.id })
+          .from(sessionMessages)
+          .where(eq(sessionMessages.sessionId, f.sessionId)),
+      ).toEqual([{ id: f.messageId }]);
+      expect(await tx.select().from(roomEvents).where(eq(roomEvents.roomId, f.roomId))).toHaveLength(0);
+      expect(await tx.select().from(llmUsageEvents).where(eq(llmUsageEvents.roomId, f.roomId))).toHaveLength(
+        0,
+      );
+      expect(
+        await tx
+          .transaction(async (inner) =>
+            inner
+              .delete(roomJournalOwnerRetirements)
+              .where(eq(roomJournalOwnerRetirements.batchId, batch!.id)),
+          )
+          .catch((e: unknown) => e),
+      ).toBeInstanceOf(Error);
+      const newInputs = await tx
+        .insert(sessionMessages)
+        .values(
+          Array.from({ length: 5 }, (_, i) => ({
+            sessionId: laterSession!.id,
+            role: "user" as const,
+            content: "Authorized new input " + i,
+            fingerprint: i === 0 ? `fp:v1:human:${f.roomId}` : randomUUID(),
+            createdAt: new Date(now.valueOf() + 10 + i),
+          })),
+        )
+        .returning({ id: sessionMessages.id });
+      const claim = await tryClaimRoom(tx as unknown as Db, f.roomId, new Date(now.valueOf() + 60_000));
+      expect(claim?.sourceRows.map((s) => s.id)).toEqual(newInputs.map((s) => s.id));
+      expect(claim?.priorContextRows.some((s) => s.id === f.messageId)).toBe(false);
+      throw rollback;
+    })
+    .catch((error: unknown) => error);
+  expect(result).toBe(rollback);
+});
+
+test("Journal retirement fences an expired unspent attempt and preserves earlier failed provider receipts", async () => {
+  const f = await fixture("journal-retire-unspent");
+  const active = await fixture("journal-retire-unspent-operator");
+  const rollback = new Error("rollback parked fixture");
+  const result = await db
+    .transaction(async (tx) => {
+      const now = new Date(),
+        start = new Date(now.getTime() - 10_000),
+        expiry = new Date(now.getTime() - 100);
+      const token = randomUUID(),
+        batchId = randomUUID();
+      const binding = {
+        version: 1,
+        kind: "service",
+        role: "memorySummarization",
+        modelId: MODEL,
+        inputCommitment: personalMemoryOperationInputCommitment({
+          commitmentKey: COMMITMENT_KEY,
+          operationKey: batchId,
+          role: "memorySummarization",
+          dependencies: undefined,
+        }),
+      } as const;
+      await tx
+        .insert(roomJournalBatches)
+        .values({
+          id: batchId,
+          roomId: f.roomId,
+          fromMessageIdExclusive: 0,
+          throughMessageIdInclusive: f.messageId,
+          extractorVersion: TEST_EXTRACTOR_VERSION,
+          status: "running",
+          startedAt: start,
+          attemptCount: 178,
+          acceptedModelBinding: binding,
+        });
+      await tx
+        .insert(roomJournalModelRecoveries)
+        .values({
+          roomId: f.roomId,
+          sourceBatchId: batchId,
+          workId: batchId,
+          workKind: "extraction",
+          rebuildGeneration: 0,
+          observedAttempt: 4,
+          observedFailureAt: BASE,
+          observedThrough: BASE,
+          targetModelId: MODEL,
+          authorizedBy: active.userId,
+          authorizedAt: BASE,
+          claimLeaseToken: token,
+          claimedAt: start,
+        });
+      await tx
+        .update(roomJournalState)
+        .set({
+          leaseToken: token,
+          leaseExpiresAt: expiry,
+          extractionRetryAfter: expiry,
+          lastExtractionErrorAt: start,
+          lastExtractionErrorCode: "input_authority_unavailable",
+        })
+        .where(eq(roomJournalState.roomId, f.roomId));
+      await tx.update(users).set({ disabledAt: now }).where(eq(users.id, f.userId));
+      const [receipt] = await tx
+        .insert(llmUsageEvents)
+        .values({
+          roomId: f.roomId,
+          callType: "room_stenographer",
+          model: MODEL,
+          provider: "fixture",
+          providerRoute: "fixture",
+          fundingKind: "service",
+          endpoint: "/v1/chat/completions",
+          attemptOutcome: "failed",
+          costState: "pending",
+          occurredAt: BASE,
+          metadata: { operationId: batchId },
+        })
+        .returning();
+      const preview = () => retireDisabledOwnerJournalWindows(tx, active.userId);
+      const initial = await preview();
+      expect(initial.count).toBe(1);
+      await tx.update(llmUsageEvents).set({ occurredAt: now }).where(eq(llmUsageEvents.id, receipt!.id));
+      expect((await preview()).count).toBe(0);
+      await tx
+        .update(llmUsageEvents)
+        .set({ occurredAt: BASE, attemptOutcome: "unknown" })
+        .where(eq(llmUsageEvents.id, receipt!.id));
+      expect((await preview()).count).toBe(0);
+      await tx
+        .update(llmUsageEvents)
+        .set({ attemptOutcome: "failed" })
+        .where(eq(llmUsageEvents.id, receipt!.id));
+      await tx
+        .update(roomJournalModelRecoveries)
+        .set({ spentAt: now })
+        .where(eq(roomJournalModelRecoveries.sourceBatchId, batchId));
+      expect((await preview()).count).toBe(0);
+      await tx
+        .update(roomJournalModelRecoveries)
+        .set({ spentAt: null })
+        .where(eq(roomJournalModelRecoveries.sourceBatchId, batchId));
+      const prior = await tx.select().from(llmUsageEvents).where(eq(llmUsageEvents.roomId, f.roomId));
+      const grants = await tx
+        .select()
+        .from(roomJournalModelRecoveries)
+        .where(eq(roomJournalModelRecoveries.sourceBatchId, batchId));
+      const { commitment } = await preview();
+      expect(await retireDisabledOwnerJournalWindows(tx, active.userId, commitment)).toEqual({
+        count: 1,
+        commitment,
+      });
+      expect(await tx.select().from(llmUsageEvents).where(eq(llmUsageEvents.roomId, f.roomId))).toEqual(
+        prior,
+      );
+      expect(
+        await tx
+          .select()
+          .from(roomJournalModelRecoveries)
+          .where(eq(roomJournalModelRecoveries.sourceBatchId, batchId)),
+      ).toEqual(grants);
+      expect(
+        await tx.select().from(roomJournalBatches).where(eq(roomJournalBatches.id, batchId)),
+      ).toMatchObject([
+        {
+          status: "failed",
+          errorCode: "input_authority_unavailable",
+          acceptedModelBinding: binding,
+          attemptCount: 178,
+          completedAt: null,
+        },
+      ]);
+      expect(await tryClaimRoom(tx as unknown as Db, f.roomId, now)).toBeNull();
+      throw rollback;
+    })
+    .catch((error: unknown) => error);
+  expect(result).toBe(rollback);
 });

@@ -8,7 +8,8 @@ import { STENOGRAPHER_STATUS_WINDOW_MS } from "./stenographer-status";
 export interface MemoryStatusRoutesDeps {
   queryStatus(input: { now: Date; since: Date; until: Date; includeRecovery?: boolean; includeOwnerRetirement?: boolean }): Promise<MemoryAdminStatus>;
   /** The repository atomically marks only safely retryable failed work due. */
-  ownerRetirement?(actor: string, commitment?: string): Promise<{count: number; commitment: string}>;
+  ownerRetirement?(this: void, actor: string, commitment?: string): Promise<{count: number; commitment: string}>;
+  journalOwnerRetirement?(this: void, actor: string, commitment?: string): Promise<{count: number; commitment: string}>;
   retryFailed(): Promise<{ requested: number }>;
   requestModelRecovery(input: {
     workId: string; headTurnId: string; authorizedBy: string; now: Date;
@@ -55,22 +56,26 @@ export function memoryStatusRoutes(app: FastifyInstance, deps: MemoryStatusRoute
       return reply.code(503).send({ error: "Memory processing status unavailable" });
     }
   });
-  app.post("/api/admin/memory-owner-retirement", async (request, reply) => {
+  async function retireOwnerWork(request: FastifyRequest, reply: FastifyReply) {
     if (!await authorize(request, reply, "manage_server_operations")) return;
     const input = z.discriminatedUnion("action", [
       z.object({action: z.literal("preview")}).strict(),
       z.object({action: z.literal("retire"), commitment: z.string().regex(/^[0-9a-f]{64}$/)}).strict(),
     ]).safeParse(request.body);
     if (!input.success) return reply.code(400).send({error: "Invalid retirement request"});
-    if (!deps.ownerRetirement) return reply.code(503).send({error: "Retirement unavailable"});
+    const retire = request.routeOptions.url === "/api/admin/journal-owner-retirement"
+      ? deps.journalOwnerRetirement : deps.ownerRetirement;
+    if (!retire) return reply.code(503).send({error: "Retirement unavailable"});
     try {
-      return reply.send(await deps.ownerRetirement(request.sessionUserId!,
+      return reply.send(await retire(request.sessionUserId!,
         input.data.action === "retire" ? input.data.commitment : undefined));
     } catch (error) {
-      if (error instanceof StaleOwnerRetirementPreview) return reply.code(409).send({error: "The eligible reviews changed. Preview them again."});
+      if (error instanceof StaleOwnerRetirementPreview) return reply.code(409).send({error: "The eligible work changed. Preview them again."});
       return reply.code(503).send({error: "Could not verify retirement. Refresh the preview."});
     }
-  });
+  }
+  app.post("/api/admin/memory-owner-retirement", retireOwnerWork);
+  app.post("/api/admin/journal-owner-retirement", retireOwnerWork);
   app.get("/api/admin/memory-recovery", async (request, reply) => {
     if (!await authorize(request, reply, "read_server_settings")) return;
     try {

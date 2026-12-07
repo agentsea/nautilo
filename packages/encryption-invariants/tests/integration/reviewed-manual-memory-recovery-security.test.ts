@@ -112,9 +112,9 @@ describe("manual Memory recovery encryption review", () => {
   });
 
   test("classifies only the exact new operational metadata surfaces", () => {
-    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(124);
-    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(124);
-    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(127);
+    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(138);
+    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(138);
+    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(142);
 
     for (const entry of REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE) {
       expect(validateCoverageEntry(entry)).toEqual({ ok: true });
@@ -188,7 +188,7 @@ describe("manual Memory recovery encryption review", () => {
   });
 
   test("declares the exact closed GET and POST wire shapes", () => {
-    expect(REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS).toHaveLength(6);
+    expect(REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS).toHaveLength(7);
     expect(REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS.map((entry) =>
       entry.locator
     )).toEqual([
@@ -198,10 +198,11 @@ describe("manual Memory recovery encryption review", () => {
       "http:request_response:GET /api/admin/reflection-status",
       "http:request_response:GET /api/admin/stenographer-status",
       "http:request_response:POST /api/admin/memory-owner-retirement",
+      "http:request_response:POST /api/admin/journal-owner-retirement",
     ]);
     for (const declaration of REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS) {
       expect(declaration.arbitraryPayloads).toEqual([]);
-      if (declaration.locator.endsWith("memory-owner-retirement")) {
+      if (declaration.locator.endsWith("-owner-retirement")) {
         expect(declaration.structuralSignatures).toEqual(["response.body:{commitment:string;count:number}", "response.body:{error:string}"]);
         continue;
       }
@@ -237,7 +238,8 @@ describe("manual Memory recovery encryption review", () => {
         continue;
       }
       if (declaration.locator.endsWith("stenographer-status")) {
-        expect(declaration.structuralSignatures).toContain("request.query:{holds?:string;recovery?:string;sources?:string}");
+        expect(declaration.structuralSignatures).toContain("request.query:{holds?:string;recovery?:string;retirements?:string;sources?:string}");
+        expect(declaration.structuralSignatures?.join("\n")).toContain("retiredOwnerWindows?:number");
         expect(declaration.structuralSignatures?.join("\n")).toContain(
           "disabledSourceOwnerRooms?:number",
         );

@@ -109,3 +109,12 @@ export function stenographerDisabledSourceAuthorityReady(
 ): SQL {
   return sql`(${stenographerDisabledSourceAuthorityHold(refs)}) IS NOT TRUE`;
 }
+
+/** A confirmed skip belongs to one Room and rebuild generation. Reopening a Room later must never
+ * bring a retired message back as prior model context or as a duplicate of a new Human input. */
+export function journalSourceOutsideOwnerRetirement(room: SqlReference, message: SqlReference): SQL {
+  return sql`NOT EXISTS (SELECT 1 FROM room_journal_owner_retirements retired
+    JOIN room_journal_state active ON active.room_id=retired.room_id AND active.rebuild_generation=retired.rebuild_generation
+    WHERE retired.room_id=${room} AND ${message}>retired.from_message_id_exclusive
+      AND ${message}<=retired.through_message_id_inclusive AND ${message}=ANY(retired.source_ids))`;
+}

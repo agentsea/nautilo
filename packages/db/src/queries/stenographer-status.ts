@@ -1,3 +1,4 @@
+import { journalSourceOutsideOwnerRetirement } from "./stenographer-disabled-source-authority";
 import type { StenographerAdminStatus } from "@nautilo/types";
 import { and, desc, eq, gt, gte, isNotNull, lte, notExists, sql } from "drizzle-orm";
 import { stenographerDisabledSourceAuthorityHold, type StenographerExtractionAuthorityLane } from "./stenographer-disabled-source-authority";
@@ -12,6 +13,7 @@ import {
 interface CurrentRow {
   eligible_rooms: number | string;
   disabled_source_owner_rooms: number | string;
+  retired_owner_windows?: number | string;
   caught_up_rooms: number | string;
   accumulating_rooms: number | string;
   processing_rooms: number | string;
@@ -223,6 +225,7 @@ export async function queryStenographerAdminStatus(
     includeRecovery?: boolean;
     includeRecoverySources?: boolean;
     includeAuthorityHolds?: boolean;
+    includeOwnerRetirement?: boolean;
   },
   db: DirectDatabase = getSharedDirectDb(),
 ): Promise<StenographerAdminStatus> {
@@ -329,6 +332,7 @@ export async function queryStenographerAdminStatus(
                 WHERE prior_s.room_id = er.room_id
                   AND prior_sm.role = 'user'
                   AND prior_sm.fingerprint = sm.fingerprint
+                  AND ${journalSourceOutsideOwnerRetirement(sql`prior_s.room_id`,sql`prior_sm.id`)}
                   AND (
                     prior_sm.created_at < sm.created_at
                     OR (prior_sm.created_at = sm.created_at AND prior_sm.id < sm.id)
@@ -450,6 +454,7 @@ export async function queryStenographerAdminStatus(
       SELECT
         COUNT(*)::integer AS eligible_rooms,
         COUNT(*) FILTER (WHERE category = 'authority_hold')::integer AS disabled_source_owner_rooms,
+        ${input.includeOwnerRetirement ? sql`(SELECT count(*)::integer FROM room_journal_owner_retirements)` : sql`0`} AS retired_owner_windows,
         COUNT(*) FILTER (WHERE category = 'caught_up')::integer AS caught_up_rooms,
         COUNT(*) FILTER (WHERE category = 'accumulating')::integer AS accumulating_rooms,
         COUNT(*) FILTER (WHERE category = 'processing')::integer AS processing_rooms,
@@ -705,6 +710,7 @@ export async function queryStenographerAdminStatus(
     ...(input.includeRecovery === true ? { unresolvedProviderOutcomes: n(current.unresolved_provider_outcomes) + n(journalCompaction.unresolved_provider_outcomes) } : {}),
     ...(input.includeRecovery === true ? { changedInputHolds: n(current.changed_input_holds) } : {}),
     ...(input.includeAuthorityHolds === true ? { disabledSourceOwnerRooms: n(current.disabled_source_owner_rooms) } : {}),
+    ...(input.includeOwnerRetirement === true ? {retiredOwnerWindows: n(current.retired_owner_windows ?? 0)} : {}),
     ...(input.includeRecovery === true && input.includeRecoverySources === true
       ? { staleAuthorizedSourceRooms: n(journalCompaction.stale_authorized_source_rooms) }
       : {}),

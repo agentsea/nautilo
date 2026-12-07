@@ -1,3 +1,4 @@
+import { retireDisabledOwnerJournalWindows } from "./disabled-owner-journal-retirement";
 import { reviewDisabledOwnerRetirement } from "./disabled-owner-review-retirement";
 import { fromRuntimeConfig } from "@nautilo/config";
 import { getProviderFromModelId, resolveMemoryReviewInputBudget } from "@nautilo/agent";
@@ -202,6 +203,9 @@ export function createServerMemoryReviewRuntime(
         threshold: fromRuntimeConfig().nautilo_nudge_threshold, model: model(),
         encryption: { mode, available: mode !== "strict" },
       });
+    },
+    async journalOwnerRetirement(actor: string, commitment?: string) {
+      return retireDisabledOwnerJournalWindows(getServerDirectDb(), actor, commitment);
     },
     async ownerRetirement(actor: string, commitment?: string) {
       if (stopped || !await maintenanceGate.isAcceptingWork()) throw new Error("Memory maintenance in progress");

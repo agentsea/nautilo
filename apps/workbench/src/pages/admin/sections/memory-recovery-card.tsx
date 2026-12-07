@@ -303,7 +303,8 @@ function OperatorMemoryRecoveryCard({ operatorId }: { operatorId: string | null 
   const [summaries, setSummaries] = useState<Partial<Record<Lane, RecoverySummary | null>>>({});
   const [running, setRunning] = useState(false);
   const [ownerCounts, setOwnerCounts] = useState<MemoryAdminStatus["ownerRetirement"]>();
-  const [preview, setPreview] = useState<{count: number; commitment: string} | null>(null);
+  const [journalRetirement, setJournalRetirement] = useState<{held: number; retired: number}>();
+  const [preview, setPreview] = useState<{lane: "memory" | "journal"; count: number; commitment: string} | null>(null);
   const [retirementBusy, setRetirementBusy] = useState(false);
   const [retirementMessage, setRetirementMessage] = useState("");
   const [receiptKnown, setReceiptKnown] = useState(false);
@@ -340,7 +341,8 @@ function OperatorMemoryRecoveryCard({ operatorId }: { operatorId: string | null 
         if (pendingReads.current.get(key) === controller) pendingReads.current.delete(key);
       }
     };
-    void read("stenographer", signal => apiClient.admin.stenographerStatus.get({ includeRecovery: true, includeRecoverySources: true, includeAuthorityHolds: true, signal }), value => {
+    void read("stenographer", signal => apiClient.admin.stenographerStatus.get({ includeRecovery: true, includeRecoverySources: true, includeAuthorityHolds: true, includeOwnerRetirement: true, signal }), value => {
+      setJournalRetirement(value.retiredOwnerWindows === undefined ? undefined : {held: value.disabledSourceOwnerRooms ?? 0, retired: value.retiredOwnerWindows});
       const work = observeStenographerActiveWork(value, heldStenographerObservation.current);
       heldStenographerObservation.current = work.observation;
       const summary = summarizeStenographer(value);
@@ -409,17 +411,18 @@ function OperatorMemoryRecoveryCard({ operatorId }: { operatorId: string | null 
       document.removeEventListener("visibilitychange", schedule);
     };
   }, [activity, canRead, running, refresh]);
-  async function reviewRetirement(confirm: boolean) {
-    if (!canManage || retirementBusy || (confirm && !preview)) return;
+  async function reviewRetirement(lane: "memory" | "journal", confirm: boolean) {
+    if (!canManage || retirementBusy || (confirm && preview?.lane !== lane)) return;
     setRetirementBusy(true);
     setRetirementMessage("");
     try {
-      const result = await apiClient.admin.memoryRecovery.ownerRetirement(confirm ? preview!.commitment : undefined);
-      setPreview(confirm || !result.count ? null : result);
+      const retire = lane === "journal" ? apiClient.admin.memoryRecovery.journalOwnerRetirement : apiClient.admin.memoryRecovery.ownerRetirement;
+      const result = await retire(confirm ? preview!.commitment : undefined);
+      setPreview(confirm || !result.count ? null : {lane, ...result});
       if (confirm) {
-        setRetirementMessage(`Retired ${result.count} Memory reviews. The source messages are preserved.`);
+        setRetirementMessage(`Retired ${result.count} ${lane === "journal" ? "Journal windows" : "Memory reviews"}. The source messages are preserved.`);
         refresh();
-      } else if (!result.count) setRetirementMessage("No disabled-owner reviews are eligible for retirement.");
+      } else if (!result.count) setRetirementMessage("No eligible disabled-owner holds were found.");
     } catch {
       setPreview(null);
       setRetirementMessage("Retirement could not be verified. Review the eligible holds again.");
@@ -477,10 +480,13 @@ function OperatorMemoryRecoveryCard({ operatorId }: { operatorId: string | null 
       </div>
       {ownerCounts && ownerCounts.retired > 0 ? <p className="mt-3 text-xs">Memory reviews retired for disabled owners: {ownerCounts.retired}.</p> : null}
       {canManage && !!ownerCounts?.disabledOwnerHolds && !preview ? <button type="button" className={buttonClass} disabled={retirementBusy}
-        onClick={() => void reviewRetirement(false)}>Review disabled-owner holds</button> : null}
+        onClick={() => void reviewRetirement("memory", false)}>Review disabled-owner holds</button> : null}
+      {journalRetirement && journalRetirement.retired > 0 ? <p className="mt-3 text-xs">Journal windows retired for disabled owners: {journalRetirement.retired}.</p> : null}
+      {canManage && !!journalRetirement?.held && !preview ? <button type="button" className={buttonClass} disabled={retirementBusy}
+        onClick={() => void reviewRetirement("journal", false)}>Review disabled-owner Journal holds</button> : null}
       {canManage && preview ? <div className="mt-3 text-xs">
-        <p>{preview.count} Memory reviews are eligible for retirement. Retirement preserves the source messages and billing history and makes no model calls. If access is restored, Recover all memory can admit a fresh review after checking the sources again.</p>
-        <button className={buttonClass} disabled={retirementBusy} onClick={() => void reviewRetirement(true)}>Retire {preview.count} Memory reviews</button>
+        {preview.lane === "journal" ? <p>{preview.count} Journal windows are eligible. Retirement skips the verified messages in this rebuild generation and preserves their source and billing history. It makes no model calls. A new Journal rebuild can reconsider them after access is restored.</p> : <p>{preview.count} Memory reviews are eligible for retirement. Retirement preserves the source messages and billing history and makes no model calls. If access is restored, Recover all memory can admit a fresh review after checking the sources again.</p>}
+        <button className={buttonClass} disabled={retirementBusy} onClick={() => void reviewRetirement(preview.lane, true)}>Retire {preview.count} {preview.lane === "journal" ? "Journal windows" : "Memory reviews"}</button>
         <button className={buttonClass} disabled={retirementBusy} onClick={() => setPreview(null)}>Cancel</button>
       </div> : null}
       {retirementMessage ? <p role="status" className="mt-3 text-xs">{retirementMessage}</p> : null}

@@ -4716,6 +4716,12 @@ export class NautiloApiClient {
         schema: z.object({count: z.number().int().nonnegative(), commitment: z.string().regex(/^[0-9a-f]{64}$/)}).strict(),
         defaultErrorPrefix: "Review disabled-owner retirement",
       }),
+      journalOwnerRetirement: async (commitment?: string): Promise<{count: number; commitment: string}> => this.request({
+        method: "POST", path: "/api/admin/journal-owner-retirement",
+        body: commitment === undefined ? {action: "preview"} : {action: "retire", commitment},
+        schema: z.object({count: z.number().int().nonnegative(), commitment: z.string().regex(/^[0-9a-f]{64}$/)}).strict(),
+        defaultErrorPrefix: "Review disabled-owner Journal retirement",
+      }),
       latest: async (options?: { signal?: AbortSignal; includeProgress?: boolean }): Promise<{ run: MemoryRecoveryRun | null }> => this.request({
         path: options?.includeProgress ? "/api/admin/memory-recovery?progress=1" : "/api/admin/memory-recovery", schema: z.object({ run: memoryRecoveryRunSchema.nullable() }),
         ...(options?.signal === undefined ? {} : { signal: options.signal }),
@@ -4727,12 +4733,12 @@ export class NautiloApiClient {
       }),
     },
     stenographerStatus: {
-      get: async (options?: { includeRecovery?: boolean; includeRecoverySources?: boolean; includeAuthorityHolds?: boolean; signal?: AbortSignal }): Promise<StenographerAdminStatus> => {
+      get: async (options?: { includeRecovery?: boolean; includeRecoverySources?: boolean; includeAuthorityHolds?: boolean; includeOwnerRetirement?: boolean; signal?: AbortSignal }): Promise<StenographerAdminStatus> => {
         const includeRecoverySources = options?.includeRecovery === true
           && options.includeRecoverySources === true;
         return this.request<StenographerAdminStatus>({
           path: `/api/admin/stenographer-status${options?.includeRecovery
-            ? `?recovery=1${includeRecoverySources ? "&sources=1" : ""}${options.includeAuthorityHolds ? "&holds=1" : ""}`
+            ? `?recovery=1${includeRecoverySources ? "&sources=1" : ""}${options.includeAuthorityHolds ? "&holds=1" : ""}${options.includeAuthorityHolds && options.includeOwnerRetirement ? "&retirements=1" : ""}`
             : ""}`,
           schema: stenographerAdminStatusSchema,
           ...(options?.signal === undefined ? {} : { signal: options.signal }),

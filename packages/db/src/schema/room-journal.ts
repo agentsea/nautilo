@@ -430,6 +430,28 @@ export const roomJournalBatches = pgTable(
   ],
 );
 
+/** Immutable operator decision about one live Journal input window. No source bodies or model output. */
+export const roomJournalOwnerRetirements = pgTable("room_journal_owner_retirements", {
+  batchId: uuid("batch_id").primaryKey(),
+  roomId: uuid("room_id").notNull(),
+  rebuildGeneration: integer("rebuild_generation").notNull(),
+  fromMessageIdExclusive: integer("from_message_id_exclusive").notNull(),
+  throughMessageIdInclusive: integer("through_message_id_inclusive").notNull(),
+  sourceIds: integer("source_ids").array().notNull(),
+  ownerId: uuid("owner_id").notNull(),
+  disabledAt: timestamp("disabled_at", {withTimezone: true}).notNull(),
+  sourceCommitment: text("source_commitment").notNull(),
+  previewCommitment: text("preview_commitment").notNull(),
+  authorizedBy: uuid("authorized_by").notNull(),
+  policyVersion: integer("policy_version").notNull(),
+  retiredAt: timestamp("retired_at", {withTimezone: true}).notNull().defaultNow(),
+}, table => [
+  index("idx_journal_owner_retirement_scope").on(table.roomId, table.rebuildGeneration, table.throughMessageIdInclusive),
+  index("idx_journal_owner_retirement_preview").on(table.previewCommitment),
+  pgPolicy("journal_owner_retirement_read", {for: "select", to: nautiloProductRole, using: sql`true`}),
+  pgPolicy("journal_owner_retirement_insert", {for: "insert", to: nautiloProductRole, withCheck: sql`true`}),
+]).enableRLS();
+
 /**
  * One operator-approved fresh service attempt for an exact Journal failure.
  * The authorization contains no prompt or model output and is consumed only

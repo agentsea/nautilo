@@ -37,8 +37,8 @@ describe("actual repository coverage inventory", () => {
   test("has no new or stale observation, declaration, migration, or alarm drift", async () => {
     const inventory = actualInventory;
     expect(inventory.observations.length).toBeGreaterThan(1_000);
-    expect(inventory.schema.objects.filter((item) => item.kind === "table")).toHaveLength(249);
-    expect(inventory.schema.columns).toHaveLength(3_414);
+    expect(inventory.schema.objects.filter((item) => item.kind === "table")).toHaveLength(250);
+    expect(inventory.schema.columns).toHaveLength(3_427);
     expect(inventory.observations.filter((item) =>
       item.surface === "db" && item.locator === "public.session_messages"
     ).map(({ id, surface, locator }) => ({ id, surface, locator }))).toEqual([{
@@ -46,7 +46,7 @@ describe("actual repository coverage inventory", () => {
       surface: "db",
       locator: "public.session_messages",
     }]);
-    expect(inventory.dto).toHaveLength(935);
+    expect(inventory.dto).toHaveLength(936);
     expect(inventory.source.observations).toHaveLength(67);
     expect(inventory.source.alarms.length).toBeGreaterThan(2_000);
     expect(inventory.source.alarmReviews.errors).toEqual([]);

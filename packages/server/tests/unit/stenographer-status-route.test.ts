@@ -242,12 +242,13 @@ describe("GET /api/admin/stenographer-status", () => {
 
   test("only returns disabled-owner holds to clients requesting them", async () => {
     const { app: recoveryApp } = buildApp({
-      queryStatus: async () => ({ ...statusFixture(), disabledSourceOwnerRooms: 2 }),
+      queryStatus: async input => ({ ...statusFixture(), disabledSourceOwnerRooms: 2, retiredOwnerWindows:input.includeOwnerRetirement?3:undefined }),
     });
     for (const [query, expected] of [
       ["?recovery=1&sources=1", undefined],
       ["?holds=1", undefined],
       ["?recovery=1&holds=1", 2],
+      ["?recovery=1&holds=1&retirements=1", 2],
     ] as const) {
       const response = await recoveryApp.inject({
         method: "GET", url: `/api/admin/stenographer-status${query}`,
@@ -255,6 +256,7 @@ describe("GET /api/admin/stenographer-status", () => {
       });
       expect(response.statusCode).toBe(200);
       expect(response.json<StenographerAdminStatus>().disabledSourceOwnerRooms).toBe(expected);
+      expect(response.json<StenographerAdminStatus>().retiredOwnerWindows).toBe(query.includes("retirements=1") ? 3 : undefined);
     }
   });
 

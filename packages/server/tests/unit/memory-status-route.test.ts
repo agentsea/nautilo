@@ -19,18 +19,21 @@ function fixture() {
   const recovery = { latest: mock(async (includeProgress?: boolean) => includeProgress ? { ...report,
     progress: { reflection: { queued: 5, held: 1, revisiting: true } } } : report), request: mock(async (_input: { requestId: string; authorizedBy: string; now: Date }) => report) };
   const ownerRetirement = mock(async (_id: string, commitment?: string) => ({count: 2, commitment: commitment ?? "a".repeat(64)}));
+  const journalOwnerRetirement = mock(async (_id:string,commitment?:string) => ({count:2,commitment:commitment ?? "a".repeat(64)}));
   memoryStatusRoutes(app, {
-    ownerRetirement,
+    ownerRetirement, journalOwnerRetirement,
     queryStatus, retryFailed, requestModelRecovery, recovery,
     getCapabilities: async (id) => id === "reader" ? ["read_server_settings"] : id === "operator" ? ["manage_server_operations"] : [],
   });
-  return { app, ownerRetirement, queryStatus, retryFailed, requestModelRecovery, recovery, report };
+  return { app, ownerRetirement,journalOwnerRetirement, queryStatus, retryFailed, requestModelRecovery, recovery, report };
 }
 
 describe("Memory operational routes", () => {
-  test("both retirement phases require operations access and confirmation requires the exact preview token", async () => {
-    const { app, ownerRetirement } = fixture();
-    const request = {method: "POST", url: "/api/admin/memory-owner-retirement"} as const;
+  test.each(["memory", "journal"])("both %s retirement phases require operations access and confirmation requires the exact preview token", async lane => {
+    const handlers = fixture();
+    const {app}=handlers;
+    const ownerRetirement=lane==="journal"?handlers.journalOwnerRetirement:handlers.ownerRetirement;
+    const request = {method: "POST", url: `/api/admin/${lane}-owner-retirement`} as const;
     const headers = {"x-user": "operator"};
     const commitment = "a".repeat(64);
     try {
@@ -43,6 +46,7 @@ describe("Memory operational routes", () => {
       expect((await app.inject({...request, headers, payload: {action: "preview"}})).json()).toEqual({count: 2, commitment});
       expect((await app.inject({...request, headers, payload: {action: "retire", commitment}})).statusCode).toBe(200);
       expect(ownerRetirement.mock.calls).toEqual([["operator",undefined],["operator",commitment]]);
+      expect(lane==="journal"?handlers.ownerRetirement:handlers.journalOwnerRetirement).not.toHaveBeenCalled();
     } finally { await app.close(); }
   });
   test("rejects unauthenticated reads and unauthorized retries before repository access", async () => {

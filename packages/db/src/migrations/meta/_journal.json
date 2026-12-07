@@ -2899,6 +2899,20 @@
       "when": 1796633167986,
       "tag": "0413_guard_disabled_owner_retirement",
       "breakpoints": true
+    },
+    {
+      "idx": 414,
+      "version": "7",
+      "when": 1796634990558,
+      "tag": "0414_journal_disabled_owner_retirement",
+      "breakpoints": true
+    },
+    {
+      "idx": 415,
+      "version": "7",
+      "when": 1796635041111,
+      "tag": "0415_guard_journal_disabled_owner_retirement",
+      "breakpoints": true
     }
   ]
 }
