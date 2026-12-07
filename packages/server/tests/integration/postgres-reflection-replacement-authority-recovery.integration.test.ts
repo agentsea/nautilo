@@ -372,7 +372,7 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
     let afterInstall: (() => Promise<void>) | undefined;
     const readiness = new DurableRecordSemanticReadiness({
       coldProof: {
-        run: (claim, visit) => coldProof.run(claim, visit),
+        run: (claim, visit, options) => coldProof.run(claim, visit, options),
         runExactReplacement: (claim, target, visit, options) => coldProof.runExactReplacement(claim, target,
           cells => visit({ ...cells, async install(input) {
             const result = await cells.install(input);
@@ -655,6 +655,68 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
     expect(await readiness.ensureExactReplacementAuthority(first, sharedTarget)).toMatchObject({status: "unavailable"});
     expect(await eligibility.check({ recordRef: sharedTarget.recordRef,
       invocationAudience: bindingValue.invocationAudience })).toMatchObject({status: "unavailable"});
+    expect(providerCalls).toBe(1);
+
+    // Different roots can commit their private checkpoints concurrently. Neither
+    // checkpoint can authorize publication, even when it survives a takeover.
+    const roots: DurableSleepClaim[] = [];
+    for (const label of ["ordinary-a", "ordinary-b"]) {
+      const ref = `${prefix}:${label}`;
+      await publish(envelope(ref, { directSource: true }));
+      const root = { ...parentClaim, recordRef: ref, logicalObjectRef: ref, leaseToken: randomUUID() };
+      roots.push(root);
+      await db.insert(reflectionRecordSemanticWork).values({
+        recordId: ref, generation: 1, completedGeneration: 0, changeReason: root.changeReason,
+        stage: root.stage, state: "claimed", claimGeneration: 1, attemptCount: 1,
+        leaseToken: root.leaseToken, leaseExpiresAt: new Date(Date.now() + 600_000),
+      });
+    }
+    const bothEntered = Promise.withResolvers<void>();
+    let enteredCount = 0;
+    isolationSeen.clear();
+    installationLevels.length = 0;
+    expect(await Promise.all(roots.map(root => coldProof.run(root, async cells => {
+      await cells.set("state", "ordinary-marker", root.recordRef);
+      if (++enteredCount === roots.length) bothEntered.resolve();
+      await bothEntered.promise;
+      return "progress";
+    }, { replayableTraversal: true })))).toEqual(["progress", "progress"]);
+    expect(isolationSeen).toEqual(new Set(["repeatable read"]));
+    const [revocable, oldWorker] = roots;
+    let disabledDuringReplay = false;
+    beforeSerializableInstall = async () => {
+      beforeSerializableInstall = undefined;
+      disabledDuringReplay = true;
+      await db.update(users).set({ disabledAt: new Date() }).where(eq(users.id, identity.ownerId));
+    };
+    for (let n = 0; n < 8 && !disabledDuringReplay; n++) {
+      expect((await readiness.ensureAuthority(revocable!)).status).not.toBe("ready");
+    }
+    expect(disabledDuringReplay).toBe(true);
+    expect(await projections.readCurrent(revocable!.recordRef)).toBeNull();
+    await db.update(users).set({ disabledAt: null }).where(eq(users.id, identity.ownerId));
+    const currentWorker = { ...oldWorker!, leaseToken: randomUUID() };
+    let takenOver = false;
+    beforeSerializableInstall = async () => {
+      beforeSerializableInstall = undefined;
+      takenOver = true;
+      await db.update(reflectionRecordSemanticWork).set({ leaseToken: currentWorker.leaseToken })
+        .where(eq(reflectionRecordSemanticWork.recordId, currentWorker.recordRef));
+    };
+    for (let n = 0; n < 8 && !takenOver; n++) {
+      expect((await readiness.ensureAuthority(oldWorker!)).status).not.toBe("ready");
+    }
+    expect(takenOver).toBe(true);
+    expect(await projections.readCurrent(currentWorker.recordRef)).toBeNull();
+    expect(installationLevels).toEqual([]);
+    let rootReady = false;
+    for (let n = 0; n < 8 && !rootReady; n++) {
+      rootReady = (await readiness.ensureAuthority(currentWorker)).status === "ready";
+    }
+    expect(rootReady).toBe(true);
+    expect(installationLevels.length).toBeGreaterThan(0);
+    expect(new Set(installationLevels)).toEqual(new Set(["serializable"]));
+    expect((await projections.readCurrent(currentWorker.recordRef))?.processingState).toBe("current");
     expect(providerCalls).toBe(1);
 
     const invalidRetiredRef = `${prefix}:invalid-retired`;

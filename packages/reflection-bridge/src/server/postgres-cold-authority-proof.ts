@@ -55,11 +55,15 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
       [Math.min(limit, PAGE)]);
   }
 
-  async run(claim: DurableSleepClaim, visit: (cells: ColdProofCells) => Promise<ColdProofResult>): Promise<ColdProofResult> {
+  async run(
+    claim: DurableSleepClaim,
+    visit: (cells: ColdProofCells) => Promise<ColdProofResult>,
+    options?: Readonly<{ replayableTraversal: true }>,
+  ): Promise<ColdProofResult> {
     return this.#run(claim, {
       recordRef: claim.recordRef,
       processingGeneration: claim.generation,
-    }, visit, false);
+    }, visit, false, options?.replayableTraversal === true);
   }
 
   runExactReplacement(

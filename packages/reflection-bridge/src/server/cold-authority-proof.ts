@@ -53,7 +53,12 @@ export interface ColdProofCells {
   leaf(handle: string): Promise<{ handle: string; stamp: string; audience: EffectiveAudienceAlternative } | null>;
 }
 export interface ColdProofStore {
-  run(claim: DurableSleepClaim, visit: (cells: ColdProofCells) => Promise<ColdProofResult>): Promise<ColdProofResult>;
+  run(
+    claim: DurableSleepClaim,
+    visit: (cells: ColdProofCells) => Promise<ColdProofResult>,
+    /** Only replayable traversal may checkpoint before its serializable publication. */
+    options?: Readonly<{ replayableTraversal: true }>,
+  ): Promise<ColdProofResult>;
   /**
    * Resume a proof for an exact canonical replacement under another live
    * Reflection claim. The owner is the durable fence; the target is sealed
