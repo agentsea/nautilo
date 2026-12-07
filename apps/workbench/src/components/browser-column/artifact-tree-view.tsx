@@ -191,7 +191,7 @@ export function ArtifactTreeView({
   const [focusedIndex, setFocusedIndex] = useState(0);
   // Distinguishes "user actively focused/clicked a row" from the default
   // focusedIndex=0 on mount, so "New folder" with no interaction targets the
-  // workspace root instead of silently nesting inside the first row (D357).
+  // workspace root instead of silently nesting inside the first row.
   const [hasFocusInteraction, setHasFocusInteraction] = useState(false);
   const [menuKey, setMenuKey] = useState<string | null>(null);
   const [newFileDialogOpen, setNewFileDialogOpen] = useState(false);
@@ -877,7 +877,7 @@ export function ArtifactTreeView({
       .map((l) => l.rowId)
       .filter((id): id is string => Boolean(id));
     if (ids.length === 0) return;
-    // D356 — single server-zipped download (one save dialog), not N per-file saves.
+    // Single server-zipped download (one save dialog), not N per-file saves.
     try {
       await apiClient.downloadArtifactsZip(ids, { roomId: activeRoomId ?? undefined });
     } catch (e) {
@@ -1044,7 +1044,7 @@ export function ArtifactTreeView({
   const onDropFiles = useCallback(
     async (files: FileList | File[]) => {
       const list = Array.from(files);
-      // D356 — client preflight against the broad artifact allowlist for instant
+      // Client preflight against the broad artifact allowlist for instant
       // feedback; the server gate (POST /api/workspace/artifacts) is authoritative.
       const allowed: File[] = [];
       const skipped: string[] = [];
@@ -1061,7 +1061,7 @@ export function ArtifactTreeView({
       }
       for (const file of allowed) {
         try {
-          // M205: drops stay plain uploads; import runs from manifest-driven
+          // Drops stay plain uploads; import runs from manifest-driven
           // context-menu or reader affordances once the file exists in Workspace.
           await apiClient.createWorkspaceArtifact(file, {
             path: file.name,
@@ -1548,6 +1548,7 @@ export function ArtifactTreeView({
           <div
             ref={scrollRef}
             role="tree"
+            data-reader-file-tree
             aria-multiselectable="true"
             aria-label="Genie workspace artifacts"
             tabIndex={0}

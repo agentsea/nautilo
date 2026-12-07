@@ -50,12 +50,14 @@ function HtmlViewerBody({ data }: { data: unknown }) {
   );
 }
 
-function buildHtmlSrcdoc(htmlContent: string): string {
+function htmlPreview(htmlContent: string) {
+  const findId = crypto.getRandomValues(new Uint32Array(4)).join("-");
   const csp = buildCsp();
   const trustedScripts = shouldInjectWriterPreviewHydration(htmlContent)
     ? [writerPreviewHydrationScript()]
     : [];
-  return buildSrcdoc(renderWriterPreview(htmlContent), csp, workbenchNwRuntime, [htmlPageAnchorNavigationScript(), ...trustedScripts]);
+  const srcDoc = buildSrcdoc(renderWriterPreview(htmlContent), csp, workbenchNwRuntime, [htmlPageAnchorNavigationScript(), ...trustedScripts], findId);
+  return { srcDoc, findId };
 }
 
 export const htmlViewerAdapter: ViewerAdapter = {
@@ -84,7 +86,6 @@ export const htmlViewerAdapter: ViewerAdapter = {
         return { kind: "too_large", sizeBytes: blob.size, maxBytes: HTML_VIEWER_MAX_BYTES };
       }
       const htmlContent = await blob.text();
-      const srcDoc = buildHtmlSrcdoc(htmlContent);
       // The state bridge is artifact-scoped. We bind the
       // artifact's internal row id (matches what the bridge passes
       // to apiClient.getArtifactState / setArtifactState — the
@@ -93,7 +94,7 @@ export const htmlViewerAdapter: ViewerAdapter = {
         artifactId: file.id,
         ...(file.roomId !== undefined ? { roomId: file.roomId } : {}),
       };
-      return { kind: "ready", data: { srcDoc, stateBridge } };
+      return { kind: "ready", data: { ...htmlPreview(htmlContent), stateBridge } };
     }
 
     if (!desktopAPI) return { kind: "error", message: "Desktop file bridge unavailable." };
@@ -103,8 +104,7 @@ export const htmlViewerAdapter: ViewerAdapter = {
       return { kind: "too_large", sizeBytes: stat.size, maxBytes: HTML_VIEWER_MAX_BYTES };
     }
     const htmlContent = await desktopAPI.fs.readFile(file.path);
-    const srcDoc = buildHtmlSrcdoc(htmlContent);
-    return { kind: "ready", data: { srcDoc } };
+    return { kind: "ready", data: htmlPreview(htmlContent) };
   },
   Component: HtmlViewerBody,
 };

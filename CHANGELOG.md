@@ -7,6 +7,8 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Find text in HTML and Markdown reading views. Use Find or ⌘/Ctrl+F to highlight matches and move between them.
+
 - Allow inline web search and webpage extraction in eligible ChatGPT
   subscription conversations using separately authorized Tavily credentials.
   Protected approval resumes keep inline Tavily disabled, and funded web search
