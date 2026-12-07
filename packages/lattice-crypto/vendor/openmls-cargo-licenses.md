@@ -1,6 +1,6 @@
 # Cargo dependency license inventory
 
-Current inventory for the adjacent `Cargo.lock`. Verify this file against
+Current inventory for [`openmls-wasm/Cargo.lock`](../openmls-wasm/Cargo.lock). Verify this file against
 the lock whenever dependencies change. The original import inventory is
 preserved in [`THIRD_PARTY_NOTICES.cargo.md`](../THIRD_PARTY_NOTICES.cargo.md).
 
