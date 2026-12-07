@@ -1205,6 +1205,12 @@ describe("M319 durable Memory processing on PostgreSQL", () => {
           }
         }
         const next = await admitFor(session!.id, thread, randomUUID(), "Intact later turn");
+        const readStatus = () => queryMemoryReviewStatus(db, {
+          since: attemptedAt, until: now, now, threshold: policy.threshold(), enabled: true, includeRecovery: true,
+          model: { available: true, id: "fixture:grouped-deletion", provider: "fixture", source: "conductor" },
+          encryption: { available: true, mode: "ordinary" },
+        });
+        const beforeDependent = condition === "confirmed deletions" ? await readStatus() : null;
         const dependentTurnId = randomUUID();
         const dependent = await admitFor(session!.id, thread, dependentTurnId, "Depends on deleted last turn");
         await db.update(memoryReviewTurns).set({ sourceIds: [last, dependent] })
@@ -1230,6 +1236,12 @@ describe("M319 durable Memory processing on PostgreSQL", () => {
           || turn.sourceIds.includes(afterDependent)).map(turn => turn.receiptId)).toEqual([null, null]);
         expect(await scan()).toBeNull();
         expect(providerCalls).toHaveLength(1);
+        if (beforeDependent !== null) {
+          const status = await readStatus();
+          expect(status.current.due).toBe(beforeDependent.current.due - 1);
+          expect(status.current.blocked).toBe(beforeDependent.current.blocked + 1);
+          expect(status.heldTurns?.sourceChanged).toBe(beforeDependent.heldTurns?.sourceChanged);
+        }
       } finally {
         await db.delete(llmUsageEvents).where(and(eq(llmUsageEvents.roomId, roomId), eq(llmUsageEvents.model, usageModel)));
         await db.delete(messageDeletionReceipts).where(inArray(messageDeletionReceipts.messageId, [first, last]));

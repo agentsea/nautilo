@@ -41,7 +41,7 @@ export function buildMemoryReviewStatusQuery(input: MemoryReviewStatusInput) {
     ), held_sources AS MATERIALIZED (
       SELECT session_id, agent_id, owner_id, access_scope, first_message_id, id, source.value AS source_id
       FROM turns CROSS JOIN LATERAL jsonb_array_elements(source_ids) source
-      WHERE isolated_hold
+      WHERE isolated_hold OR terminal_gap
     ), segmented AS (
       SELECT t.*,
         (NOT terminal_gap AND state IN ('completed','interrupted') AND EXISTS (
