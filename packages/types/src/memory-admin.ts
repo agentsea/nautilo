@@ -3,6 +3,13 @@ import { z } from "zod";
 const count = z.number().int().nonnegative();
 const timestamp = z.string().datetime({ offset: true });
 
+export const memoryOwnerRetirementPreviewTokenSchema = z.string()
+  .regex(/^v1\.[1-9][0-9]{0,15}\.[0-9a-f]{32}\.[0-9a-f]{64}$/);
+export const memoryOwnerRetirementCommitmentSchema = z.union([
+  memoryOwnerRetirementPreviewTokenSchema,
+  z.string().regex(/^[0-9a-f]{64}$/),
+]);
+
 export const memoryReviewFailureCodeSchema = z.enum([
   "invalid_proposal", "memory_unavailable", "source_changed", "input_too_large", "embedding_failed",
   "iteration_exhausted", "model_unavailable", "provider_failed", "cancelled",

@@ -1,6 +1,6 @@
 import { StaleOwnerRetirementPreview } from "../lib/disabled-owner-review-retirement";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { memoryAdminStatusSchema, memoryRetryResponseSchema, memoryRecoveryRunSchema, type MemoryRecoveryRun, type MemoryAdminStatus } from "@nautilo/types";
+import { memoryAdminStatusSchema, memoryOwnerRetirementCommitmentSchema, memoryRetryResponseSchema, memoryRecoveryRunSchema, type MemoryRecoveryRun, type MemoryAdminStatus } from "@nautilo/types";
 import { getUserCapabilities } from "@nautilo/trust";
 import { z } from "zod";
 import { STENOGRAPHER_STATUS_WINDOW_MS } from "./stenographer-status";
@@ -58,19 +58,22 @@ export function memoryStatusRoutes(app: FastifyInstance, deps: MemoryStatusRoute
   });
   async function retireOwnerWork(request: FastifyRequest, reply: FastifyReply) {
     if (!await authorize(request, reply, "manage_server_operations")) return;
+    const journal = request.routeOptions.url === "/api/admin/journal-owner-retirement";
     const input = z.discriminatedUnion("action", [
       z.object({action: z.literal("preview")}).strict(),
-      z.object({action: z.literal("retire"), commitment: z.string().regex(/^[0-9a-f]{64}$/)}).strict(),
+      z.object({
+        action: z.literal("retire"),
+        commitment: journal ? z.string().regex(/^[0-9a-f]{64}$/) : memoryOwnerRetirementCommitmentSchema,
+      }).strict(),
     ]).safeParse(request.body);
     if (!input.success) return reply.code(400).send({error: "Invalid retirement request"});
-    const retire = request.routeOptions.url === "/api/admin/journal-owner-retirement"
-      ? deps.journalOwnerRetirement : deps.ownerRetirement;
+    const retire = journal ? deps.journalOwnerRetirement : deps.ownerRetirement;
     if (!retire) return reply.code(503).send({error: "Retirement unavailable"});
     try {
       return reply.send(await retire(request.sessionUserId!,
         input.data.action === "retire" ? input.data.commitment : undefined));
     } catch (error) {
-      if (error instanceof StaleOwnerRetirementPreview) return reply.code(409).send({error: "The eligible work changed. Preview them again."});
+      if (error instanceof StaleOwnerRetirementPreview) return reply.code(409).send({error: "The retirement preview is no longer valid. Preview the eligible work again."});
       return reply.code(503).send({error: "Could not verify retirement. Refresh the preview."});
     }
   }

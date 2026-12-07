@@ -10,8 +10,9 @@ const receipt: MemoryRecoveryRun = { requestId: "11111111-1111-4111-8111-1111111
   stenographer: { state: "assessed" as const, queued: 2, held: 0 }, reflection: { state: "assessed" as const, queued: 8, held: 1 },
   memory: { state: "assessed" as const, queued: 1, held: 0 } };
 const recover = mock(async (_id: string) => receipt);
+const memoryCommitment = `v1.1796601600000.${"a".repeat(32)}.${"b".repeat(64)}`;
 const journalOwnerRetirement = mock(async (_commitment?: string) => ({count: 2, commitment: "b".repeat(64)}));
-const ownerRetirement = mock(async (_commitment?: string) => ({ count: 2, commitment: "a".repeat(64) }));
+const ownerRetirement = mock(async (_commitment?: string) => ({ count: 2, commitment: memoryCommitment }));
 const latest = mock(async (): Promise<{ run: MemoryRecoveryRun | null }> => ({ run: null }));
 const getStenographer = mock(async (): Promise<StenographerAdminStatus> => stenographerFixture());
 const getReflection = mock(async (): Promise<ReflectionAdminStatus> => reflectionFixture());
@@ -86,7 +87,7 @@ describe("MemoryRecoveryCard", () => {
     fireEvent.click(view.getByRole("button", { name: "Review disabled-owner holds" }));
     fireEvent.click(await view.findByRole("button", { name: "Retire 2 Memory reviews" }));
     await waitFor(() => expect(view.getByText(/Retired 2 Memory reviews/)).toBeTruthy());
-    expect(ownerRetirement.mock.calls).toEqual([[undefined], [undefined], ["a".repeat(64)]]);
+    expect(ownerRetirement.mock.calls).toEqual([[undefined], [undefined], [memoryCommitment]]);
     expect(recover).not.toHaveBeenCalled();
   });
   test("Journal retirement requires its own preview and confirmation without starting recovery or retiring Memory", async () => {

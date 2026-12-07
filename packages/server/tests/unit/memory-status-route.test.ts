@@ -3,6 +3,9 @@ import Fastify from "fastify";
 import type { MemoryRecoveryRun } from "@nautilo/types";
 import { memoryStatusRoutes } from "../../src/routes/memory-status";
 
+const memoryCommitment = `v1.1796601600000.${"a".repeat(32)}.${"b".repeat(64)}`;
+const journalCommitment = "a".repeat(64);
+
 function fixture() {
   const app = Fastify();
   app.decorateRequest("sessionUserId", null);
@@ -18,8 +21,8 @@ function fixture() {
   const report = { requestId, observedThrough: new Date().toISOString(), stenographer: { state: "assessed" as const, queued: 1, held: 0 }, reflection: null, memory: null };
   const recovery = { latest: mock(async (includeProgress?: boolean) => includeProgress ? { ...report,
     progress: { reflection: { queued: 5, held: 1, revisiting: true } } } : report), request: mock(async (_input: { requestId: string; authorizedBy: string; now: Date }) => report) };
-  const ownerRetirement = mock(async (_id: string, commitment?: string) => ({count: 2, commitment: commitment ?? "a".repeat(64)}));
-  const journalOwnerRetirement = mock(async (_id:string,commitment?:string) => ({count:2,commitment:commitment ?? "a".repeat(64)}));
+  const ownerRetirement = mock(async (_id: string, commitment?: string) => ({count: 2, commitment: commitment ?? memoryCommitment}));
+  const journalOwnerRetirement = mock(async (_id:string,commitment?:string) => ({count:2,commitment:commitment ?? journalCommitment}));
   memoryStatusRoutes(app, {
     ownerRetirement, journalOwnerRetirement,
     queryStatus, retryFailed, requestModelRecovery, recovery,
@@ -35,13 +38,15 @@ describe("Memory operational routes", () => {
     const ownerRetirement=lane==="journal"?handlers.journalOwnerRetirement:handlers.ownerRetirement;
     const request = {method: "POST", url: `/api/admin/${lane}-owner-retirement`} as const;
     const headers = {"x-user": "operator"};
-    const commitment = "a".repeat(64);
+    const commitment = lane === "journal" ? journalCommitment : memoryCommitment;
     try {
       for (const payload of [{action: "preview"}, {action: "retire", commitment}]) {
         expect((await app.inject({...request, payload})).statusCode).toBe(401);
         expect((await app.inject({...request, payload, headers: {"x-user": "reader"}})).statusCode).toBe(403);
       }
       expect((await app.inject({...request, headers, payload: {action: "retire"}})).statusCode).toBe(400);
+      const malformed = lane === "journal" ? memoryCommitment : memoryCommitment.slice(0, -1);
+      expect((await app.inject({...request, headers, payload: {action: "retire", commitment: malformed}})).statusCode).toBe(400);
       expect(ownerRetirement).not.toHaveBeenCalled();
       expect((await app.inject({...request, headers, payload: {action: "preview"}})).json()).toEqual({count: 2, commitment});
       expect((await app.inject({...request, headers, payload: {action: "retire", commitment}})).statusCode).toBe(200);

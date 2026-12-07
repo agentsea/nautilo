@@ -69,6 +69,7 @@ import {
 } from "./schemas/memory-processor-transport";
 import {
   memoryAdminStatusSchema,
+  memoryOwnerRetirementCommitmentSchema,
   memoryRetryResponseSchema,
   memoryRecoveryRunSchema,
   type MemoryRecoveryRun,
@@ -4713,7 +4714,7 @@ export class NautiloApiClient {
       ownerRetirement: async (commitment?: string): Promise<{count: number; commitment: string}> => this.request({
         method: "POST", path: "/api/admin/memory-owner-retirement",
         body: commitment === undefined ? {action: "preview"} : {action: "retire", commitment},
-        schema: z.object({count: z.number().int().nonnegative(), commitment: z.string().regex(/^[0-9a-f]{64}$/)}).strict(),
+        schema: z.object({count: z.number().int().nonnegative(), commitment: memoryOwnerRetirementCommitmentSchema}).strict(),
         defaultErrorPrefix: "Review disabled-owner retirement",
       }),
       journalOwnerRetirement: async (commitment?: string): Promise<{count: number; commitment: string}> => this.request({

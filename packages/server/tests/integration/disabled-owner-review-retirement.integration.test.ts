@@ -8,6 +8,7 @@ import {
   memoryReviewOwnerRetirements,
   MEMORY_REVIEW_OWNER_RETIRED,
   sql,
+  users,
   type DirectDatabase,
 } from "@nautilo/db";
 import { PostgresMemoryReviewRepository } from "../../../runtime/src/memory-review/repository";
@@ -28,6 +29,20 @@ afterAll(async () => {
 });
 
 type Tx = Parameters<Parameters<DirectDatabase["transaction"]>[0]>[0];
+const testPreviewKey = () => Buffer.alloc(32, 17);
+
+function reviewRetirement(
+  db: Pick<DirectDatabase, "transaction">,
+  actor: string,
+  token?: string,
+  now: () => number = Date.now,
+) {
+  return reviewDisabledOwnerRetirement(db, actor, token, { key: testPreviewKey, now });
+}
+
+async function expectStale(result: ReturnType<typeof reviewRetirement>) {
+  expect(await result.catch((error: unknown) => error)).toBeInstanceOf(StaleOwnerRetirementPreview);
+}
 
 async function makeTables(tx: Tx, temporary: boolean) {
   // There is deliberately no message body, embedding, or Memory store in this fixture.
@@ -115,9 +130,9 @@ test("retirement fences exact generations, preserves sources, rejects stale and 
     await tx.execute(
       sql`UPDATE session_messages SET session_id=${first.sessionId} WHERE id=${mixed.firstMessageId}`,
     );
-    const preview = () => reviewDisabledOwnerRetirement(tx, operator);
+    const preview = () => reviewRetirement(tx, operator);
     const confirm = (value: string) =>
-      reviewDisabledOwnerRetirement(tx, operator, value);
+      reviewRetirement(tx, operator, value);
     const before = await preview();
     expect(before.count).toBe(2);
     expect(await tx.select().from(memoryReviewOwnerRetirements)).toHaveLength(
@@ -163,7 +178,9 @@ test("retirement fences exact generations, preserves sources, rejects stale and 
         (row) =>
           row.authorizedBy === operator &&
           row.policyVersion === 1 &&
-          row.sourceCommitment.length === 64,
+          row.sourceCommitment.length === 64 &&
+          /^v1:[0-9a-f]{64}$/.test(row.previewCommitment) &&
+          row.previewCommitment !== current.commitment,
       ),
     ).toBe(true);
     await markMemoryReviewTurnInTx(tx, {
@@ -226,6 +243,64 @@ test("retirement fences exact generations, preserves sources, rejects stale and 
   });
 });
 
+test("retirement requires the preview actor and current expiry and only that actor can replay the receipt", async () => {
+  await db.transaction(async (tx) => {
+    await makeTables(tx, true);
+    const operator = randomUUID(), other = randomUUID();
+    await tx.execute(sql`INSERT INTO users (id) VALUES (${operator}),(${other})`);
+    const first = await hold(tx, 1);
+    let clock = Date.now();
+    const request = (actor: string, token?: string) => reviewRetirement(tx, actor, token, () => clock);
+    const preview = await request(operator);
+    const secondPreview = await request(operator);
+    expect(preview.count).toBe(1);
+    expect(secondPreview.commitment).not.toBe(preview.commitment);
+    expect(preview.commitment).not.toContain(operator);
+    expect(preview.commitment).not.toContain(first.generationId);
+    await expectStale(request(other, preview.commitment));
+    const tampered = preview.commitment.slice(0, -1) + (preview.commitment.endsWith("0") ? "1" : "0");
+    await expectStale(request(operator, tampered));
+    await expectStale(request(operator, "a".repeat(64)));
+    expect(await tx.select().from(memoryReviewOwnerRetirements)).toHaveLength(0);
+
+    clock += 10 * 60 * 1000;
+    await expectStale(request(operator, preview.commitment));
+    expect(await tx.select().from(memoryReviewOwnerRetirements)).toHaveLength(0);
+
+    const current = await request(operator);
+    expect(await request(operator, current.commitment)).toEqual(current);
+    await expectStale(request(other, current.commitment));
+    const [receipt] = await tx.select().from(memoryReviewOwnerRetirements);
+    await expectStale(request(operator, receipt!.previewCommitment.slice("v1:".length)));
+    await hold(tx, 2);
+    clock += 10 * 60 * 1000;
+    expect(await request(operator, current.commitment)).toEqual(current);
+    await expectStale(request(other, current.commitment));
+    expect(await tx.select().from(memoryReviewOwnerRetirements)).toHaveLength(1);
+    expect((await request(operator)).count).toBe(1);
+  });
+});
+
+test("retirement detects enable-disable changes within the original disabled timestamp and millisecond", async () => {
+  await db.transaction(async (tx) => {
+    await makeTables(tx, true);
+    const operator = randomUUID();
+    await tx.execute(sql`INSERT INTO users (id) VALUES (${operator})`);
+    const turn = await hold(tx, 1);
+    const disabled = "2026-12-01T14:30:00.000Z";
+    await tx.execute(sql`UPDATE users SET disabled_at=${disabled},updated_at='2026-12-01 14:30:00.000001' WHERE id=${turn.ownerId}`);
+    const preview = await reviewRetirement(tx, operator);
+    expect(preview.count).toBe(1);
+    await tx.execute(sql`UPDATE users SET disabled_at=null,updated_at='2026-12-01 14:30:00.000002' WHERE id=${turn.ownerId}`);
+    await tx.execute(sql`UPDATE users SET disabled_at=${disabled},updated_at='2026-12-01 14:30:00.000003' WHERE id=${turn.ownerId}`);
+    await expectStale(reviewRetirement(tx, operator, preview.commitment));
+    expect(await tx.select().from(memoryReviewOwnerRetirements)).toHaveLength(0);
+    const current = await reviewRetirement(tx, operator);
+    expect(current.count).toBe(1);
+    expect(await reviewRetirement(tx, operator, current.commitment)).toEqual(current);
+  });
+});
+
 test("concurrent confirmations produce one immutable audit and old claim logic skips the retired input", async () => {
   // Multiple sessions require a shared fixture. Use an isolated UUID-named schema.
   const schema = "retirement_test_" + randomUUID().replaceAll("-", "");
@@ -249,10 +324,22 @@ test("concurrent confirmations produce one immutable audit and old claim logic s
       return hold(tx, 1);
     });
     const service = { transaction };
-    const preview = await reviewDisabledOwnerRetirement(service, operator);
+    const [before] = await transaction((tx) => tx.select({
+      disabledAt: sql<string>`${users.disabledAt}::text`,
+      updatedAt: sql<string>`${users.updatedAt}::text`,
+    }).from(users).where(eq(users.id, turn.ownerId)));
+    const stale = await reviewRetirement(service, operator);
+    await transaction((tx) => tx.update(users).set({ disabledAt: null }).where(eq(users.id, turn.ownerId)));
+    await transaction(async (tx) => {
+      await tx.update(users).set({ disabledAt: sql`${before!.disabledAt}::timestamptz` }).where(eq(users.id, turn.ownerId));
+      // Even with both timestamp values restored, the database row was changed.
+      await tx.update(users).set({ updatedAt: sql`${before!.updatedAt}::timestamp` }).where(eq(users.id, turn.ownerId));
+    });
+    await expectStale(reviewRetirement(service, operator, stale.commitment));
+    const preview = await reviewRetirement(service, operator);
     expect(preview.count).toBe(1);
     const run = () =>
-      reviewDisabledOwnerRetirement(service, operator, preview.commitment);
+      reviewRetirement(service, operator, preview.commitment);
     expect(await Promise.all([run(), run()])).toEqual([preview, preview]);
     expect(
       await transaction((tx) =>
