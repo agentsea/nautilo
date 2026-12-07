@@ -37,11 +37,20 @@ import {
 } from "@nautilo/db";
 import { bootstrapTestDbInstance } from "@nautilo/db/testing";
 import { PUSH_TOKEN_ENCRYPTION_KEY } from "@nautilo/operator-secrets";
-import { runDurableHierarchySleep } from "@nautilo/reflection/durable";
+import {
+  DurableSleepOrganizationUnavailableError,
+  runDurableHierarchySleep,
+  type DurableRecordEnvelope,
+} from "@nautilo/reflection/durable";
+import { RECORD_SEARCH_POLICY_V1 } from "@nautilo/reflection/search";
 import { DURABLE_SLEEP_QUARANTINE_RECOVERY_POLICY_VERSION } from "@nautilo/reflection";
 import { disabledReflectionSemanticSchedulerStatus, reflectionModelOperationId, REFLECTION_SEMANTIC_RUNTIME_POLICY_V1 } from "@nautilo/runtime";
 import {
+  DurableRecordSemanticReadiness,
+  PostgresAuthorityProjectionStore,
+  PostgresRecordSearchProjectionStore,
   PostgresSemanticWorkStore,
+  createHmacRecordSearchCommitmentPort,
   encodeDurableRecordEnvelope,
   readSummaryRecoveryFingerprint,
   type SummaryRecoveryCheck,
@@ -1557,6 +1566,8 @@ test.each([
   "changed prompt",
   "repair",
   "post-spend edit",
+  "lease expires during dispatch check",
+  "lease replaced during dispatch check",
 ] as const)(
   "one new Reflection wire for only the unpaid replacement of a paid pair: %s",
   async (scenario) => {
@@ -1572,8 +1583,8 @@ test.each([
           sibling = randomUUID(),
           leaf = randomUUID();
         const start = new Date(),
-          observed = new Date(+start + 10000),
-          now = new Date(+observed + 1);
+          observed = new Date(+start + 10000);
+        let now = new Date(+observed + 1);
         const key = randomBytes(32),
           text = "Verified original source",
           modelId = "openai:regression";
@@ -1647,6 +1658,7 @@ test.each([
             terminalAuthorityLeafHandles: [namespace],
           },
         ];
+        let targetRecord: DurableRecordEnvelope | undefined;
         for (const id of [leaf, target, sibling]) {
           const height = id === leaf ? 0 : 1;
           await tx
@@ -1660,7 +1672,7 @@ test.each([
               createdAt: start,
               updatedAt: start,
             });
-          const bytes = encodeDurableRecordEnvelope({
+          const record: DurableRecordEnvelope = {
             recordRef: id,
             lifecycle: "current",
             structuralHeight: height,
@@ -1685,7 +1697,9 @@ test.each([
                 : [{ kind: "source", ...source }],
               terminalAuthorityLeafHandles: [namespace],
             },
-          });
+          };
+          if (id === target) targetRecord = record;
+          const bytes = encodeDurableRecordEnvelope(record);
           await tx
             .insert(reflectionRecordPayloadRepresentations)
             .values({
@@ -1770,8 +1784,10 @@ test.each([
             },
           })
           .returning();
-        const check: SummaryRecoveryCheck = (tx, id, deps) =>
-          readSummaryRecoveryFingerprint(tx, id, deps, key, {
+        let afterFingerprint: (() => Promise<void>) | undefined;
+        let liveClaimReadsAfterFingerprint = 0;
+        const check: SummaryRecoveryCheck = async (tx, id, deps) => {
+          const fingerprint = await readSummaryRecoveryFingerprint(tx, id, deps, key, {
             memory: () => {
               throw Error("unexpected Memory");
             },
@@ -1779,8 +1795,14 @@ test.each([
               throw Error("unexpected profile");
             },
           });
+          await afterFingerprint?.();
+          return fingerprint;
+        };
         const handle = await verifyRecordProductPostgresHandle({
-          query: executor.query.bind(executor),
+          query: (statement, parameters) => {
+            if (afterFingerprint !== undefined) liveClaimReadsAfterFingerprint++;
+            return executor.query(statement, parameters);
+          },
           transaction: (use) => use(executor),
         });
         const store = new PostgresSemanticWorkStore({
@@ -1829,22 +1851,60 @@ test.each([
             usageEventId: charge!.id,
             authorizedBy: operator,
           });
-          for (const stage of [
-            "authority_projection",
-            "search_projection",
-          ] as const) {
-            const c = await store.claimNext();
-            if (c.status !== "claimed" || c.claim.recordRef !== target)
-              throw Error("missing fresh generation");
-            expect(
-              (
-                await store.checkpoint({
-                  claim: c.claim,
-                  completedStage: stage,
-                })
-              ).status,
-            ).toBe("accepted");
-          }
+          if (!targetRecord) throw new Error("missing replacement Record fixture");
+          const record = targetRecord;
+          const selection = { selectedRepresentation: "ordinary", migrationGeneration: 1 } as const;
+          const commitments = createHmacRecordSearchCommitmentPort(key);
+          const searchProjections = new PostgresRecordSearchProjectionStore(handle);
+          const dimensions = RECORD_SEARCH_POLICY_V1.embeddingDimensions;
+          expect(await searchProjections.publish({
+            recordRef: target,
+            recordProcessingGeneration: record.processingGeneration,
+            projectionVersion: RECORD_SEARCH_POLICY_V1.projectionVersion,
+            projectionGeneration: 1,
+            embedding: {
+              provenance: { provider: "openai", canonicalModel: "text-embedding-3-small",
+                dimensions, contractVersion: RECORD_SEARCH_POLICY_V1.embeddingContractVersion },
+              vector: Array.from({ length: dimensions }, (_, index) => index === 0 ? 1 : 0),
+            },
+          }, commitments.roomAnchor(room))).toBe("published");
+          const bindingRef = `journal:namespace:${namespace}:ordinary:v1`;
+          const workBinding = {
+            readBindingRef: bindingRef,
+            invocationAudience: { humanRefs: [owner], includesPublicBoundary: false },
+          };
+          let embeddingCalls = 0;
+          const unexpected = async (): Promise<never> => { throw new Error("unexpected worker operation"); };
+          const readiness = new DurableRecordSemanticReadiness({
+            commitments,
+            repository: { read: async () => ({ status: "available", record }) } as never,
+            bindings: {
+              resolveWork: async () => workBinding,
+              resolve: async () => ({ status: "available", binding: {
+                ...workBinding, roomAnchorRef: room,
+                searchBindingRef: bindingRef, publicationBindingRef: bindingRef,
+              } }),
+            },
+            eligibility: { check: async () => ({ status: "eligible" }) } as never,
+            authorityProjections: new PostgresAuthorityProjectionStore(handle, selection),
+            authorityReconciliation: { selection } as never,
+            embedding: { embed: async () => { embeddingCalls++; return unexpected(); } },
+            searchProjections,
+          });
+          const staged = await runDurableHierarchySleep({
+            work: store,
+            semantic: {
+              ensureAuthority: readiness.ensureAuthority.bind(readiness),
+              ensureSearchProjection: readiness.ensureSearchProjection.bind(readiness),
+              resolveParentConflict: unexpected, resolveDependencyLoss: unexpected,
+              loadOrganizerView: unexpected, invokeOrganizer: unexpected, applyProposal: unexpected,
+            },
+            stageAdmission: { maximumStage: "search_projection" },
+            budget: { ...REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.budget, maxWorkItems: 2 },
+          });
+          expect(staged).toMatchObject({ checkpointed: 2, deferred: 0, usage: { modelCalls: 0 } });
+          expect(embeddingCalls).toBe(0);
+          expect(await searchProjections.readCurrent(target)).toMatchObject({ projectionGeneration: 1 });
           const c = await store.claimNext();
           if (c.status !== "claimed" || c.claim.stage !== "organization")
             throw Error("missing organizer");
@@ -1875,6 +1935,8 @@ test.each([
               .where(eq(reflectionRecords.recordId, sibling));
           let calls = 0;
           const deps = scenario === "changed prompt" ? [] : exposure;
+          const lateLeaseChange = scenario === "lease expires during dispatch check"
+            || scenario === "lease replaced during dispatch check";
           const send = async () => {
             const grant = await store.consumeManualProviderAttempt([c.claim], {
               dependencies: deps,
@@ -1882,16 +1944,31 @@ test.each([
             });
             if (grant !== "consumed") return;
             if (scenario === "post-spend edit") await edit();
+            if (lateLeaseChange) {
+              afterFingerprint = async () => {
+                const [spent] = await row(target);
+                if (!spent?.leaseExpiresAt) throw new Error("missing spent claim");
+                now = spent.leaseExpiresAt;
+                if (scenario === "lease replaced during dispatch check") {
+                  const next = await store.claimNext();
+                  if (next.status !== "claimed") throw new Error("missing replacement lease");
+                  expect(next.claim).toMatchObject({ recordRef: target, generation: c.claim.generation });
+                  expect(next.claim.leaseToken).not.toBe(c.claim.leaseToken);
+                }
+              };
+            }
             await store.assertSummaryDispatchCurrent(c.claim, deps);
             calls++;
           };
-          if (scenario === "post-spend edit")
-            expect(await send().catch((error: unknown) => error)).toBeInstanceOf(Error);
+          if (scenario === "post-spend edit" || lateLeaseChange)
+            expect(await send().catch((error: unknown) => error))
+              .toBeInstanceOf(DurableSleepOrganizationUnavailableError);
           else await send();
           await send();
           expect(calls).toBe(scenario === "success" ? 1 : 0);
+          if (lateLeaseChange) expect(liveClaimReadsAfterFingerprint).toBe(1);
           expect((await row(target))[0]!.manualRecoverySpentAt !== null).toBe(
-            ["success", "post-spend edit"].includes(scenario),
+            ["success", "post-spend edit"].includes(scenario) || lateLeaseChange,
           );
         }
         expect(await row(sibling)).toEqual(siblingBefore);

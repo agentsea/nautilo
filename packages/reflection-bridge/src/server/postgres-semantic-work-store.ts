@@ -2721,7 +2721,11 @@ export class PostgresSemanticWorkStore
     const current = await this.options.handle.transaction(tx =>
       verifySingleSummarySpend(tx, id, [claim.recordRef], dependencies, this.options.summaryRecoveryCheck, true, true),
       { isolationLevel: "repeatable read" });
-    if (!current) throw new DurableSleepOrganizationUnavailableError();
+    // The fingerprint scan can outlive the lease. Read the live claim after
+    // leaving its snapshot so a takeover during the scan is visible.
+    if (!current || !await this.isClaimCurrent(claim)) {
+      throw new DurableSleepOrganizationUnavailableError();
+    }
   }
 
   /**

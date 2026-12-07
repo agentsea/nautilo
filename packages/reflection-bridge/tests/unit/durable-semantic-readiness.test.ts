@@ -409,7 +409,10 @@ describe("durable semantic readiness", () => {
     });
   });
 
-  test("a free assessment uses only an existing current search projection", async () => {
+  test.each([
+    ["free assessment", { freshAssessmentId: "click" }],
+    ["singleton recovery", { singleSummaryRecovery: "click", operatorAuthorizedAttempt: true as const }],
+  ] as const)("%s uses only an existing current search projection", async (_label, grant) => {
     let current: {recordProcessingGeneration:number; roomAnchorCommitment:string} | null = null;
     let embeddingCalls = 0;
     const readiness = new DurableRecordSemanticReadiness({
@@ -422,8 +425,10 @@ describe("durable semantic readiness", () => {
       embedding: { embed: async () => { embeddingCalls++; throw new Error("Unexpected paid embedding"); } },
       searchProjections: { readCurrent: async () => current } as never,
     });
-    const owner = { ...claim, freshAssessmentId: "click" };
-    expect((await readiness.ensureAuthority(owner)).status).toBe("unavailable");
+    const owner = { ...claim, ...grant };
+    if ("freshAssessmentId" in grant) {
+      expect((await readiness.ensureAuthority(owner)).status).toBe("unavailable");
+    }
     for (const value of [null, {recordProcessingGeneration:1,roomAnchorCommitment:ROOM_COMMITMENT},
       {recordProcessingGeneration:record.processingGeneration,roomAnchorCommitment:"another-room"}]) {
       current = value;

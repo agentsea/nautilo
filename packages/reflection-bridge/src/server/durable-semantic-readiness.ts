@@ -878,9 +878,10 @@ implements DurableSemanticReadinessPort {
     const roomAnchorCommitment = this.ports.commitments.roomAnchor(
       resolved.binding.roomAnchorRef,
     );
-    if (claim.freshAssessmentId) {
-      // This free assessment may use the current indexed statement. A missing
-      // or obsolete projection requires ordinary maintenance, never a paid embed.
+    if (claim.freshAssessmentId !== undefined || claim.singleSummaryRecovery !== undefined) {
+      // These grants can reuse a current indexed statement. The singleton
+      // grant covers one Organizer attempt, so rebuilding its vector requires
+      // a separate ordinary maintenance admission.
       const current = await this.ports.searchProjections.readCurrent(claim.recordRef);
       return current?.recordProcessingGeneration === opened.record.processingGeneration
         && current.roomAnchorCommitment === roomAnchorCommitment

@@ -810,7 +810,8 @@ describe("PostgreSQL semantic work leases", () => {
     };
     const value = await verifiedConnection(async <Row extends RecordProductPostgresRow>(statement: string) => {
       const normalized = normalizedSql(statement);
-      if (normalized.startsWith("select")) return [{
+      if (normalized.includes("from reflection_summary_recoveries")) return [];
+      if (normalized.startsWith("select") && normalized.includes("for update of reflection_record_semantic_work")) return [{
         record_id: claim.recordRef,
         generation: claim.generation,
         claim_generation: claim.generation,
