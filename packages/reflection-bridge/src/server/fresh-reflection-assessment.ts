@@ -1,4 +1,6 @@
-import { createHash } from "node:crypto";
+import { and, eq, inArray, isNull, reflectionRecordSemanticWork as work, sql } from "@nautilo/db";
+import { executeTypedRecordProductQuery, recordProductTypedDb as productDb } from "./product-postgres";
+import { createHash, randomUUID } from "node:crypto";
 import { readFreshReflectionCoverage } from "./fresh-reflection-coverage";
 import { parseMemoryOperationBinding, type MemoryOperationBinding } from "@nautilo/types";
 import type { RecordProductPostgresExecutor } from "./product-postgres";
@@ -190,6 +192,124 @@ export async function readFreshReflectionPaidCharge(
       settledAtEpochSeconds: row.settled_at,
     },
   };
+}
+
+/** Close only a fully locked, inactive paid family. This path has no model or
+ * publication port. Claim and settle in one transaction so an older worker
+ * cannot acquire a lease between the proof and retirement. */
+export async function closeSettledSunsetQuarantines(
+  tx: RecordProductPostgresExecutor,
+  family: readonly AssessmentMember[],
+  unsafe: ReadonlySet<string>,
+  observedThrough: Date,
+  now: Date,
+): Promise<number> {
+  const targets = family.filter((row) => row.state === "quarantined");
+  if (targets.length === 0 || family.length > 8) return 0;
+  const binding = priorServiceBinding(targets[0]!.accepted_model_binding);
+  if (
+    !binding ||
+    family.some((row) => {
+      const member = priorServiceBinding(row.accepted_model_binding);
+      return (
+        !member ||
+        member.modelId !== binding.modelId ||
+        member.inputCommitment !== binding.inputCommitment ||
+        unsafe.has(row.record_id) ||
+        !row.observed_for_assessment ||
+        row.stage !== "organization" ||
+        row.change_reason !== "created" ||
+        row.structural_height !== 0 ||
+        row.disposition !== "available" ||
+        row.manual_recovery_id !== null ||
+        row.lease_token !== null ||
+        row.organizer_proposal_checkpoint !== null ||
+        row.accepted_model_binding_generation !== row.generation ||
+        (row.state === "quarantined"
+          ? row.lifecycle !== "sunset" || !lostOutcome(row)
+          : row.completion_outcome !== "record_lifecycle_obsolete" || !settled(row))
+      );
+    })
+  )
+    return 0;
+
+  const ids = family.map((row) => row.record_id);
+  const records = targets.map((row) => row.record_id);
+  // Lock the parent keys before checking for pending child rows. A concurrent
+  // publication or authority reservation must finish first or wait until commit.
+  // A busy record leaves its family eligible for a later recovery request.
+  const locked = await tx.query(
+    `SELECT record_id FROM reflection_records r
+    WHERE record_id=ANY($1::text[]) AND updated_at <= $2 AND lifecycle IN ('sunset','superseded')
+      AND (record_id <> ALL($3::text[]) OR lifecycle='sunset')
+      AND disposition='available' ORDER BY record_id FOR UPDATE OF r SKIP LOCKED`,
+    [ids, observedThrough, records],
+  );
+  if (locked.length !== ids.length) return 0;
+  const pending = await tx.query(
+    `SELECT 1 WHERE
+    EXISTS (SELECT 1 FROM reflection_record_publications WHERE record_id=ANY($1::text[]) AND state<>'complete')
+    OR EXISTS (SELECT 1 FROM reflection_record_authority_reconciliations WHERE record_id=ANY($1::text[]) AND state<>'complete')`,
+    [ids],
+  );
+  if (pending.length || !(await readFreshReflectionPaidCharge(tx, binding, observedThrough))) return 0;
+
+  const token = randomUUID();
+  const claimed = await executeTypedRecordProductQuery(
+    tx,
+    productDb
+      .update(work)
+      .set({
+        state: "claimed",
+        claimGeneration: work.generation,
+        leaseToken: token,
+        leaseExpiresAt: new Date(now.getTime() + 60_000),
+        attemptCount: 1,
+        nextAttemptAt: null,
+        recoverAfter: null,
+        failureCode: null,
+        failureDetail: null,
+        startedAt: sql`coalesce(${work.startedAt}, ${now})`,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          inArray(work.recordId, records),
+          eq(work.state, "quarantined"),
+          isNull(work.leaseToken),
+          eq(work.failureCode, "authority_unavailable"),
+          eq(work.acceptedModelBindingGeneration, work.generation),
+        ),
+      )
+      .returning({ id: work.recordId }),
+  );
+  if (claimed.length !== records.length) throw new Error("Retired Reflection family changed before closure");
+  const closed = await executeTypedRecordProductQuery(
+    tx,
+    productDb
+      .update(work)
+      .set({
+        state: "complete",
+        completedGeneration: work.generation,
+        completionOutcome: "record_lifecycle_obsolete",
+        quarantineRound: 0,
+        claimGeneration: null,
+        leaseToken: null,
+        leaseExpiresAt: null,
+        completedAt: now,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          inArray(work.recordId, records),
+          eq(work.leaseToken, token),
+          eq(work.claimGeneration, work.generation),
+        ),
+      )
+      .returning({ id: work.recordId }),
+  );
+  if (closed.length !== claimed.length) throw new Error("Retired Reflection family lost its closure lease");
+  return closed.length;
 }
 
 export async function prepareFreshReflectionAssessments(

@@ -1,7 +1,7 @@
 import { SHARED_PROOF_QUEUE_GRACE_SECONDS } from "./cold-authority-proof";
 import { checkFreshReflectionClaim } from "./fresh-reflection-assessment-claim";
 import { createHmac, randomUUID } from "node:crypto";
-import { prepareFreshReflectionAssessments } from "./fresh-reflection-assessment";
+import { closeSettledSunsetQuarantines, prepareFreshReflectionAssessments } from "./fresh-reflection-assessment";
 
 import {
   alias,
@@ -1403,6 +1403,22 @@ export class PostgresSemanticWorkStore
       let queued = 0;
       let frozen = 0;
       for (const family of heldFamilies.values()) {
+        // A retired provider hold can pull successfully settled siblings into
+        // the lock set. Keep their billing relationship without reporting any
+        // member of an entirely terminal family as awaiting intervention.
+        if (family.every(row => row.state === "complete" && row.completed_generation === row.generation
+          && row.lease_token === null && row.organizer_proposal_checkpoint === null && !unsafeRecords.has(row.record_id)
+          && (row.completion_outcome === "provider_outcome_unknown" ? row.lifecycle === "sunset"
+            : ["completed", "already_covered", "record_lifecycle_obsolete"].includes(String(row.completion_outcome))))) {
+          frozen += family.filter(row => row.completion_outcome !== "provider_outcome_unknown").length;
+          continue;
+        }
+        const closed = await closeSettledSunsetQuarantines(tx, family, unsafeRecords, input.observedThrough, input.now);
+        if (closed) {
+          queued += closed;
+          frozen += family.length - closed;
+          continue;
+        }
         if (family.every(retryableQuarantine)) {
           const conditionalFamilyKeys = new Set(family.map(row =>
             reflectionManualRecoveryFamilyKey({

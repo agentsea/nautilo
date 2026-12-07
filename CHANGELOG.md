@@ -7,6 +7,8 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Recover all memory can close quarantined Reflection jobs for permanently retired records after verifying the original paid receipt and checking for unfinished publication and access work.
+
 - Server operators can preview and retire eligible Memory reviews held for disabled owners. Retirement preserves the sources and records who confirmed it.
 
 - Reflection preserves record retries when the embedding service refuses its route. After restoring service, Recover all memory can resume previously quarantined search projections. The dashboard shows the affected count.

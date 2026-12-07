@@ -172,6 +172,13 @@ test("retired provider outcomes remain in a paid family without inflating its ac
       db: tx, executor, now: new Date(now.getTime() + 1), observedThrough: now, authorizedBy: operator.id, modelId: binding.modelId,
     });
     expect(await request()).toMatchObject({ queued: 0, held: 0 });
+    const coveredPeer = randomUUID();
+    await tx.insert(reflectionRecords).values({recordId: coveredPeer, lifecycle: "current", structuralHeight: 0,
+      producerPolicyVersion: "test", processingGeneration: 1});
+    await tx.insert(reflectionRecordSemanticWork).values({...terminalWork(coveredPeer), completionOutcome: "already_covered"});
+    expect(await request()).toMatchObject({queued: 0, held: 0});
+    // The remaining assertions exercise the original unresolved family and its publication holds.
+    await tx.delete(reflectionRecordSemanticWork).where(eq(reflectionRecordSemanticWork.recordId, coveredPeer));
     await tx.insert(reflectionRecordSemanticWork).values(terminalWork(current));
     expect(await request()).toMatchObject({ queued: 0, held: 1 });
     await tx.insert(reflectionRecordSemanticWork).values([pendingPublication, pendingAuthority].map(terminalWork));
@@ -1341,3 +1348,196 @@ test.each(["same", "replacement"])("a later Reflection click grants one fresh at
     await db.delete(users).where(eq(users.id, operator.id));
   }
 });
+
+test.each([
+  "settled",
+  "unknown charge",
+  "duplicate wire",
+  "pending publication",
+  "pending reconciliation",
+  "current member",
+  "changed after click",
+] as const)(
+  "a paid sunset family closes without a provider call only with exact terminal evidence: %s",
+  async (scenario) => {
+    const rollback = new Error("roll back paid sunset fixture");
+    const result = await createPostgresJsCanonicalBridgeConnection(db)
+      .transaction(
+        async (tx, executor) => {
+          const operator = randomUUID(),
+            namespace = randomUUID(),
+            room = randomUUID();
+          const ids = [randomUUID(), randomUUID(), randomUUID()];
+          const started = new Date();
+          const observed = new Date(started.getTime() + 10000);
+          const binding = {
+            version: 1,
+            kind: "service",
+            role: "memoryReflection",
+            modelId: "venice:fixture",
+            inputCommitment: `hmac-sha256:${randomBytes(32).toString("base64url")}`,
+          } as const;
+          await tx
+            .insert(users)
+            .values({ id: operator, email: `${operator}@integration.test`, name: "Recovery operator" });
+          await tx.insert(namespaces).values({ id: namespace, scope: "private", label: "Paid sunset" });
+          await tx
+            .insert(rooms)
+            .values({
+              id: room,
+              ownerId: operator,
+              type: "private",
+              namespaceId: namespace,
+              label: "Paid sunset",
+              graphThreadId: room,
+            });
+          for (const [i, recordId] of ids.entries()) {
+            await tx
+              .insert(reflectionRecords)
+              .values({
+                recordId,
+                lifecycle:
+                  i === 2 ? "superseded" : scenario === "current member" && i === 1 ? "current" : "sunset",
+                producerPolicyVersion: "test",
+                structuralHeight: 0,
+                processingGeneration: 1,
+                createdAt: started,
+                updatedAt:
+                  i === 1 && scenario === "changed after click" ? new Date(observed.getTime() + 1) : started,
+              });
+            await tx
+              .insert(reflectionRecordSemanticWork)
+              .values({
+                recordId,
+                stage: "organization",
+                changeReason: "created",
+                generation: 1,
+                acceptedModelBinding: binding,
+                acceptedModelBindingGeneration: 1,
+                startedAt: started,
+                dueSince: started,
+                createdAt: started,
+                updatedAt: started,
+                ...(i === 2
+                  ? {
+                      state: "complete",
+                      completedGeneration: 1,
+                      completionOutcome: "record_lifecycle_obsolete",
+                      completedAt: started,
+                    }
+                  : {
+                      state: "quarantined",
+                      completedGeneration: 0,
+                      attemptCount: 8,
+                      quarantineRound: 1,
+                      failureCode: "authority_unavailable",
+                      recoverAfter: new Date(observed.getTime() + 86400000),
+                    }),
+              });
+          }
+          const operationId = reflectionModelOperationId(binding, "primary");
+          const charge = {
+            roomId: room,
+            callType: "room_reflection",
+            model: binding.modelId,
+            provider: "venice",
+            providerRoute: "surplus",
+            fundingKind: "service" as const,
+            endpoint: "/v1/chat/completions",
+            providerRequestId: randomUUID(),
+            occurredAt: started,
+            updatedAt: started,
+            settledAt: started,
+            metadata: { operationId },
+          };
+          await tx
+            .insert(llmUsageEvents)
+            .values({
+              ...charge,
+              ...(scenario === "unknown charge"
+                ? { attemptOutcome: "unknown" as const, costState: "unknown" as const }
+                : {
+                    attemptOutcome: "succeeded" as const,
+                    costState: "actual" as const,
+                    actualCostUsd: "0.002088",
+                  }),
+            });
+          if (scenario === "duplicate wire")
+            await tx
+              .insert(llmUsageEvents)
+              .values({
+                ...charge,
+                providerRequestId: randomUUID(),
+                attemptOutcome: "succeeded",
+                costState: "actual",
+                actualCostUsd: "0.001",
+                metadata: { operationId: reflectionModelOperationId(binding, "repair") },
+              });
+          if (scenario === "pending publication")
+            await tx
+              .insert(reflectionRecordPublications)
+              .values({
+                recordId: ids[1]!,
+                publicationId: randomUUID(),
+                representation: "protected",
+                representationGeneration: 1,
+                requestCommitment: randomBytes(32),
+                publicationBindingRef: randomUUID(),
+                state: "reserved",
+              });
+          if (scenario === "pending reconciliation")
+            await tx
+              .insert(reflectionRecordAuthorityReconciliations)
+              .values({
+                recordId: ids[2]!,
+                reconciliationId: randomUUID(),
+                expectedProjectionGeneration: 1,
+                sourceChangeGeneration: 1,
+                state: "pending",
+                nextAttemptAt: started,
+              });
+          const history = () =>
+            tx
+              .select()
+              .from(llmUsageEvents)
+              .where(eq(llmUsageEvents.roomId, room))
+              .orderBy(llmUsageEvents.id);
+          const before = await history();
+          const run = () =>
+            requestManualReflectionRecovery({
+              db: tx,
+              executor,
+              authorizedBy: operator,
+              now: new Date(observed.getTime() + 1),
+              observedThrough: observed,
+              modelId: binding.modelId,
+            });
+          const report = await run();
+          expect(report.queued).toBe(scenario === "settled" ? 2 : 0);
+          expect((await run()).queued).toBe(0);
+          const rows = await tx
+            .select()
+            .from(reflectionRecordSemanticWork)
+            .where(inArray(reflectionRecordSemanticWork.recordId, ids));
+          for (const row of rows) {
+            const closed = scenario === "settled" || row.recordId === ids[2];
+            expect(row).toMatchObject({
+              generation: 1,
+              completedGeneration: closed ? 1 : 0,
+              state: closed ? "complete" : "quarantined",
+              acceptedModelBinding: binding,
+              acceptedModelBindingGeneration: 1,
+              manualRecoveryId: null,
+              leaseToken: null,
+              completionOutcome: closed ? "record_lifecycle_obsolete" : null,
+            });
+          }
+          expect(await history()).toEqual(before);
+          throw rollback;
+        },
+        { isolationLevel: "read committed" },
+      )
+      .catch((error: unknown) => error);
+    expect(result).toBe(rollback);
+  },
+);

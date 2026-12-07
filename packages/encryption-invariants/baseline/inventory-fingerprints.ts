@@ -25,7 +25,8 @@ export const SOURCE_ALARM_BASELINE = {
 // migration inventory pins those exact generated SQL and snapshot bytes and
 // proves the earlier schema/snapshot tree remains byte-identical without a DB.
 // Journal recovery widens the extraction digest and failure-code constraints.
-// Reflection adds an immutable record of each free assessment after paid result loss.
+// Reflection adds a fresh-assessment ledger, checkpoint ownership and wake indexes.
+// Migrations 0412–0413 add an immutable disabled-owner retirement audit and account transition fence.
 export const MIGRATION_TREE_BASELINE = {
   "migrations": 414,
   "snapshots": 385,
@@ -111,13 +112,14 @@ export const MIGRATION_TREE_BASELINE = {
 // Manual Reflection appends a content-free assessment receipt. Memory retires
 // proven author deletions using two guarded turn updates. Stenographer renews
 // its active provider lease under the matching Room token.
+// Settled sunset closures claim and complete existing work without touching content or billing.
 export const DATABASE_WRITER_BASELINE = {
-  "count": 1795,
+  "count": 1797,
   "insert": 558,
-  "update": 1015,
+  "update": 1017,
   "delete": 203,
   "unresolved": 19,
-  "sha256": "eeba4f4a0bd63f103233a5c9f08e4a7cdeba97f419e470a8336ece0a4c712c08"
+  "sha256": "6f388e3e9cd65e11b6e1d57bdf115110c988ea1e069fddadb0f10f05b57ff5bf"
 } as const;
 
 /**
