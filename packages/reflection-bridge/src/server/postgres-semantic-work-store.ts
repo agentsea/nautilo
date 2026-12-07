@@ -2717,13 +2717,21 @@ export class PostgresSemanticWorkStore
 
   async assertSummaryDispatchCurrent(claim: DurableSleepClaim, dependencies: readonly DurableModelExposureDependency[] | undefined) {
     const id = claim.singleSummaryRecovery;
-    if (!id) throw new DurableSleepOrganizationUnavailableError();
+    if (!id || claim.logicalObjectRef !== claim.recordRef) throw new DurableSleepOrganizationUnavailableError();
     const current = await this.options.handle.transaction(tx =>
       verifySingleSummarySpend(tx, id, [claim.recordRef], dependencies, this.options.summaryRecoveryCheck, true, true),
-      { isolationLevel: "repeatable read" });
+      { isolationLevel: "repeatable read" }).catch((error: unknown) => {
+        // A source changed or a conflicting lock overtook the evidence snapshot.
+        if (error && typeof error === "object" && "code" in error
+          && (error.code === "40001" || error.code === "40P01" || error.code === "55P03")) return false;
+        throw error;
+      });
+    if (!current) throw new DurableSleepOrganizationUnavailableError();
     // The fingerprint scan can outlive the lease. Read the live claim after
-    // leaving its snapshot so a takeover during the scan is visible.
-    if (!current || !await this.isClaimCurrent(claim)) {
+    // leaving its snapshot, then check expiry again after that query returns.
+    const rows = await executeTypedRecordProductQuery(this.options.handle, this.#currentClaimQuery(claim));
+    const leaseExpiresAt = rows.length === 1 ? rowDate(rows[0]!, "lease_expires_at") : null;
+    if (leaseExpiresAt === null || leaseExpiresAt <= this.#clock()) {
       throw new DurableSleepOrganizationUnavailableError();
     }
   }

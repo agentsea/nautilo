@@ -447,9 +447,9 @@ export async function createProductionReflectionMemoryRuntime(
   );
   const sourceFingerprints = createHmacOrdinarySourceFingerprintPort(input.commitmentKey);
   const coldSourceFingerprints = { memory: (row: Parameters<typeof sourceFingerprints.memory>[0]) => sourceFingerprints.memory(row), profileSoul: createHmacProfileSoulFingerprint(input.commitmentKey) };
-  const summaryRecoveryCheck: SummaryRecoveryCheck = (tx, recordRef, dependencies) =>
+  const summaryRecoveryCheck: SummaryRecoveryCheck = (tx, recordRef, dependencies, sourceReadOptions) =>
     input.selection.selectedRepresentation !== "ordinary" ? Promise.resolve(null)
-      : readSummaryRecoveryFingerprint(tx, recordRef, dependencies, input.commitmentKey, coldSourceFingerprints);
+      : readSummaryRecoveryFingerprint(tx, recordRef, dependencies, input.commitmentKey, coldSourceFingerprints, sourceReadOptions);
   const semanticWork = new PostgresSemanticWorkStore({
     summaryRecoveryCheck,
     handle,

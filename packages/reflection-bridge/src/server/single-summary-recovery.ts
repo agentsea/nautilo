@@ -6,6 +6,7 @@ import {
   type AssessmentMember,
 } from "./fresh-reflection-assessment";
 import type { RecordProductPostgresExecutor } from "./product-postgres";
+import type { ColdProofSourceReadOptions } from "./postgres-cold-proof-sources";
 
 export type SummaryRecoveryPreview = (
   tx: RecordProductPostgresExecutor,
@@ -16,6 +17,7 @@ export type SummaryRecoveryCheck = (
   tx: RecordProductPostgresExecutor,
   recordRef: string,
   dependencies: readonly DurableModelExposureDependency[] | undefined,
+  sourceReadOptions?: ColdProofSourceReadOptions,
 ) => Promise<string | null>;
 
 function chargeFingerprint(evidence: Record<string, string>) {
@@ -182,7 +184,8 @@ export async function verifySingleSummarySpend(
   if (
     charge?.usageEventId !== row.usage_event_id ||
     chargeFingerprint(charge.evidence) !== row.charge_fingerprint ||
-    (await check(tx, row.record_id, dependencies)) !== row.source_fingerprint
+    (await check(tx, row.record_id, dependencies, recheckSpent ? { lockSourceRows: true } : undefined))
+      !== row.source_fingerprint
   )
     return false;
   if (!recheckSpent)

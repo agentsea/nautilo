@@ -5,6 +5,7 @@ import {
   and,
   createDirectDb,
   createPostgresJsCanonicalBridgeConnection,
+  createPostgresJsCanonicalBridgeExecutor,
   eq,
   inArray,
   llmUsageEvents,
@@ -22,6 +23,7 @@ import {
   reflectionRecordPayloadRepresentationHeads,
   reflectionRecordPayloadRepresentations,
   type PostgresJsBridgeExecutor,
+  type PostgresJsCanonicalTransaction,
   reflectionRecords,
   reflectionRecordPublications,
   reflectionRecordSemanticWork,
@@ -53,6 +55,8 @@ import {
   createHmacRecordSearchCommitmentPort,
   encodeDurableRecordEnvelope,
   readSummaryRecoveryFingerprint,
+  type RecordProductPostgresRow,
+  type RecordProductPostgresScalar,
   type SummaryRecoveryCheck,
   stenographerMessageObservationFingerprint,
   createHmacRecordSemanticCommitmentPort,
@@ -1554,6 +1558,31 @@ test.each([
   },
 );
 
+async function insertSingletonSummarySource(
+  tx: PostgresJsCanonicalTransaction,
+  ids: Readonly<{ owner: string; operator: string; room: string; namespace: string; session: string }>,
+  text: string,
+) {
+  const { owner, operator, room, namespace, session } = ids;
+  await tx.insert(users).values([owner, operator].map(id => ({
+    id, email: id + "@integration.test", name: "Test owner",
+  })));
+  await tx.insert(serverAdmission).values({ userId: owner, admitted: true });
+  await tx.insert(namespaces).values({ id: namespace, scope: "private", label: "Test namespace" });
+  const [actor] = await tx.insert(actors)
+    .values({ ownerId: owner, displayName: "Test owner", kind: "user" })
+    .returning({ id: actors.id });
+  await tx.insert(rooms).values({
+    id: room, namespaceId: namespace, type: "private", ownerId: owner, label: "Test room",
+    graphThreadId: room, humanActorIds: [actor!.id],
+  });
+  await tx.insert(roomMembers).values({ roomId: room, actorId: actor!.id, roomRole: "admin" });
+  await tx.insert(sessions).values({ id: session, ownerId: owner, roomId: room, threadId: session });
+  const [message] = await tx.insert(sessionMessages).values({ sessionId: session, content: text, role: "user" })
+    .returning({ id: sessionMessages.id });
+  return message!.id;
+}
+
 test.each([
   "success",
   "edit",
@@ -1568,25 +1597,33 @@ test.each([
   "post-spend edit",
   "lease expires during dispatch check",
   "lease replaced during dispatch check",
+  "lease expires before final query returns",
+  "source edited during dispatch check",
+  "source deleted during dispatch check",
 ] as const)(
   "one new Reflection wire for only the unpaid replacement of a paid pair: %s",
   async (scenario) => {
     const rollback = new Error("rollback singleton fixture");
+    const sourceIds = {
+      owner: randomUUID(), operator: randomUUID(), room: randomUUID(),
+      namespace: randomUUID(), session: randomUUID(),
+    };
+    const { owner, operator, room, namespace, session } = sourceIds;
+    const text = "Verified original source";
+    const concurrentMutation = scenario === "source edited during dispatch check"
+      || scenario === "source deleted during dispatch check";
+    const committedMessage = concurrentMutation
+      ? await db.transaction(tx => insertSingletonSummarySource(tx, sourceIds, text))
+      : undefined;
     const result = await createPostgresJsCanonicalBridgeConnection(db)
       .transaction(async (tx, executor) => {
-        const owner = randomUUID(),
-          operator = randomUUID(),
-          room = randomUUID(),
-          namespace = randomUUID();
-        const session = randomUUID(),
-          target = randomUUID(),
+        const target = randomUUID(),
           sibling = randomUUID(),
           leaf = randomUUID();
         const start = new Date(),
           observed = new Date(+start + 10000);
         let now = new Date(+observed + 1);
         const key = randomBytes(32),
-          text = "Verified original source",
           modelId = "openai:regression";
         const binding = {
           version: 1,
@@ -1595,57 +1632,13 @@ test.each([
           modelId,
           inputCommitment: `hmac-sha256:${randomBytes(32).toString("base64url")}`,
         } as const;
-        await tx
-          .insert(users)
-          .values(
-            [owner, operator].map((id) => ({
-              id,
-              email: id + "@integration.test",
-              name: "Test owner",
-            })),
-          );
-        await tx
-          .insert(serverAdmission)
-          .values({ userId: owner, admitted: true });
-        await tx
-          .insert(namespaces)
-          .values({ id: namespace, scope: "private", label: "Test namespace" });
-        const [actor] = await tx
-          .insert(actors)
-          .values({ ownerId: owner, displayName: "Test owner", kind: "user" })
-          .returning({ id: actors.id });
-        await tx
-          .insert(rooms)
-          .values({
-            id: room,
-            namespaceId: namespace,
-            type: "private",
-            ownerId: owner,
-            label: "Test room",
-            graphThreadId: room,
-            humanActorIds: [actor!.id],
-          });
-        await tx
-          .insert(roomMembers)
-          .values({ roomId: room, actorId: actor!.id, roomRole: "admin" });
-        await tx
-          .insert(sessions)
-          .values({
-            id: session,
-            ownerId: owner,
-            roomId: room,
-            threadId: session,
-          });
-        const [msg] = await tx
-          .insert(sessionMessages)
-          .values({ sessionId: session, content: text, role: "user" })
-          .returning({ id: sessionMessages.id });
+        const messageId = committedMessage ?? await insertSingletonSummarySource(tx, sourceIds, text);
         const source = {
           sourceKind: "message",
-          logicalSourceRef: `message:${msg!.id}`,
+          logicalSourceRef: `message:${messageId}`,
           observedRevision: "0",
           observedContentFingerprint: stenographerMessageObservationFingerprint(
-            { messageId: msg!.id, editRevision: 0, content: text },
+            { messageId, editRevision: 0, content: text },
           ),
           terminalAuthorityLeafHandle: namespace,
           authorityBearing: true,
@@ -1785,8 +1778,27 @@ test.each([
           })
           .returning();
         let afterFingerprint: (() => Promise<void>) | undefined;
-        let liveClaimReadsAfterFingerprint = 0;
-        const check: SummaryRecoveryCheck = async (tx, id, deps) => {
+        let afterLiveClaimRead: (() => void) | undefined;
+        let finalClaimReads = 0;
+        let mutateAfterDispatchSnapshot = false;
+        const check: SummaryRecoveryCheck = async (tx, id, deps, sourceReadOptions) => {
+          if (mutateAfterDispatchSnapshot) {
+            // The final check has already read the grant in its old snapshot.
+            await db.transaction(async writer => {
+              await writer.execute(sql`SET LOCAL lock_timeout = '1s'`);
+              if (scenario === "source deleted during dispatch check") {
+                const deleted = await writer.delete(sessionMessages).where(eq(sessionMessages.id, messageId))
+                  .returning({ id: sessionMessages.id });
+                expect(deleted).toEqual([{ id: messageId }]);
+              } else {
+                const edited = await writer.update(sessionMessages)
+                  .set({ content: "Source changed", editRevision: 1, editedAt: now })
+                  .where(and(eq(sessionMessages.id, messageId), eq(sessionMessages.editRevision, 0)))
+                  .returning({ id: sessionMessages.id });
+                expect(edited).toEqual([{ id: messageId }]);
+              }
+            });
+          }
           const fingerprint = await readSummaryRecoveryFingerprint(tx, id, deps, key, {
             memory: () => {
               throw Error("unexpected Memory");
@@ -1794,16 +1806,23 @@ test.each([
             profileSoul: () => {
               throw Error("unexpected profile");
             },
-          });
+          }, sourceReadOptions);
           await afterFingerprint?.();
           return fingerprint;
         };
         const handle = await verifyRecordProductPostgresHandle({
-          query: (statement, parameters) => {
-            if (afterFingerprint !== undefined) liveClaimReadsAfterFingerprint++;
-            return executor.query(statement, parameters);
+          query: async <Row extends RecordProductPostgresRow>(
+            statement: string,
+            parameters?: readonly RecordProductPostgresScalar[],
+          ) => {
+            const rows = await executor.query<Row>(statement, parameters);
+            if (afterFingerprint !== undefined || afterLiveClaimRead !== undefined) finalClaimReads++;
+            afterLiveClaimRead?.();
+            return rows;
           },
-          transaction: (use) => use(executor),
+          transaction: (use, options) => concurrentMutation && options.isolationLevel === "repeatable read"
+            ? tx.transaction(savepoint => use(createPostgresJsCanonicalBridgeExecutor(savepoint)))
+            : use(executor),
         });
         const store = new PostgresSemanticWorkStore({
           handle,
@@ -1917,12 +1936,12 @@ test.each([
             tx
               .update(sessionMessages)
               .set({ content: "Source changed", editRevision: 1 })
-              .where(eq(sessionMessages.id, msg!.id));
+              .where(eq(sessionMessages.id, messageId));
           if (scenario === "edit") await edit();
           if (scenario === "delete")
             await tx
               .delete(sessionMessages)
-              .where(eq(sessionMessages.id, msg!.id));
+              .where(eq(sessionMessages.id, messageId));
           if (scenario === "disabled owner")
             await tx
               .update(users)
@@ -1937,6 +1956,7 @@ test.each([
           const deps = scenario === "changed prompt" ? [] : exposure;
           const lateLeaseChange = scenario === "lease expires during dispatch check"
             || scenario === "lease replaced during dispatch check";
+          const leaseExpiresDuringFinalRead = scenario === "lease expires before final query returns";
           const send = async () => {
             const grant = await store.consumeManualProviderAttempt([c.claim], {
               dependencies: deps,
@@ -1957,18 +1977,32 @@ test.each([
                 }
               };
             }
+            if (leaseExpiresDuringFinalRead) {
+              const [spent] = await row(target);
+              if (!spent?.leaseExpiresAt) throw new Error("missing spent claim");
+              const expiresAt = spent.leaseExpiresAt;
+              afterLiveClaimRead = () => { now = expiresAt; };
+            }
+          mutateAfterDispatchSnapshot = concurrentMutation;
             await store.assertSummaryDispatchCurrent(c.claim, deps);
             calls++;
           };
-          if (scenario === "post-spend edit" || lateLeaseChange)
+          if (scenario === "post-spend edit" || lateLeaseChange || leaseExpiresDuringFinalRead || concurrentMutation)
             expect(await send().catch((error: unknown) => error))
               .toBeInstanceOf(DurableSleepOrganizationUnavailableError);
           else await send();
           await send();
           expect(calls).toBe(scenario === "success" ? 1 : 0);
-          if (lateLeaseChange) expect(liveClaimReadsAfterFingerprint).toBe(1);
+          if (lateLeaseChange || leaseExpiresDuringFinalRead) expect(finalClaimReads).toBe(1);
+          if (concurrentMutation) {
+            expect(await store.isClaimCurrent(c.claim)).toBe(true);
+            const [changed] = await db.select({ revision: sessionMessages.editRevision })
+              .from(sessionMessages).where(eq(sessionMessages.id, messageId));
+            expect(changed?.revision).toBe(scenario === "source edited during dispatch check" ? 1 : undefined);
+          }
           expect((await row(target))[0]!.manualRecoverySpentAt !== null).toBe(
-            ["success", "post-spend edit"].includes(scenario) || lateLeaseChange,
+            ["success", "post-spend edit"].includes(scenario) || lateLeaseChange || leaseExpiresDuringFinalRead
+              || concurrentMutation,
           );
         }
         expect(await row(sibling)).toEqual(siblingBefore);
@@ -1979,8 +2013,19 @@ test.each([
             .where(eq(llmUsageEvents.roomId, room)),
         ).toEqual([charge!]);
         throw rollback;
-      })
-      .catch((e: unknown) => e);
+      }, { isolationLevel: concurrentMutation ? "repeatable read" : "read committed" })
+      .catch((e: unknown) => e)
+      .finally(async () => {
+        if (committedMessage === undefined) return;
+        await db.transaction(async tx => {
+          await tx.delete(sessionMessages).where(eq(sessionMessages.id, committedMessage));
+          await tx.delete(sessions).where(eq(sessions.id, session));
+          await tx.delete(rooms).where(eq(rooms.id, room));
+          await tx.delete(actors).where(eq(actors.ownerId, owner));
+          await tx.delete(namespaces).where(eq(namespaces.id, namespace));
+          await tx.delete(users).where(inArray(users.id, [owner, operator]));
+        });
+      });
     expect(result).toBe(rollback);
   },
 );

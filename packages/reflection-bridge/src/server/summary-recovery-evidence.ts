@@ -10,6 +10,7 @@ import {
 } from "./postgres-cold-proof-evidence";
 import {
   readColdProofSources,
+  type ColdProofSourceReadOptions,
   type ColdSourceFingerprints,
 } from "./postgres-cold-proof-sources";
 import type { RecordProductPostgresExecutor } from "./product-postgres";
@@ -27,6 +28,7 @@ export async function readSummaryRecoveryFingerprint(
   dependencies: readonly Dependency[] | undefined,
   key: Uint8Array,
   fingerprints: ColdSourceFingerprints,
+  sourceReadOptions?: ColdProofSourceReadOptions,
 ): Promise<string | null> {
   if (
     !dependencies?.length ||
@@ -135,6 +137,7 @@ export async function readSummaryRecoveryFingerprint(
       tx,
       page.map(([, s]) => s),
       fingerprints,
+      sourceReadOptions,
     );
     for (const [index, [coordinate]] of page.entries()) {
       if (!stamps[index]) return null;
