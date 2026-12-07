@@ -3,6 +3,7 @@ import type {
   HierarchyBudgetUsage,
   RecordRef,
 } from "../contracts/hierarchy";
+import { CANDIDATE_POLICY_V1 } from "../organizer/candidate-policy";
 import type { DurableModelExposureDependency } from "../persistence/repository";
 import {
   ORGANIZER_BATCH_MAX_ITEMS,
@@ -355,6 +356,8 @@ export interface DurableSleepOrganizerView {
   readonly modelExposureBatchMaximum?: number;
   /** Ephemeral exact read/generation coordinates. Never placed in the prompt or checkpoint. */
   readonly batchCoordinates?: ReadonlyMap<string, string>;
+  /** Cross-Room Memories selected for mandatory checks before publication. */
+  readonly batchFencedMemoryRefs?: readonly string[];
   /**
    * Opaque bridge-owned exact-plan token. Reflection neither opens nor derives
    * product authority from it; it only returns the token with the accepted
@@ -1396,10 +1399,16 @@ export async function runDurableHierarchySleep(input: {
     let batchLength = pendingOrganizer.length;
     const exposureIdentities = new Set<string>();
     const batchCoordinates = new Map<string, string>();
+    const fencedMemories = new Set<string>();
     let exposureMaximum = Number.POSITIVE_INFINITY;
     for (const [index, item] of pendingOrganizer.entries()) {
       // A record can be readable through different Namespaces in two plans.
       // Such plans cannot share a model answer or pass the merged publication fence.
+      for (const ref of item.view.batchFencedMemoryRefs ?? []) fencedMemories.add(ref);
+      if (index > 0 && fencedMemories.size > CANDIDATE_POLICY_V1.crossRoomBound) {
+        batchLength = index;
+        break;
+      }
       const coordinates = item.view.batchCoordinates;
       if (coordinates) {
         let compatible = true;

@@ -225,6 +225,7 @@ export type CrossRoomOrganizerAugmentationResult =
       existingParents: readonly OrganizerRecordInput[];
       applicationPlanToken: CrossRoomApplicationPlanToken;
       batchCoordinates?: ReadonlyMap<string, string>;
+      batchFencedMemoryRefs?: readonly string[];
       unsupportedAuthorityShapes: number;
       authorityParentsResolved: number;
       authorityParentsSkipped: number;
@@ -590,6 +591,7 @@ implements DurableSleepSemanticPort {
     }
 
     let applicationPlanToken: CrossRoomApplicationPlanToken | undefined;
+    let batchFencedMemoryRefs: readonly string[] | undefined;
     let batchCoordinates: ReadonlyMap<string, string> | undefined;
     let modelExposureDependencies:
       | readonly DurableModelExposureDependency[]
@@ -745,6 +747,7 @@ implements DurableSleepSemanticPort {
       }
       applicationPlanToken = augmented.applicationPlanToken;
       batchCoordinates = augmented.batchCoordinates;
+      batchFencedMemoryRefs = augmented.batchFencedMemoryRefs;
       modelExposureDependencies = this.ports.crossRoom
         .readModelExposureDependencies?.(applicationPlanToken);
       unsupportedAuthorityShapes = augmented.unsupportedAuthorityShapes;
@@ -760,6 +763,7 @@ implements DurableSleepSemanticPort {
         candidates,
         existingParents,
         ...(batchCoordinates === undefined ? {} : { batchCoordinates }),
+        ...(batchFencedMemoryRefs === undefined ? {} : { batchFencedMemoryRefs }),
         maxSelectedChildren: applicationPlanToken === undefined
           ? CANDIDATE_POLICY_V1.sameRoomBound
           : CANDIDATE_POLICY_V1.sameRoomBound + CANDIDATE_POLICY_V1.crossRoomBound,

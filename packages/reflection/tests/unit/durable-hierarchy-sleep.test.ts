@@ -1167,7 +1167,7 @@ describe("durable hierarchy Sleep state machine", () => {
     expect(result.failures.invalid_model_output).toBe(1);
   });
 
-  test.each(["different namespace reads", "exposure limit"])("splits model batches before dispatch for %s", async (reason) => {
+  test.each(["different namespace reads", "exposure limit", "cross-room Memory fences", "shared Memory fences"])("groups model calls within publication bounds for %s", async (reason) => {
     const events: string[] = [];
     const claims = [
       claim("record:a", "organization"),
@@ -1193,6 +1193,7 @@ describe("durable hierarchy Sleep state machine", () => {
         existingParents: [],
         maxSelectedChildren: 2,
         modelExposureBatchMaximum: reason === "exposure limit" ? 2 : 10,
+        batchFencedMemoryRefs: reason === "cross-room Memory fences" ? ["common", current.recordRef] : ["one", "two"],
         batchCoordinates: new Map([["shared-record", reason === "different namespace reads"
           ? `namespace-for-${current.recordRef}` : "same-namespace"]]),
         modelExposureDependencies: [{
@@ -1212,7 +1213,7 @@ describe("durable hierarchy Sleep state machine", () => {
     semantic.invokeOrganizerBatch = async (batchClaims) => {
       batches.push(batchClaims.map((current) => current.recordRef));
       return JSON.stringify({
-        answers: [{ question: "Q1", proposal: { operation: "no_change" } }],
+        answers: batchClaims.map((_, i) => ({ question: `Q${i + 1}`, proposal: { operation: "no_change" } })),
       });
     };
 
@@ -1222,11 +1223,12 @@ describe("durable hierarchy Sleep state machine", () => {
       budget: { hierarchy: hierarchyBudget, maxWorkItems: 2 },
     });
 
-    expect(batches).toEqual([["record:a"], ["record:b"]]);
+    const expected = reason === "shared Memory fences" ? [["record:a", "record:b"]] : [["record:a"], ["record:b"]];
+    expect(batches).toEqual(expected);
     expect(result).toMatchObject({
       completed: 2,
-      usage: { modelCalls: 2 },
-      diagnostics: { modelBatches: 2, modelBatchItems: 2 },
+      usage: { modelCalls: expected.length },
+      diagnostics: { modelBatches: expected.length, modelBatchItems: 2 },
     });
   });
 
