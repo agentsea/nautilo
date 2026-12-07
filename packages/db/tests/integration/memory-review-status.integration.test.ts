@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { createDirectDb } from "../../src/config/direct-database";
 import { queryMemoryReviewStatus, retryFailedMemoryReviews } from "../../src/queries/memory-review-status";
 import { sql, eq } from "drizzle-orm";
+import { MEMORY_REVIEW_OWNER_RETIRED } from "../../src/queries/memory-review";
 import { memoryReviewTurns } from "../../src/schema/memory-review";
 import { bootstrapTestDbInstance } from "../../src/testing/instance-guard";
 
@@ -190,5 +191,18 @@ test("failed and gap-separated work report and retry only independently eligible
     }
     await tx.update(memoryReviewTurns).set({ sourceIds: [6, 7] }).where(eq(memoryReviewTurns.turnId, "after-barrier-0"));
     expect((await queryMemoryReviewStatus(tx, dueInput)).current.due).toBe(0);
+
+    // Retirement closes this generation only. A later turn that reuses one of
+    // its sources stays behind the same barrier enforced by the native worker.
+    await tx.update(memoryReviewTurns).set({
+      state: "interrupted", failurePhase: "input", failureCode: "source_changed",
+      holdFingerprint: MEMORY_REVIEW_OWNER_RETIRED, retryAt: null,
+    }).where(eq(memoryReviewTurns.turnId, "failed-barrier"));
+    const retired = await queryMemoryReviewStatus(tx, { ...dueInput, includeRecovery: true });
+    expect(retired.heldTurns?.sourceChanged).toBe(0);
+    expect(retired.current.due).toBe(0);
+    expect(retired.current.blocked).toBe(1);
+    await tx.update(memoryReviewTurns).set({ sourceIds: [7] }).where(eq(memoryReviewTurns.turnId, "after-barrier-0"));
+    expect((await queryMemoryReviewStatus(tx, dueInput)).current.due).toBe(1);
   });
 });

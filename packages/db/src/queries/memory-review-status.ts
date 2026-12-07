@@ -1,7 +1,7 @@
 import { sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { memoryReviewTurns } from "../schema/memory-review";
-import { memoryReviewTerminalGapSql } from "./memory-review";
+import { MEMORY_REVIEW_OWNER_RETIRED, memoryReviewTerminalGapSql } from "./memory-review";
 import {
   memoryAdminStatusSchema, memoryRetryResponseSchema,
   MEMORY_REVIEW_AUTOMATIC_RETRY_CODES, MEMORY_REVIEW_MANUAL_RETRY_CODES,
@@ -29,10 +29,11 @@ export function buildMemoryReviewStatusQuery(input: MemoryReviewStatusInput) {
   const until = input.until.toISOString();
   return sql`
     WITH observed AS (
-      SELECT t.*, ${memoryReviewTerminalGapSql(alias(memoryReviewTurns, "t"))} AS author_deleted
+      SELECT t.*, ${memoryReviewTerminalGapSql(alias(memoryReviewTurns, "t"))} AS terminal_gap
       FROM memory_review_turns t
     ), turns AS (
-      SELECT t.*, (NOT author_deleted AND receipt_id IS NULL AND attempt_id IS NOT NULL AND state IN ('completed','interrupted')
+      SELECT t.*, ((NOT terminal_gap OR hold_fingerprint = ${MEMORY_REVIEW_OWNER_RETIRED})
+        AND receipt_id IS NULL AND attempt_id IS NOT NULL AND state IN ('completed','interrupted')
         AND (lease_until IS NULL OR lease_until <= ${now}::timestamptz)
         AND (failure_code IN ('provider_outcome_unknown','source_changed','input_too_large')
           OR (failure_code='invalid_proposal' AND retry_at IS NULL))) IS TRUE AS isolated_hold
@@ -43,6 +44,11 @@ export function buildMemoryReviewStatusQuery(input: MemoryReviewStatusInput) {
       WHERE isolated_hold
     ), segmented AS (
       SELECT t.*,
+        (NOT terminal_gap AND state IN ('completed','interrupted') AND EXISTS (
+          SELECT 1 FROM held_sources h WHERE (h.session_id,h.agent_id,h.owner_id,h.access_scope) = (t.session_id,t.agent_id,t.owner_id,t.access_scope)
+            AND (h.first_message_id,h.id) < (t.first_message_id,t.id)
+            AND EXISTS (SELECT 1 FROM jsonb_array_elements(t.source_ids) candidate(id) WHERE candidate.id = h.source_id)
+        )) AS depends_on_hold,
         count(*) FILTER (WHERE isolated_hold) OVER (
           PARTITION BY session_id, agent_id, owner_id, access_scope
           ORDER BY first_message_id, id ROWS UNBOUNDED PRECEDING
@@ -51,37 +57,32 @@ export function buildMemoryReviewStatusQuery(input: MemoryReviewStatusInput) {
     ), ranges AS (
       SELECT t.*,
         min(first_message_id) FILTER (WHERE state IN ('pending','awaiting') OR (
-          failure_code IS NOT NULL AND NOT author_deleted AND NOT isolated_hold)
-          OR (NOT author_deleted AND state IN ('completed','interrupted') AND EXISTS (
-            SELECT 1 FROM held_sources h WHERE (h.session_id,h.agent_id,h.owner_id,h.access_scope) = (t.session_id,t.agent_id,t.owner_id,t.access_scope)
-              AND (h.first_message_id,h.id) < (t.first_message_id,t.id)
-              AND EXISTS (
-                SELECT 1 FROM jsonb_array_elements(t.source_ids) candidate(id) WHERE candidate.id = h.source_id
-              ))))
+          failure_code IS NOT NULL AND NOT terminal_gap AND NOT isolated_hold)
+          OR depends_on_hold)
           OVER (PARTITION BY session_id, agent_id, owner_id, access_scope, review_segment) AS barrier,
         sum(has_human) FILTER (WHERE state = 'completed' AND failure_code IS NULL) OVER (
           PARTITION BY session_id, agent_id, owner_id, access_scope, review_segment
           ORDER BY first_message_id, id ROWS UNBOUNDED PRECEDING
         ) AS completed_position,
-        max(completed_at) FILTER (WHERE NOT author_deleted AND state IN ('completed','interrupted')) OVER (
+        max(completed_at) FILTER (WHERE NOT terminal_gap AND state IN ('completed','interrupted')) OVER (
           PARTITION BY session_id, agent_id, owner_id, access_scope, review_segment
           ORDER BY first_message_id, id ROWS UNBOUNDED PRECEDING
         ) AS prefix_completed_at
       FROM segmented t
     ), segment_scopes AS (
       SELECT session_id, agent_id, owner_id, access_scope, review_segment,
-        count(*) FILTER (WHERE NOT author_deleted AND state <> 'covered') AS pending,
+        count(*) FILTER (WHERE NOT terminal_gap AND state <> 'covered') AS pending,
         coalesce(sum(has_human) FILTER (WHERE state = 'completed' AND failure_code IS NULL
           AND (barrier IS NULL OR first_message_id < barrier)), 0) AS ready,
-        coalesce(bool_or(NOT author_deleted AND state <> 'covered' AND attempt_id IS NOT NULL AND lease_until > ${now}::timestamptz), false) AS processing,
-        bool_or(NOT author_deleted AND state <> 'covered' AND failure_code IS NOT NULL
+        coalesce(bool_or(NOT terminal_gap AND state <> 'covered' AND attempt_id IS NOT NULL AND lease_until > ${now}::timestamptz), false) AS processing,
+        bool_or(NOT terminal_gap AND state <> 'covered' AND failure_code IS NOT NULL
           AND NOT (failure_code = ANY(${sql.param(MEMORY_REVIEW_MANUAL_RETRY_CODES)}::text[]))) AS unsafe_failure,
-        bool_or(NOT author_deleted AND state <> 'covered' AND failure_code IS NOT NULL
+        bool_or(NOT terminal_gap AND state <> 'covered' AND failure_code IS NOT NULL
           AND (hold_fingerprint IS NOT NULL OR NOT (failure_code = ANY(${sql.param(MEMORY_REVIEW_AUTOMATIC_RETRY_CODES)}::text[])))) AS blocked_failure,
-        bool_or(NOT author_deleted AND state <> 'covered' AND hold_fingerprint IS NULL AND failure_code = ANY(${sql.param(MEMORY_REVIEW_MANUAL_RETRY_CODES)}::text[])) AS safe_failure,
-        bool_or(NOT author_deleted AND state IN ('completed','interrupted') AND first_message_id > barrier) AS blocked_range,
-        max(retry_at) FILTER (WHERE NOT author_deleted AND state <> 'covered' AND failure_code IS NOT NULL) AS retry_at,
-        min(prefix_completed_at) FILTER (WHERE NOT author_deleted AND state IN ('completed','interrupted')
+        bool_or(NOT terminal_gap AND state <> 'covered' AND hold_fingerprint IS NULL AND failure_code = ANY(${sql.param(MEMORY_REVIEW_MANUAL_RETRY_CODES)}::text[])) AS safe_failure,
+        bool_or(depends_on_hold OR (NOT terminal_gap AND state IN ('completed','interrupted') AND first_message_id > barrier)) AS blocked_range,
+        max(retry_at) FILTER (WHERE NOT terminal_gap AND state <> 'covered' AND failure_code IS NOT NULL) AS retry_at,
+        min(prefix_completed_at) FILTER (WHERE NOT terminal_gap AND state IN ('completed','interrupted')
           AND completed_position >= ${input.threshold}
           AND (barrier IS NULL OR first_message_id < barrier)) AS due_since,
         min(created_at) AS tracked_since,
@@ -176,7 +177,7 @@ export function buildMemoryReviewStatusQuery(input: MemoryReviewStatusInput) {
     ) ${input.includeRecovery ? sql`|| jsonb_build_object('heldTurns', (SELECT jsonb_build_object(
       'sourceChanged', count(*) FILTER (WHERE failure_code = 'source_changed'),
       'inputTooLarge', count(*) FILTER (WHERE failure_code = 'input_too_large'))
-      FROM turns WHERE isolated_hold AND hold_fingerprint IS NOT NULL))` : sql``}
+      FROM turns WHERE isolated_hold AND NOT terminal_gap AND hold_fingerprint IS NOT NULL))` : sql``}
       ${input.includeOwnerRetirement ? sql`|| jsonb_build_object('ownerRetirement', jsonb_build_object(
         'retired', (SELECT count(*) FROM memory_review_owner_retirements),
         'disabledOwnerHolds', (SELECT count(*) FROM turns t JOIN users u ON u.id=t.owner_id
