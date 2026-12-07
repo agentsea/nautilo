@@ -208,7 +208,7 @@
     {
       "kind": "root-override",
       "name": "cross-spawn",
-      "reason": "Keep process spawning on the supported patched 7.1.0 release throughout the production dependency closure."
+      "reason": "Keep process spawning on the supported patched 7.1.2 release throughout the production dependency closure."
     },
     {
       "kind": "root-override",
