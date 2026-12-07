@@ -678,6 +678,7 @@ COPY packages/lattice-crypto/LICENSE.lattice-lab \
      packages/lattice-crypto/THIRD_PARTY_NOTICES.md \
      packages/lattice-crypto/THIRD_PARTY_NOTICES.cargo.md \
      ./repo/packages/lattice-crypto/
+COPY packages/lattice-crypto/openmls-wasm/CARGO-LICENSES.md ./repo/packages/lattice-crypto/openmls-wasm/
 COPY packages/loffice             ./repo/packages/loffice
 COPY packages/logger              ./repo/packages/logger
 COPY packages/mcp-client          ./repo/packages/mcp-client

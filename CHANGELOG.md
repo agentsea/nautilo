@@ -7,6 +7,8 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Update the vendored OpenMLS WASM to use patched JSON parsing and replace a yanked Rust dependency.
+
 - Update the server’s process-spawning dependency to the patched 7.1.2 release.
 
 - Find text in HTML and Markdown reading views. Use Find or ⌘/Ctrl+F to highlight matches and move between them.

@@ -1,8 +1,22 @@
 # Rust dependency advisory review
 
-RustSec review: 2026-10-24. Expires: **2026-10-31T00:00:00Z**.
-
 Owner: Nautilo encryption maintainers
+
+## Dependency update pending security review
+
+The lock now uses `serde_json 1.0.157` for
+[RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html)
+and [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html),
+and replaces the yanked `pin-project-lite 0.2.17` with `0.2.19`.
+The historical review below expired and covers earlier lockfile and WASM bytes.
+Before release, review the new artifact and current whole-lock findings,
+including [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
+and the `pin-utils` maintenance warning. The `crypto-bigint` timing finding
+still requires an explicit disposition.
+
+## Historical review
+
+RustSec review: 2026-10-24. Expired: **2026-10-31T00:00:00Z**.
 
 Scope: `Cargo.lock` generated from the tracked OpenMLS wrapper manifest, with
 the shipped target restricted to `wasm32-unknown-unknown`.
