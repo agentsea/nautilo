@@ -846,6 +846,7 @@ export async function createProductionReflectionMemoryRuntime(
       if (wireKind === "repair" && "binding" in admitted) {
         consumedRepairs.add(admitted);
       }
+      const singleSummaryClaim = claims[0]?.singleSummaryRecovery ? claims[0] : undefined;
       const response = await createRoomSideModelInvoker({
         modelId,
         ...(admitted.humanUserId === null
@@ -866,10 +867,13 @@ export async function createProductionReflectionMemoryRuntime(
         ...(admitted.fundingSession === undefined
           ? {}
           : { fundingSession: admitted.fundingSession }),
-        assertCurrent: async () => {
-          await assertInvocationCurrent();
-          if (claims[0]?.singleSummaryRecovery) await semanticWork.assertSummaryDispatchCurrent(claims[0], dependencies);
-        },
+        assertCurrent: assertInvocationCurrent,
+        ...(singleSummaryClaim ? {
+          beforeProviderDispatch: async () => {
+            await assertInvocationCurrent();
+            await semanticWork.assertSummaryDispatchCurrent(singleSummaryClaim, dependencies);
+          },
+        } : {}),
       })(prompt, signal);
       try {
         await assertInvocationCurrent();
