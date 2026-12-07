@@ -211,7 +211,7 @@ export function createPreparedReflectionCrossRoomPartition(input: {
   readonly publicationPlan: () => CrossRoomPublicationPlan;
 }): CrossRoomOrganizerPartitionPort {
   return {
-    async augment() {
+    async augment({claim}) {
       await input.assertCurrent();
       const candidates: DurableSleepOrganizerView["candidates"][number][] = [];
       const existingParents: DurableSleepOrganizerView["existingParents"][number][] = [];
@@ -222,7 +222,7 @@ export function createPreparedReflectionCrossRoomPartition(input: {
             || record.processingGeneration !== candidate.recordProcessingGeneration) throw unavailable();
           const entry = {handle: "unused", snapshot: durableEnvelopeToRecordSnapshot(record),
             dependency: {kind: "record" as const, recordRef: candidate.recordRef}};
-          (candidate.structuralHeight > 0 ? existingParents : candidates).push(entry);
+          (candidate.structuralHeight > 0 && claim.changeReason !== "scheduled_review" ? existingParents : candidates).push(entry);
         } else {
           const memory = input.memories.get(candidate.logicalSourceRef);
           if (memory === undefined || memory.dependency.observedRevision !== String(candidate.contentRevision)) throw unavailable();
@@ -429,6 +429,7 @@ export function createProductionProtectedReflectionSemantics(input: ProductionPr
       const crossRoom = discovered === undefined ? undefined : await crossRoomStore.discover({
         embedding: discovered.discovery.queryEmbedding, invocationAudience: binding.invocationAudience, selection,
         changedRecordRef: claim.recordRef, changedPublicationBindingRef: originPublication,
+        intent: claim.changeReason === "scheduled_review" ? "promotion" : "attachment",
         authorityParentSeeds: [...selected.flatMap(value => value.kind === "authority_parent" ? [value.coordinate] : []),
           ...discovered.discovery.authorityParentTargetCoordinates].map(value => ({recordRef: value.recordRef, score: value.score}))});
       if (crossRoom !== undefined && crossRoom.status !== "available") return rejectedView;

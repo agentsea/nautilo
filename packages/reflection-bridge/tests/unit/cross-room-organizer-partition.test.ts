@@ -122,12 +122,12 @@ describe("cross-Room Organizer partition", () => {
     const partition = new OrdinaryCrossRoomOrganizerPartition({
       selection,
       store: {
-        async discover() {
+        async discover(input: {intent: string}) {
           events.push("discover");
           return {
             status: "available",
             changed: changedCoordinate,
-            candidates: [recordCandidate, memoryCandidate],
+            candidates: input.intent === "promotion" ? [recordCandidate] : [recordCandidate, memoryCandidate],
             metrics: {
               recordRowsConsidered: 1,
               memoryRowsConsidered: 1,
@@ -188,7 +188,7 @@ describe("cross-Room Organizer partition", () => {
       },
     });
 
-    const result = await partition.augment({
+    const question = {
       claim,
       changed: record("record:changed", 0),
       binding,
@@ -197,7 +197,8 @@ describe("cross-Room Organizer partition", () => {
       sameRoomParents: [],
       sameRoomPlanInputs: [],
       authorityParentSeeds: [],
-    });
+    };
+    const result = await partition.augment(question);
 
     expect(events).toEqual(["discover", "fence", "open:record", "open:memory"]);
     expect(result.status).toBe("available");
@@ -206,6 +207,10 @@ describe("cross-Room Organizer partition", () => {
       .toEqual(["record:parent"]);
     expect(result.candidates.map((entry) => entry.snapshot.recordRef))
       .toEqual(["memory:cccccccc-cccc-4ccc-8ccc-cccccccccccc"]);
+    const promotion = await partition.augment({...question, claim:{...claim,changeReason:"scheduled_review"}});
+    if (promotion.status !== "available") throw new Error("expected promotion");
+    expect(promotion.existingParents).toEqual([]);
+    expect(promotion.candidates.map(c=>c.snapshot.recordRef)).toEqual(["record:parent"]);
     const plan = codec.open(result.applicationPlanToken);
     expect(plan.inputs).toHaveLength(3);
     expect(plan.inputs[0]).toMatchObject({ role: "changed", recordRef: "record:changed" });

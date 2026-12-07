@@ -420,13 +420,18 @@ describe("prepared protected cross-Room inputs", () => {
       publicationPlan: () => {throw new Error("not yet planned");}});
     // The adapter only projects an already-authorized frozen set; it has no
     // repository, model, device or payload-opening capability of its own.
-    const augment = () => partition.augment({} as Parameters<typeof partition.augment>[0]);
+    const augment = (changeReason: "created" | "scheduled_review" = "created") =>
+      partition.augment({claim: {recordRef: record.recordRef, logicalObjectRef: record.recordRef, generation:1, changeReason}} as Parameters<typeof partition.augment>[0]);
     const view = await augment();
     expect(view.status).toBe("available");
     if (view.status !== "available") throw new Error("expected prepared view");
     expect(view.candidates).toHaveLength(0);
     expect(view.existingParents.map(value => value.snapshot.recordRef)).toEqual([record.recordRef]);
     expect(view.protectedExecutionUnavailable).toBe(0);
+    const promotion = await augment("scheduled_review");
+    if (promotion.status !== "available") throw new Error("expected promotion view");
+    expect(promotion.candidates.map(entry => entry.snapshot.recordRef)).toEqual([record.recordRef]);
+    expect(promotion.existingParents).toHaveLength(0);
     records.clear();
     expect(await augment().then(() => null, (error: unknown) => error)).toBeInstanceOf(Error);
     records.set(record.recordRef, {...record, structuralHeight: 1}); current = false;

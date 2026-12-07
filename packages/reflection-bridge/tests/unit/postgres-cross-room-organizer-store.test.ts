@@ -763,3 +763,21 @@ describe("bounded cross-Room Organizer PostgreSQL store", () => {
     });
   });
 });
+
+test("cross-Room scheduled promotion ranks mature summary peers before vector selection and never searches Memory", async () => {
+  const value = await fixture(statement => {
+    if (statement.includes("SELECT * FROM provenance_first LIMIT 2")) return [changedRow()];
+    if (statement.includes("provenance_first AS MATERIALIZED")) return [recordRow("record:peer", 0.93)];
+    if (statement.includes("scope_state AS MATERIALIZED")) return [memoryRow(0.99)];
+    if (statement.includes("graph_walk")) return [{traversal_work:1,overflowed:false,redundant_record_id:null}];
+    return [];
+  });
+  const result = await value.store.discover({...base, intent:"promotion"});
+  expect(result.status).toBe("available");
+  if (result.status !== "available") return;
+  expect(result.candidates.map(c=>c.kind)).toEqual(["record"]);
+  expect(result.metrics.memoryRowsConsidered).toBe(0);
+  const rank = value.queries.find(q=>q.statement.includes("ORDER BY score DESC"));
+  expect(rank?.statement.split("provenance_first AS MATERIALIZED")[0]).toContain("record.structural_height > 0");
+  expect(rank?.statement).toContain("record.created_at <= now()");
+});

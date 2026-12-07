@@ -296,6 +296,7 @@ implements CrossRoomOrganizerPartitionPort {
       invocationAudience: input.binding.invocationAudience,
       selection: this.ports.selection,
       changedRecordRef: input.changed.recordRef,
+      intent: input.claim.changeReason === "scheduled_review" ? "promotion" : "attachment",
       changedPublicationBindingRef: input.binding.publicationBindingRef,
       authorityParentSeeds: input.authorityParentSeeds,
     });
@@ -372,6 +373,7 @@ implements CrossRoomOrganizerPartitionPort {
       if (
         candidate.kind === "record"
         && candidate.structuralHeight > 0
+        && input.claim.changeReason !== "scheduled_review"
       ) existingParents.push(opened);
       else candidates.push(opened);
     }
