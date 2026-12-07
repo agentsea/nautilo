@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const repositoryRoot = join(import.meta.dir, "../../..");
-const auditedVersion = "7.1.0";
+const auditedVersion = "7.1.2";
 const installRoots = [
   "",
   "dev/tools/electron-debug",
