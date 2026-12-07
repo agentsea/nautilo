@@ -368,7 +368,7 @@ describe("shared Stenographer compaction", () => {
       invoke: async () => { calls++; return JSON.stringify({ content: "🪐".repeat(12_001) }); },
     });
     expect(calls).toBe(repair ? 2 : 1);
-    expect(result).toEqual({ ok: false, errorCode: "invalid_output", attempts: calls });
+    expect(result).toEqual({ ok: false, errorCode: "invalid_output", attempts: repair ? 2 : 1 });
   });
 
   test("records malformed output without requesting a second call", async () => {
