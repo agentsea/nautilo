@@ -24,6 +24,7 @@ import type {
   DurableSleepModelLaneReadiness,
   DurableSleepOrganizerViewResult,
   DurableSleepReadinessResult,
+  DurableSleepSearchReadinessResult,
   DurableSleepSemanticPort,
 } from "@nautilo/reflection/durable";
 import type { EffectiveAudienceAlternative } from "@nautilo/reflection/authority";
@@ -172,7 +173,7 @@ export interface DurableSemanticReadinessPort {
   ensureSearchProjection(
     claim: DurableSleepClaim,
     signal?: AbortSignal,
-  ): Promise<DurableSleepReadinessResult>;
+  ): Promise<DurableSleepSearchReadinessResult>;
 }
 
 export interface DurableOrganizerModelPort {
@@ -425,7 +426,7 @@ implements DurableSleepSemanticPort {
   ensureSearchProjection(
     claim: DurableSleepClaim,
     signal?: AbortSignal,
-  ): Promise<DurableSleepReadinessResult> {
+  ): Promise<DurableSleepSearchReadinessResult> {
     return this.ports.readiness.ensureSearchProjection(claim, signal);
   }
 

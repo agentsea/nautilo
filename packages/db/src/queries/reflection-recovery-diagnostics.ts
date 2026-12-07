@@ -18,6 +18,7 @@ export type ReflectionRecoveryDiagnostics = Readonly<{
   resumedFromSavedProposal: number;
   quarantinedByReason: {
     invalidSelection: number;
+    embeddingUnavailable: number;
     missingAuthority: number;
     stalePlan: number;
     unavailableSource: number;
@@ -216,6 +217,9 @@ export async function readReflectionRecoveryDiagnostics(
       eq(work.failureCode, "candidate_unavailable"),
       eq(work.failureDetail, "candidate_selection_invalid"),
     )})`.mapWith(Number),
+    embeddingUnavailable: sql<number>`count(*) filter (where ${and(
+      eq(work.stage, "search_projection"), eq(work.failureCode, "embedding_unavailable"),
+    )})`.mapWith(Number),
     missingAuthority: sql<number>`count(*) filter (where ${eq(work.failureCode, "authority_unavailable")})`.mapWith(Number),
     stalePlan: sql<number>`count(*) filter (where ${and(
       eq(work.failureCode, "publication_unavailable"),
@@ -236,6 +240,7 @@ export async function readReflectionRecoveryDiagnostics(
   }).from(work).where(eq(work.state, "quarantined"));
   const quarantinedByReason = {
     invalidSelection: diagnosticCount(reasons?.invalidSelection),
+    embeddingUnavailable: diagnosticCount(reasons?.embeddingUnavailable),
     missingAuthority: diagnosticCount(reasons?.missingAuthority),
     stalePlan: diagnosticCount(reasons?.stalePlan),
     unavailableSource: diagnosticCount(reasons?.unavailableSource),

@@ -2,6 +2,7 @@ import type {
   DurableRecordEnvelope,
   DurableSleepClaim,
   DurableSleepReadinessResult,
+  DurableSleepSearchReadinessResult,
 } from "@nautilo/reflection/durable";
 import {
   RECORD_SEARCH_POLICY_V1,
@@ -852,7 +853,7 @@ implements DurableSemanticReadinessPort {
   async ensureSearchProjection(
     claim: DurableSleepClaim,
     signal?: AbortSignal,
-  ): Promise<DurableSleepReadinessResult> {
+  ): Promise<DurableSleepSearchReadinessResult> {
     const work = await this.ports.bindings.resolveWork(claim.recordRef);
     if (work === null) return unavailable("record_unavailable");
     const eligible = await this.ports.eligibility.check({
@@ -883,6 +884,9 @@ implements DurableSemanticReadinessPort {
       plaintext: opened.record.semantic.statement,
       ...(signal === undefined ? {} : { signal }),
     });
+    if (embedded.status === "unavailable" && embedded.reason === "embedding_route_refused") {
+      return { status: "waiting_for_embedding_provider" };
+    }
     if (embedded.status !== "available") return unavailable("embedding_unavailable");
     const current = await this.ports.searchProjections.readCurrent(claim.recordRef);
     const desired: RecordSearchProjectionV1 = {

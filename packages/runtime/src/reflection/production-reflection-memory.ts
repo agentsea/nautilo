@@ -4,6 +4,9 @@ import { createHmac } from "node:crypto";
 
 import {
   embedTextWithProvenance,
+  ReflectionEmbeddingCooldown,
+  isEmbeddingRouteRefusal,
+  INVOKE_FAILURE_COOLDOWN_MS,
   markModelInvokeFailure,
   modelInvokeCooldownRemainingMs,
   type AuthoredMemorySemanticChange,
@@ -358,13 +361,15 @@ export class ReflectionModelInvocationState<T extends object> {
 }
 
 function recordEmbedding(): RecordEmbeddingPort {
+  const cooldown = new ReflectionEmbeddingCooldown(INVOKE_FAILURE_COOLDOWN_MS);
   return Object.freeze({
     async embed(input: RecordEmbeddingRequest): Promise<RecordEmbeddingResult> {
       if (input.signal?.aborted) {
         return { status: "unavailable", reason: "cancelled" };
       }
       try {
-        const value = await embedTextWithProvenance(input.plaintext, input.signal);
+        const statement = input.purpose === "record.statement_embedding";
+        const value = await embedTextWithProvenance(input.plaintext, input.signal, undefined, statement ? cooldown : undefined);
         if (value.dimensions !== 1_536) {
           return { status: "unavailable", reason: "invalid_response" };
         }
@@ -380,7 +385,10 @@ function recordEmbedding(): RecordEmbeddingPort {
             vector: canonicalizeRecordEmbeddingV1(value.vector),
           },
         };
-      } catch {
+      } catch (error) {
+        if (!input.signal?.aborted && input.purpose === "record.statement_embedding" && isEmbeddingRouteRefusal(error)) {
+          return { status: "unavailable", reason: "embedding_route_refused" };
+        }
         return {
           status: "unavailable" as const,
           reason: input.signal?.aborted ? "cancelled" : "provider_unavailable",

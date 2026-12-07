@@ -325,6 +325,8 @@ export interface DurableSleepWorkPort {
   }): Promise<void>;
 }
 
+export type DurableSleepSearchReadinessResult = DurableSleepReadinessResult | { readonly status: "waiting_for_embedding_provider" };
+
 export type DurableSleepReadinessResult =
   | { readonly status: "ready" }
   | {
@@ -523,7 +525,7 @@ export interface DurableSleepSemanticPort {
   ensureSearchProjection(
     claim: DurableSleepClaim,
     signal?: AbortSignal,
-  ): Promise<DurableSleepReadinessResult>;
+  ): Promise<DurableSleepSearchReadinessResult>;
   /** Returns only eligible same-Room Records/Memories after both projections. */
   loadOrganizerView(
     claim: DurableSleepClaim,
@@ -1987,7 +1989,7 @@ export async function runDurableHierarchySleep(input: {
       if (claim.stage === "search_projection") {
         unexpectedFailureDetail = "unexpected_search_projection_stage_failure";
         const startedAt = now();
-        let projection: DurableSleepReadinessResult;
+        let projection: DurableSleepSearchReadinessResult;
         try {
           projection = claim.changeReason === "dependency_lost"
             ? { status: "ready" }
@@ -2001,6 +2003,10 @@ export async function runDurableHierarchySleep(input: {
           if (itemAccumulator !== undefined) {
             itemAccumulator.searchProjectionElapsedMs = elapsed;
           }
+        }
+        if (projection.status === "waiting_for_embedding_provider") {
+          await pauseClaim(claim, undefined, "provider", true);
+          continue;
         }
         if (projection.status === "unavailable") {
           await deferClaim(claim, projection.failureCode, projection.failureDetail);

@@ -7,6 +7,8 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Reflection preserves record retries when the embedding service refuses its route. After restoring service, Recover all memory can resume previously quarantined search projections. The dashboard shows the affected count.
+
 - Stenographer accepts a model's numeric event sequence after checking the
   referenced event is visible and active. Extraction repair identifies the
   failed check. A newly approved Journal retry can run immediately when the

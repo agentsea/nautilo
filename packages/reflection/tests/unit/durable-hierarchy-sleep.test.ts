@@ -3342,6 +3342,20 @@ describe("automatic semantic recovery", () => {
     expect(events).not.toContain("projection");
   });
 
+  test("search provider refusal refunds the claim and leaves independent work runnable", async () => {
+    const events: string[] = [];
+    const work = workHarness([claim("record:offline", "search_projection"), claim("record:eligible", "search_projection")], events);
+    const semantic = semanticHarness(events);
+    semantic.ensureSearchProjection = async item => item.recordRef === "record:offline"
+      ? {status: "waiting_for_embedding_provider"} : {status: "ready"};
+    const pauses: Parameters<DurableSleepWorkPort["pause"]>[0][] = [];
+    work.port.pause = async input => { pauses.push(input); return {status: "accepted"}; };
+    const result = await runDurableHierarchySleep({work: work.port, semantic,
+      budget: {hierarchy: hierarchyBudget, maxWorkItems: 2}});
+    expect(result).toMatchObject({paused: 1, checkpointed: 1, deferred: 0, failures: {}});
+    expect(pauses[0]).toMatchObject({retryAfterSchedulerDelay: true, waitingReason: "provider"});
+  });
+
   test("provider outage retry time survives through the durable pause", async () => {
     const events: string[] = [];
     const work = workHarness([claim("record:outage", "organization")], events);

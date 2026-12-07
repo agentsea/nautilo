@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { fromRuntimeConfig } from "@nautilo/config";
 import { getCachedServerModelConfigRow } from "@nautilo/db";
 import {
@@ -61,6 +62,49 @@ export class EmbeddingProviderError extends Error {
     this.status = options.status ?? null;
     this.retryable = options.retryable ?? false;
   }
+}
+
+/** Server-funded Reflection statements may share a refusal, never a vector. */
+export class ReflectionEmbeddingCooldown {
+  private readonly refusals = new Map<string, {
+    until: number;
+    probing: boolean;
+    error: EmbeddingProviderError;
+  }>();
+
+  constructor(private readonly delayMs: number, private readonly now = Date.now) {}
+
+  async run<T>(route: ResolvedEmbeddingProvider, dimensions: number, invoke: () => Promise<T>): Promise<T> {
+    const key = createHash("sha256").update(JSON.stringify([
+      route.provider, route.endpoint, route.transport, route.model, dimensions, route.apiKey,
+    ])).digest("hex");
+    const now = this.now();
+    for (const [other, refusal] of this.refusals) {
+      if (other !== key && !refusal.probing && now >= refusal.until) this.refusals.delete(other);
+    }
+    const previous = this.refusals.get(key);
+    if (previous) {
+      if (previous.probing || now < previous.until) throw previous.error;
+      previous.probing = true;
+    }
+    try {
+      const result = await invoke();
+      if (previous && this.refusals.get(key) === previous) this.refusals.delete(key);
+      return result;
+    } catch (error) {
+      if (isEmbeddingRouteRefusal(error)) {
+        this.refusals.set(key, { until: this.now() + this.delayMs, probing: false, error });
+      }
+      throw error;
+    } finally {
+      if (previous) previous.probing = false;
+    }
+  }
+}
+
+export function isEmbeddingRouteRefusal(error: unknown): error is EmbeddingProviderError {
+  return error instanceof EmbeddingProviderError && error.code === "request_failed"
+    && (error.status === 401 || error.status === 402 || error.status === 403 || error.status === 429);
 }
 
 interface ResolvedEmbeddingProvider {
@@ -608,6 +652,7 @@ export async function embedTextWithProvenance(
     dimensions: number;
     disclosure?: Readonly<MemoryEmbeddingDisclosureV2>;
   }>,
+  reflectionCooldown?: ReflectionEmbeddingCooldown,
 ): Promise<EmbeddingWithProvenanceV1> {
   const configured = getEmbeddingConfig();
   const resolved = resolveEmbeddingExecution(configured.model, configured.dims);
@@ -633,11 +678,12 @@ export async function embedTextWithProvenance(
       code: "unsupported_provider", provider: resolved.provider,
     });
   }
-  const result = await embedTextsWithResolvedProvider(
+  const embed = () => embedTextsWithResolvedProvider(
     [text],
     signal,
     { resolved, dimensions: configured.dims },
   );
+  const result = reflectionCooldown ? await reflectionCooldown.run(resolved, configured.dims, embed) : await embed();
   const vector = result.embeddings[0];
   if (!vector) {
     throw new EmbeddingProviderError({

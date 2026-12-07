@@ -64,7 +64,7 @@ export function reflectionStatusRoutes(
   });
   const now = deps.now ?? (() => new Date());
 
-  app.get<{ Querystring: { recovery?: string; retired?: string; assessment?: string } }>("/api/admin/reflection-status", async (request, reply) => {
+  app.get<{ Querystring: { recovery?: string; retired?: string; assessment?: string; embeddings?: string } }>("/api/admin/reflection-status", async (request, reply) => {
     if (!(await requireServerSettingsRead(request, reply, hasCapability))) return;
     const includeRecovery = request.query.recovery === "1";
     const until = now();
@@ -82,6 +82,9 @@ export function reflectionStatusRoutes(
       // Existing clients validate a strict schema. New clients explicitly
       // advertise support for the optional historical count on the wire.
       const { retiredProviderOutcomes, assessmentReasons: _unused, ...compatibleStatus } = ordinaryStatus;
+      if (recoveryStatus?.quarantinedByReason && request.query.embeddings !== "1") {
+        delete recoveryStatus.quarantinedByReason.embeddingUnavailable;
+      }
       status = {
         ...compatibleStatus,
         ...(includeRecovery && request.query.retired === "1" && retiredProviderOutcomes !== undefined

@@ -163,6 +163,7 @@ function reflectionHealth(status: ReflectionAdminStatus): RecoverySummary {
   const ambiguous = Math.max(0, unresolved - succeededWithoutResult);
   const holds = status.quarantinedByReason;
   const sourceHolds = [
+    holds?.embeddingUnavailable ? `${holds.embeddingUnavailable.toLocaleString()} waiting for search embeddings` : null,
     holds?.invalidSelection ? `${holds.invalidSelection.toLocaleString()} with invalid source links` : null,
     holds?.missingAuthority ? `${holds.missingAuthority.toLocaleString()} missing current access evidence` : null,
     holds?.stalePlan ? `${holds.stalePlan.toLocaleString()} with outdated publication plans` : null,

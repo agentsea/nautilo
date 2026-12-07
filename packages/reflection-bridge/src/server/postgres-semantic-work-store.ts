@@ -1353,6 +1353,9 @@ export class PostgresSemanticWorkStore
           // same generation, so it remains held.
           && (
             journalLeaves.has(recordRef) || unspentAdmission || row.failure_code === "authority_unavailable"
+            || (row.stage === "search_projection" && row.failure_code === "embedding_unavailable"
+              && row.accepted_model_binding === null && row.organizer_proposal_checkpoint === null
+              && row.manual_recovery_id === null && row.lease_token === null && row.completion_outcome === null)
             || (
               row.failure_code === "publication_unavailable"
               && [

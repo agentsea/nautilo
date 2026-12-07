@@ -190,6 +190,7 @@ export const reflectionAdminStatusSchema = z.object({
     limited: z.boolean(),
   }).strict().optional(),
   quarantinedByReason: z.object({
+    embeddingUnavailable: nonNegativeInteger.optional(),
     invalidSelection: nonNegativeInteger, missingAuthority: nonNegativeInteger,
     stalePlan: nonNegativeInteger.optional(), unavailableSource: nonNegativeInteger.optional(),
     capacity: nonNegativeInteger.optional(), unknown: nonNegativeInteger.optional(),
