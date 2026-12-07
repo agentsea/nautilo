@@ -338,7 +338,7 @@ describe("migration inventory", () => {
       schema: "public",
       name: "session_messages",
     });
-    expect(inventory.currentColumns).toHaveLength(3434);
+    expect(inventory.currentColumns).toHaveLength(3435);
     expect(inventory.currentConstraints).toHaveLength(959);
     expect(inventory.currentConstraints).toContainEqual({
       locator: "public.actors#foreign_key:actors_owner_id_users_id_fk",
@@ -567,6 +567,9 @@ describe("migration inventory", () => {
       { path: "0414_journal_disabled_owner_retirement.sql", sha256: "3286149b067aecfcbb9aab0f1acea4f275ffcca453c520a5668baf0068c68eb6" },
       { path: "0415_guard_journal_disabled_owner_retirement.sql", sha256: "567aa6d85a46ec32e593b668b0327f033c09795e60733020b13b5a1d31126710" },
       { path: "0416_reflection_summary_recovery.sql", sha256: "206e7108a7759a94a699226d3dc357ff8f6dd949fa6edbc460989da336971ccb" },
+      { path: "0417_fence_owner_retirement_during_upgrade.sql", sha256: "73025f62bd28734a64431f3d64a1b664553d2e798960a7b0d145bbeac8f69eba" },
+      { path: "0418_guard_retired_memory_source_replay.sql", sha256: "eace9866f463d11d8cd0da44af626350dad694ed5cf8eebf7a4a346c847884c6" },
+      { path: "0419_journal_owner_retirement_aware_requests.sql", sha256: "66d7ddea515ce92cf68cca26908194baafcd95685f9552b42032c8dd96c89694" },
     ]);
 
     const comparison = compareSchemaAndMigrationInventory(

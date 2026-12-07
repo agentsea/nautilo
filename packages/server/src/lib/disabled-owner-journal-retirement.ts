@@ -8,6 +8,7 @@ import {
   lte,
   isNull,
   isRetryableContention,
+  markRetirementAwareJournalExtraction,
   messageDeletionReceipts,
   roomJournalBatches,
   roomJournalOwnerRetirements,
@@ -177,7 +178,8 @@ export async function retireDisabledOwnerJournalWindows(
         const commitment = digest(["disabled-owner-journal-v1", actor, windows.map((w) => w.evidence)]);
         if (confirmation !== undefined && confirmation !== commitment)
           throw new StaleOwnerRetirementPreview();
-        if (confirmation)
+        if (confirmation && windows.length > 0) {
+          await markRetirementAwareJournalExtraction(tx);
           for (const w of windows) {
             const now = new Date();
             await tx.insert(roomJournalOwnerRetirements).values({
@@ -221,6 +223,7 @@ export async function retireDisabledOwnerJournalWindows(
               })
               .where(eq(roomJournalState.roomId, w.roomId));
           }
+        }
         return { count: windows.length, commitment };
       },
       { isolationLevel: "serializable" },

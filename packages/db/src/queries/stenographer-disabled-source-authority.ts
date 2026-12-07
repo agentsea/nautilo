@@ -1,7 +1,16 @@
 import { sql, type SQL } from "drizzle-orm";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
+import type { DirectDatabase } from "../config/direct-database";
 
 type SqlReference = SQL | AnyPgColumn;
+
+/** Declare that this transaction selects extraction inputs with retirement filtering. */
+export const JOURNAL_RETIREMENT_AWARE_EXTRACTION_SQL =
+  "SELECT set_config('nautilo.journal_retirement_aware', 'v1', true)";
+
+export function markRetirementAwareJournalExtraction(tx: Pick<DirectDatabase, "execute">) {
+  return tx.execute(sql`SELECT set_config('nautilo.journal_retirement_aware', 'v1', true)`);
+}
 
 export type StenographerExtractionAuthorityLane =
   | "live"

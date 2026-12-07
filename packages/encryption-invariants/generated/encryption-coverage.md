@@ -19,7 +19,7 @@ Baseline debt blocks applicable release claims.
 
 | Surface | Observed | Classified | Reviewed debt links | Baseline debt |
 |---|---:|---:|---:|---:|
-| db | 3873 | 3279 | 126 | 767 |
+| db | 3874 | 3280 | 126 | 767 |
 | file | 20 | 4 | 2 | 14 |
 | wire | 1489 | 434 | 322 | 733 |
 | cache | 7 | 0 | 0 | 7 |
@@ -43,13 +43,13 @@ Baseline debt blocks applicable release claims.
 | schema | Objects | 252 |
 | schema | Tables | 251 |
 | schema | Views | 1 |
-| schema | Columns | 3440 |
-| migrations | Files | 417 |
-| migrations | Snapshots | 388 |
-| migrations | Tail index | 416 |
-| migrations | Tree fingerprint | `19c0f88d2d5ccaf2fcdeac54421d679f7d3aaa68fd7ac6025306487cb9adbd22` |
+| schema | Columns | 3441 |
+| migrations | Files | 420 |
+| migrations | Snapshots | 391 |
+| migrations | Tail index | 419 |
+| migrations | Tree fingerprint | `d932a1cfe9bfba084f9828adf2f6ca165e3ce1d6b7c44d45fa1b4ff048239631` |
 | migrations | Current tables | 251 |
-| migrations | Current columns | 3434 |
+| migrations | Current columns | 3435 |
 | migrations | Historical created tables | 267 |
 | migrations | Historical dropped tables | 21 |
 | database writers | Total | 1801 |
@@ -91,7 +91,7 @@ Baseline debt blocks applicable release claims.
 | protected | 275 |
 | server_encrypted | 2 |
 | server_readable | 15 |
-| bounded_metadata | 3307 |
+| bounded_metadata | 3308 |
 | public | 19 |
 | operator_secret | 55 |
 | device_local | 27 |
@@ -2208,17 +2208,18 @@ Baseline debt blocks applicable release claims.
 | `db.memory-review-model-recovery.8` | db | `public.memory_review_model_recoveries.turn_ids` | bounded_metadata | packages/runtime | not_applicable | `packages/runtime/tests/unit/memory-review-repository.test.ts`<br>`packages/runtime/tests/unit/memory-review-worker.test.ts` |
 | `db.memory-review-model-recovery.9` | db | `public.memory_review_model_recoveries.work_id` | bounded_metadata | packages/runtime | not_applicable | `packages/runtime/tests/unit/memory-review-repository.test.ts`<br>`packages/runtime/tests/unit/memory-review-worker.test.ts` |
 | `db.memory-review-model-recovery.1` | db | `public.memory_review_model_recoveries` | bounded_metadata | packages/runtime | not_applicable | `packages/runtime/tests/unit/memory-review-repository.test.ts`<br>`packages/runtime/tests/unit/memory-review-worker.test.ts` |
-| `db.manual-memory-recovery.owner-retirement.4` | db | `public.memory_review_owner_retirements.attempt_id` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
-| `db.manual-memory-recovery.owner-retirement.10` | db | `public.memory_review_owner_retirements.authorized_by` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
-| `db.manual-memory-recovery.owner-retirement.6` | db | `public.memory_review_owner_retirements.disabled_at` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
-| `db.manual-memory-recovery.owner-retirement.2` | db | `public.memory_review_owner_retirements.generation_id` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
-| `db.manual-memory-recovery.owner-retirement.5` | db | `public.memory_review_owner_retirements.owner_id` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
-| `db.manual-memory-recovery.owner-retirement.9` | db | `public.memory_review_owner_retirements.policy_version` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
-| `db.manual-memory-recovery.owner-retirement.8` | db | `public.memory_review_owner_retirements.preview_commitment` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
-| `db.manual-memory-recovery.owner-retirement.11` | db | `public.memory_review_owner_retirements.retired_at` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
-| `db.manual-memory-recovery.owner-retirement.7` | db | `public.memory_review_owner_retirements.source_commitment` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
-| `db.manual-memory-recovery.owner-retirement.3` | db | `public.memory_review_owner_retirements.turn_id` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
-| `db.manual-memory-recovery.owner-retirement.1` | db | `public.memory_review_owner_retirements` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.4` | db | `public.memory_review_owner_retirements.attempt_id` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/db/tests/integration/memory-review-status.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.10` | db | `public.memory_review_owner_retirements.authorized_by` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/db/tests/integration/memory-review-status.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.6` | db | `public.memory_review_owner_retirements.disabled_at` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/db/tests/integration/memory-review-status.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.2` | db | `public.memory_review_owner_retirements.generation_id` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/db/tests/integration/memory-review-status.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.5` | db | `public.memory_review_owner_retirements.owner_id` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/db/tests/integration/memory-review-status.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.9` | db | `public.memory_review_owner_retirements.policy_version` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/db/tests/integration/memory-review-status.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.8` | db | `public.memory_review_owner_retirements.preview_commitment` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/db/tests/integration/memory-review-status.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.11` | db | `public.memory_review_owner_retirements.retired_at` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/db/tests/integration/memory-review-status.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.12` | db | `public.memory_review_owner_retirements.retired_source_ids` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/db/tests/integration/memory-review-status.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.7` | db | `public.memory_review_owner_retirements.source_commitment` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/db/tests/integration/memory-review-status.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.3` | db | `public.memory_review_owner_retirements.turn_id` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/db/tests/integration/memory-review-status.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.1` | db | `public.memory_review_owner_retirements` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/db/tests/integration/memory-review-status.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `main.2026-09-05.landing.metadata.28` | db | `public.memory_review_receipts.actor_id` | bounded_metadata | packages/db | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-09-05-landing-security.test.ts`<br>`packages/db/tests/unit/memory-review-status.test.ts`<br>`packages/runtime/tests/unit/memory-review-repository.test.ts` |
 | `main.2026-09-05.landing.metadata.29` | db | `public.memory_review_receipts.agent_id` | bounded_metadata | packages/db | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-09-05-landing-security.test.ts`<br>`packages/db/tests/unit/memory-review-status.test.ts`<br>`packages/runtime/tests/unit/memory-review-repository.test.ts` |
 | `main.2026-09-05.landing.metadata.30` | db | `public.memory_review_receipts.code` | bounded_metadata | packages/db | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-09-05-landing-security.test.ts`<br>`packages/db/tests/unit/memory-review-status.test.ts`<br>`packages/runtime/tests/unit/memory-review-repository.test.ts` |

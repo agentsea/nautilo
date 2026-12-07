@@ -108,7 +108,7 @@ const JOURNAL_RETIREMENT_FIELDS = ["batch_id", "room_id", "rebuild_generation", 
   "authorized_by", "policy_version", "retired_at"] as const;
 const RETIREMENT_TABLE = "public.memory_review_owner_retirements";
 const RETIREMENT_FIELDS = ["generation_id", "turn_id", "attempt_id", "owner_id", "disabled_at", "source_commitment",
-  "preview_commitment", "policy_version", "authorized_by", "retired_at"] as const;
+  "preview_commitment", "policy_version", "authorized_by", "retired_at", "retired_source_ids"] as const;
 const PROOF_WAIT_FIELDS = ["waiting_proof_target", "waiting_proof_generation"] as const;
 const RUN_TABLE = "public.memory_recovery_runs";
 const RUN_FIELDS = [
@@ -362,11 +362,11 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
   }),
   ...metadataEntries({
     id: "owner-retirement", table: RETIREMENT_TABLE, fields: RETIREMENT_FIELDS, includeTable: true, owner: "packages/server",
-    readers: ["packages/server/src/lib/disabled-owner-review-retirement.ts", "packages/db/src/queries/memory-review-status.ts"],
-    writers: ["packages/server/src/lib/disabled-owner-review-retirement.ts"],
+    readers: ["packages/server/src/lib/disabled-owner-review-retirement.ts", "packages/db/src/queries/memory-review-status.ts", "packages/db/src/migrations/0418_guard_retired_memory_source_replay.sql"],
+    writers: ["packages/server/src/lib/disabled-owner-review-retirement.ts", "packages/db/src/migrations/0418_guard_retired_memory_source_replay.sql"],
     retention: "Retained as audit evidence across later account and review generation changes.",
-    tests: ["packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts"],
-    reason: "Operator and review coordinates, disablement and authorization times, policy version and SHA-256 commitments to source metadata and preview membership. Digests reveal equality.",
+    tests: ["packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts", "packages/db/tests/integration/memory-review-status.integration.test.ts"],
+    reason: "Operator and review coordinates, exact retired message IDs for replay prevention, disablement and authorization times, policy version, and SHA-256 commitments to source metadata and preview membership. Digests reveal equality.",
   }),
   ...metadataEntries({
     id: "proof-wait", table: REFLECTION_TABLE, fields: PROOF_WAIT_FIELDS, includeTable: false, owner: "packages/reflection-bridge",

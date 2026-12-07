@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { JOURNAL_RETIREMENT_AWARE_EXTRACTION_SQL } from "@nautilo/db";
 import {
   bindConversationProductCanonicalTransactionRunner,
   verifyConversationProductPostgresHandle,
@@ -46,6 +47,7 @@ class ScriptedConnection implements ConversationProductPostgresConnection {
   ): Promise<readonly Row[]> {
     this.statements.push(statement);
     this.parameters.push([...parameters]);
+    if (statement === JOURNAL_RETIREMENT_AWARE_EXTRACTION_SQL) return Promise.resolve([]);
     const result = this.#results.shift() ?? [];
     if (result instanceof Error) return Promise.reject(result);
     return Promise.resolve(result as readonly Row[]);
@@ -546,6 +548,13 @@ describe("protected Stenographer product work repository", () => {
     const leaseStatement = first.connection.statements.findIndex((statement) =>
       normalizedSql(statement).includes("set lease_token")
     );
+    expect(first.connection.statements.indexOf(JOURNAL_RETIREMENT_AWARE_EXTRACTION_SQL))
+      .toBe(leaseStatement - 1);
+    const sourceRead = first.connection.statements.findIndex(statement =>
+      normalizedSql(statement).includes("with bounded_prior"));
+    expect(normalizedSql(first.connection.statements[sourceRead] ?? ""))
+      .toContain("retirement.rebuild_generation = $5::integer");
+    expect(first.connection.parameters[sourceRead]?.at(-1)).toBe(3);
     const batchStatement = first.connection.statements.findIndex((statement) =>
       normalizedSql(statement).includes("insert into room_journal_batches")
     );
@@ -691,8 +700,10 @@ describe("protected Stenographer product work repository", () => {
     );
     expect(acknowledgement).toContain("last_processed_message_id");
     expect(acknowledgement).toContain("rebuild_generation");
-    expect(normalizedSql(postgres.connection.statements.at(-2) ?? ""))
+    expect(normalizedSql(postgres.connection.statements.at(-3) ?? ""))
       .toContain("for share of sm");
+    expect(normalizedSql(postgres.connection.statements.at(-2) ?? ""))
+      .toContain("nautilo.journal_retirement_aware");
     assertMetadataOnly(postgres.connection.statements);
 
     const changedRows = [

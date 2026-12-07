@@ -4293,6 +4293,20 @@ test("audited Journal retirement skips only an unchanged disabled-owner window a
           )
           .catch((e: unknown) => e),
       ).toBeInstanceOf(Error);
+      // The fixture nests transactions in one connection. Clear the current
+      // product marker to model the next operation from an older connection.
+      await tx.execute(sql`SELECT set_config('nautilo.journal_retirement_aware', '', true)`);
+      const oldScan = await tx.transaction(inner =>
+        inner.update(roomJournalState).set({
+          extractionScanProgress: {
+            version: 1, live: null, historical: null,
+            authorityHold: { lane: "live", sources: [{ messageId: f.messageId, sourceOwnerId: f.userId }] },
+          },
+          extractionAuthorizationWaitingSince: now,
+        }).where(eq(roomJournalState.roomId, f.roomId)),
+      ).catch((error: unknown) => error);
+      expect(oldScan).toBeInstanceOf(Error);
+      expect((oldScan as { cause?: { code?: string } }).cause?.code).toBe("55P03");
       const newInputs = await tx
         .insert(sessionMessages)
         .values(
@@ -4305,9 +4319,35 @@ test("audited Journal retirement skips only an unchanged disabled-owner window a
           })),
         )
         .returning({ id: sessionMessages.id });
+      // A worker running the rollback image can still see the old messages
+      // after restoration. Its batch reservation must roll back with its lease.
+      await tx.update(users).set({ disabledAt: null }).where(eq(users.id, f.userId));
+      const legacyLease = randomUUID();
+      const oldSkip = await tx.transaction(inner =>
+        inner.update(roomJournalState).set({
+          lastProcessedMessageId: newInputs.at(-1)!.id,
+        }).where(eq(roomJournalState.roomId, f.roomId)),
+      ).catch((error: unknown) => error);
+      expect(oldSkip).toBeInstanceOf(Error);
+      expect((oldSkip as { cause?: { code?: string } }).cause?.code).toBe("55P03");
+      const oldClaim = await tx.transaction(async (inner) => {
+        await inner.insert(roomJournalBatches).values({
+          roomId: f.roomId, fromMessageIdExclusive: f.messageId,
+          throughMessageIdInclusive: newInputs.at(-1)!.id,
+          extractorVersion: TEST_EXTRACTOR_VERSION, status: "running",
+          attemptCount: 1, startedAt: now,
+        });
+        return inner.update(roomJournalState).set({
+          leaseToken: legacyLease, leaseExpiresAt: new Date(now.valueOf() + 60_000),
+        }).where(eq(roomJournalState.roomId, f.roomId));
+      }).catch((error: unknown) => error);
+      expect(oldClaim).toBeInstanceOf(Error);
+      expect((oldClaim as { cause?: { code?: string } }).cause?.code).toBe("55P03");
+      expect(await tx.select().from(roomJournalBatches).where(eq(roomJournalBatches.roomId, f.roomId))).toEqual([batch!]);
       const claim = await tryClaimRoom(tx as unknown as Db, f.roomId, new Date(now.valueOf() + 60_000));
       expect(claim?.sourceRows.map((s) => s.id)).toEqual(newInputs.map((s) => s.id));
       expect(claim?.priorContextRows.some((s) => s.id === f.messageId)).toBe(false);
+      expect(await tx.select().from(llmUsageEvents).where(eq(llmUsageEvents.roomId, f.roomId))).toHaveLength(0);
       throw rollback;
     })
     .catch((error: unknown) => error);

@@ -35,6 +35,7 @@ import {
   sessionMessages,
   sessions,
   sql,
+  markRetirementAwareJournalExtraction,
   journalSourceOutsideOwnerRetirement,
   stenographerDisabledSourceAuthorityReady,
   type DirectDatabase,
@@ -1497,6 +1498,7 @@ export async function advanceExtractionMetadataScan(
       totalMessageCount: total, conversationalMessageCount: count,
       newestEligibleSourceAt: newest?.toISOString() ?? null,
       completedThroughMessageId: completed };
+    await markRetirementAwareJournalExtraction(tx);
     await tx.update(roomJournalState).set({
       extractionScanProgress: { ...envelope, [lane]: progress },
     }).where(eq(roomJournalState.roomId, roomId));
@@ -1537,6 +1539,7 @@ export async function tryClaimRoom(
       await tx.execute(
         sql`SELECT id FROM rooms WHERE id = ${roomId} FOR UPDATE NOWAIT`,
       );
+      await markRetirementAwareJournalExtraction(tx);
     const cursorExpression =
       lane === "live"
         ? sql`rjs.last_processed_message_id`
@@ -2123,7 +2126,10 @@ export async function tryClaimRoom(
   } catch (error) {
     if (isRetryableContention(error)) return null;
     if (error instanceof StenographerSourceRepresentationUnavailableError) {
-      await holdUnavailableExtractionSource(db, roomId, now);
+      await db.transaction(async tx => {
+        await markRetirementAwareJournalExtraction(tx);
+        await holdUnavailableExtractionSource(tx, roomId, now);
+      });
       return null;
     }
     throw error;
@@ -3219,6 +3225,7 @@ export async function failExtraction(input: {
     );
     const current = rows[0];
     if (!current) return;
+    await markRetirementAwareJournalExtraction(tx);
     const failureCount = asNumber(current.extraction_failure_count) + 1;
     const authoritySources = input.errorCode === "input_authority_unavailable"
       ? [...(input.claim.sourceRows ?? []), ...(input.claim.priorContextRows ?? [])]

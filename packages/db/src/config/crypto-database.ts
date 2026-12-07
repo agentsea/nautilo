@@ -53,14 +53,17 @@ export function resolveCryptoDatabaseConnectionString(
   return raw;
 }
 
-function withApplicationName(connectionString: string): string {
+function withRuntimeCryptoParameters(connectionString: string): string {
   const url = new URL(connectionString);
   url.searchParams.set("application_name", SHARED_CRYPTO_APP_NAME);
+  // Both the Journal worker and its device authorization routes use this pool.
+  // Mark every connection before it can see retirement-aware work requests.
+  url.searchParams.set("nautilo.journal_retirement_aware", "v1");
   return url.toString();
 }
 
 function createRuntimeCryptoDb() {
-  const sql = postgres(withApplicationName(
+  const sql = postgres(withRuntimeCryptoParameters(
     resolveCryptoDatabaseConnectionString(),
   ), {
     max: 5,

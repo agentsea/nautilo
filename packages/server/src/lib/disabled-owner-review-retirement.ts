@@ -137,7 +137,8 @@ async function sourceProof(tx: Tx, turn: Turn, restoring: boolean) {
     evidence,
     disabled: owner.disabled,
     // Keep the original source commitment comparable when a restored owner reopens.
-    // PostgreSQL preserves the microseconds of the access-change trigger here.
+    // Keep the access-change trigger's microseconds and distinguish writes from
+    // different transactions even when their timestamps coincide.
     ownerRevision: [owner.owner_updated_at, owner.owner_xmin],
   };
 }
@@ -245,6 +246,7 @@ export async function reviewDisabledOwnerRetirement(
               ownerId: turn.ownerId,
               disabledAt: new Date(disabled),
               sourceCommitment: proof.evidence,
+              retiredSourceIds: turn.sourceIds,
               previewCommitment: receiptCommitment,
               policyVersion,
               authorizedBy: operator.id,
@@ -315,10 +317,12 @@ export async function reopenRestoredOwnerReviews(
       (await sourceProof(tx, turn, true))?.evidence !== audit.sourceCommitment
     )
       continue;
+    const generationId = randomUUID();
+    await tx.execute(sql`SELECT set_config('nautilo.memory_owner_reopen_generation', ${generationId}, true)`);
     await tx
       .update(memoryReviewTurns)
       .set({
-        generationId: randomUUID(),
+        generationId,
         state: "completed",
         attemptId: null,
         failurePhase: null,

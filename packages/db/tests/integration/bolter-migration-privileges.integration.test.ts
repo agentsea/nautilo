@@ -13,7 +13,10 @@ import { fileURLToPath } from "node:url";
 import postgres from "postgres";
 import { readMigrationFiles } from "drizzle-orm/migrator";
 import { drizzle } from "drizzle-orm/postgres-js";
+import { sql as drizzleSql } from "drizzle-orm";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
+import { __resetSharedDirectCryptoDbForTests, getSharedDirectCryptoDb } from "../../src/config/crypto-database";
+import { BACKGROUND_AUTHORIZATION_COLLECTION_LIMITS } from "../../src/schema/crypto-storage";
 import { buildFullLegacyRoleRepairSql } from "../../src/utils/legacy-role-repair";
 import { buildAgentRoleGrantsSql } from "../../src/utils/agent-role-grants";
 import { migrateWithMigrationPrivilegeCompat } from "../../src/utils/migration-privilege-compat";
@@ -171,6 +174,109 @@ describe.skipIf(process.env["NAUTILO_TEST_BOLTER_MIGRATIONS"] !== "1")("packaged
   });
   test("mAgent control receipts and results survive restart without conversation rows and preserve cancellation authority", async () => {
     await verifyMagentLifecycle(port);
+  });
+
+  test("older crypto sessions keep unaffected work and cannot read or cancel retirement-aware extraction", async () => {
+    const ownerId = crypto.randomUUID();
+    const retiredRoomId = crypto.randomUUID();
+    const liveRoomId = crypto.randomUUID();
+    const rebuiltRoomId = crypto.randomUUID();
+    const retiredNamespace = crypto.randomUUID();
+    const liveNamespace = crypto.randomUUID();
+    const rebuiltNamespace = crypto.randomUUID();
+    const retiredBatch = crypto.randomUUID();
+    const retiredFutureBatch = crypto.randomUUID();
+    const liveBatch = crypto.randomUUID();
+    const rebuiltBatch = crypto.randomUUID();
+    const extractionId = crypto.randomUUID();
+    const historicalId = crypto.randomUUID();
+    const guardedRebuildId = crypto.randomUUID();
+    const compactionId = crypto.randomUUID();
+    const unaffectedId = crypto.randomUUID();
+    const newGenerationId = crypto.randomUUID();
+    const authIds = [extractionId, historicalId, guardedRebuildId, compactionId, unaffectedId, newGenerationId];
+    const domainId = crypto.randomUUID();
+    const values = [
+      [extractionId, retiredFutureBatch, retiredNamespace, "stenographer.extraction", "journal.extract"],
+      [historicalId, retiredFutureBatch, retiredNamespace, "stenographer.historical", "journal.extract"],
+      [guardedRebuildId, retiredFutureBatch, retiredNamespace, "stenographer.rebuild", "journal.rebuild"],
+      [compactionId, retiredFutureBatch, retiredNamespace, "stenographer.compaction", "journal.compact"],
+      [unaffectedId, liveBatch, liveNamespace, "stenographer.extraction", "journal.extract"],
+      [newGenerationId, rebuiltBatch, rebuiltNamespace, "stenographer.rebuild", "journal.rebuild"],
+    ].map(([request, work, namespace, kind, purpose]) => `(
+      '${request}', 2, sha256(convert_to('${request}', 'UTF8')), '${request}', '${work}', '${kind}', '${purpose}',
+      '${namespace}', '${domainId}', 'processor', 'stenographer', 1, 0, 0, 0, 0, 'awaiting_recipient', 0,
+      ${BACKGROUND_AUTHORIZATION_COLLECTION_LIMITS.maximumAttempts}, now(), now()
+    )`).join(",");
+    sql(`
+      ALTER ROLE nautilo_crypto LOGIN;
+      GRANT CONNECT ON DATABASE nautilo TO nautilo_crypto;
+      INSERT INTO users (id, name) VALUES ('${ownerId}', 'Retirement role fixture');
+      INSERT INTO namespaces (id, scope, label) VALUES
+        ('${retiredNamespace}', 'room', 'Retired sources'),
+        ('${liveNamespace}', 'room', 'Unaffected sources'),
+        ('${rebuiltNamespace}', 'room', 'New rebuild generation');
+      INSERT INTO rooms (id, owner_id, type, label, graph_thread_id, namespace_id) VALUES
+        ('${retiredRoomId}', '${ownerId}', 'private', 'Retired', '${retiredRoomId}', '${retiredNamespace}'),
+        ('${liveRoomId}', '${ownerId}', 'private', 'Live', '${liveRoomId}', '${liveNamespace}'),
+        ('${rebuiltRoomId}', '${ownerId}', 'private', 'Rebuilt', '${rebuiltRoomId}', '${rebuiltNamespace}');
+      INSERT INTO room_journal_state (room_id, last_processed_message_id, extractor_version, rebuild_generation) VALUES
+        ('${retiredRoomId}', 1, 'm241-v1', 0),
+        ('${liveRoomId}', 0, 'm241-v1', 0),
+        ('${rebuiltRoomId}', 1, 'm241-v1', 1);
+      INSERT INTO room_journal_batches (id, room_id, from_message_id_exclusive, through_message_id_inclusive, extractor_version, status) VALUES
+        ('${retiredBatch}', '${retiredRoomId}', 0, 1, 'm241-v1', 'failed'),
+        ('${retiredFutureBatch}', '${retiredRoomId}', 1, 2, 'm241-v1', 'running'),
+        ('${liveBatch}', '${liveRoomId}', 0, 1, 'm241-v1', 'running'),
+        ('${rebuiltBatch}', '${rebuiltRoomId}', 1, 2, 'm241-v1', 'running');
+      INSERT INTO room_journal_owner_retirements
+        (batch_id, room_id, rebuild_generation, from_message_id_exclusive, through_message_id_inclusive,
+         source_ids, owner_id, disabled_at, source_commitment, preview_commitment, authorized_by, policy_version) VALUES
+        ('${retiredBatch}', '${retiredRoomId}', 0, 0, 1, ARRAY[1], '${ownerId}', now(), 'fixture', 'fixture', '${ownerId}', 1),
+        ('${crypto.randomUUID()}', '${rebuiltRoomId}', 0, 0, 1, ARRAY[1], '${ownerId}', now(), 'fixture', 'fixture', '${ownerId}', 1);
+      INSERT INTO background_crypto_authorization_requests
+        (request_id, format_version, work_identity_hash, idempotency_key, work_id, work_kind, purpose, namespace_id,
+         domain_id, credential_subject_kind, processor_kind, processor_version, expected_namespace_access_revision,
+         expected_policy_revision, recipient_generation, request_revision, state, retry_count, maximum_attempts, created_at, updated_at)
+      VALUES ${values}
+    `);
+    const cryptoUrl = `postgres://nautilo_crypto:fixture@127.0.0.1:${port}/nautilo`;
+    const old = postgres(cryptoUrl, { max: 1 });
+    const previousUrl = process.env["DB_CRYPTO_CONNECTION_STRING"];
+    try {
+      const visible = await old<{ request_id: string }[]>`
+        SELECT request_id FROM background_crypto_authorization_requests WHERE request_id = ANY(${authIds})
+      `;
+      expect(visible.map(row => row.request_id).sort()).toEqual([compactionId, unaffectedId, newGenerationId].sort());
+      const oldUpdate = await old<{ request_id: string }[]>`
+        UPDATE background_crypto_authorization_requests
+        SET state = 'cancelled', terminal_reason = 'superseded', finished_at = now(), updated_at = now(),
+            request_revision = request_revision + 1
+        WHERE request_id = ANY(${authIds}) RETURNING request_id
+      `;
+      expect(oldUpdate.map(row => row.request_id).sort()).toEqual([compactionId, unaffectedId, newGenerationId].sort());
+      const denied = await old`SELECT * FROM room_journal_owner_retirements`.catch((error: unknown) => error);
+      expect(denied).toMatchObject({ code: "42501" });
+
+      process.env["DB_CRYPTO_CONNECTION_STRING"] = cryptoUrl;
+      const current = getSharedDirectCryptoDb();
+      const rows = await current.execute<{ request_id: string; capability: string; role: string }>(drizzleSql`
+        SELECT request_id, current_setting('nautilo.journal_retirement_aware', true) AS capability, session_user AS role
+        FROM background_crypto_authorization_requests WHERE request_id IN (${drizzleSql.join(authIds.map(id => drizzleSql`${id}`), drizzleSql`, `)})
+      `);
+      expect(rows.map(row => row.request_id).sort()).toEqual(authIds.sort());
+      expect(rows.every(row => row.capability === "v1" && row.role === "nautilo_crypto")).toBe(true);
+      const currentUpdate = await current.execute<{ request_id: string }>(drizzleSql`
+        UPDATE background_crypto_authorization_requests SET request_revision = request_revision + 1
+        WHERE request_id = ${extractionId} RETURNING request_id
+      `);
+      expect(currentUpdate.map(row => row.request_id)).toEqual([extractionId]);
+    } finally {
+      await old.end();
+      await __resetSharedDirectCryptoDbForTests();
+      if (previousUrl === undefined) delete process.env["DB_CRYPTO_CONNECTION_STRING"];
+      else process.env["DB_CRYPTO_CONNECTION_STRING"] = previousUrl;
+    }
   });
 
 });

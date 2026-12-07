@@ -7,11 +7,13 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
-- Administrators can separately retire verified live Journal windows for disabled source owners. The action preserves messages and billing records, records the operator and exact source range, and lets independent inputs proceed without sending the retired messages as context.
+- Administrators can separately retire verified live Journal windows for disabled source owners. Older Journal workers cannot claim extraction for an affected room, and current workers keep the retired messages out of model context.
 
 - Recover all memory can close quarantined Reflection jobs for permanently retired records after verifying the original paid receipt and checking for unfinished publication and access work.
 
-- Server operators can preview and retire eligible Memory reviews held for disabled owners. Retirement preserves the sources and records who confirmed it.
+- Server operators can confirm eligible disabled-owner Memory retirements with a preview bound to their account, the source evidence, and current access. The preview expires. Retirement preserves sources and billing history, and older writers stage later messages in a fresh review generation.
+
+- Recover all memory can retry one unfinished Reflection summary from a partly settled service batch. It reuses the current search projection and checks source access, the original charge, and the active worker lease before dispatch.
 
 - Reflection preserves record retries when the embedding service refuses its route. After restoring service, Recover all memory can resume previously quarantined search projections. The dashboard shows the affected count.
 
