@@ -299,6 +299,17 @@ describe("MemoryRecoveryCard", () => {
     expect(summary.detail).not.toContain("one fresh model attempt");
   });
 
+  test("a poll cooldown preserves healthy status only for fully indexed, settled Reflection records", () => {
+    const empty = reflectionFixture();
+    const settled = { ...empty, current: { ...empty.current, totalRecords: 15, complete: 15 },
+      projections: { availableRecords: 12, current: 12, incompatible: 0, pending: 0 } };
+    expect(summarizeReflection(settled).state).toBe("healthy");
+    expect(summarizeReflection(empty).state).toBe("waiting");
+    expect(summarizeReflection({ ...settled, current: { ...settled.current, backlog: 1, deferred: 1 } }).state).toBe("waiting");
+    expect(summarizeReflection({ ...settled, projections: { ...settled.projections, current: 11, pending: 1 } }).state).toBe("catching_up");
+    expect(summarizeReflection({ ...settled, projections: { ...settled.projections, current: 11, incompatible: 1 } }).state).toBe("needs_attention");
+  });
+
   test("resolved historical failures do not keep the recovery indicators red", () => {
     expect(summarizeStenographer({ ...stenographerFixture(), unresolvedProviderOutcomes: 0,
       recentFailures: [{ stage: "extraction", errorCode: "provider_outcome_unknown", occurredAt: receipt.observedThrough, attemptCount: 1, modelId: null }] }).state).toBe("catching_up");

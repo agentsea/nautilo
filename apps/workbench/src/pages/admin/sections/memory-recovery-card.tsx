@@ -212,7 +212,11 @@ function reflectionHealth(status: ReflectionAdminStatus): RecoverySummary {
   }
   const active = reflectionActiveWork(status);
   if (active > 0) return { state: "catching_up", detail: "Reflection or projection work is waiting, recovering, or processing automatically.", ...(recovery === undefined ? {} : { recovery }) };
-  if (status.current.totalRecords === 0 || status.scheduler.state === "cooldown") {
+  if (status.projections.incompatible > 0) {
+    return { state: "needs_attention", detail: "Some Reflection search projections use an outdated record or embedding format.", ...(recovery === undefined ? {} : { recovery }) };
+  }
+  if (status.current.totalRecords === 0 || (status.scheduler.state === "cooldown"
+    && (status.current.backlog > 0 || status.projections.availableRecords !== status.projections.current))) {
     return { state: "waiting", detail: "Healthy and waiting for eligible Stenographer work or the next scheduler poll.", ...(recovery === undefined ? {} : { recovery }) };
   }
   return { state: "healthy", detail: "Reflection records and search projections are caught up.", ...(recovery === undefined ? {} : { recovery }) };
