@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { asc, eq, inArray, moderationEffectiveHumanActorIdsSql, reflectionRecordSuccessors, rooms, sql } from "@nautilo/db";
+import { actors, and, asc, eq, inArray, moderationEffectiveHumanActorIdsSql, reflectionRecordSuccessors, rooms, sql, users } from "@nautilo/db";
 import type { DurableRecordEnvelope, SuccessorEdge } from "@nautilo/reflection/durable";
 
 import type { ColdProofObservation } from "./cold-authority-proof";
@@ -14,7 +14,11 @@ const namespacePattern = /^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3
 const namespaceOf = (binding: string) => binding.split(":")[2]?.toLowerCase();
 const absent = "absent" as const;
 
-export async function readColdProofRooms(tx: RecordProductPostgresExecutor, namespaces: readonly string[]) {
+export async function readColdProofRooms(
+  tx: RecordProductPostgresExecutor,
+  namespaces: readonly string[],
+  options?: Readonly<{ lockAudience: true }>,
+) {
   const ids = [...new Set(namespaces.filter(namespace => namespacePattern.test(namespace)))];
   const result = new Map<string, {
     handle: string;
@@ -26,7 +30,7 @@ export async function readColdProofRooms(tx: RecordProductPostgresExecutor, name
     audience: { humanRefs: string[]; includesPublicBoundary: boolean };
   }>();
   if (!ids.length) return result;
-  const rows = await executeTypedRecordProductQuery(tx, recordProductTypedDb.select({
+  const roomQuery = recordProductTypedDb.select({
     id: rooms.id, namespace: rooms.namespaceId, kind: rooms.kind,
     external: rooms.externalContext, humans: rooms.humanActorIds, revision: rooms.namespaceAccessRevision,
     effective: moderationEffectiveHumanActorIdsSql(sql`${rooms.humanActorIds}`, sql`${rooms.id}`).as("effective"),
@@ -34,7 +38,18 @@ export async function readColdProofRooms(tx: RecordProductPostgresExecutor, name
       where a.id=any(${rooms.humanActorIds}) and a.kind='user' and u.disabled_at is not null)`.as("disabled"),
     blocked: sql<boolean>`exists(select 1 from reflection_record_authority_blocks b
       where b.terminal_leaf_handle = ${rooms.namespaceId}::text)`.as("blocked"),
-  }).from(rooms).where(inArray(rooms.namespaceId, ids)).orderBy(asc(rooms.id)));
+  }).from(rooms).where(inArray(rooms.namespaceId, ids)).orderBy(asc(rooms.id));
+  const rows = await executeTypedRecordProductQuery(tx, options?.lockAudience
+    ? roomQuery.for("share", { of: rooms, noWait: true }) : roomQuery);
+  if (options?.lockAudience) {
+    const actorIds = [...new Set(rows.flatMap(row => row.human_actor_ids ?? []))];
+    if (actorIds.length > 0) {
+      await executeTypedRecordProductQuery(tx, recordProductTypedDb.select({ id: users.id }).from(users)
+        .innerJoin(actors, eq(actors.ownerId, users.id))
+        .where(and(eq(actors.kind, "user"), sql`${actors.id} = ANY(${sql.param(actorIds)}::uuid[])`))
+        .orderBy(asc(users.id)).for("share", { of: users, noWait: true }));
+    }
+  }
   const shared = new Map<string, (typeof rows)[number][]>();
   for (const row of rows) {
     const group = shared.get(row.namespace_id);

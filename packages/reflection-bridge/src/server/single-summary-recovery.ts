@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
+import { and, eq, isNull, users } from "@nautilo/db";
 import type { DurableModelExposureDependency } from "@nautilo/reflection/durable";
 import { parseMemoryOperationBinding } from "@nautilo/types";
 import {
   readFreshReflectionPaidCharge,
   type AssessmentMember,
 } from "./fresh-reflection-assessment";
-import type { RecordProductPostgresExecutor } from "./product-postgres";
+import { executeTypedRecordProductQuery, recordProductTypedDb, type RecordProductPostgresExecutor } from "./product-postgres";
 import type { ColdProofSourceReadOptions } from "./postgres-cold-proof-sources";
 
 export type SummaryRecoveryPreview = (
@@ -140,10 +141,11 @@ export async function verifySingleSummarySpend(
     charge_fingerprint: string;
     observed_through: Date | string;
     source_fingerprint: string;
+    authorized_by: string;
     current_grant: boolean;
   }>(
     `SELECT a.record_id,a.sibling_id,a.original_binding::text AS original,
-    a.usage_event_id::text,a.charge_fingerprint,a.observed_through,a.source_fingerprint,
+    a.usage_event_id::text,a.charge_fingerprint,a.observed_through,a.source_fingerprint,a.authorized_by,
     (w.manual_recovery_id=a.recovery_id AND w.generation=a.source_generation+1 AND w.manual_recovery_source_generation=a.source_generation
     AND w.manual_recovery_authorized_by=a.authorized_by AND w.manual_recovery_authorized_at=a.authorized_at
     AND w.manual_recovery_observed_through=a.observed_through AND w.manual_recovery_service_model_id=a.service_model_id
@@ -188,10 +190,15 @@ export async function verifySingleSummarySpend(
       !== row.source_fingerprint
   )
     return false;
-  if (!recheckSpent)
-    await tx.query(
-      "SELECT set_config('nautilo.verified_summary_recovery',$1,true)",
-      [recoveryId],
-    );
+  if (recheckSpent) {
+    const authorizer = await executeTypedRecordProductQuery(tx,
+      recordProductTypedDb.select({ id: users.id }).from(users)
+        .where(and(eq(users.id, row.authorized_by), isNull(users.disabledAt))).for("share"));
+    return authorizer.length === 1;
+  }
+  await tx.query(
+    "SELECT set_config('nautilo.verified_summary_recovery',$1,true)",
+    [recoveryId],
+  );
   return true;
 }

@@ -3081,6 +3081,7 @@ export async function retireDigestBoundExtractionGrant(
     eq(roomJournalBatches.roomId, claim.roomId),
   )).returning({ id: roomJournalBatches.id });
   if (restored.length !== 1) throw new Error("Extraction recovery batch changed");
+  await markRetirementAwareJournalExtraction(tx);
   const released = await tx.update(roomJournalState).set({
     leaseToken: null,
     leaseExpiresAt: null,
@@ -3149,6 +3150,7 @@ export async function retireLegacyExtractionGrantForLateReceipt(
     )).returning({ id: roomJournalBatches.id });
     if (restored.length !== 1) throw new Error("Extraction recovery batch changed");
   }
+  await markRetirementAwareJournalExtraction(tx);
   const released = await tx.update(roomJournalState).set({
     leaseToken: null,
     leaseExpiresAt: null,

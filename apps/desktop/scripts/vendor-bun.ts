@@ -17,7 +17,7 @@
  * cache record. The exact bundled license is always checked.
  *
  * Bun versioning: pinned to match the dev toolchain (`bun --version`
- * at the time this was written was 1.4.4). Kept in sync manually; a
+ * at the time this was written was 1.4.5). Kept in sync manually; a
  * future refinement is to read it from package.json#engines.bun or
  * a root-level .bun-version file.
  *
@@ -43,7 +43,7 @@ import { isBunRuntimeCached, recordBunRuntimeCache } from "./bun-vendor-cache";
 // Configuration
 // ---------------------------------------------------------------------------
 
-const BUN_VERSION = "1.4.4";
+const BUN_VERSION = "1.4.5";
 
 /**
  * Map: electron-builder arch identifier -> Bun release asset stem.
@@ -58,8 +58,8 @@ const ARCHES: Record<string, string> = {
 // Exact release archives, verified against the upstream release asset digests
 // and SHASUMS256.txt before updating this pin.
 const ARCHIVE_SHA256: Record<string, string> = {
-  "bun-darwin-aarch64": "c240d7f0ccb90c263a849fcdb09b7ee62630d921348ed6aafda86b9d577bc510",
-  "bun-darwin-x64": "50a3491f73abc2fe81673171a85762d3bc2cc1680ccecadd983de99adf77977e",
+  "bun-darwin-aarch64": "b5d6bc2e13caf14e57c89661e89efd073ff16165b41bfe43882616410609cd10",
+  "bun-darwin-x64": "a4972e778cce4b6a194d7d289f326aa61576d71d80b7a53e9da2f3739566e5fd",
 };
 
 // Repo-layout: __filename = apps/desktop/scripts/vendor-bun.ts

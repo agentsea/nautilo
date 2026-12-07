@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import {
   actors,
@@ -23,6 +23,7 @@ import {
   reflectionRecordPayloadRepresentationHeads,
   reflectionRecordPayloadRepresentations,
   type PostgresJsBridgeExecutor,
+  type PostgresJsBridgeIsolationLevel,
   type PostgresJsCanonicalTransaction,
   reflectionRecords,
   reflectionRecordPublications,
@@ -43,6 +44,7 @@ import {
   DurableSleepOrganizationUnavailableError,
   runDurableHierarchySleep,
   type DurableRecordEnvelope,
+  type DurableSleepClaim,
 } from "@nautilo/reflection/durable";
 import { RECORD_SEARCH_POLICY_V1 } from "@nautilo/reflection/search";
 import { DURABLE_SLEEP_QUARANTINE_RECOVERY_POLICY_VERSION } from "@nautilo/reflection";
@@ -57,6 +59,7 @@ import {
   readSummaryRecoveryFingerprint,
   type RecordProductPostgresRow,
   type RecordProductPostgresScalar,
+  type RecordProductPostgresExecutor,
   type SummaryRecoveryCheck,
   stenographerMessageObservationFingerprint,
   createHmacRecordSemanticCommitmentPort,
@@ -1598,8 +1601,12 @@ test.each([
   "lease expires during dispatch check",
   "lease replaced during dispatch check",
   "lease expires before final query returns",
+  "lease expires as dispatch transaction returns",
   "source edited during dispatch check",
   "source deleted during dispatch check",
+  "authorizer disabled during dispatch check",
+  "source owner disabled during dispatch check",
+  "room membership changed during dispatch check",
 ] as const)(
   "one new Reflection wire for only the unpaid replacement of a paid pair: %s",
   async (scenario) => {
@@ -1610,8 +1617,11 @@ test.each([
     };
     const { owner, operator, room, namespace, session } = sourceIds;
     const text = "Verified original source";
+    const disabledDuringDispatch = scenario === "authorizer disabled during dispatch check" ? operator
+      : scenario === "source owner disabled during dispatch check" ? owner : undefined;
+    const roomMembershipChanged = scenario === "room membership changed during dispatch check";
     const concurrentMutation = scenario === "source edited during dispatch check"
-      || scenario === "source deleted during dispatch check";
+      || scenario === "source deleted during dispatch check" || disabledDuringDispatch !== undefined || roomMembershipChanged;
     const committedMessage = concurrentMutation
       ? await db.transaction(tx => insertSingletonSummarySource(tx, sourceIds, text))
       : undefined;
@@ -1778,15 +1788,27 @@ test.each([
           })
           .returning();
         let afterFingerprint: (() => Promise<void>) | undefined;
-        let afterLiveClaimRead: (() => void) | undefined;
+        let afterClaimRead: (() => void) | undefined;
+        let afterDispatchTransaction: (() => void) | undefined;
+        let fingerprintExecutor: RecordProductPostgresExecutor | undefined;
         let finalClaimReads = 0;
         let mutateAfterDispatchSnapshot = false;
         const check: SummaryRecoveryCheck = async (tx, id, deps, sourceReadOptions) => {
+          if (sourceReadOptions?.lockSourceRows) fingerprintExecutor = tx;
           if (mutateAfterDispatchSnapshot) {
             // The final check has already read the grant in its old snapshot.
             await db.transaction(async writer => {
               await writer.execute(sql`SET LOCAL lock_timeout = '1s'`);
-              if (scenario === "source deleted during dispatch check") {
+              if (disabledDuringDispatch !== undefined) {
+                const disabled = await writer.update(users).set({ disabledAt: now })
+                  .where(eq(users.id, disabledDuringDispatch)).returning({ id: users.id });
+                expect(disabled).toEqual([{ id: disabledDuringDispatch }]);
+              } else if (roomMembershipChanged) {
+                await writer.delete(roomMembers).where(eq(roomMembers.roomId, room));
+                const updated = await writer.update(rooms).set({ humanActorIds: [] })
+                  .where(eq(rooms.id, room)).returning({ id: rooms.id });
+                expect(updated).toEqual([{ id: room }]);
+              } else if (scenario === "source deleted during dispatch check") {
                 const deleted = await writer.delete(sessionMessages).where(eq(sessionMessages.id, messageId))
                   .returning({ id: sessionMessages.id });
                 expect(deleted).toEqual([{ id: messageId }]);
@@ -1811,18 +1833,31 @@ test.each([
           return fingerprint;
         };
         const handle = await verifyRecordProductPostgresHandle({
-          query: async <Row extends RecordProductPostgresRow>(
-            statement: string,
-            parameters?: readonly RecordProductPostgresScalar[],
-          ) => {
-            const rows = await executor.query<Row>(statement, parameters);
-            if (afterFingerprint !== undefined || afterLiveClaimRead !== undefined) finalClaimReads++;
-            afterLiveClaimRead?.();
-            return rows;
+          query: executor.query.bind(executor),
+          async transaction(use, options) {
+            if (options.isolationLevel !== "repeatable read") return use(executor);
+            const run = (connection: RecordProductPostgresExecutor) => {
+              const observed: RecordProductPostgresExecutor = {
+                async query<Row extends RecordProductPostgresRow>(
+                  statement: string,
+                  parameters?: readonly RecordProductPostgresScalar[],
+                ) {
+                  const locksClaim = /for share of "reflection_record_semantic_work"/i.test(statement);
+                  if (locksClaim) {
+                    expect(fingerprintExecutor).toBe(observed);
+                    finalClaimReads++;
+                  }
+                  const rows = await connection.query<Row>(statement, parameters);
+                  if (locksClaim) afterClaimRead?.();
+                  return rows;
+                },
+              };
+              return use(observed);
+            };
+            const result = await tx.transaction(savepoint => run(createPostgresJsCanonicalBridgeExecutor(savepoint)));
+            afterDispatchTransaction?.();
+            return result;
           },
-          transaction: (use, options) => concurrentMutation && options.isolationLevel === "repeatable read"
-            ? tx.transaction(savepoint => use(createPostgresJsCanonicalBridgeExecutor(savepoint)))
-            : use(executor),
         });
         const store = new PostgresSemanticWorkStore({
           handle,
@@ -1957,6 +1992,7 @@ test.each([
           const lateLeaseChange = scenario === "lease expires during dispatch check"
             || scenario === "lease replaced during dispatch check";
           const leaseExpiresDuringFinalRead = scenario === "lease expires before final query returns";
+          const leaseExpiresOnTransactionReturn = scenario === "lease expires as dispatch transaction returns";
           const send = async () => {
             const grant = await store.consumeManualProviderAttempt([c.claim], {
               dependencies: deps,
@@ -1977,32 +2013,45 @@ test.each([
                 }
               };
             }
-            if (leaseExpiresDuringFinalRead) {
+            if (leaseExpiresDuringFinalRead || leaseExpiresOnTransactionReturn) {
               const [spent] = await row(target);
               if (!spent?.leaseExpiresAt) throw new Error("missing spent claim");
               const expiresAt = spent.leaseExpiresAt;
-              afterLiveClaimRead = () => { now = expiresAt; };
+              const expire = () => { now = expiresAt; };
+              if (leaseExpiresDuringFinalRead) afterClaimRead = expire;
+              else afterDispatchTransaction = expire;
             }
-          mutateAfterDispatchSnapshot = concurrentMutation;
+            mutateAfterDispatchSnapshot = concurrentMutation;
             await store.assertSummaryDispatchCurrent(c.claim, deps);
             calls++;
           };
-          if (scenario === "post-spend edit" || lateLeaseChange || leaseExpiresDuringFinalRead || concurrentMutation)
+          if (scenario === "post-spend edit" || lateLeaseChange || leaseExpiresDuringFinalRead
+            || leaseExpiresOnTransactionReturn || concurrentMutation)
             expect(await send().catch((error: unknown) => error))
               .toBeInstanceOf(DurableSleepOrganizationUnavailableError);
           else await send();
           await send();
           expect(calls).toBe(scenario === "success" ? 1 : 0);
-          if (lateLeaseChange || leaseExpiresDuringFinalRead) expect(finalClaimReads).toBe(1);
+          if (scenario === "success" || lateLeaseChange || leaseExpiresDuringFinalRead || leaseExpiresOnTransactionReturn)
+            expect(finalClaimReads).toBe(1);
           if (concurrentMutation) {
             expect(await store.isClaimCurrent(c.claim)).toBe(true);
-            const [changed] = await db.select({ revision: sessionMessages.editRevision })
-              .from(sessionMessages).where(eq(sessionMessages.id, messageId));
-            expect(changed?.revision).toBe(scenario === "source edited during dispatch check" ? 1 : undefined);
+            if (roomMembershipChanged) {
+              const [changed] = await db.select({ humans: rooms.humanActorIds }).from(rooms).where(eq(rooms.id, room));
+              expect(changed?.humans).toEqual([]);
+            } else if (disabledDuringDispatch !== undefined) {
+              const [disabled] = await db.select({ disabledAt: users.disabledAt })
+                .from(users).where(eq(users.id, disabledDuringDispatch));
+              expect(disabled?.disabledAt).toEqual(now);
+            } else {
+              const [changed] = await db.select({ revision: sessionMessages.editRevision })
+                .from(sessionMessages).where(eq(sessionMessages.id, messageId));
+              expect(changed?.revision).toBe(scenario === "source edited during dispatch check" ? 1 : undefined);
+            }
           }
           expect((await row(target))[0]!.manualRecoverySpentAt !== null).toBe(
             ["success", "post-spend edit"].includes(scenario) || lateLeaseChange || leaseExpiresDuringFinalRead
-              || concurrentMutation,
+              || leaseExpiresOnTransactionReturn || concurrentMutation,
           );
         }
         expect(await row(sibling)).toEqual(siblingBefore);
@@ -2029,3 +2078,111 @@ test.each([
     expect(result).toBe(rollback);
   },
 );
+
+test("singleton dispatch locks the exact lease changed by a second connection", async () => {
+  const now = new Date();
+  const recordRef = randomUUID();
+  const sibling = randomUUID();
+  const claim: DurableSleepClaim = {
+    logicalObjectRef: recordRef, recordRef, generation: 2, stage: "organization",
+    changeReason: "scheduled_review", leaseToken: randomUUID(), singleSummaryRecovery: randomUUID(),
+  };
+  const binding = {
+    version: 1, kind: "service", role: "memoryReflection", modelId: "openai:regression",
+    inputCommitment: `hmac-sha256:${randomBytes(32).toString("base64url")}`,
+  } as const;
+  const chargeEvidence = {
+    actualCostUsd: "0.000265", modelId: binding.modelId, operationId: reflectionModelOperationId(binding, "primary"),
+    provider: "openai", providerRequestId: randomUUID(), route: "openai", settledAtEpochSeconds: "1500000000",
+  };
+  const chargeFingerprint = createHash("sha256").update(JSON.stringify(Object.entries(chargeEvidence)
+    .sort(([left], [right]) => left.localeCompare(right)))).digest("hex");
+  const sourceFingerprint = "ab".repeat(32);
+  const usageEventId = randomUUID();
+  const authorizer = randomUUID();
+  const replacementToken = randomUUID();
+  const schema = "reflection_lease_test_" + randomUUID().replaceAll("-", "");
+  const connection = createPostgresJsCanonicalBridgeConnection(db);
+  const inFixture = <Result>(
+    use: (tx: PostgresJsCanonicalTransaction, executor: PostgresJsBridgeExecutor) => Promise<Result>,
+    options?: Readonly<{ isolationLevel: PostgresJsBridgeIsolationLevel }>,
+  ) => connection.transaction(async (tx, executor) => {
+    await tx.execute(sql`SET LOCAL search_path TO ${sql.identifier(schema)}, public`);
+    return use(tx, executor);
+  }, options);
+  let leaseReadConflict: unknown;
+  await db.execute(sql`CREATE SCHEMA ${sql.identifier(schema)}`);
+  try {
+    await inFixture(async tx => {
+      // The two sessions share disposable copies of the tables used by the locking query.
+      for (const table of ["users", "reflection_records", "reflection_record_semantic_work", "reflection_record_fresh_assessments"]) {
+        await tx.execute(sql`CREATE TABLE ${sql.identifier(schema)}.${sql.identifier(table)}
+          (LIKE public.${sql.identifier(table)} INCLUDING DEFAULTS)`);
+      }
+      await tx.insert(users).values({ id: authorizer, email: authorizer + "@integration.test", name: "Test operator" });
+      await tx.insert(reflectionRecords).values({
+        recordId: recordRef, lifecycle: "current", structuralHeight: 1, producerPolicyVersion: "test", processingGeneration: 1,
+      });
+      await tx.insert(reflectionRecordSemanticWork).values({
+        recordId: recordRef, state: "claimed", stage: claim.stage, changeReason: claim.changeReason,
+        dueSince: now, generation: claim.generation, claimGeneration: claim.generation,
+        leaseToken: claim.leaseToken, leaseExpiresAt: new Date(+now + 60_000),
+      });
+    });
+    const handle = await verifyRecordProductPostgresHandle({
+      query: <Row extends RecordProductPostgresRow>(statement: string, parameters?: readonly RecordProductPostgresScalar[]) =>
+        inFixture((_tx, executor) => executor.query<Row>(statement, parameters)),
+      transaction: (use, options) => inFixture((_tx, tx) => use({
+        async query<Row extends RecordProductPostgresRow>(
+          statement: string, parameters?: readonly RecordProductPostgresScalar[],
+        ): Promise<readonly Row[]> {
+          // The full fixture covers real authorization and paid history. Supply
+          // a validated grant here so both connections can share an erasable work row.
+          if (statement.includes("FROM reflection_summary_recoveries a")) {
+            const [prior] = await tx.query<{ lease_token: string }>(
+              "SELECT lease_token FROM reflection_record_semantic_work WHERE record_id = $1", [recordRef]);
+            expect(prior?.lease_token).toBe(claim.leaseToken);
+            return [{
+              record_id: recordRef, sibling_id: sibling, original: JSON.stringify(binding),
+              usage_event_id: usageEventId, charge_fingerprint: chargeFingerprint,
+              observed_through: now, source_fingerprint: sourceFingerprint, authorized_by: authorizer, current_grant: true,
+            }] as unknown as Row[];
+          }
+          if (statement.includes("FROM reflection_record_publications")) return [];
+          if (statement.includes("FROM llm_usage_events")) return [{
+            id: usageEventId, room_id: randomUUID(), safe: true,
+            operation_id: chargeEvidence.operationId, provider: chargeEvidence.provider, route: chargeEvidence.route,
+            request_id: chargeEvidence.providerRequestId, model: chargeEvidence.modelId,
+            actual_cost: chargeEvidence.actualCostUsd, settled_at: chargeEvidence.settledAtEpochSeconds,
+          }] as unknown as Row[];
+          try {
+            return await tx.query<Row>(statement, parameters);
+          } catch (error) {
+            if (/for share of "reflection_record_semantic_work"/i.test(statement)) leaseReadConflict = error;
+            throw error;
+          }
+        },
+      }), options),
+    });
+    const store = new PostgresSemanticWorkStore({
+      handle, commitments: createHmacRecordSemanticCommitmentPort(randomBytes(32)), clock: () => now,
+      summaryRecoveryCheck: async () => {
+        await inFixture(async writer => {
+          await writer.execute(sql`SET LOCAL lock_timeout = '1s'`);
+          const replaced = await writer.update(reflectionRecordSemanticWork).set({ leaseToken: replacementToken })
+            .where(and(eq(reflectionRecordSemanticWork.recordId, recordRef),
+              eq(reflectionRecordSemanticWork.leaseToken, claim.leaseToken)))
+            .returning({ leaseToken: reflectionRecordSemanticWork.leaseToken });
+          expect(replaced).toEqual([{ leaseToken: replacementToken }]);
+        });
+        return sourceFingerprint;
+      },
+    });
+    const dispatch = await store.assertSummaryDispatchCurrent(claim, []).catch((error: unknown) => error);
+    expect(dispatch).toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+    expect(leaseReadConflict).toMatchObject({ code: "40001" });
+    expect(await store.isClaimCurrent({ ...claim, leaseToken: replacementToken })).toBe(true);
+  } finally {
+    await db.execute(sql`DROP SCHEMA ${sql.identifier(schema)} CASCADE`);
+  }
+});

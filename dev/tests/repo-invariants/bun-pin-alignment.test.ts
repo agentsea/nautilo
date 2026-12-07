@@ -3,7 +3,7 @@ import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 
 const repositoryRoot = join(import.meta.dir, "../../..");
-const expectedVersion = "1.4.4";
+const expectedVersion = "1.4.5";
 
 async function read(relativePath: string): Promise<string> {
   return readFile(join(repositoryRoot, relativePath), "utf8");

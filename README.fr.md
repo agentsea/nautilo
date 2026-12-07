@@ -99,7 +99,7 @@ Pour le déploiement et la maintenance, consultez [deploy](deploy/README.md), [l
 
 ## Développer à partir du code source
 
-Le dépôt fixe **Bun 1.4.4** et **Node 24.22.1**. Installez Docker pour l’infrastructure locale PostgreSQL et Logto. La préparation de Desktop peut aussi nécessiter Rust pour son composant auxiliaire natif.
+Le dépôt fixe **Bun 1.4.5** et **Node 24.22.1**. Installez Docker pour l’infrastructure locale PostgreSQL et Logto. La préparation de Desktop peut aussi nécessiter Rust pour son composant auxiliaire natif.
 
 ```bash
 git clone https://github.com/agentsea/nautilo.git

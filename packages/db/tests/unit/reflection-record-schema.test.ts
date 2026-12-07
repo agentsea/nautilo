@@ -46,6 +46,7 @@ const EXPECTED_TABLE_NAMES = [
   "reflection_record_source_dependency_index",
   "reflection_record_semantic_work_admissions",
   "reflection_record_fresh_assessments",
+  "reflection_summary_recoveries",
   "reflection_record_source_change_repairs",
   "reflection_record_dependency_change_repairs",
   "reflection_record_semantic_work",

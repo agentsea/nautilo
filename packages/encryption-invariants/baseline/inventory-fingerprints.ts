@@ -27,12 +27,12 @@ export const SOURCE_ALARM_BASELINE = {
 // Journal recovery widens the extraction digest and failure-code constraints.
 // Reflection adds a fresh-assessment ledger, checkpoint ownership and wake indexes.
 // Migrations 0412–0413 add an immutable disabled-owner retirement audit and account transition fence.
-// Migrations 0417–0419 preserve retired source exclusions during worker upgrades.
+// Migrations 0417–0421 preserve retired source exclusions during worker upgrades and full-instance restore.
 export const MIGRATION_TREE_BASELINE = {
-  "migrations": 420,
-  "snapshots": 391,
-  "tip": 419,
-  "sha256": "d932a1cfe9bfba084f9828adf2f6ca165e3ce1d6b7c44d45fa1b4ff048239631"
+  "migrations": 422,
+  "snapshots": 393,
+  "tip": 421,
+  "sha256": "d92c79796f7ab9fb675b705e8d3c3a64db3eb309eeed12b85c3c70249c40b494"
 } as const;
 
 /**

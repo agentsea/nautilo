@@ -4330,6 +4330,29 @@ test("audited Journal retirement skips only an unchanged disabled-owner window a
       ).catch((error: unknown) => error);
       expect(oldSkip).toBeInstanceOf(Error);
       expect((oldSkip as { cause?: { code?: string } }).cause?.code).toBe("55P03");
+      const oldExpiredSkip = await tx.transaction(async inner => {
+        await inner.execute(sql`SELECT set_config('nautilo.journal_retirement_aware', 'v1', true)`);
+        await inner.update(roomJournalState).set({
+          leaseToken: randomUUID(), leaseExpiresAt: new Date(now.valueOf() - 1),
+        }).where(eq(roomJournalState.roomId, f.roomId));
+        await inner.execute(sql`SELECT set_config('nautilo.journal_retirement_aware', '', true)`);
+        await inner.update(roomJournalState).set({
+          lastProcessedMessageId: newInputs.at(-1)!.id,
+        }).where(eq(roomJournalState.roomId, f.roomId));
+      }).catch((error: unknown) => error);
+      expect(oldExpiredSkip).toBeInstanceOf(Error);
+      expect((oldExpiredSkip as { cause?: { code?: string } }).cause?.code).toBe("55P03");
+      const housekeeping = await tx.transaction(async inner => {
+        await inner.update(roomJournalState).set({ suspendedAt: now }).where(eq(roomJournalState.roomId, f.roomId));
+        const [advanced] = await inner.update(roomJournalState).set({
+          lastProcessedMessageId: newInputs.at(-1)!.id,
+        }).where(eq(roomJournalState.roomId, f.roomId)).returning({
+          cursor: roomJournalState.lastProcessedMessageId,
+        });
+        expect(advanced?.cursor).toBe(newInputs.at(-1)!.id);
+        throw rollback;
+      }).catch((error: unknown) => error);
+      expect(housekeeping).toBe(rollback);
       const oldClaim = await tx.transaction(async (inner) => {
         await inner.insert(roomJournalBatches).values({
           roomId: f.roomId, fromMessageIdExclusive: f.messageId,

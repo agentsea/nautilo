@@ -44,10 +44,10 @@ Baseline debt blocks applicable release claims.
 | schema | Tables | 251 |
 | schema | Views | 1 |
 | schema | Columns | 3441 |
-| migrations | Files | 420 |
-| migrations | Snapshots | 391 |
-| migrations | Tail index | 419 |
-| migrations | Tree fingerprint | `d932a1cfe9bfba084f9828adf2f6ca165e3ce1d6b7c44d45fa1b4ff048239631` |
+| migrations | Files | 422 |
+| migrations | Snapshots | 393 |
+| migrations | Tail index | 421 |
+| migrations | Tree fingerprint | `d92c79796f7ab9fb675b705e8d3c3a64db3eb309eeed12b85c3c70249c40b494` |
 | migrations | Current tables | 251 |
 | migrations | Current columns | 3435 |
 | migrations | Historical created tables | 267 |

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { PgDialect } from "drizzle-orm/pg-core";
 import {
+  JOURNAL_RETIREMENT_AWARE_EXTRACTION_SQL,
   roomEventRollups,
   roomEvents,
   roomJournalBatches,
@@ -37,7 +38,19 @@ function tryClaimRoom(
   lane: "live" | "historical" = "live",
   scan: { ready?: boolean; completedThroughMessageId?: number } = {},
 ) {
-  return productionTryClaimRoom(db, roomId, now, leaseMs, lane,
+  const fixture: typeof db = {
+    ...db,
+    transaction: (run, config) => db.transaction((tx) => {
+      const executor = Object.assign(Object.create(tx) as typeof tx, {
+        // This transaction marker returns no fixture data and must not consume a scripted query.
+        execute: (query: SQL) => queryText(query) === JOURNAL_RETIREMENT_AWARE_EXTRACTION_SQL
+          ? Promise.resolve([])
+          : tx.execute(query),
+      });
+      return run(executor);
+    }, config),
+  };
+  return productionTryClaimRoom(fixture, roomId, now, leaseMs, lane,
     async (_db, _roomId, _now, _lane, accepted) => ({
       ready: scan.ready ?? true,
       checkpoint: accepted === undefined ? null : {

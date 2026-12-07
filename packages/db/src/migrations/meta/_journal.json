@@ -2941,6 +2941,20 @@
       "when": 1796647295554,
       "tag": "0419_journal_owner_retirement_aware_requests",
       "breakpoints": true
+    },
+    {
+      "idx": 420,
+      "version": "7",
+      "when": 1796648042361,
+      "tag": "0420_preserve_journal_membership_during_upgrade",
+      "breakpoints": true
+    },
+    {
+      "idx": 421,
+      "version": "7",
+      "when": 1796648548101,
+      "tag": "0421_restore_memory_retirement_history",
+      "breakpoints": true
     }
   ]
 }

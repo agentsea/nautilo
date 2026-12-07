@@ -570,6 +570,8 @@ describe("migration inventory", () => {
       { path: "0417_fence_owner_retirement_during_upgrade.sql", sha256: "73025f62bd28734a64431f3d64a1b664553d2e798960a7b0d145bbeac8f69eba" },
       { path: "0418_guard_retired_memory_source_replay.sql", sha256: "eace9866f463d11d8cd0da44af626350dad694ed5cf8eebf7a4a346c847884c6" },
       { path: "0419_journal_owner_retirement_aware_requests.sql", sha256: "66d7ddea515ce92cf68cca26908194baafcd95685f9552b42032c8dd96c89694" },
+      { path: "0420_preserve_journal_membership_during_upgrade.sql", sha256: "4269433c0616ee5b3c5adabbfeb2462a9fe61197a7c313396029b2fd4fdb42bb" },
+      { path: "0421_restore_memory_retirement_history.sql", sha256: "2297122108eb32e0ff9a9267ee281459a823c053191133075a93b76aa8c19d63" },
     ]);
 
     const comparison = compareSchemaAndMigrationInventory(

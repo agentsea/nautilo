@@ -124,7 +124,8 @@ export async function readSummaryRecoveryFingerprint(
   }
   if (!sources.size || sources.size > 16384 || !rooms.size || rooms.size > 1024)
     return null;
-  const currentRooms = await readColdProofRooms(tx, [...rooms]);
+  const currentRooms = await readColdProofRooms(tx, [...rooms],
+    sourceReadOptions?.lockSourceRows ? { lockAudience: true } : undefined);
   for (const ref of rooms) {
     const room = currentRooms.get(ref);
     if (!room || room.external || !room.audience.humanRefs.length) return null;

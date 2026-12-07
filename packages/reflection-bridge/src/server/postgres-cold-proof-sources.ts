@@ -37,7 +37,7 @@ export async function readColdProofSources(
   const result: (string | null)[] = Array.from({ length: requests.length }, () => null);
   const coords = requests.map(coordinate).filter(c => c !== null);
   if (!coords.length) return result;
-  const lock = (tables: "m" | "m, e" | "p" | "e") => options?.lockSourceRows ? `FOR SHARE OF ${tables}` : "";
+  const lock = (tables: "m, u" | "m, e" | "p, u" | "e") => options?.lockSourceRows ? `FOR SHARE OF ${tables}` : "";
   const rows = await tx.query<{idx: number; stamp: string; revision: string; payload: string | null}>(`
     WITH requested AS MATERIALIZED (SELECT * FROM jsonb_to_recordset($1::text::jsonb)
       AS q(idx integer,k text,msg bigint,obj uuid,ns uuid))
@@ -46,7 +46,7 @@ export async function readColdProofSources(
       CASE WHEN $2::boolean THEN jsonb_build_array(m.id,m.edit_revision,m.content)::text END AS payload
       FROM requested q JOIN session_messages m ON m.id=q.msg JOIN sessions s ON s.id=m.session_id
       JOIN rooms r ON r.id=s.room_id AND r.namespace_id=q.ns JOIN users u ON u.id=s.owner_id AND u.disabled_at IS NULL
-      WHERE q.k='message' AND m.content IS NOT NULL ${lock("m")}
+      WHERE q.k='message' AND m.content IS NOT NULL ${lock("m, u")}
     ) messages
     UNION ALL SELECT * FROM (
     SELECT q.idx,jsonb_build_array(m.xmin::text,e.xmin::text)::text,m.content_revision::text,
@@ -60,7 +60,7 @@ export async function readColdProofSources(
       FROM requested q JOIN profiles p ON p.agent_id=q.obj
       JOIN actors a ON a.agent_id=p.agent_id AND a.owner_id=p.user_id AND a.kind='agent'
       JOIN users u ON u.id=p.user_id AND u.disabled_at IS NULL
-      WHERE q.k='profile_soul' AND p.soul_file IS NOT NULL ${lock("p")}
+      WHERE q.k='profile_soul' AND p.soul_file IS NOT NULL ${lock("p, u")}
     ) profile_sources
     UNION ALL SELECT * FROM (
     SELECT q.idx,jsonb_build_array(e.xmin::text,r.id)::text,'sequence:'||e.sequence||':status:'||e.status,

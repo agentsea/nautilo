@@ -757,6 +757,7 @@ describe("POST /api/auth/approval-reply — route→graph dispatch (M-4)", () =>
           roomId: RESUME_ROOM_ID,
           agentId: "stub-envelope-agent",
           entrypoint: "foreground.main",
+          protectedTurn: true,
           prior: fullFundingSnapshot,
         });
         expect(JSON.stringify(warningSpy.mock.calls)).not.toContain(sentinel);
