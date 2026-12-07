@@ -5,6 +5,7 @@ import { NwDoc } from "./components/nw-doc.js";
 import { NwInput } from "./components/nw-input.js";
 import { NwList } from "./components/nw-list.js";
 import { NwTabs } from "./components/nw-tabs.js";
+import { installReaderFindFrame } from "./reader-find-frame.js";
 import { installNwState } from "./state-bridge-client.js";
 
 export { NwButton, NwCard, NwCollapsible, NwDoc, NwInput, NwList, NwTabs };
@@ -26,5 +27,7 @@ for (const [name, ctor] of definitions) {
   }
 }
 
-// D121-P3 — expose window.nwState for the artifact's own JS to call.
+// Expose window.nwState for the artifact's own JS to call.
 installNwState();
+
+installReaderFindFrame();
