@@ -27,10 +27,10 @@ export const SOURCE_ALARM_BASELINE = {
 // Journal recovery widens the extraction digest and failure-code constraints.
 // Reflection adds an immutable record of each free assessment after paid result loss.
 export const MIGRATION_TREE_BASELINE = {
-  "migrations": 410,
-  "snapshots": 381,
-  "tip": 409,
-  "sha256": "0df454ad44a2157dcdbd906b094625f704edcf774b0772e77977dd41fa88ee96"
+  "migrations": 414,
+  "snapshots": 385,
+  "tip": 413,
+  "sha256": "4948848f6f539273460d18f13bcc68722891b93696925460575f068703559186"
 } as const;
 
 /**
@@ -112,12 +112,12 @@ export const MIGRATION_TREE_BASELINE = {
 // proven author deletions using two guarded turn updates. Stenographer renews
 // its active provider lease under the matching Room token.
 export const DATABASE_WRITER_BASELINE = {
-  "count": 1786,
-  "insert": 557,
-  "update": 1007,
+  "count": 1795,
+  "insert": 558,
+  "update": 1015,
   "delete": 203,
   "unresolved": 19,
-  "sha256": "7d79853e0f500f7613c825faced964714514ee3b1a15a68e1e14da12bac73c6b"
+  "sha256": "eeba4f4a0bd63f103233a5c9f08e4a7cdeba97f419e470a8336ece0a4c712c08"
 } as const;
 
 /**

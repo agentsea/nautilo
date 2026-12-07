@@ -302,6 +302,10 @@ function OperatorMemoryRecoveryCard({ operatorId }: { operatorId: string | null 
   type Read = Lane | "receipt";
   const [summaries, setSummaries] = useState<Partial<Record<Lane, RecoverySummary | null>>>({});
   const [running, setRunning] = useState(false);
+  const [ownerCounts, setOwnerCounts] = useState<MemoryAdminStatus["ownerRetirement"]>();
+  const [preview, setPreview] = useState<{count: number; commitment: string} | null>(null);
+  const [retirementBusy, setRetirementBusy] = useState(false);
+  const [retirementMessage, setRetirementMessage] = useState("");
   const [receiptKnown, setReceiptKnown] = useState(false);
   const [run, setRun] = useState<MemoryRecoveryRun | null>(null);
   const [activity, setActivity] = useState<Partial<Record<Read, { active: boolean; failures: number }>>>({});
@@ -362,6 +366,7 @@ function OperatorMemoryRecoveryCard({ operatorId }: { operatorId: string | null 
       return reflectionActiveWork(value) > 0;
     });
     void read("memory", signal => apiClient.admin.memoryStatus.get({ signal, includeRecovery: true }), value => {
+      setOwnerCounts(value.ownerRetirement);
       const completed = value.last24h.completedReviews;
       setSummaries(previous => ({ ...previous, memory: {
         ...summarizeMemory(value),
@@ -404,6 +409,24 @@ function OperatorMemoryRecoveryCard({ operatorId }: { operatorId: string | null 
       document.removeEventListener("visibilitychange", schedule);
     };
   }, [activity, canRead, running, refresh]);
+  async function reviewRetirement(confirm: boolean) {
+    if (!canManage || retirementBusy || (confirm && !preview)) return;
+    setRetirementBusy(true);
+    setRetirementMessage("");
+    try {
+      const result = await apiClient.admin.memoryRecovery.ownerRetirement(confirm ? preview!.commitment : undefined);
+      setPreview(confirm || !result.count ? null : result);
+      if (confirm) {
+        setRetirementMessage(`Retired ${result.count} Memory reviews. The source messages are preserved.`);
+        refresh();
+      } else if (!result.count) setRetirementMessage("No disabled-owner reviews are eligible for retirement.");
+    } catch {
+      setPreview(null);
+      setRetirementMessage("Retirement could not be verified. Review the eligible holds again.");
+    } finally {
+      setRetirementBusy(false);
+    }
+  }
   function refreshNow() {
     for (const controller of pendingReads.current.values()) controller.abort();
     pendingReads.current.clear();
@@ -452,6 +475,15 @@ function OperatorMemoryRecoveryCard({ operatorId }: { operatorId: string | null 
             aria-describedby="memory-recovery-cost" onClick={() => void recover()}>{running ? "Starting recovery…" : "Recover all memory"}</button> : null}
         </div>
       </div>
+      {ownerCounts && ownerCounts.retired > 0 ? <p className="mt-3 text-xs">Memory reviews retired for disabled owners: {ownerCounts.retired}.</p> : null}
+      {canManage && !!ownerCounts?.disabledOwnerHolds && !preview ? <button type="button" className={buttonClass} disabled={retirementBusy}
+        onClick={() => void reviewRetirement(false)}>Review disabled-owner holds</button> : null}
+      {canManage && preview ? <div className="mt-3 text-xs">
+        <p>{preview.count} Memory reviews are eligible for retirement. Retirement preserves the source messages and billing history and makes no model calls. If access is restored, Recover all memory can admit a fresh review after checking the sources again.</p>
+        <button className={buttonClass} disabled={retirementBusy} onClick={() => void reviewRetirement(true)}>Retire {preview.count} Memory reviews</button>
+        <button className={buttonClass} disabled={retirementBusy} onClick={() => setPreview(null)}>Cancel</button>
+      </div> : null}
+      {retirementMessage ? <p role="status" className="mt-3 text-xs">{retirementMessage}</p> : null}
       {canManage && activity.receipt !== undefined && !receiptKnown ? <p role="alert" className="mt-3 text-xs text-error">Refresh to load the last recovery request before starting another.</p> : null}
       {canManage && pendingRequest && !running ? <p role="alert" className="mt-3 text-xs text-error">The server could not confirm the request. Press Recover all memory to resume the same request.</p> : null}
       {run ? <div role="status" className="mt-3 text-xs">

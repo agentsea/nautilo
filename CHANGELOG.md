@@ -7,6 +7,8 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Server operators can preview and retire eligible Memory reviews held for disabled owners. Retirement preserves the sources and records who confirmed it.
+
 - Reflection preserves record retries when the embedding service refuses its route. After restoring service, Recover all memory can resume previously quarantined search projections. The dashboard shows the affected count.
 
 - Stenographer accepts a model's numeric event sequence after checking the

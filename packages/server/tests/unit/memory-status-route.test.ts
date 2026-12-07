@@ -18,14 +18,33 @@ function fixture() {
   const report = { requestId, observedThrough: new Date().toISOString(), stenographer: { state: "assessed" as const, queued: 1, held: 0 }, reflection: null, memory: null };
   const recovery = { latest: mock(async (includeProgress?: boolean) => includeProgress ? { ...report,
     progress: { reflection: { queued: 5, held: 1, revisiting: true } } } : report), request: mock(async (_input: { requestId: string; authorizedBy: string; now: Date }) => report) };
+  const ownerRetirement = mock(async (_id: string, commitment?: string) => ({count: 2, commitment: commitment ?? "a".repeat(64)}));
   memoryStatusRoutes(app, {
+    ownerRetirement,
     queryStatus, retryFailed, requestModelRecovery, recovery,
     getCapabilities: async (id) => id === "reader" ? ["read_server_settings"] : id === "operator" ? ["manage_server_operations"] : [],
   });
-  return { app, queryStatus, retryFailed, requestModelRecovery, recovery, report };
+  return { app, ownerRetirement, queryStatus, retryFailed, requestModelRecovery, recovery, report };
 }
 
 describe("Memory operational routes", () => {
+  test("both retirement phases require operations access and confirmation requires the exact preview token", async () => {
+    const { app, ownerRetirement } = fixture();
+    const request = {method: "POST", url: "/api/admin/memory-owner-retirement"} as const;
+    const headers = {"x-user": "operator"};
+    const commitment = "a".repeat(64);
+    try {
+      for (const payload of [{action: "preview"}, {action: "retire", commitment}]) {
+        expect((await app.inject({...request, payload})).statusCode).toBe(401);
+        expect((await app.inject({...request, payload, headers: {"x-user": "reader"}})).statusCode).toBe(403);
+      }
+      expect((await app.inject({...request, headers, payload: {action: "retire"}})).statusCode).toBe(400);
+      expect(ownerRetirement).not.toHaveBeenCalled();
+      expect((await app.inject({...request, headers, payload: {action: "preview"}})).json()).toEqual({count: 2, commitment});
+      expect((await app.inject({...request, headers, payload: {action: "retire", commitment}})).statusCode).toBe(200);
+      expect(ownerRetirement.mock.calls).toEqual([["operator",undefined],["operator",commitment]]);
+    } finally { await app.close(); }
+  });
   test("rejects unauthenticated reads and unauthorized retries before repository access", async () => {
     const { app, queryStatus, retryFailed } = fixture();
     try {

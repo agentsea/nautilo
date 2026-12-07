@@ -126,3 +126,21 @@ export const memoryReviewEffectDeliveries = pgTable("memory_review_effect_delive
     for: "all", to: pgRole("nautilo").existing(), using: sql`true`, withCheck: sql`true`,
   }),
 ]).enableRLS();
+
+/** Content-free audit of a separately confirmed retirement. The original turn and source messages are retained. */
+export const memoryReviewOwnerRetirements = pgTable("memory_review_owner_retirements", {
+  generationId: uuid("generation_id").primaryKey(),
+  turnId: uuid("turn_id").notNull(),
+  attemptId: uuid("attempt_id").notNull(),
+  ownerId: uuid("owner_id").notNull(),
+  disabledAt: timestamp("disabled_at", {withTimezone: true}).notNull(),
+  sourceCommitment: text("source_commitment").notNull(),
+  previewCommitment: text("preview_commitment").notNull(),
+  policyVersion: integer("policy_version").notNull(),
+  authorizedBy: uuid("authorized_by").notNull(),
+  retiredAt: timestamp("retired_at", {withTimezone: true}).notNull().defaultNow(),
+}, table => [
+  index("memory_review_retirement_preview").on(table.previewCommitment),
+  pgPolicy("memory_review_retirement_read", {for: "select", to: pgRole("nautilo").existing(), using: sql`true`}),
+  pgPolicy("memory_review_retirement_insert", {for: "insert", to: pgRole("nautilo").existing(), withCheck: sql`true`}),
+]).enableRLS();

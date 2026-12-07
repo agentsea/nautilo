@@ -1,6 +1,7 @@
+import { reopenRestoredOwnerReviews } from "./disabled-owner-review-retirement";
 import {
   acquireEncryptionConsumptionFence, and, asc, eq, gt, inArray, isNotNull, isNull, memoryReviewModelRecoveries,
-  getServerContextConfig, memoryReviewAuthorDeletedSql, memoryReviewReceipts, memoryReviewTurns, users, type DirectDatabase,
+  getServerContextConfig, memoryReviewTerminalGapSql, memoryReviewReceipts, memoryReviewTurns, users, type DirectDatabase,
 } from "@nautilo/db";
 import { memoryReviewOrdinaryPolicyAvailable, readMemoryReviewSourceRevisionSnapshot, selectIndependentMemoryReviewSuffix } from "@nautilo/runtime";
 import { not, notExists, sql } from "drizzle-orm";
@@ -163,7 +164,7 @@ export async function requestManualReviewRecovery(input: Readonly<{
       eq(predecessor.ownerId, memoryReviewTurns.ownerId),
       eq(predecessor.accessScope, memoryReviewTurns.accessScope),
       eq(predecessor.attemptId, memoryReviewTurns.attemptId),
-      isNull(predecessor.receiptId), not(memoryReviewAuthorDeletedSql(predecessor)),
+      isNull(predecessor.receiptId), not(memoryReviewTerminalGapSql(predecessor)),
       sql`(${predecessor.firstMessageId}, ${predecessor.id}) <
         (${memoryReviewTurns.firstMessageId}, ${memoryReviewTurns.id})`,
     ));
@@ -173,7 +174,7 @@ export async function requestManualReviewRecovery(input: Readonly<{
       eq(blockingPredecessor.agentId, memoryReviewTurns.agentId),
       eq(blockingPredecessor.ownerId, memoryReviewTurns.ownerId),
       eq(blockingPredecessor.accessScope, memoryReviewTurns.accessScope),
-      isNull(blockingPredecessor.receiptId), not(memoryReviewAuthorDeletedSql(blockingPredecessor)),
+      isNull(blockingPredecessor.receiptId), not(memoryReviewTerminalGapSql(blockingPredecessor)),
       sql`(${blockingPredecessor.firstMessageId}, ${blockingPredecessor.id}) <
         (${memoryReviewTurns.firstMessageId}, ${memoryReviewTurns.id})`,
       sql`NOT (coalesce(${blockingPredecessor.failureCode} IN ('provider_outcome_unknown','source_changed','input_too_large','invalid_proposal'), false)
@@ -194,14 +195,14 @@ export async function requestManualReviewRecovery(input: Readonly<{
       isNotNull(memoryReviewTurns.failureCode),
       isNotNull(memoryReviewTurns.attemptId),
       inArray(memoryReviewTurns.state, ["completed", "interrupted"]),
-      not(memoryReviewAuthorDeletedSql()),
+      not(memoryReviewTerminalGapSql()),
       input.page?.after ? gt(memoryReviewTurns.id, input.page.after) : undefined,
       notExists(prior),
       notExists(priorBarrier),
     )).orderBy(asc(memoryReviewTurns.id));
     const candidates = await (input.page ? heads.limit(input.page.limit) : heads);
 
-    let queued = 0;
+    let queued = input.page?.after ? 0 : await reopenRestoredOwnerReviews(tx, observedThrough);
     let held = 0;
     const lockedScopes = new Map<string, Turn[]>();
     for (const candidate of candidates) {
@@ -217,7 +218,7 @@ export async function requestManualReviewRecovery(input: Readonly<{
           eq(memoryReviewTurns.agentId, candidate.agentId),
           eq(memoryReviewTurns.ownerId, candidate.ownerId),
           eq(memoryReviewTurns.accessScope, candidate.accessScope),
-          not(memoryReviewAuthorDeletedSql()),
+          not(memoryReviewTerminalGapSql()),
           isNull(memoryReviewTurns.receiptId),
         )).orderBy(asc(memoryReviewTurns.firstMessageId), asc(memoryReviewTurns.id)).for("update");
         lockedScopes.set(candidateScope, scopeTurns);

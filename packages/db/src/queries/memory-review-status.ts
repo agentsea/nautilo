@@ -1,7 +1,7 @@
 import { sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { memoryReviewTurns } from "../schema/memory-review";
-import { memoryReviewAuthorDeletedSql } from "./memory-review";
+import { memoryReviewTerminalGapSql } from "./memory-review";
 import {
   memoryAdminStatusSchema, memoryRetryResponseSchema,
   MEMORY_REVIEW_AUTOMATIC_RETRY_CODES, MEMORY_REVIEW_MANUAL_RETRY_CODES,
@@ -17,6 +17,7 @@ export interface MemoryReviewStatusInput {
   enabled: boolean;
   threshold: number;
   includeRecovery?: boolean;
+  includeOwnerRetirement?: boolean;
   model: MemoryAdminStatus["model"];
   encryption: MemoryAdminStatus["encryption"];
 }
@@ -28,7 +29,7 @@ export function buildMemoryReviewStatusQuery(input: MemoryReviewStatusInput) {
   const until = input.until.toISOString();
   return sql`
     WITH observed AS (
-      SELECT t.*, ${memoryReviewAuthorDeletedSql(alias(memoryReviewTurns, "t"))} AS author_deleted
+      SELECT t.*, ${memoryReviewTerminalGapSql(alias(memoryReviewTurns, "t"))} AS author_deleted
       FROM memory_review_turns t
     ), turns AS (
       SELECT t.*, (NOT author_deleted AND receipt_id IS NULL AND attempt_id IS NOT NULL AND state IN ('completed','interrupted')
@@ -175,7 +176,12 @@ export function buildMemoryReviewStatusQuery(input: MemoryReviewStatusInput) {
     ) ${input.includeRecovery ? sql`|| jsonb_build_object('heldTurns', (SELECT jsonb_build_object(
       'sourceChanged', count(*) FILTER (WHERE failure_code = 'source_changed'),
       'inputTooLarge', count(*) FILTER (WHERE failure_code = 'input_too_large'))
-      FROM turns WHERE isolated_hold AND hold_fingerprint IS NOT NULL))` : sql``} AS status FROM current CROSS JOIN receipts
+      FROM turns WHERE isolated_hold AND hold_fingerprint IS NOT NULL))` : sql``}
+      ${input.includeOwnerRetirement ? sql`|| jsonb_build_object('ownerRetirement', jsonb_build_object(
+        'retired', (SELECT count(*) FROM memory_review_owner_retirements),
+        'disabledOwnerHolds', (SELECT count(*) FROM turns t JOIN users u ON u.id=t.owner_id
+          WHERE t.failure_code='authority_or_source_unavailable' AND t.failure_phase='access'
+            AND t.receipt_id IS NULL AND u.disabled_at IS NOT NULL)))` : sql``} AS status FROM current CROSS JOIN receipts
   `;
 }
 

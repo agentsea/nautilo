@@ -1,3 +1,4 @@
+import { reviewDisabledOwnerRetirement } from "./disabled-owner-review-retirement";
 import { fromRuntimeConfig } from "@nautilo/config";
 import { getProviderFromModelId, resolveMemoryReviewInputBudget } from "@nautilo/agent";
 import type { CapabilityFundingSession } from "@nautilo/agent";
@@ -194,13 +195,17 @@ export function createServerMemoryReviewRuntime(
     },
     async stop() { stopped = true; checkpointReconciler.stop(); await worker?.stop(); },
     wake() { worker?.wake(); },
-    async queryStatus(input: Pick<MemoryReviewStatusInput, "now" | "since" | "until" | "includeRecovery">) {
+    async queryStatus(input: Pick<MemoryReviewStatusInput, "now" | "since" | "until" | "includeRecovery" | "includeOwnerRetirement">) {
       const policy = await getEncryptionTransitionPolicy(getServerDirectDb());
       const mode = policy.mode === "plaintext_only" ? "ordinary" : policy.shadowBehavior;
       return queryMemoryReviewStatus(getServerDirectDb(), { ...input, enabled: await enabled(),
         threshold: fromRuntimeConfig().nautilo_nudge_threshold, model: model(),
         encryption: { mode, available: mode !== "strict" },
       });
+    },
+    async ownerRetirement(actor: string, commitment?: string) {
+      if (stopped || !await maintenanceGate.isAcceptingWork()) throw new Error("Memory maintenance in progress");
+      return reviewDisabledOwnerRetirement(getServerDirectDb(), actor, commitment);
     },
     async retryFailed() { const result = await retryFailedMemoryReviews(getServerDirectDb()); worker?.wake(); return result; },
     async requestModelRecovery(input: Parameters<PostgresMemoryReviewRepository["requestModelRecovery"]>[0]) {

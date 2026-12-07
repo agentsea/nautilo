@@ -8,10 +8,13 @@ const POST_RECOVERY_ROUTE =
 const MEMORY_STATUS_ROUTE =
   "http:request_response:GET /api/admin/memory-status";
 
+const OWNER_RETIREMENT_ROUTE = "http:request_response:POST /api/admin/memory-owner-retirement";
+
 const REVIEWED_MANUAL_RECOVERY_DTO_LOCATORS = new Set([
   GET_RECOVERY_ROUTE,
   POST_RECOVERY_ROUTE,
   MEMORY_STATUS_ROUTE,
+  OWNER_RETIREMENT_ROUTE,
   "http:request_response:GET /api/admin/reflection-status",
   "http:request_response:GET /api/admin/stenographer-status",
 ]);
@@ -43,8 +46,8 @@ export const REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS:
     observationId: "wire.http.request.response.get.api.admin.memory.status.cl6oda",
     locator: MEMORY_STATUS_ROUTE,
     structuralSignatures: [
-      "request.query:{recovery?:string}",
-      "response.body:{current:{accumulating:number;blocked:number;caughtUp:number;due:number;oldestOverdueMs?:number;processing:number;retrying:number;safelyRetryable:number};enabled:boolean;encryption:{available:boolean;mode:\"fallback\"|\"ordinary\"|\"strict\"};exitFlush:\"not_scheduled\";followUpPending:number;generatedAt:string;health:\"degraded\"|\"delayed\"|\"healthy\"|\"paused\"|\"unavailable\"|\"waiting\";heldTurns?:{inputTooLarge:number;sourceChanged:number};last24h:{completedReviews?:number;created?:number;demoted?:number;failures?:number;lastReviewDurationMs?:number;noChangeReviews?:number;promoted?:number;replaced?:number};lastAttemptAt?:string;lastSuccessfulReviewAt?:string;model:{available:boolean;id?:string;provider?:string;source:\"conductor\"|\"server\"};recentFailures:{code:\"authority_or_source_unavailable\"|\"cancelled\"|\"embedding_failed\"|\"execution_unavailable\"|\"input_too_large\"|\"invalid_proposal\"|\"iteration_exhausted\"|\"memory_unavailable\"|\"model_unavailable\"|\"provider_failed\"|\"provider_outcome_unknown\"|\"publication_uncertain\"|\"source_changed\"|\"source_or_lease_changed\"|\"storage_failed\"|\"unknown\";nextRetryAt?:string;occurredAt:string;phase:\"access\"|\"effects\"|\"input\"|\"model\"|\"publication\"|\"reconciliation\"|\"unknown\";retryable:boolean}[];trackedSince?:string;window:{since:string;until:string}}",
+      "request.query:{ownerRetirement?:string;recovery?:string}",
+      "response.body:{current:{accumulating:number;blocked:number;caughtUp:number;due:number;oldestOverdueMs?:number;processing:number;retrying:number;safelyRetryable:number};enabled:boolean;encryption:{available:boolean;mode:\"fallback\"|\"ordinary\"|\"strict\"};exitFlush:\"not_scheduled\";followUpPending:number;generatedAt:string;health:\"degraded\"|\"delayed\"|\"healthy\"|\"paused\"|\"unavailable\"|\"waiting\";heldTurns?:{inputTooLarge:number;sourceChanged:number};last24h:{completedReviews?:number;created?:number;demoted?:number;failures?:number;lastReviewDurationMs?:number;noChangeReviews?:number;promoted?:number;replaced?:number};lastAttemptAt?:string;lastSuccessfulReviewAt?:string;model:{available:boolean;id?:string;provider?:string;source:\"conductor\"|\"server\"};ownerRetirement?:{disabledOwnerHolds:number;retired:number};recentFailures:{code:\"authority_or_source_unavailable\"|\"cancelled\"|\"embedding_failed\"|\"execution_unavailable\"|\"input_too_large\"|\"invalid_proposal\"|\"iteration_exhausted\"|\"memory_unavailable\"|\"model_unavailable\"|\"provider_failed\"|\"provider_outcome_unknown\"|\"publication_uncertain\"|\"source_changed\"|\"source_or_lease_changed\"|\"storage_failed\"|\"unknown\";nextRetryAt?:string;occurredAt:string;phase:\"access\"|\"effects\"|\"input\"|\"model\"|\"publication\"|\"reconciliation\"|\"unknown\";retryable:boolean}[];trackedSince?:string;window:{since:string;until:string}}",
       "response.body:{error:string}",
     ],
     arbitraryPayloads: [],
@@ -53,8 +56,8 @@ export const REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS:
     observationId: "wire.http.request.response.get.api.admin.reflection.status.eqtoyg",
     locator: "http:request_response:GET /api/admin/reflection-status",
     structuralSignatures: [
-      "request.query:{assessment?:string;recovery?:string;retired?:string}",
-      "response.body:{assessmentReasons?:{disabledSourceOwner:number;incompleteSourceExposure:number;limited:boolean;requiresOrganizer:number;staleAfterDependencyLoss?:number};current:{backlog:number;checkpointed:number;claimed:number;complete:number;currentParentViolations:number;deferred:number;due:number;maximumAttempts:number;maximumRecoveryRound:number;oldestOverdueMs:number;quarantined:number;recoveryEligible:number;staleLeases:number;totalRecords:number};currentFailures:{attemptCount:number;cause?:\"access_unavailable\"|\"capacity\"|\"invalid_output\"|\"missing_proof\"|\"missing_source\"|\"provider_unavailable\"|\"stale_input\"|\"storage_unavailable\"|\"timeout\"|\"unknown\";errorCode:\"authority_unavailable\"|\"candidate_unavailable\"|\"embedding_unavailable\"|\"invalid_model_output\"|\"projection_unavailable\"|\"publication_unavailable\"|\"record_unavailable\"|\"retry_exhausted\"|\"unexpected_failure\";occurredAt:string;phase?:\"authority\"|\"candidate\"|\"model\"|\"organization\"|\"projection\"|\"publication\"|\"unknown\";stage:\"authority_projection\"|\"organization\"|\"search_projection\"}[];generatedAt:string;health:\"degraded\"|\"delayed\"|\"healthy\";last24h:{completedWork:number;syntheticParentsCreated:number};lastCompletedAt?:string;nextRecoveryAt?:string;projections:{availableRecords:number;current:number;incompatible:number;pending:number};protectedAuthority?:{current:{awaitingEligibleDeviceAndKeys:string;awaitingRecipient:string;readyOrRunning:string;reconciliationPending:string;retirementPending:string;terminalOrStale:string;verifiedAuthority:string};dtoVersion:1;last24h:{terminalOrStale:string;verifiedAuthority:string};scope:\"authority_maintenance_only\"};providerSucceededResultMissing?:number;quarantinedByReason?:{capacity?:number;invalidSelection:number;missingAuthority:number;stalePlan?:number;unavailableSource?:number;unknown?:number};resumedFromSavedProposal?:number;retiredProviderOutcomes?:number;scheduler:{amplification:\"normal\"|\"pressure\"|\"watch\";backlog:{oldestAgeMs:number;size:number};lastPoll?:{authorityElapsedMs:number;candidateElapsedMs:number;candidatesOpened:number;capacityOutcomes:number;claims:number;crossRoomCompletions:number;crossRoomPlans:number;databaseWork:number;deterministicNoChanges:number;elapsedMs:number;modelCalls:number;modelElapsedMs:number;modelFailures:number;noEffectiveAudience:number;protectedExecutionUnavailable:number;publicationElapsedMs:number;sameRoomCompletions:number;sameRoomPlans:number;searchProjectionElapsedMs:number;stalePlans:number;unsupportedAuthorityShapes:number};latency:{crossRoom:{candidate:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};endToEnd:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};model:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};publication:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};queue:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number}};sameRoom:{candidate:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};endToEnd:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};model:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};publication:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};queue:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number}}};nextEligiblePollAt?:string;pauseReason?:\"backlog_growth\"|\"elapsed_budget\"|\"recursive_amplification\"|\"repeated_failure\";recoveryIntervalMs:number;state:\"cooldown\"|\"disabled\"|\"pressure_paused\"|\"running\";window:{admitted:number;completed:number;created:number;polls:number}};stages:{authorityProjection:number;organization:number;searchProjection:number};unresolvedProviderOutcomes?:number;window:{since:string;until:string}}",
+      "request.query:{assessment?:string;embeddings?:string;recovery?:string;retired?:string}",
+      "response.body:{assessmentReasons?:{disabledSourceOwner:number;incompleteSourceExposure:number;limited:boolean;requiresOrganizer:number;staleAfterDependencyLoss?:number};current:{backlog:number;checkpointed:number;claimed:number;complete:number;currentParentViolations:number;deferred:number;due:number;maximumAttempts:number;maximumRecoveryRound:number;oldestOverdueMs:number;quarantined:number;recoveryEligible:number;staleLeases:number;totalRecords:number};currentFailures:{attemptCount:number;cause?:\"access_unavailable\"|\"capacity\"|\"invalid_output\"|\"missing_proof\"|\"missing_source\"|\"provider_unavailable\"|\"stale_input\"|\"storage_unavailable\"|\"timeout\"|\"unknown\";errorCode:\"authority_unavailable\"|\"candidate_unavailable\"|\"embedding_unavailable\"|\"invalid_model_output\"|\"projection_unavailable\"|\"publication_unavailable\"|\"record_unavailable\"|\"retry_exhausted\"|\"unexpected_failure\";occurredAt:string;phase?:\"authority\"|\"candidate\"|\"model\"|\"organization\"|\"projection\"|\"publication\"|\"unknown\";stage:\"authority_projection\"|\"organization\"|\"search_projection\"}[];generatedAt:string;health:\"degraded\"|\"delayed\"|\"healthy\";last24h:{completedWork:number;syntheticParentsCreated:number};lastCompletedAt?:string;nextRecoveryAt?:string;projections:{availableRecords:number;current:number;incompatible:number;pending:number};protectedAuthority?:{current:{awaitingEligibleDeviceAndKeys:string;awaitingRecipient:string;readyOrRunning:string;reconciliationPending:string;retirementPending:string;terminalOrStale:string;verifiedAuthority:string};dtoVersion:1;last24h:{terminalOrStale:string;verifiedAuthority:string};scope:\"authority_maintenance_only\"};providerSucceededResultMissing?:number;quarantinedByReason?:{capacity?:number;embeddingUnavailable?:number;invalidSelection:number;missingAuthority:number;stalePlan?:number;unavailableSource?:number;unknown?:number};resumedFromSavedProposal?:number;retiredProviderOutcomes?:number;scheduler:{amplification:\"normal\"|\"pressure\"|\"watch\";backlog:{oldestAgeMs:number;size:number};lastPoll?:{authorityElapsedMs:number;candidateElapsedMs:number;candidatesOpened:number;capacityOutcomes:number;claims:number;crossRoomCompletions:number;crossRoomPlans:number;databaseWork:number;deterministicNoChanges:number;elapsedMs:number;modelCalls:number;modelElapsedMs:number;modelFailures:number;noEffectiveAudience:number;protectedExecutionUnavailable:number;publicationElapsedMs:number;sameRoomCompletions:number;sameRoomPlans:number;searchProjectionElapsedMs:number;stalePlans:number;unsupportedAuthorityShapes:number};latency:{crossRoom:{candidate:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};endToEnd:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};model:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};publication:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};queue:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number}};sameRoom:{candidate:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};endToEnd:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};model:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};publication:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};queue:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number}}};nextEligiblePollAt?:string;pauseReason?:\"backlog_growth\"|\"elapsed_budget\"|\"recursive_amplification\"|\"repeated_failure\";recoveryIntervalMs:number;state:\"cooldown\"|\"disabled\"|\"pressure_paused\"|\"running\";window:{admitted:number;completed:number;created:number;polls:number}};stages:{authorityProjection:number;organization:number;searchProjection:number};unresolvedProviderOutcomes?:number;window:{since:string;until:string}}",
       "response.body:{error:string}",
     ],
     arbitraryPayloads: [],
@@ -65,6 +68,15 @@ export const REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS:
     structuralSignatures: [
       "request.query:{holds?:string;recovery?:string;sources?:string}",
       "response.body:{changedInputHolds?:number;compaction:{awaitingRooms:number;lastCompletedAt?:string;oldestOverdueMs:number;processingRooms:number;retryingRooms:number;staleLeases:number};current:{accumulatingRooms:number;caughtUpRooms:number;dueRooms:number;eligibleRooms:number;historicalCompletedRooms:number;historicalPendingRooms:number;oldestOverdueMs:number;processingRooms:number;rebuildingRooms:number;retryingRooms:number;staleLeases:number};disabledSourceOwnerRooms?:number;generatedAt:string;health:\"degraded\"|\"delayed\"|\"healthy\";journal:{projectedBodyCodePointsMax?:number;projectedBodyCodePointsP50?:number;projectedBodyCodePointsP95?:number};last24h:{completedExtractionBatches:number;eventsWritten:number;extractionBatchesWithErrors:number;extractionDurationP50Ms?:number;extractionDurationP95Ms?:number;retriedExtractionBatches:number;zeroEventExtractionBatches:number};recentFailures:{attemptCount:number;errorCode:\"input_authority_unavailable\"|\"input_evidence_changed\"|\"input_too_large\"|\"invalid_output\"|\"lease_lost\"|\"persistence\"|\"provider\"|\"provider_outcome_unknown\"|\"timeout\"|\"unknown\";modelId?:string;occurredAt:string;stage:\"compaction\"|\"extraction\"}[];staleAuthorizedSourceRooms?:number;unresolvedProviderOutcomes?:number;window:{since:string;until:string}}",
+      "response.body:{error:string}",
+    ],
+    arbitraryPayloads: [],
+  },
+  {
+    observationId: "wire.http.request.response.post.api.admin.memory.owner.retirement.rl8qr3",
+    locator: OWNER_RETIREMENT_ROUTE,
+    structuralSignatures: [
+      "response.body:{commitment:string;count:number}",
       "response.body:{error:string}",
     ],
     arbitraryPayloads: [],
@@ -82,6 +94,10 @@ export function reviewedManualRecoveryDtoReplacements(
   ];
 }
 
+const RETIREMENT_TABLE = "public.memory_review_owner_retirements";
+const RETIREMENT_FIELDS = ["generation_id", "turn_id", "attempt_id", "owner_id", "disabled_at", "source_commitment",
+  "preview_commitment", "policy_version", "authorized_by", "retired_at"] as const;
+const PROOF_WAIT_FIELDS = ["waiting_proof_target", "waiting_proof_generation"] as const;
 const RUN_TABLE = "public.memory_recovery_runs";
 const RUN_FIELDS = [
   "authorized_by",
@@ -130,7 +146,7 @@ const EFFECT_FIELDS = ["id", "receipt_id", "sequence", "effect_id", "claim_id", 
 const TURN_TABLE = "public.memory_review_turns";
 const TURN_FIELDS = ["hold_fingerprint", "failure_count"] as const;
 const COLD_TABLE = "public.reflection_record_cold_proof_cells";
-const COLD_FIELDS = ["root_record_id", "generation", "kind", "cell_key", "expires_at"] as const;
+const COLD_FIELDS = ["root_record_id", "generation", "kind", "cell_key", "expires_at", "proof_target_key", "proof_owner_until"] as const;
 const REFLECTION_CHECKPOINT = `${REFLECTION_TABLE}.organizer_proposal_checkpoint`;
 const REFLECTION_FIELDS = [
   "manual_recovery_authorized_at",
@@ -310,6 +326,30 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
     reason: "The receipt records one approved Record and generation, up to eight observed Record identities and terminal dispositions, the original service binding and input commitment, the settled operation and request identifiers, provider route, model, exact charge and settlement time, a current source and audience equality digest, and the new authorization coordinates. The digest can expose equality to a holder of the inputs.",
     includeTable: true,
   }),
+  ...metadataEntries({
+    id: "owner-retirement", table: RETIREMENT_TABLE, fields: RETIREMENT_FIELDS, includeTable: true, owner: "packages/server",
+    readers: ["packages/server/src/lib/disabled-owner-review-retirement.ts", "packages/db/src/queries/memory-review-status.ts"],
+    writers: ["packages/server/src/lib/disabled-owner-review-retirement.ts"],
+    retention: "Retained as audit evidence across later account and review generation changes.",
+    tests: ["packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts"],
+    reason: "Operator and review coordinates, disablement and authorization times, policy version and SHA-256 commitments to source metadata and preview membership. Digests reveal equality.",
+  }),
+  ...metadataEntries({
+    id: "proof-wait", table: REFLECTION_TABLE, fields: PROOF_WAIT_FIELDS, includeTable: false, owner: "packages/reflection-bridge",
+    readers: ["packages/reflection-bridge/src/server/postgres-semantic-work-store.ts"],
+    writers: ["packages/reflection-bridge/src/server/postgres-semantic-work-store.ts"],
+    retention: "Retained until the dependency resolves or the owning work changes generation.",
+    tests: ["packages/runtime/tests/integration/reflection-semantic-worker-liveness.integration.test.ts"],
+    reason: "The opaque proof target and generation correlate repeated work waiting for the same access check.",
+  }),
+  {
+    id: "wire.manual-memory-recovery.owner-retirement", surface: "wire", locator: OWNER_RETIREMENT_ROUTE, owner: "packages/server",
+    readers: ["packages/server/src/routes/memory-status.ts"], writers: ["packages/server/src/routes/memory-status.ts"],
+    migrationState: "not_applicable", retention: "Administrative request lifetime.",
+    testEvidence: ["packages/server/tests/unit/memory-status-route.test.ts"], classification: "bounded_metadata",
+    metadataAllowlist: ["action","commitment","count","error"],
+    plaintextReason: "An authorized operator submits a closed action and an optional SHA-256 cohort commitment. The response identifies only the cohort commitment and a count.",
+  },
   ...metadataEntries({
     id: "run",
     table: RUN_TABLE,
@@ -555,6 +595,9 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
 ];
 
 export const MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS = [
+  RETIREMENT_TABLE,
+  ...RETIREMENT_FIELDS.map(field => `${RETIREMENT_TABLE}.${field}`),
+  ...PROOF_WAIT_FIELDS.map(field => `${REFLECTION_TABLE}.${field}`),
   ASSESSMENT_TABLE,
   ...ASSESSMENT_FIELDS.map(field => `${ASSESSMENT_TABLE}.${field}`),
   RUN_TABLE,

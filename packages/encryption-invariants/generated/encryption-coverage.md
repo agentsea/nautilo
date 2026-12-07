@@ -19,9 +19,9 @@ Baseline debt blocks applicable release claims.
 
 | Surface | Observed | Classified | Reviewed debt links | Baseline debt |
 |---|---:|---:|---:|---:|
-| db | 3830 | 3236 | 126 | 767 |
+| db | 3845 | 3251 | 126 | 767 |
 | file | 20 | 4 | 2 | 14 |
-| wire | 1487 | 432 | 322 | 733 |
+| wire | 1488 | 433 | 322 | 733 |
 | cache | 7 | 0 | 0 | 7 |
 | processor | 22 | 7 | 3 | 12 |
 | log | 5 | 0 | 0 | 5 |
@@ -40,28 +40,28 @@ Baseline debt blocks applicable release claims.
 | source | Reviewed alarm exclusions | 497 |
 | source | Unmapped alarms | 0 |
 | source | Scan exclusions | 16 |
-| schema | Objects | 249 |
-| schema | Tables | 248 |
+| schema | Objects | 250 |
+| schema | Tables | 249 |
 | schema | Views | 1 |
-| schema | Columns | 3400 |
-| migrations | Files | 410 |
-| migrations | Snapshots | 381 |
-| migrations | Tail index | 409 |
-| migrations | Tree fingerprint | `0df454ad44a2157dcdbd906b094625f704edcf774b0772e77977dd41fa88ee96` |
-| migrations | Current tables | 248 |
-| migrations | Current columns | 3394 |
-| migrations | Historical created tables | 264 |
+| schema | Columns | 3414 |
+| migrations | Files | 414 |
+| migrations | Snapshots | 385 |
+| migrations | Tail index | 413 |
+| migrations | Tree fingerprint | `4948848f6f539273460d18f13bcc68722891b93696925460575f068703559186` |
+| migrations | Current tables | 249 |
+| migrations | Current columns | 3408 |
+| migrations | Historical created tables | 265 |
 | migrations | Historical dropped tables | 21 |
-| database writers | Total | 1786 |
-| database writers | Inserts | 557 |
-| database writers | Updates | 1007 |
+| database writers | Total | 1795 |
+| database writers | Inserts | 558 |
+| database writers | Updates | 1015 |
 | database writers | Deletes | 203 |
 | database writers | Unresolved SQL | 19 |
 | database writers | Raw SQL | 177 |
-| database writers | Fingerprint | `7d79853e0f500f7613c825faced964714514ee3b1a15a68e1e14da12bac73c6b` |
+| database writers | Fingerprint | `eeba4f4a0bd63f103233a5c9f08e4a7cdeba97f419e470a8336ece0a4c712c08` |
 | database writers | Audit errors | 0 |
-| DTO | Observations | 934 |
-| DTO | Declarations | 934 |
+| DTO | Observations | 935 |
+| DTO | Declarations | 935 |
 | DTO | Arbitrary payload leaves | 549 |
 | DTO | Audit errors | 0 |
 | activation | Reachable references | 0 |
@@ -91,7 +91,7 @@ Baseline debt blocks applicable release claims.
 | protected | 275 |
 | server_encrypted | 2 |
 | server_readable | 15 |
-| bounded_metadata | 3262 |
+| bounded_metadata | 3278 |
 | public | 19 |
 | operator_secret | 55 |
 | device_local | 27 |
@@ -2208,6 +2208,17 @@ Baseline debt blocks applicable release claims.
 | `db.memory-review-model-recovery.8` | db | `public.memory_review_model_recoveries.turn_ids` | bounded_metadata | packages/runtime | not_applicable | `packages/runtime/tests/unit/memory-review-repository.test.ts`<br>`packages/runtime/tests/unit/memory-review-worker.test.ts` |
 | `db.memory-review-model-recovery.9` | db | `public.memory_review_model_recoveries.work_id` | bounded_metadata | packages/runtime | not_applicable | `packages/runtime/tests/unit/memory-review-repository.test.ts`<br>`packages/runtime/tests/unit/memory-review-worker.test.ts` |
 | `db.memory-review-model-recovery.1` | db | `public.memory_review_model_recoveries` | bounded_metadata | packages/runtime | not_applicable | `packages/runtime/tests/unit/memory-review-repository.test.ts`<br>`packages/runtime/tests/unit/memory-review-worker.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.4` | db | `public.memory_review_owner_retirements.attempt_id` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.10` | db | `public.memory_review_owner_retirements.authorized_by` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.6` | db | `public.memory_review_owner_retirements.disabled_at` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.2` | db | `public.memory_review_owner_retirements.generation_id` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.5` | db | `public.memory_review_owner_retirements.owner_id` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.9` | db | `public.memory_review_owner_retirements.policy_version` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.8` | db | `public.memory_review_owner_retirements.preview_commitment` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.11` | db | `public.memory_review_owner_retirements.retired_at` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.7` | db | `public.memory_review_owner_retirements.source_commitment` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.3` | db | `public.memory_review_owner_retirements.turn_id` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.owner-retirement.1` | db | `public.memory_review_owner_retirements` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `main.2026-09-05.landing.metadata.28` | db | `public.memory_review_receipts.actor_id` | bounded_metadata | packages/db | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-09-05-landing-security.test.ts`<br>`packages/db/tests/unit/memory-review-status.test.ts`<br>`packages/runtime/tests/unit/memory-review-repository.test.ts` |
 | `main.2026-09-05.landing.metadata.29` | db | `public.memory_review_receipts.agent_id` | bounded_metadata | packages/db | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-09-05-landing-security.test.ts`<br>`packages/db/tests/unit/memory-review-status.test.ts`<br>`packages/runtime/tests/unit/memory-review-repository.test.ts` |
 | `main.2026-09-05.landing.metadata.30` | db | `public.memory_review_receipts.code` | bounded_metadata | packages/db | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-09-05-landing-security.test.ts`<br>`packages/db/tests/unit/memory-review-status.test.ts`<br>`packages/runtime/tests/unit/memory-review-repository.test.ts` |
@@ -2745,6 +2756,8 @@ Baseline debt blocks applicable release claims.
 | `db.manual-memory-recovery.cold-authority-proof.6` | db | `public.reflection_record_cold_proof_cells.expires_at` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/reflection-bridge/tests/unit/cold-authority-proof.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.manual-memory-recovery.cold-authority-proof.3` | db | `public.reflection_record_cold_proof_cells.generation` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/reflection-bridge/tests/unit/cold-authority-proof.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.manual-memory-recovery.cold-authority-proof.4` | db | `public.reflection_record_cold_proof_cells.kind` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/reflection-bridge/tests/unit/cold-authority-proof.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.cold-authority-proof.8` | db | `public.reflection_record_cold_proof_cells.proof_owner_until` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/reflection-bridge/tests/unit/cold-authority-proof.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.cold-authority-proof.7` | db | `public.reflection_record_cold_proof_cells.proof_target_key` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/reflection-bridge/tests/unit/cold-authority-proof.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.manual-memory-recovery.cold-authority-proof.2` | db | `public.reflection_record_cold_proof_cells.root_record_id` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/reflection-bridge/tests/unit/cold-authority-proof.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.manual-memory-recovery.cold-authority-proof-cell` | db | `public.reflection_record_cold_proof_cells.sealed_value` | server_encrypted | packages/reflection-bridge | ciphertext_only | `packages/reflection-bridge/tests/unit/cold-authority-proof.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.manual-memory-recovery.cold-authority-proof.1` | db | `public.reflection_record_cold_proof_cells` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/reflection-bridge/tests/unit/cold-authority-proof.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
@@ -2859,6 +2872,8 @@ Baseline debt blocks applicable release claims.
 | `db.main-2026-08-15.reflection-work-public-reflection-record-semantic-work-started-at` | db | `public.reflection_record_semantic_work.started_at` | bounded_metadata | packages/db | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-08-15-security.test.ts`<br>`packages/db/tests/unit/reflection-record-schema.test.ts`<br>`packages/encryption-invariants/tests/integration/migration-inventory.test.ts`<br>`packages/reflection-bridge/tests/unit/postgres-semantic-work-store.test.ts` |
 | `db.main-2026-08-15.reflection-work-public-reflection-record-semantic-work-state` | db | `public.reflection_record_semantic_work.state` | bounded_metadata | packages/db | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-08-15-security.test.ts`<br>`packages/db/tests/unit/reflection-record-schema.test.ts`<br>`packages/encryption-invariants/tests/integration/migration-inventory.test.ts`<br>`packages/reflection-bridge/tests/unit/postgres-semantic-work-store.test.ts` |
 | `db.main-2026-08-15.reflection-work-public-reflection-record-semantic-work-updated-at` | db | `public.reflection_record_semantic_work.updated_at` | bounded_metadata | packages/db | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-08-15-security.test.ts`<br>`packages/db/tests/unit/reflection-record-schema.test.ts`<br>`packages/encryption-invariants/tests/integration/migration-inventory.test.ts`<br>`packages/reflection-bridge/tests/unit/postgres-semantic-work-store.test.ts` |
+| `db.manual-memory-recovery.proof-wait.2` | db | `public.reflection_record_semantic_work.waiting_proof_generation` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/runtime/tests/integration/reflection-semantic-worker-liveness.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.proof-wait.1` | db | `public.reflection_record_semantic_work.waiting_proof_target` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/runtime/tests/integration/reflection-semantic-worker-liveness.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `main.2026-10-13.metadata.80` | db | `public.reflection_record_semantic_work.waiting_reason` | bounded_metadata | packages/db | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-10-13-coverage.test.ts`<br>`packages/db/tests/unit/reflection-record-schema.test.ts` |
 | `db.main-2026-08-15.reflection-work-public-reflection-record-semantic-work` | db | `public.reflection_record_semantic_work` | bounded_metadata | packages/db | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-08-15-security.test.ts`<br>`packages/db/tests/unit/reflection-record-schema.test.ts`<br>`packages/encryption-invariants/tests/integration/migration-inventory.test.ts`<br>`packages/reflection-bridge/tests/unit/postgres-semantic-work-store.test.ts` |
 | `db.main-2026-08-15.reflection-work-public-reflection-record-semantic-work-admissions-admission-commitment` | db | `public.reflection_record_semantic_work_admissions.admission_commitment` | bounded_metadata | packages/db | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-08-15-security.test.ts`<br>`packages/db/tests/unit/reflection-record-schema.test.ts`<br>`packages/encryption-invariants/tests/integration/migration-inventory.test.ts`<br>`packages/reflection-bridge/tests/unit/postgres-semantic-work-store.test.ts` |
@@ -3515,6 +3530,7 @@ Baseline debt blocks applicable release claims.
 | `wire.main-2026-08-11.bounded-7` | wire | `http:request_response:POST /api/acp/harnesses/:harnessId/readiness` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/unit-isolated/setup-keys.test.ts` |
 | `wire.main-2026-08-20.bounded-http-request-response-post-api-admin-encryption-transition-response-body` | wire | `http:request_response:POST /api/admin/encryption-transition#response.body` | bounded_metadata | packages/server | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-08-20-security.test.ts` |
 | `wire.main-2026-08-20.bounded-http-request-response-post-api-admin-encryption-transition` | wire | `http:request_response:POST /api/admin/encryption-transition` | bounded_metadata | packages/server | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-08-20-security.test.ts` |
+| `wire.manual-memory-recovery.owner-retirement` | wire | `http:request_response:POST /api/admin/memory-owner-retirement` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/unit/memory-status-route.test.ts` |
 | `wire.manual-memory-recovery.2` | wire | `http:request_response:POST /api/admin/memory-recovery` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/unit/memory-status-route.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `main.2026-09-05.landing.metadata.93` | wire | `http:request_response:POST /api/admin/memory-retry` | bounded_metadata | packages/server | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-09-05-landing-security.test.ts`<br>`packages/db/tests/unit/memory-review-status.test.ts`<br>`packages/runtime/tests/unit/memory-review-repository.test.ts` |
 | `wire.memory-review-model-recovery` | wire | `http:request_response:POST /api/admin/memory-review-recovery` | bounded_metadata | packages/server | not_applicable | `packages/server/tests/unit/memory-status-route.test.ts` |

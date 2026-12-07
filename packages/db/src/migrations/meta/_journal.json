@@ -2885,6 +2885,20 @@
       "when": 1796406295941,
       "tag": "0411_reflection_proof_waiters",
       "breakpoints": true
+    },
+    {
+      "idx": 412,
+      "version": "7",
+      "when": 1796632245547,
+      "tag": "0412_memory_review_disabled_owner_retirement",
+      "breakpoints": true
+    },
+    {
+      "idx": 413,
+      "version": "7",
+      "when": 1796633167986,
+      "tag": "0413_guard_disabled_owner_retirement",
+      "breakpoints": true
     }
   ]
 }

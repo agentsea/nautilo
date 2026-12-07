@@ -57,6 +57,7 @@ export const memoryAdminStatusSchema = z.object({
     phase: memoryReviewFailurePhaseSchema, code: memoryReviewFailureCodeSchema, occurredAt: timestamp,
     nextRetryAt: timestamp.nullable(), retryable: z.boolean(),
   }).strict()),
+  ownerRetirement: z.object({retired: count, disabledOwnerHolds: count}).strict().optional(),
   heldTurns: z.object({ sourceChanged: count, inputTooLarge: count }).strict().optional(),
   followUpPending: count,
   exitFlush: z.literal("not_scheduled"),

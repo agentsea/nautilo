@@ -10,6 +10,7 @@ const receipt: MemoryRecoveryRun = { requestId: "11111111-1111-4111-8111-1111111
   stenographer: { state: "assessed" as const, queued: 2, held: 0 }, reflection: { state: "assessed" as const, queued: 8, held: 1 },
   memory: { state: "assessed" as const, queued: 1, held: 0 } };
 const recover = mock(async (_id: string) => receipt);
+const ownerRetirement = mock(async (_commitment?: string) => ({ count: 2, commitment: "a".repeat(64) }));
 const latest = mock(async (): Promise<{ run: MemoryRecoveryRun | null }> => ({ run: null }));
 const getStenographer = mock(async (): Promise<StenographerAdminStatus> => stenographerFixture());
 const getReflection = mock(async (): Promise<ReflectionAdminStatus> => reflectionFixture());
@@ -17,7 +18,7 @@ const getMemory = mock(async (): Promise<MemoryAdminStatus> => memoryFixture());
 mock.module("../../../hooks/use-can", () => ({ useCan: () => (capability: CapabilitySlug) => capabilities.has(capability) }));
 mock.module("../../../hooks/use-auth", () => ({ useAuth: () => ({ viewer: { sessionUserId: operatorId } }) }));
 mock.module("../../../lib/api", () => ({ apiClient: { admin: {
-  memoryRecovery: { latest, run: recover }, stenographerStatus: { get: getStenographer }, reflectionStatus: { get: getReflection }, memoryStatus: { get: getMemory },
+  memoryRecovery: { latest, ownerRetirement, run: recover }, stenographerStatus: { get: getStenographer }, reflectionStatus: { get: getReflection }, memoryStatus: { get: getMemory },
 } } }));
 
 const { MemoryRecoveryCard, summarizeMemory, summarizeReflection, summarizeStenographer } = await import("./memory-recovery-card");
@@ -58,6 +59,7 @@ function memoryFixture(): MemoryAdminStatus {
 beforeEach(() => {
   reapplyHappyDomGlobals(); cleanup(); capabilities = new Set(["read_server_settings"]);
   sessionStorage.clear(); operatorId = "first-operator";
+  ownerRetirement.mockClear();
   recover.mockClear(); latest.mockClear(); latest.mockImplementation(async () => ({ run: null }));
   getStenographer.mockClear(); getReflection.mockClear(); getMemory.mockClear();
   getStenographer.mockImplementation(async () => stenographerFixture());
@@ -68,6 +70,23 @@ afterEach(cleanup);
 const show = () => render(<MemoryRouter><MemoryRecoveryCard /></MemoryRouter>);
 
 describe("MemoryRecoveryCard", () => {
+  test("only an operator can preview retirement, cancel it or confirm the exact commitment", async () => {
+    getMemory.mockImplementation(async () => ({ ...memoryFixture(), ownerRetirement: { retired: 0, disabledOwnerHolds: 2 } }));
+    let view = show();
+    await waitFor(() => expect(view.getByTestId("memory-recovery-summary")).toBeTruthy());
+    expect(view.queryByRole("button", {name: "Review disabled-owner holds"})).toBeNull();
+    view.unmount();
+    capabilities.add("manage_server_operations");
+    view = show();
+    fireEvent.click(await view.findByRole("button", { name: "Review disabled-owner holds" }));
+    fireEvent.click(await view.findByRole("button", { name: "Cancel" }));
+    expect(ownerRetirement.mock.calls).toEqual([[undefined]]);
+    fireEvent.click(view.getByRole("button", { name: "Review disabled-owner holds" }));
+    fireEvent.click(await view.findByRole("button", { name: "Retire 2 Memory reviews" }));
+    await waitFor(() => expect(view.getByText(/Retired 2 Memory reviews/)).toBeTruthy());
+    expect(ownerRetirement.mock.calls).toEqual([[undefined], [undefined], ["a".repeat(64)]]);
+    expect(recover).not.toHaveBeenCalled();
+  });
   test("explains present source and capacity holds even when another review is due", () => {
     const status = memoryFixture();
     const summary = summarizeMemory({ ...status, current: { ...status.current, due: 1 },

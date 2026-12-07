@@ -20,6 +20,17 @@ export function memoryReviewAuthorDeletedSql(turn: Readonly<Record<
     AND ${turn.leaseUntil} IS NULL AND ${turn.retryAt} IS NULL) IS TRUE`;
 }
 
+/** A source-change gap keeps mixed-version workers off an operator-retired generation. */
+export const MEMORY_REVIEW_OWNER_RETIRED = "retired:disabled-owner:v1";
+
+export function memoryReviewTerminalGapSql(turn: Parameters<typeof memoryReviewAuthorDeletedSql>[0] = memoryReviewTurns) {
+  return sql<boolean>`(${memoryReviewAuthorDeletedSql(turn)} OR
+    (${turn.holdFingerprint} = ${MEMORY_REVIEW_OWNER_RETIRED}
+      AND ${turn.state} = 'interrupted' AND ${turn.failurePhase} = 'input' AND ${turn.failureCode} = 'source_changed'
+      AND ${turn.attemptId} IS NOT NULL AND ${turn.receiptId} IS NULL AND ${turn.acceptedModelBinding} IS NULL
+      AND ${turn.retryAt} IS NULL AND ${turn.leaseUntil} IS NULL)) IS TRUE`;
+}
+
 export type MemoryReviewAdmission = {
   ownerId: string;
   actorId: string;
@@ -81,7 +92,10 @@ export async function admitMemoryReviewSourceInTx(tx: Tx, input: SourceInput): P
   )`;
   // Only new sources reopen an author-deleted generation. Keep its absent
   // coordinates out of later reviews just as we do for a published generation.
-  const terminal = sql`(${memoryReviewTurns.receiptId} IS NOT NULL OR ${memoryReviewAuthorDeletedSql()})`;
+  const terminal = sql`(${memoryReviewTurns.receiptId} IS NOT NULL OR ${memoryReviewTerminalGapSql()})`;
+  const freshSources = sql`CASE WHEN ${memoryReviewTurns.holdFingerprint} = ${MEMORY_REVIEW_OWNER_RETIRED}
+    THEN (SELECT jsonb_agg(x ORDER BY x) FROM jsonb_array_elements(${incoming}) x
+      WHERE NOT (${memoryReviewTurns.sourceIds} @> jsonb_build_array(x))) ELSE ${incoming} END`;
   const fencedModelResult = sql`${memoryReviewTurns.receiptId} IS NULL
     AND ${memoryReviewTurns.failureCode} = 'provider_outcome_unknown'`;
   await tx.insert(memoryReviewTurns).values({
@@ -93,11 +107,11 @@ export async function admitMemoryReviewSourceInTx(tx: Tx, input: SourceInput): P
     target: [memoryReviewTurns.sessionId, memoryReviewTurns.agentId, memoryReviewTurns.ownerId, memoryReviewTurns.accessScope, memoryReviewTurns.turnId],
     set: {
       generationId: sql`CASE WHEN ${terminal} THEN gen_random_uuid() ELSE ${memoryReviewTurns.generationId} END`,
-      sourceIds: sql`CASE WHEN ${terminal} THEN ${incoming} ELSE ${mergedIds} END`,
-      firstMessageId: sql`CASE WHEN ${terminal} THEN ${sourceIds[0]} ELSE least(${memoryReviewTurns.firstMessageId}, ${sourceIds[0]}) END`,
+      sourceIds: sql`CASE WHEN ${terminal} THEN ${freshSources} ELSE ${mergedIds} END`,
+      firstMessageId: sql`CASE WHEN ${terminal} THEN (${freshSources}->>0)::integer ELSE least(${memoryReviewTurns.firstMessageId}, ${sourceIds[0]}) END`,
       hasHuman: sql`CASE WHEN ${terminal} THEN excluded.has_human ELSE ${memoryReviewTurns.hasHuman} + excluded.has_human END`,
       receiptId: null, leaseUntil: null, retryAt: null,
-      holdFingerprint: sql`CASE WHEN ${memoryReviewAuthorDeletedSql()} THEN NULL ELSE ${memoryReviewTurns.holdFingerprint} END`,
+      holdFingerprint: sql`CASE WHEN ${memoryReviewTerminalGapSql()} THEN NULL ELSE ${memoryReviewTurns.holdFingerprint} END`,
       attemptId: sql`CASE WHEN ${fencedModelResult} THEN ${memoryReviewTurns.attemptId} ELSE NULL END`,
       failureCode: sql`CASE WHEN ${fencedModelResult} THEN ${memoryReviewTurns.failureCode} ELSE NULL END`,
       failurePhase: sql`CASE WHEN ${fencedModelResult} THEN ${memoryReviewTurns.failurePhase} ELSE NULL END`,
@@ -145,6 +159,6 @@ export async function markMemoryReviewTurnInTx(tx: Tx, input: {
   }).where(and(
     ...(input.reviewTurnId ? [eq(memoryReviewTurns.id, input.reviewTurnId)] : []),
     eq(memoryReviewTurns.threadId, input.threadId), eq(memoryReviewTurns.agentId, input.agentId),
-    eq(memoryReviewTurns.turnId, input.turnId), not(memoryReviewAuthorDeletedSql()), sql`${memoryReviewTurns.receiptId} IS NULL`,
+    eq(memoryReviewTurns.turnId, input.turnId), not(memoryReviewTerminalGapSql()), sql`${memoryReviewTurns.receiptId} IS NULL`,
   ));
 }
