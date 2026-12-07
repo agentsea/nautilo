@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createMemoryReviewStaging, memoryReviewFingerprint, type MemoryReviewStagingPorts } from "../../src/memory/memory-review-staging";
+import { EmbeddingProviderError } from "../../src/store/embeddings";
 import type { MemoryDetail } from "../../src/store/memory-store";
 
 const embedding = (vector: readonly number[] = [1, 0], canonicalModel = "model-a") => ({
@@ -21,6 +22,14 @@ function ports(overrides: Partial<MemoryReviewStagingPorts> = {}): MemoryReviewS
   return { read: async () => row(), search: async () => [], findSaveTarget: async () => null, embed: async () => embedding(), dedupThreshold: 0.9, ...overrides };
 }
 describe("ordinary Memory review staging", () => {
+  test("a failed search distinguishes the embedding provider from storage without staging a change", async () => {
+    const provider = new EmbeddingProviderError({ provider: "openai", code: "missing_credentials", message: "provider details" });
+    for (const [cause, code] of [[provider, "embedding_failed"], [new Error("database details"), "storage_failed"]] as const) {
+      const staging = createMemoryReviewStaging("work", ports({ search: () => Promise.reject(cause) }));
+      expect(await staging.search("query", 3, false).catch((error: unknown) => error)).toMatchObject({ code, message: code });
+      expect(staging.prepared().operations).toEqual([]);
+    }
+  });
   test("stages save, duplicate save, replace, demote and promote with read-your-writes without canonical writes", async () => {
     let reads = 0;
     const staging = createMemoryReviewStaging("work", ports({ read: async () => { reads += 1; return null; } }));

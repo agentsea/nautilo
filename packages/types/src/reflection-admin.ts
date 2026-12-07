@@ -182,12 +182,22 @@ export const reflectionAdminStatusSchema = z.object({
   /** Current terminal holds whose exact settled provider ledger succeeded but
    * whose result is not durably available. This is never replay authority. */
   providerSucceededResultMissing: nonNegativeInteger.optional(),
+  assessmentReasons: z.object({
+    disabledSourceOwner: nonNegativeInteger,
+    incompleteSourceExposure: nonNegativeInteger,
+    staleAfterDependencyLoss: nonNegativeInteger.optional(),
+    requiresOrganizer: nonNegativeInteger,
+    limited: z.boolean(),
+  }).strict().optional(),
   quarantinedByReason: z.object({
+    embeddingUnavailable: nonNegativeInteger.optional(),
     invalidSelection: nonNegativeInteger, missingAuthority: nonNegativeInteger,
     stalePlan: nonNegativeInteger.optional(), unavailableSource: nonNegativeInteger.optional(),
     capacity: nonNegativeInteger.optional(), unknown: nonNegativeInteger.optional(),
   }).strict().optional(),
   unresolvedProviderOutcomes: nonNegativeInteger.optional(),
+  /** Terminal provider history on sunset Records with no pending publication or reconciliation. */
+  retiredProviderOutcomes: nonNegativeInteger.optional(),
   /** Normal-worker resumptions from a durable saved proposal in this window.
    * Terminal holds are excluded. */
   resumedFromSavedProposal: nonNegativeInteger.optional(),

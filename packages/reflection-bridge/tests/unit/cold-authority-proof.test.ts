@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { DurableRecordSemanticReadiness } from "../../src/server/durable-semantic-readiness";
+import type { ColdProofStore } from "../../src/server/cold-authority-proof";
+import type { DurableSleepClaim } from "@nautilo/reflection/durable";
 import type { EffectiveAudienceAlternative } from "@nautilo/reflection/authority";
 import { advanceColdAuthorityProof, type ColdProofCells, type ColdProofObservation, type ColdProofServices } from "../../src/server/cold-authority-proof";
 
@@ -52,12 +55,28 @@ function fixture(nodes: ColdProofObservation[]) {
   const finish = async (budget = 256) => {
     for (let i = 0; i < nodes.length * 8 + 30; i++) {
       const result = await poll(budget);
-      if (result !== "progress") return result;
+      if (result !== "progress" && result !== "waiting") return result;
     }
     throw new Error("Cold proof did not converge");
   };
-  return { poll, finish, graph, opened, installed, revoke: () => { leafAudience = { ...audience, humanRefs: [] }; } };
+  return { poll, finish, graph, opened, installed, cells, services, revoke: () => { leafAudience = { ...audience, humanRefs: [] }; } };
 }
+test("only productive proof steps permit another immediate slice", async () => {
+  const proof = fixture([node("root")]);
+  expect(await proof.poll(0)).toBe("waiting");
+  expect(await proof.poll(1)).toBe("progress");
+  proof.services.materialize = async () => null;
+  expect(await proof.poll()).toBe("waiting");
+  expect(await proof.poll()).toBe("waiting");
+  proof.services.materialize = async () => access;
+  // The access Room must first become visible in a new transaction.
+  expect(await proof.poll()).toBe("waiting");
+  proof.cells.install = async () => "busy";
+  expect(await proof.poll()).toBe("waiting");
+  expect(await proof.poll()).toBe("waiting");
+  expect(proof.installed.size).toBe(0);
+});
+
 for (const total of [255, 256, 257, 300]) {
   test(`cold proof resumes ${total} distinct records without reopening completed nodes`, async () => {
     const leaves = Array.from({ length: total - 1 }, (_, i) => node(String(i)));
@@ -79,6 +98,56 @@ test("shared subgraphs are read once and cycles and contradictory shared coordin
     expect(f.installed.size).toBe(variant === "valid" ? 1 : 0);
     expect(f.opened.get("base")).toBe(1);
   }
+});
+test("dense exact proofs reuse compact coordinates across slices and still reject a stale exposure", async () => {
+  async function run(compact: boolean, stale: boolean) {
+    const nodes: ColdProofObservation[] = [];
+    for (let i = 0; i < 64; i++) {
+      nodes.push(node(String(i), { exposures: nodes.map(n => expose(n.recordRef)) }));
+    }
+    const root = node("root", { exposures: nodes.map(n => expose(n.recordRef)) });
+    if (stale) root.exposures = [...root.exposures.slice(0, -1), expose("63", 2)];
+    const proof = fixture([...nodes, root]);
+    const get = proof.cells.get.bind(proof.cells);
+    // Model the production transaction-local cache. A cache miss decodes
+    // the complete sealed value again after the next durable checkpoint.
+    const cached = new Map<string, unknown>();
+    let observationBytes = 0;
+    proof.cells.get = async <T>(kind: Parameters<ColdProofCells["get"]>[0], ref: string) => {
+      const key = JSON.stringify([kind, ref]);
+      if (cached.has(key)) return cached.get(key) as T | null;
+      const value = await get<T>(kind, ref);
+      if (kind === "observation" && value) observationBytes += JSON.stringify(value).length;
+      cached.set(key, value);
+      return value;
+    };
+    const set = proof.cells.set.bind(proof.cells);
+    proof.cells.set = async (kind, ref, value) => {
+      cached.set(JSON.stringify([kind, ref]), value);
+      await set(kind, ref, value);
+    };
+    if (compact) proof.cells.prefetch = async coordinates => {
+      for (const [kind, ref] of coordinates) await proof.cells.get(kind, ref);
+    };
+    for (let slice = 0; slice < 200; slice++) {
+      cached.clear();
+      const result = await proof.poll(32);
+      if (result !== "progress" && result !== "waiting") {
+        return { result, handles: proof.installed.get("root"), observationBytes, opened: [...proof.opened.values()] };
+      }
+    }
+    throw new Error("Dense proof exceeded its slice budget");
+  }
+  const original = await run(false, false);
+  const compact = await run(true, false);
+  expect(original.result).toBe("installed");
+  expect(compact.result).toBe("installed");
+  expect(compact.handles).toEqual(original.handles);
+  expect(compact.opened).toEqual(Array<number>(65).fill(1));
+  expect(compact.observationBytes).toBeLessThan(original.observationBytes / 3);
+  const changed = await run(true, true);
+  expect(changed.result).toBe("unavailable");
+  expect(changed.handles).toBeUndefined();
 });
 test("final authorized leaves equal a reference traversal with shared structural and model-exposure inputs", async () => {
   const input = [
@@ -124,8 +193,67 @@ test("a current historical projection cannot conceal missing original source evi
 test("final installation rejects a changed source or record before any partial proof escapes", async () => {
   for (const change of ["access", "record"]) {
     const f = fixture([node("root")]);
-    expect(await f.poll()).toBe("progress");
+    expect(await f.poll()).toBe("waiting");
     if (change === "record") f.graph.set("root", node("root", { stamp: "changed" }));
+    else f.revoke();
+    expect(await f.finish()).toBe("changed");
+    expect(f.installed.size).toBe(0);
+  }
+});
+
+function historical(ref: string, overrides: Partial<ColdProofObservation> = {}) {
+  return node(ref, {
+    lifecycle: "superseded", generation: 2,
+    successor: { predecessorRecordRef: ref, successorRecordRef: "successor", relation: "supersedes" },
+    historical: { state: "current", handles: ["leaf"], alternatives: [audience] }, ...overrides,
+  });
+}
+
+test("repeated historical scopes reuse exact exposure-only closures under one proof", async () => {
+  const old = Array.from({length: 24}, (_, i) => historical(`old-${i}`, { exposures: [expose("shared")] }));
+  const graph = [node("root", { exposures: old.map(item => expose(item.recordRef)) }),
+    ...old, node("shared", { exposures: Array.from({length: 80}, (_, i) => expose(`child-${i}`)) }),
+    ...Array.from({length: 80}, (_, i) => node(`child-${i}`))];
+  const state = fixture(graph);
+  // A full walk of the eighty outgoing edges in every historic scope would
+  // require more than nineteen hundred steps before any installation.
+  let outcome;
+  for (let i = 0; i < 32 && (outcome === undefined || outcome === "progress" || outcome === "waiting"); i++) outcome = await state.poll(32);
+  expect(outcome).toBe("installed");
+  expect(state.installed.get("root")).toEqual(["leaf"]);
+  expect(state.opened.size).toBe(graph.length);
+});
+
+for (const variant of ["witness", "missing", "contradiction"] as const) {
+  test(`a retired structural coordinate is discharged only by an exact exposure reachable in that scope: ${variant}`, async () => {
+    // The second scope traverses the structural child before its witness.
+    // A reused closure hides the nested witness until the exact-coordinate pass.
+    const f = fixture([
+      node("root", { exposures: [expose("old-a"), expose("old-b")] }),
+      historical("old-a", { exposures: [expose("shared")] }),
+      historical("old-b", { children: ["retired-x"], exposures: [expose("shared", variant === "contradiction" ? 2 : 1)] }),
+      node("shared", { exposures: [expose(variant === "missing" ? "retired-y" : "retired-x")] }),
+      historical("retired-x"), historical("retired-y"),
+    ]);
+    expect(await f.finish(1)).toBe(variant === "witness" ? "installed" : "unavailable");
+    expect(f.installed.has("root")).toBe(variant === "witness");
+  });
+}
+test("retired projection audience and sealed original records are rechecked after historical reuse", async () => {
+  const graph = [
+    node("root", { exposures: [expose("old-a"), expose("old-b")] }),
+    historical("old-a", { exposures: [expose("shared")] }),
+    historical("old-b", { exposures: [expose("shared")] }), node("shared"),
+  ];
+  const denied = fixture(graph.map(n => n.recordRef === "old-b"
+    ? { ...n, historical: { state: "current" as const, handles: ["leaf"], alternatives: [{...audience, humanRefs: ["other"]}] } } : n));
+  expect(await denied.finish(2)).toBe("unavailable");
+  expect(denied.installed.size).toBe(0);
+  for (const cause of ["record", "leaf"] as const) {
+    const f = fixture(graph);
+    // First visit checkpoints just before the final installer.
+    expect(await f.poll()).toBe("waiting");
+    if (cause === "record") f.graph.set("shared", node("shared", { stamp: "changed" }));
     else f.revoke();
     expect(await f.finish()).toBe("changed");
     expect(f.installed.size).toBe(0);
@@ -152,3 +280,83 @@ test("stored cells seal exactly 256 KiB and split the next byte with tamper-chec
     }
   }
 });
+
+test.each(["complete", "takeover", "revoked"] as const)(
+  "a large root continues only under the same live claim and current access: %s",
+  async (mode) => {
+    const children = Array.from({ length: 1300 }, (_, i) => node("child-" + i));
+    const f = fixture([
+      node("root", { direct: [], children: children.map((c) => c.recordRef) }),
+      ...children,
+    ]);
+    const claim: DurableSleepClaim = {
+      recordRef: "root",
+      logicalObjectRef: "root",
+      generation: 1,
+      changeReason: "created",
+      stage: "authority_projection",
+      leaseToken: "original",
+    };
+    let transactions = 0,
+      withinClaim = 0,
+      fenced = false;
+    let rejectedInstallation = false;
+    const cells: ColdProofCells = {
+      ...f.cells,
+      async install(input) {
+        const result = await f.cells.install(input);
+        if (result === "changed") rejectedInstallation = true;
+        return result;
+      },
+    };
+    const store: ColdProofStore = {
+      async run(owner, visit) {
+        expect(owner).toBe(claim);
+        transactions++;
+        if (++withinClaim === 2 && mode === "takeover") fenced = true;
+        if (fenced) return "waiting";
+        if (withinClaim === 2 && mode === "revoked") {
+          const original = f.graph.get("child-0")!;
+          f.graph.set("child-0", { ...original, stamp: "revoked" });
+        }
+        return visit(cells);
+      },
+    };
+    const readiness = new DurableRecordSemanticReadiness({
+      coldProof: store,
+      authorityProjections: { readCurrent: async () => null } as never,
+      authorityReconciliation: {
+        selection: { selectedRepresentation: "ordinary" },
+        accessAudiences: { resolveOrCreateExact: async () => access },
+      } as never,
+      repository: {} as never,
+      bindings: {} as never,
+      eligibility: {} as never,
+      embedding: {} as never,
+      searchProjections: {} as never,
+      commitments: {} as never,
+      historicalRepairRetryAt: () => 1234,
+    });
+    expect(await readiness.ensureAuthority(claim)).toEqual({
+      status: "waiting",
+      retryAt: "after_checkpoint",
+    });
+    expect(transactions).toBe(1);
+    let continued = false,
+      ready = false;
+    for (let i = 0; i < 100; i++) {
+      withinClaim = 0;
+      const result = await readiness.ensureAuthority(claim);
+      continued ||= withinClaim > 1;
+      if (result.status === "ready") {
+        ready = true;
+        break;
+      }
+      if (fenced || rejectedInstallation) break;
+    }
+    expect(continued).toBe(true);
+    expect(rejectedInstallation).toBe(mode === "revoked");
+    expect(ready).toBe(mode === "complete");
+    expect(f.installed.has("root")).toBe(mode === "complete");
+  },
+);

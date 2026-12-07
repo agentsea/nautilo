@@ -1,5 +1,5 @@
 import { planJournalCompaction, validateCompactionOutput } from "./compaction";
-import { countCodePoints, STENOGRAPHER_INPUT_MAX_CHARS } from "./constants";
+import { countCodePoints, EVENT_ROLLUP_MAX_CHARS, STENOGRAPHER_INPUT_MAX_CHARS } from "./constants";
 import { projectStenographerEvidence } from "./evidence-projection";
 import { validateStenographerOutputWithRepair } from "./output-validation";
 import type {
@@ -15,20 +15,31 @@ import type {
 export const EXTRACTION_CONTRACT = `
 [Required output]
 Return one JSON object only:
-{"operations":[
-  {"op":"append","kind":"decision|commitment|goal|state_change|fact|preference_or_norm|open_question|risk","statement":"...","sourceMessageIds":["M1"]},
-  {"op":"supersede","eventSequence":"E1","kind":"...","statement":"...","sourceMessageIds":["M2"]},
-  {"op":"resolve","eventSequence":"E1","statement":"...","sourceMessageIds":["M3"]}
-]}
-Zero operations is normal. Return at most five. Statements must be concise,
-source-grounded, and at most 500 Unicode code points. Use only M/E references
-shown below. Never repeat transcript text verbatim when a concise semantic
-statement suffices. Greetings, acknowledgements, jokes, raw reasoning, verbose
-tool output, and ephemeral coordination normally produce no event.
-P references are prior context only and must never appear in sourceMessageIds.
+{"operations":[]}
+Return up to five operations. Each has op, statement, and sourceMessageIds.
+Use op "append" for a new event. "resolve" and "supersede" also require
+eventSequence, a string copied from an individually shown active E reference. Target each event once.
+Only append and supersede include kind: decision, commitment, goal, state_change,
+fact, preference_or_norm, open_question, or risk.
+Cite distinct M references from NEW EVIDENCE as strings. P rows are context only.
+Keep statements source-grounded, concise, at most 500 Unicode code points.
+Zero operations is normal for greetings, jokes, acknowledgements, reasoning,
+verbose tool output, or ephemeral coordination.
 `.trim();
 const EXTRACTION_REPAIR_INSTRUCTION =
   "Your previous response was invalid. Return a corrected JSON object only.";
+
+// The mapping adapter can supply arbitrary diagnostic text. Only these known
+// validation codes may enter a model prompt.
+const extractionFailureCodes = [
+  "invalid_json", "schema", "statement", "duplicate_source", "source_not_visible",
+  "source_cross_room", "source_out_of_batch", "event_not_visible", "event_not_active",
+  "event_cross_room", "event_reused",
+] as const;
+function extractionRepairInstruction(reason: string): string {
+  const code = extractionFailureCodes.find((candidate) => candidate === reason);
+  return code ? `${EXTRACTION_REPAIR_INSTRUCTION} Failed check: ${code}.` : EXTRACTION_REPAIR_INSTRUCTION;
+}
 
 export const COMPACTION_CONTRACT = `
 Return one JSON object only: {"content":"<cumulative room journal rollup>"}.
@@ -89,8 +100,8 @@ export async function runStenographerExtraction(input: {
       ? { validateProposal: input.validateProposal }
       : {}),
     ...(input.allowOutputRepair === false ? {} : {
-      repair: () => input.invoke(
-        `${EXTRACTION_CONTRACT}\n\n${EXTRACTION_REPAIR_INSTRUCTION}\n\n${projection.prompt}`,
+      repair: (_invalid, failure) => input.invoke(
+        `${EXTRACTION_CONTRACT}\n\n${extractionRepairInstruction(failure.reason)}\n\n${projection.prompt}`,
         input.signal,
       ),
     }),
@@ -118,7 +129,7 @@ export async function runStenographerExtraction(input: {
 
 function parseCompactionResponse(response: string):
   | { ok: true; content: string }
-  | { ok: false } {
+  | { ok: false; oversizedCodePoints?: number } {
   try {
     const parsed = JSON.parse(response) as unknown;
     if (
@@ -130,11 +141,11 @@ function parseCompactionResponse(response: string):
     ) {
       return { ok: false };
     }
-    const validated = validateCompactionOutput(
-      (parsed as { content: string }).content,
-    );
-    return validated.ok
-      ? { ok: true, content: validated.content }
+    const content = (parsed as { content: string }).content;
+    const validated = validateCompactionOutput(content);
+    if (validated.ok) return { ok: true, content: validated.content };
+    return validated.reason === "too_large"
+      ? { ok: false, oversizedCodePoints: countCodePoints(content.trim()) }
       : { ok: false };
   } catch {
     return { ok: false };
@@ -170,9 +181,16 @@ export async function runStenographerCompaction(input: {
   if (input.allowOutputRepair === false) {
     return { ok: false, errorCode: "invalid_output", attempts: 1 };
   }
+  const repair = first.oversizedCodePoints === undefined
+    ? "Your previous response was invalid. Return corrected JSON only."
+    : [
+      `Your previous summary contained ${first.oversizedCodePoints} Unicode code points. Aim for ${Math.floor(EVENT_ROLLUP_MAX_CHARS / 2)}.`,
+      "Write 400 to 600 words in total. Use at most ten topic groups, each with one or two short sentences.",
+      "Summarize what is true now for each topic. Combine related events and name the decisions, owners, deadlines and open questions that still matter. Return corrected JSON only.",
+    ].join(" ");
   const second = parseCompactionResponse(
     await input.invoke(
-      `${COMPACTION_CONTRACT}\n\nYour previous response was invalid. Return corrected JSON only.\n\n${input.prompt}`,
+      `${COMPACTION_CONTRACT}\n\n${repair}\n\n${input.prompt}`,
       input.signal,
     ),
   );
@@ -196,9 +214,8 @@ export function planStenographerCompaction(input: {
 
 /** One projection owner for pre-dispatch admission and the actual prompt. */
 export function prepareStenographerExtractionEvidence(snapshot: StenographerExtractionSnapshot) {
-  const maximumPrefixCodePoints = countCodePoints(
-    `${EXTRACTION_CONTRACT}\n\n${EXTRACTION_REPAIR_INSTRUCTION}\n\n`,
-  );
+  const maximumPrefixCodePoints = countCodePoints(`${EXTRACTION_CONTRACT}\n\n\n\n`)
+    + Math.max(...extractionFailureCodes.map((code) => countCodePoints(extractionRepairInstruction(code))));
   return projectStenographerEvidence({
     priorRows: snapshot.priorRows,
     rows: snapshot.rows,

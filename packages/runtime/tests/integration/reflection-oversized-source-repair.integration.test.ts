@@ -1,6 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import {
+  actors,
+  eq,
   namespaces,
   rooms,
   sessionMessages,
@@ -28,25 +30,35 @@ afterAll(async () => {
   await closeDirectDb();
 });
 
-describePostgres("Reflection oversized source repair PostgreSQL path", () => {
-  test("settles an intact oversized canonical Message without a model call", async () => {
+describePostgres("Reflection same-room Message repair PostgreSQL path", () => {
+  test.each([
+    ["oversized", "stable", 0, 0],
+    ["enabled", "partial_loss", 1, 1],
+    ["already disabled", "unavailable", 0, 0],
+    ["disabled before dispatch", "unavailable", 1, 0],
+  ] as const)("checks the canonical source owner and dispatch for %s", async (scenario, status, rewrites, calls) => {
     if (connectionString === undefined) throw new Error("missing integration database URL");
     process.env["DB_DIRECT_CONNECTION"] = connectionString;
     const db = getDirectDb();
     const rollback = new Error("rollback oversized Reflection source fixture");
-    let outcome: unknown;
     try {
       await db.transaction(async (tx) => {
         const ownerId = randomUUID();
+        const viewerId = randomUUID();
+        const viewerActorId = randomUUID();
         const namespaceId = randomUUID();
         const roomId = randomUUID();
         const sessionId = randomUUID();
         const suffix = randomUUID();
-        await tx.insert(users).values({
+        await tx.insert(users).values([{
           id: ownerId,
           name: "Reflection source fixture",
           email: `reflection-source-${suffix}@test.local`,
-        });
+          disabledAt: scenario === "already disabled" ? new Date() : null,
+        }, {
+          id: viewerId, name: "Current viewer", email: `reflection-viewer-${suffix}@test.local`,
+        }]);
+        await tx.insert(actors).values({ id: viewerActorId, ownerId: viewerId, displayName: "Current viewer" });
         await tx.insert(namespaces).values({
           id: namespaceId,
           scope: "private",
@@ -54,12 +66,12 @@ describePostgres("Reflection oversized source repair PostgreSQL path", () => {
         });
         await tx.insert(rooms).values({
           id: roomId,
-          ownerId,
+          ownerId: viewerId,
           type: "private",
           label: "Reflection source fixture",
           graphThreadId: `reflection-source:${suffix}`,
           namespaceId,
-          humanActorIds: [],
+          humanActorIds: [viewerActorId],
         });
         await tx.insert(sessions).values({
           id: sessionId,
@@ -67,8 +79,7 @@ describePostgres("Reflection oversized source repair PostgreSQL path", () => {
           ownerId,
           roomId,
         });
-        const content = "oversized canonical source ".repeat(400);
-        expect(new TextEncoder().encode(content).byteLength).toBeGreaterThan(8_192);
+        const content = scenario === "oversized" ? "oversized canonical source ".repeat(400) : "Synthetic surviving Message.";
         const [message] = await tx.insert(sessionMessages).values({
           sessionId,
           role: "user",
@@ -88,6 +99,15 @@ describePostgres("Reflection oversized source repair PostgreSQL path", () => {
           terminalAuthorityLeafHandle: namespaceId,
           authorityBearing: true,
         } as const;
+        const dependencies = [dependency];
+        if (scenario !== "oversized") {
+          // One separately edited source forces the parent to request a rewrite.
+          const [edited] = await tx.insert(sessionMessages).values({
+            sessionId, role: "user", content: "Edited synthetic Message.", editRevision: 4,
+          }).returning({ id: sessionMessages.id });
+          if (!edited) throw new Error("missing edited Message fixture");
+          dependencies.push({ ...dependency, logicalSourceRef: `message:${edited.id}` });
+        }
         const bindingRef = `journal:namespace:${namespaceId}:ordinary:v1`;
         const source = new SelectedRoomLocalSourceAdapter({
           selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
@@ -104,7 +124,7 @@ describePostgres("Reflection oversized source repair PostgreSQL path", () => {
                   namespaceId,
                   bindingRef,
                   audience: {
-                    humanRefs: [ownerId],
+                    humanRefs: [viewerActorId],
                     includesPublicBoundary: false,
                   },
                 }
@@ -117,6 +137,7 @@ describePostgres("Reflection oversized source repair PostgreSQL path", () => {
             new Uint8Array(32).fill(17),
           ),
         });
+        let rewriteRequests = 0;
         let modelCalls = 0;
         const resolver = new ExactGroundedDependencyLossResolver({
           repository: {} as never,
@@ -124,17 +145,25 @@ describePostgres("Reflection oversized source repair PostgreSQL path", () => {
           source,
           invalidation: {
             async admit() {
-              throw new Error("intact oversized source was falsely invalidated");
+              if (scenario === "oversized") throw new Error("intact oversized source was falsely invalidated");
             },
           },
           statements: {
-            async rewrite() {
-              modelCalls += 1;
-              return { status: "unavailable" as const };
+            async rewrite(request) {
+              rewriteRequests++;
+              expect(request.remainingSupportStatements).toEqual([content]);
+              if (scenario === "disabled before dispatch") {
+                await tx.update(users).set({ disabledAt: new Date() }).where(eq(users.id, ownerId));
+              }
+              if (!await request.assertEvidenceCurrent({ humanRefs: [viewerActorId], includesPublicBoundary: false })) {
+                return { status: "unavailable" };
+              }
+              modelCalls++;
+              return { status: "available", statement: "A synthetic statement supported by the surviving Message.", modelCalls: 1 };
             },
           },
         });
-        outcome = await resolver.resolve({
+        const outcome = await resolver.resolve({
           claim: {
             logicalObjectRef: "record:oversized-message-parent",
             generation: 1,
@@ -149,7 +178,7 @@ describePostgres("Reflection oversized source repair PostgreSQL path", () => {
               observedContentFingerprint: "sha256:parent",
               posture: "derived",
               statement: "A summary grounded in one long canonical Message.",
-              sourceDependencies: [dependency],
+              sourceDependencies: dependencies,
               anchors: [{ anchorRef: roomId, kind: "room", role: "origin" }],
               childRecordRefs: [],
               producer: { producerRef: "organizer", policyVersion: "v1" },
@@ -162,7 +191,7 @@ describePostgres("Reflection oversized source repair PostgreSQL path", () => {
           binding: {
             roomAnchorRef: roomId,
             invocationAudience: {
-              humanRefs: [ownerId],
+              humanRefs: [viewerActorId],
               includesPublicBoundary: false,
             },
             readBindingRef: bindingRef,
@@ -171,12 +200,13 @@ describePostgres("Reflection oversized source repair PostgreSQL path", () => {
           },
           maxVisitedRecords: 16,
         });
-        expect(modelCalls).toBe(0);
+        expect(modelCalls).toBe(calls);
+        expect(rewriteRequests).toBe(rewrites);
+        expect(outcome.status).toBe(status);
         throw rollback;
       });
     } catch (error) {
       if (error !== rollback) throw error;
     }
-    expect(outcome).toEqual({ status: "stable" });
   }, 15_000);
 });

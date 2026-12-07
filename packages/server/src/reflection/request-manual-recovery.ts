@@ -8,6 +8,7 @@ import {
 } from "@nautilo/db";
 import {
   PostgresSemanticWorkStore,
+  type SummaryRecoveryPreview,
   createHmacRecordSemanticCommitmentPort,
   repairBlockedDerivedRecordLineage,
   verifyRecordProductPostgresHandle,
@@ -25,6 +26,7 @@ export interface RequestManualReflectionRecoveryInput {
   readonly observedThrough: Date;
   readonly authorizedBy: string;
   readonly modelId: string;
+  readonly previewSingleSummary?: SummaryRecoveryPreview;
   readonly page?: Readonly<{ after: string | null; limit: number; onCandidate?(cursor: string): void }>;
 }
 
@@ -182,6 +184,7 @@ export async function requestManualReflectionRecovery(
     ? { queued: 0, held: 0, scanned: 0 }
     : await store.requestManualProviderRecovery({
         now: input.now,
+        ...(input.previewSingleSummary && {previewSingleSummary: input.previewSingleSummary}),
         authorizedAt: input.observedThrough,
         observedThrough: input.observedThrough,
         authorizedBy: operator.id,

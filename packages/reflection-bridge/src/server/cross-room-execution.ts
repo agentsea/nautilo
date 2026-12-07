@@ -1,3 +1,4 @@
+import { CANDIDATE_POLICY_V1 } from "@nautilo/reflection";
 import type { EffectiveAudienceAlternative } from "@nautilo/reflection/authority";
 import type { DurableModelExposureDependency } from "@nautilo/reflection/durable";
 import {
@@ -550,6 +551,11 @@ function assertCommitment(label: string, value: string): void {
   assertPortableRecordSearchIdentifier(`cross-Room ${label} commitment`, value);
 }
 
+export function crossRoomFencedMemoryRefs(inputs: readonly CrossRoomInputCoordinate[]): string[] {
+  return inputs.flatMap(input => input.kind === "source" && input.crossRoomFence !== undefined
+    ? [input.crossRoomFence.memoryRef] : []);
+}
+
 function assertCanonicalInputs(inputs: readonly CrossRoomInputCoordinate[]): void {
   if (
     inputs.length < 1
@@ -559,8 +565,7 @@ function assertCanonicalInputs(inputs: readonly CrossRoomInputCoordinate[]): voi
   }
   const changedInputs = inputs.filter((input) => input.role === "changed");
   if (
-    inputs.filter((input) => input.kind === "source" && input.crossRoomFence !== undefined)
-      .length > 2
+    crossRoomFencedMemoryRefs(inputs).length > CANDIDATE_POLICY_V1.crossRoomBound
   ) {
     throw new RangeError("cross-Room source-fence input count exceeds the selected bound");
   }

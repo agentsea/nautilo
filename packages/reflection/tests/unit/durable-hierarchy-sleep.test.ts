@@ -254,6 +254,63 @@ describe("durable hierarchy Sleep state machine", () => {
     ));
   });
 
+  test.each(["authority_projection", "organization"] as const)(
+    "resumes committed %s proof slices fairly within the claim budget and delays a genuine wait",
+    async (stage) => {
+      const reasons = stage === "organization" ? "dependency_lost" : "created";
+      const queue = ["a", "healthy", "locked", "b"].map(id => claim(id, stage, 1, reasons));
+      const { port } = workHarness(queue, []);
+      const order: string[] = [];
+      const delayed: number[] = [];
+      port.pause = async ({ claim: owner, nextAttemptAt }) => {
+        if (nextAttemptAt === undefined) queue.push(owner);
+        else delayed.push(nextAttemptAt);
+        return { status: "accepted" };
+      };
+      const advance = (owner: DurableSleepClaim) => {
+        order.push(owner.recordRef);
+        if (owner.recordRef === "healthy") return { status: "ready" } as const;
+        return {
+          status: "waiting",
+          retryAt: owner.recordRef === "locked" ? 16_000 : "after_checkpoint",
+        } as const;
+      };
+      const semantic = semanticHarness([]);
+      semantic.ensureAuthority = async owner => advance(owner);
+      semantic.resolveDependencyLoss = async ({ claim: owner }) => {
+        const result = advance(owner);
+        return result.status === "waiting" ? result : {
+          status: "applied", outcome: "total_sunset", replayed: false,
+          changedRecord: owner,
+          usage: { modelCalls: 0, visitedRecords: 0, createdRecords: 0, traversalWork: 0 },
+        };
+      };
+      const result = await runDurableHierarchySleep({
+        work: port, semantic, budget: { hierarchy: hierarchyBudget, maxWorkItems: 8 }, now: () => 1_000,
+      });
+      expect(order).toEqual(["a", "healthy", "locked", "b", "a", "b", "a", "b"]);
+      expect(delayed).toEqual([16_000]);
+      expect(result.claimed).toBe(8);
+      expect(result.usage.modelCalls).toBe(0);
+      expect(result.failures).toEqual({});
+    },
+  );
+
+  test("a lost proof lease cannot bypass the guard against repeating an unproductive claim", async () => {
+    const owner = claim("owner");
+    const { port } = workHarness([owner, owner, owner], []);
+    port.pause = async () => ({ status: "lease_lost" });
+    let visits = 0;
+    const semantic = semanticHarness([]);
+    semantic.ensureAuthority = async () => {
+      visits++;
+      return { status: "waiting", retryAt: "after_checkpoint" };
+    };
+    const result = await runDurableHierarchySleep({ work: port, semantic, budget: { hierarchy: hierarchyBudget, maxWorkItems: 8 } });
+    expect(visits).toBe(1);
+    expect(result).toMatchObject({ claimed: 2, leaseLost: 2, budgetExhausted: true });
+  });
+
   test("does not treat unknown or malformed waiting readiness as ready", async () => {
     for (const readiness of [
       { status: "waiting", retryAt: Number.NaN },
@@ -1110,7 +1167,7 @@ describe("durable hierarchy Sleep state machine", () => {
     expect(result.failures.invalid_model_output).toBe(1);
   });
 
-  test.each(["different namespace reads", "exposure limit"])("splits model batches before dispatch for %s", async (reason) => {
+  test.each(["different namespace reads", "exposure limit", "cross-room Memory fences", "shared Memory fences"])("groups model calls within publication bounds for %s", async (reason) => {
     const events: string[] = [];
     const claims = [
       claim("record:a", "organization"),
@@ -1136,6 +1193,7 @@ describe("durable hierarchy Sleep state machine", () => {
         existingParents: [],
         maxSelectedChildren: 2,
         modelExposureBatchMaximum: reason === "exposure limit" ? 2 : 10,
+        batchFencedMemoryRefs: reason === "cross-room Memory fences" ? ["common", current.recordRef] : ["one", "two"],
         batchCoordinates: new Map([["shared-record", reason === "different namespace reads"
           ? `namespace-for-${current.recordRef}` : "same-namespace"]]),
         modelExposureDependencies: [{
@@ -1155,7 +1213,7 @@ describe("durable hierarchy Sleep state machine", () => {
     semantic.invokeOrganizerBatch = async (batchClaims) => {
       batches.push(batchClaims.map((current) => current.recordRef));
       return JSON.stringify({
-        answers: [{ question: "Q1", proposal: { operation: "no_change" } }],
+        answers: batchClaims.map((_, i) => ({ question: `Q${i + 1}`, proposal: { operation: "no_change" } })),
       });
     };
 
@@ -1165,11 +1223,12 @@ describe("durable hierarchy Sleep state machine", () => {
       budget: { hierarchy: hierarchyBudget, maxWorkItems: 2 },
     });
 
-    expect(batches).toEqual([["record:a"], ["record:b"]]);
+    const expected = reason === "shared Memory fences" ? [["record:a", "record:b"]] : [["record:a"], ["record:b"]];
+    expect(batches).toEqual(expected);
     expect(result).toMatchObject({
       completed: 2,
-      usage: { modelCalls: 2 },
-      diagnostics: { modelBatches: 2, modelBatchItems: 2 },
+      usage: { modelCalls: expected.length },
+      diagnostics: { modelBatches: expected.length, modelBatchItems: 2 },
     });
   });
 
@@ -3285,6 +3344,20 @@ describe("automatic semantic recovery", () => {
     expect(events).not.toContain("projection");
   });
 
+  test("search provider refusal refunds the claim and leaves independent work runnable", async () => {
+    const events: string[] = [];
+    const work = workHarness([claim("record:offline", "search_projection"), claim("record:eligible", "search_projection")], events);
+    const semantic = semanticHarness(events);
+    semantic.ensureSearchProjection = async item => item.recordRef === "record:offline"
+      ? {status: "waiting_for_embedding_provider"} : {status: "ready"};
+    const pauses: Parameters<DurableSleepWorkPort["pause"]>[0][] = [];
+    work.port.pause = async input => { pauses.push(input); return {status: "accepted"}; };
+    const result = await runDurableHierarchySleep({work: work.port, semantic,
+      budget: {hierarchy: hierarchyBudget, maxWorkItems: 2}});
+    expect(result).toMatchObject({paused: 1, checkpointed: 1, deferred: 0, failures: {}});
+    expect(pauses[0]).toMatchObject({retryAfterSchedulerDelay: true, waitingReason: "provider"});
+  });
+
   test("provider outage retry time survives through the durable pause", async () => {
     const events: string[] = [];
     const work = workHarness([claim("record:outage", "organization")], events);
@@ -3352,4 +3425,38 @@ test("stable dependency repair leaves projection refresh to an exact search-stag
   });
   expect(events).toEqual(["claim:record:stable", "authority", "complete"]);
   expect(result).toMatchObject({completed: 1, failures: {}});
+});
+
+test("a singleton assessment settles current topology but cannot buy an inapplicable material proposal", async () => {
+  const single = { ...claim("fresh", "organization"), freshAssessmentId: "approval" };
+  for (const state of ["model-required", "covered", "ineligible", "partial-view", "partial-material", "no-legal-action", "unknown", "unexpected-old-provider-error"] as const) {
+    const events: string[] = [];
+    const semantic = semanticHarness(events);
+    if (state === "partial-view" || state === "partial-material" || state === "no-legal-action") {
+      semantic.loadOrganizerView = async () => ({
+        status: "ready", view: { ...mixedView(), candidates: state === "partial-material" ? mixedView().candidates : [], planning: {
+          sameRoomPlans: 1, crossRoomPlans: 0, candidatesOpened: 0, unsupportedAuthorityShapes: 0,
+          authorityParentsResolved: 0, authorityParentsSkipped: state === "no-legal-action" ? 0 : 1, protectedExecutionUnavailable: 0,
+        } },
+      });
+    } else if (state === "unexpected-old-provider-error") {
+      semantic.loadOrganizerView = async () => { throw new DurableSleepProviderOutcomeUnknownError(); };
+    } else if (state !== "model-required") {
+      semantic.loadOrganizerView = async () => ({ status: "no_change", reason: state === "covered" ? "already_covered" : state === "unknown" ? "provider_outcome_unknown" : "no_effective_audience" });
+    }
+    const work = workHarness([single], events).port;
+    work.complete = async ({ completionOutcome }) => {
+      events.push(completionOutcome ?? "completed");
+      return { status: "accepted" };
+    };
+    const result = await runDurableHierarchySleep({ work, semantic,
+      budget: { hierarchy: hierarchyBudget, maxWorkItems: 1 } });
+    expect(result.usage.modelCalls).toBe(0);
+    const settled = state === "covered" || state === "no-legal-action";
+    expect(result.completed).toBe(settled ? 1 : 0);
+    expect(result.deferred).toBe(settled ? 0 : 1);
+    if (state === "covered") expect(events).toContain("already_covered");
+    if (state === "model-required") expect(result.failureDetails).toEqual({ assessment_requires_organizer: 1 });
+    if (state === "partial-material") expect(result.failures).toEqual({ authority_unavailable: 1 });
+  }
 });

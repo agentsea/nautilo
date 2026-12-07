@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { asc, eq, inArray, moderationEffectiveHumanActorIdsSql, reflectionRecordSuccessors, rooms, sql } from "@nautilo/db";
+import { actors, and, asc, eq, inArray, moderationEffectiveHumanActorIdsSql, reflectionRecordSuccessors, rooms, sql, users } from "@nautilo/db";
 import type { DurableRecordEnvelope, SuccessorEdge } from "@nautilo/reflection/durable";
 
 import type { ColdProofObservation } from "./cold-authority-proof";
@@ -14,7 +14,11 @@ const namespacePattern = /^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3
 const namespaceOf = (binding: string) => binding.split(":")[2]?.toLowerCase();
 const absent = "absent" as const;
 
-export async function readColdProofRooms(tx: RecordProductPostgresExecutor, namespaces: readonly string[]) {
+export async function readColdProofRooms(
+  tx: RecordProductPostgresExecutor,
+  namespaces: readonly string[],
+  options?: Readonly<{ lockAudience: true }>,
+) {
   const ids = [...new Set(namespaces.filter(namespace => namespacePattern.test(namespace)))];
   const result = new Map<string, {
     handle: string;
@@ -26,7 +30,7 @@ export async function readColdProofRooms(tx: RecordProductPostgresExecutor, name
     audience: { humanRefs: string[]; includesPublicBoundary: boolean };
   }>();
   if (!ids.length) return result;
-  const rows = await executeTypedRecordProductQuery(tx, recordProductTypedDb.select({
+  const roomQuery = recordProductTypedDb.select({
     id: rooms.id, namespace: rooms.namespaceId, kind: rooms.kind,
     external: rooms.externalContext, humans: rooms.humanActorIds, revision: rooms.namespaceAccessRevision,
     effective: moderationEffectiveHumanActorIdsSql(sql`${rooms.humanActorIds}`, sql`${rooms.id}`).as("effective"),
@@ -34,7 +38,18 @@ export async function readColdProofRooms(tx: RecordProductPostgresExecutor, name
       where a.id=any(${rooms.humanActorIds}) and a.kind='user' and u.disabled_at is not null)`.as("disabled"),
     blocked: sql<boolean>`exists(select 1 from reflection_record_authority_blocks b
       where b.terminal_leaf_handle = ${rooms.namespaceId}::text)`.as("blocked"),
-  }).from(rooms).where(inArray(rooms.namespaceId, ids)).orderBy(asc(rooms.id)));
+  }).from(rooms).where(inArray(rooms.namespaceId, ids)).orderBy(asc(rooms.id));
+  const rows = await executeTypedRecordProductQuery(tx, options?.lockAudience
+    ? roomQuery.for("share", { of: rooms, noWait: true }) : roomQuery);
+  if (options?.lockAudience) {
+    const actorIds = [...new Set(rows.flatMap(row => row.human_actor_ids ?? []))];
+    if (actorIds.length > 0) {
+      await executeTypedRecordProductQuery(tx, recordProductTypedDb.select({ id: users.id }).from(users)
+        .innerJoin(actors, eq(actors.ownerId, users.id))
+        .where(and(eq(actors.kind, "user"), sql`${actors.id} = ANY(${sql.param(actorIds)}::uuid[])`))
+        .orderBy(asc(users.id)).for("share", { of: users, noWait: true }));
+    }
+  }
   const shared = new Map<string, (typeof rows)[number][]>();
   for (const row of rows) {
     const group = shared.get(row.namespace_id);
@@ -60,8 +75,11 @@ export async function readColdProofRooms(tx: RecordProductPostgresExecutor, name
  * without copying or hashing semantic bytes during final validation.
  */
 export async function readColdProofRecordStamps(tx: RecordProductPostgresExecutor, refs: readonly string[]) {
-  const rows = await tx.query<{record_id: string; immutable_stamp: string; stamp: string; protected_present: boolean}>(`
-    SELECT r.record_id, f.immutable_stamp,
+  const rows = await tx.query<{record_id: string; immutable_stamp: string; stamp: string; protected_present: boolean; initial_stamp: string; projection_current: boolean}>(`
+    SELECT r.record_id, f.immutable_stamp, coalesce(p.processing_state='current',false) AS projection_current,
+      encode(sha256(convert_to(jsonb_build_array(
+        f.immutable_stamp, NULL, NULL, NULL, NULL, NULL
+      )::text,'UTF8')),'hex') AS initial_stamp,
       EXISTS(SELECT 1 FROM reflection_record_payload_representation_heads ph
         WHERE ph.record_id=r.record_id AND ph.representation='protected') AS protected_present, encode(sha256(convert_to(jsonb_build_array(
       f.immutable_stamp, p.xmin::text, p.projection_generation, p.source_change_generation,
@@ -88,7 +106,8 @@ export async function readColdProofRecordStamps(tx: RecordProductPostgresExecuto
     )::text,'UTF8')),'hex') AS immutable_stamp) f
     WHERE r.record_id=ANY($1::text[]) AND r.disposition='available'
       AND NOT EXISTS (SELECT 1 FROM reflection_record_authority_blocks b WHERE b.record_id=r.record_id)`, [refs]);
-  return new Map(rows.map(row => [row.record_id, { immutableStamp: row.immutable_stamp, stamp: row.stamp, protectedPresent: row.protected_present }]));
+  return new Map(rows.map(row => [row.record_id, { immutableStamp: row.immutable_stamp, stamp: row.stamp, protectedPresent: row.protected_present,
+    initialStamp: row.initial_stamp, projectionCurrent: row.projection_current }]));
 }
 
 /** All ports in this object use the same serializable transaction snapshot. */
@@ -149,8 +168,9 @@ export class ColdProofEvidence {
       if (edge) successor = { predecessorRecordRef: edge.predecessor_record_id, successorRecordRef: edge.successor_record_id, relation: edge.relation };
     }
     const exposures = record.semantic.modelExposureDependencies ?? [];
+    const { initialStamp, projectionCurrent, ...observedIdentity } = identity;
     return {
-      ...identity, recordRef: ref, lifecycle: record.lifecycle, generation: record.processingGeneration,
+      ...observedIdentity, recordRef: ref, lifecycle: record.lifecycle, generation: record.processingGeneration,
       children: record.semantic.childRecordRefs, declared: record.semantic.terminalAuthorityLeafHandles,
       exposures: exposures.filter(dep => dep.kind === "record"),
       direct: [...record.semantic.sourceDependencies.filter(d => d.authorityBearing).map(d => d.terminalAuthorityLeafHandle),

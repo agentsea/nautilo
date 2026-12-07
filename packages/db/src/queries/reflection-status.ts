@@ -5,7 +5,8 @@ import type {
 import { asc, desc, isNotNull, sql } from "drizzle-orm";
 import type { DirectDatabase } from "../config/direct-database";
 import { getSharedDirectDb } from "../config/database";
-import { reflectionRecordSemanticWork } from "../schema/reflection-records";
+import { REFLECTION_FRESH_ASSESSMENT_PARKED_AT, reflectionRecordSemanticWork } from "../schema/reflection-records";
+import { retiredReflectionProviderOutcomeSql } from "./reflection-recovery-diagnostics";
 
 const DELAYED_OVERDUE_MS = 60_000;
 const DEGRADED_OVERDUE_MS = 5 * 60_000;
@@ -20,6 +21,7 @@ interface SummaryRow {
   deferred: number | string;
   complete: number | string;
   unresolved_provider_outcomes: number | string;
+  retired_provider_outcomes: number | string;
   quarantined: number | string;
   recovery_eligible: number | string;
   maximum_recovery_round: number | string;
@@ -152,14 +154,22 @@ export async function queryReflectionAdminStatus(
     scheduler: ReflectionSemanticSchedulerStatus;
     includeRecovery?: boolean;
   }>,
-  db: DirectDatabase = getSharedDirectDb(),
+  db: Pick<DirectDatabase, "select" | "execute"> = getSharedDirectDb(),
 ): Promise<ReflectionAdminStatus> {
   const now = input.now.toISOString();
   const since = input.since.toISOString();
   const until = input.until.toISOString();
   const summaryRows = rows<SummaryRow>(await db.execute(sql`
     WITH work AS (
-      SELECT * FROM reflection_record_semantic_work
+      SELECT *, ${retiredReflectionProviderOutcomeSql()} AS retired_provider_outcome,
+        (manual_recovery_id IS NOT NULL AND
+          (next_attempt_at = ${REFLECTION_FRESH_ASSESSMENT_PARKED_AT}::timestamptz
+            OR recover_after = ${REFLECTION_FRESH_ASSESSMENT_PARKED_AT}::timestamptz)
+          AND EXISTS (SELECT 1 FROM reflection_record_fresh_assessments assessment
+            WHERE assessment.recovery_id=reflection_record_semantic_work.manual_recovery_id
+              AND assessment.record_id=reflection_record_semantic_work.record_id
+              AND assessment.fresh_generation=reflection_record_semantic_work.generation)) IS TRUE AS parked_assessment
+      FROM reflection_record_semantic_work
     ), projection AS (
       SELECT
         count(*) FILTER (
@@ -206,8 +216,9 @@ export async function queryReflectionAdminStatus(
       count(*) FILTER (WHERE state = 'deferred')::integer AS deferred,
       count(*) FILTER (WHERE state = 'complete')::integer AS complete,
       count(*) FILTER (
-        WHERE completion_outcome = 'provider_outcome_unknown'
+        WHERE completion_outcome = 'provider_outcome_unknown' AND NOT retired_provider_outcome
       )::integer AS unresolved_provider_outcomes,
+      count(*) FILTER (WHERE retired_provider_outcome)::integer AS retired_provider_outcomes,
       count(*) FILTER (WHERE state = 'quarantined')::integer AS quarantined,
       count(*) FILTER (
         WHERE state = 'quarantined' AND recover_after <= ${now}
@@ -235,7 +246,7 @@ export async function queryReflectionAdminStatus(
         WHERE (
           state IN ('due', 'checkpointed', 'deferred')
           AND next_attempt_at <= ${now}
-        ) OR (state = 'claimed' AND lease_expires_at <= ${now})
+        ) OR parked_assessment OR (state = 'claimed' AND lease_expires_at <= ${now})
           OR (state = 'quarantined' AND recover_after <= ${now})
       ) AS oldest_overdue_at,
       count(*) FILTER (WHERE stage = 'authority_projection')::integer
@@ -258,7 +269,7 @@ export async function queryReflectionAdminStatus(
       max(completed_at) FILTER (
         WHERE completion_outcome <> 'provider_outcome_unknown'
       ) AS last_completed_at,
-      min(recover_after) FILTER (
+      min(CASE WHEN parked_assessment THEN ${now}::timestamptz ELSE recover_after END) FILTER (
         WHERE state = 'quarantined' AND recover_after < 'infinity'::timestamptz
       ) AS next_recovery_at
     FROM projection LEFT JOIN work ON true
@@ -267,7 +278,7 @@ export async function queryReflectionAdminStatus(
   `));
   const summary: SummaryRow = summaryRows[0] ?? {
     total_records: 0, backlog: 0, due: 0, claimed: 0, checkpointed: 0,
-    deferred: 0, complete: 0, unresolved_provider_outcomes: 0, quarantined: 0, recovery_eligible: 0,
+    deferred: 0, complete: 0, unresolved_provider_outcomes: 0, retired_provider_outcomes: 0, quarantined: 0, recovery_eligible: 0,
     maximum_recovery_round: 0, stale_leases: 0,
     maximum_attempts: 0, current_parent_violations: 0,
     oldest_overdue_at: null, authority_projection: 0,
@@ -328,7 +339,10 @@ export async function queryReflectionAdminStatus(
     window: { since: input.since.toISOString(), until: input.until.toISOString() },
     health: scheduler.state === "pressure_paused" ? "degraded" : durableHealth,
     scheduler,
-    ...(input.includeRecovery === true ? { unresolvedProviderOutcomes: count(summary.unresolved_provider_outcomes) } : {}),
+    ...(input.includeRecovery === true ? {
+      unresolvedProviderOutcomes: count(summary.unresolved_provider_outcomes),
+      retiredProviderOutcomes: count(summary.retired_provider_outcomes),
+    } : {}),
     current,
     stages: {
       authorityProjection: count(summary.authority_projection),

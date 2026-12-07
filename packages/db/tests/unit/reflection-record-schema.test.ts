@@ -45,6 +45,8 @@ const EXPECTED_TABLE_NAMES = [
   "reflection_record_publications",
   "reflection_record_source_dependency_index",
   "reflection_record_semantic_work_admissions",
+  "reflection_record_fresh_assessments",
+  "reflection_summary_recoveries",
   "reflection_record_source_change_repairs",
   "reflection_record_dependency_change_repairs",
   "reflection_record_semantic_work",
@@ -65,7 +67,7 @@ function columnNames(table: Parameters<typeof getTableConfig>[0]): string[] {
 describe("Reflection durable Record schema", () => {
   test("cold proof cells expose only scheduling coordinates and an authenticated ciphertext", () => {
     expect(columnNames(reflectionRecordColdProofCells)).toEqual([
-      "root_record_id", "generation", "kind", "cell_key", "sealed_value", "expires_at",
+      "root_record_id", "generation", "kind", "cell_key", "sealed_value", "proof_target_key", "proof_owner_until", "expires_at",
     ]);
     const config = getTableConfig(reflectionRecordColdProofCells);
     expect(config.enableRLS).toBe(true);
@@ -262,6 +264,8 @@ describe("Reflection durable Record schema", () => {
       "failure_code",
       "failure_detail",
       "waiting_reason",
+      "waiting_proof_target",
+      "waiting_proof_generation",
       "completion_outcome",
       "ordinary_fallback_reason",
       "due_since",
@@ -433,6 +437,18 @@ describe("Reflection durable Record schema", () => {
       "reflection_record_search_projections_contract_v1",
       "reflection_record_search_projections_room_anchor_commitment_portable",
     ]);
+  });
+
+  test("keeps fresh assessment installation atomic through the ledger write and grants append only after all guards", () => {
+    const migration = readFileSync(
+      new URL("../../src/migrations/0409_reflection_fresh_assessment.sql", import.meta.url), "utf8",
+    );
+    const statements = migration.split("--> statement-breakpoint").map(part => part.trim());
+    expect(statements[0]?.split("\n").at(-1)).toBe("BEGIN;");
+    expect(statements.slice(1).some(part => /^COMMIT\b/i.test(part))).toBe(false);
+    expect(statements.at(-3)).toStartWith("CREATE TRIGGER reflection_fresh_assessment_insert_guard");
+    expect(statements.at(-2)).toStartWith("REVOKE ALL ON TABLE public.reflection_record_fresh_assessments");
+    expect(statements.at(-1)).toBe("GRANT SELECT, INSERT ON TABLE public.reflection_record_fresh_assessments TO nautilo;");
   });
 
   test("replaces the installed semantic-work guard trigger under its durable name", () => {

@@ -12,15 +12,17 @@ import {
   type DurableRecordReadPort,
   type DurableSourceDependency,
 } from "@nautilo/reflection/durable";
-import type {
-  OrganizerRecordInput,
-  PartitionedOrganizeProposal,
+import {
+  CANDIDATE_POLICY_V1,
+  type OrganizerRecordInput,
+  type PartitionedOrganizeProposal,
 } from "@nautilo/reflection";
 
 import type { RecordRepositorySelection } from "./contracts";
 import {
   assertCrossRoomCandidatePlan,
   crossRoomApplicationPlanToken,
+  crossRoomFencedMemoryRefs,
   CROSS_ROOM_EXECUTION_PLAN_LIMITS,
   type CrossRoomApplicationPlanToken,
   type CrossRoomCandidatePlan,
@@ -294,6 +296,7 @@ implements CrossRoomOrganizerPartitionPort {
       invocationAudience: input.binding.invocationAudience,
       selection: this.ports.selection,
       changedRecordRef: input.changed.recordRef,
+      intent: input.claim.changeReason === "scheduled_review" ? "promotion" : "attachment",
       changedPublicationBindingRef: input.binding.publicationBindingRef,
       authorityParentSeeds: input.authorityParentSeeds,
     });
@@ -370,6 +373,7 @@ implements CrossRoomOrganizerPartitionPort {
       if (
         candidate.kind === "record"
         && candidate.structuralHeight > 0
+        && input.claim.changeReason !== "scheduled_review"
       ) existingParents.push(opened);
       else candidates.push(opened);
     }
@@ -512,6 +516,7 @@ implements CrossRoomOrganizerPartitionPort {
       candidates,
       existingParents,
       applicationPlanToken: this.ports.codec.seal(plan),
+      batchFencedMemoryRefs: crossRoomFencedMemoryRefs(plan.inputs),
       batchCoordinates: new Map(plan.inputs.map(coordinate => [
         planCoordinateIdentity(coordinate), coordinateForBatch(coordinate),
       ])),
@@ -600,6 +605,13 @@ implements CrossRoomOrganizerPartitionPort {
           planCoordinateIdentity(right),
         );
       });
+      // Older workers could ask two valid questions whose combined paid answer
+      // exceeded the publication fence. Reassess that exact saved answer through
+      // the stale-plan path. Never remove an exposed Memory to make it fit.
+      if (tokens.length > 1 && input.proposal.operation !== "no_change"
+        && crossRoomFencedMemoryRefs(mergedInputs).length > CANDIDATE_POLICY_V1.crossRoomBound) {
+        return Promise.resolve({ status: "stale", failureDetail: "publication_plan_stale" });
+      }
       const { publicationPlan: _publicationPlan, ...candidateBase } = candidatePlan;
       const mergedPlan: CrossRoomCandidatePlan = {
         ...candidateBase,

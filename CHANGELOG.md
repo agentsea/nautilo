@@ -11,6 +11,23 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 - Find text in HTML and Markdown reading views. Use Find or ⌘/Ctrl+F to highlight matches and move between them.
 
+- Administrators can separately retire verified live Journal windows for disabled source owners. Older Journal workers cannot claim extraction for an affected room, and current workers keep the retired messages out of model context.
+
+- Recover all memory can close quarantined Reflection jobs for permanently retired records after verifying the original paid receipt and checking for unfinished publication and access work.
+
+- Server operators can confirm eligible disabled-owner Memory retirements with a preview bound to their account, the source evidence, and current access. The preview expires. Retirement preserves sources and billing history, and older writers stage later messages in a fresh review generation.
+
+- Recover all memory can retry one unfinished Reflection summary from a partly settled service batch. It reuses the current search projection and checks source access, the original charge, and the active worker lease before dispatch.
+
+- Reflection preserves record retries when the embedding service refuses its route. After restoring service, Recover all memory can resume previously quarantined search projections. The dashboard shows the affected count.
+
+- Stenographer accepts a model's numeric event sequence after checking the
+  referenced event is visible and active. Extraction repair identifies the
+  failed check. A newly approved Journal retry can run immediately when the
+  rejected response was the cause of the delay.
+
+- Memory review can resume an oversized turn when the configured service model gains enough capacity, and independent turns can proceed past a rejected proposal. Direct gateways with native tool calling can require an explicit review decision.
+
 - Allow inline web search and webpage extraction in eligible ChatGPT
   subscription conversations using separately authorized Tavily credentials.
   Protected approval resumes keep inline Tavily disabled, and funded web search

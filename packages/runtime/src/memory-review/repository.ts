@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { AIMessage, HumanMessage, SystemMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages";
 import {
-  acquireEncryptionConsumptionFence, and, asc, desc, lt, eq, inArray, isNull, sql,
+  acquireEncryptionConsumptionFence, and, asc, desc, lt, eq, inArray, isNull, notExists, gte, sql,
   getSharedDirectDb, memoryReviewTurns, acquireRoomWriteLock,
-  llmUsageEvents, memoryReviewEffectDeliveries, memoryReviewModelRecoveries, memoryReviewReceipts, sessionMessages, users,
+  llmUsageEvents, messageDeletionReceipts, MEMORY_REVIEW_AUTHOR_DELETED, memoryReviewEffectDeliveries, memoryReviewModelRecoveries, memoryReviewReceipts, sessionMessages, users,
   hasOnlyRefusedServiceAttempts, hasSettledServiceMemoryReview,
   KNOWN_NONUSABLE_MEMORY_REVIEW_FAILURES, resolveModelAttemptReplaySafety,
   type DirectDatabase,
@@ -83,14 +83,25 @@ function independentMemoryReviewGapAttempts(turns: readonly Turn[], now: Date): 
   const candidates = new Set(turns.filter((turn) => isIndependentMemoryReviewGap(turn, now))
     .map((turn) => turn.attemptId!));
   const codes = new Map<string, string>();
-  for (const turn of turns) {
-    if (!turn.attemptId || !candidates.has(turn.attemptId)) continue;
+  for (const [index, turn] of turns.entries()) {
+    if (!turn.attemptId || !candidates.has(turn.attemptId) || isAuthorDeletedMemoryReviewGap(turn)) continue;
     const code = codes.get(turn.attemptId);
     if (!isIndependentMemoryReviewGap(turn, now)
-      || code !== undefined && code !== turn.failureCode) candidates.delete(turn.attemptId);
+      || code !== undefined && (code !== turn.failureCode || turns[index - 1]?.attemptId !== turn.attemptId)) {
+      candidates.delete(turn.attemptId);
+    }
     else codes.set(turn.attemptId, turn.failureCode!);
   }
   return candidates;
+}
+
+/** A verified deletion remains a gap even if its old attempt is now fragmented. */
+function isAuthorDeletedMemoryReviewGap(turn: Turn): boolean {
+  return turn.holdFingerprint === MEMORY_REVIEW_AUTHOR_DELETED
+    && turn.failurePhase === "input" && turn.failureCode === "source_changed"
+    && (turn.state === "completed" || turn.state === "interrupted")
+    && turn.attemptId !== null && turn.acceptedModelBinding === null && turn.receiptId === null
+    && turn.leaseUntil === null && turn.retryAt === null;
 }
 
 function isIndependentMemoryReviewGap(
@@ -100,14 +111,16 @@ function isIndependentMemoryReviewGap(
 ): boolean {
   return (turn.failureCode === "provider_outcome_unknown"
       || turn.failureCode === "source_changed"
-      || turn.failureCode === "input_too_large")
+      || turn.failureCode === "input_too_large"
+      || (turn.failureCode === "invalid_proposal" && turn.retryAt === null))
     && (turn.state === "completed" || turn.state === "interrupted")
     && typeof turn.attemptId === "string"
     && (turn.leaseUntil === null || turn.leaseUntil <= now)
-    && (independentAttempts === undefined || independentAttempts.has(turn.attemptId));
+    && (independentAttempts === undefined || independentAttempts.has(turn.attemptId)
+      || isAuthorDeletedMemoryReviewGap(turn));
 }
 
-function claimableScopeSuffix(turns: readonly Turn[], head: Turn, now: Date): Turn[] {
+export function selectIndependentMemoryReviewSuffix(turns: readonly Turn[], head: Turn, now: Date): Turn[] {
   const index = turns.findIndex((turn) => turn.id === head.id);
   const independentGapAttempts = independentMemoryReviewGapAttempts(turns, now);
   const prior = turns.slice(0, index);
@@ -369,6 +382,102 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
     }));
   }
 
+  private async allSourcesDeletedByAuthor(tx: Tx, turn: Turn) {
+    if (!turn.sourceIds.length
+      || turn.sourceIds.some(id => !Number.isSafeInteger(id) || id <= 0)) return false;
+    const deleted = await tx.select({ actorId: messageDeletionReceipts.actorId })
+      .from(messageDeletionReceipts).where(and(
+        inArray(messageDeletionReceipts.messageId, turn.sourceIds),
+        eq(messageDeletionReceipts.roomId, turn.roomId),
+        eq(messageDeletionReceipts.actorUserId, turn.ownerId),
+        eq(messageDeletionReceipts.source, "room_message"),
+        eq(messageDeletionReceipts.authority, "author"),
+        eq(messageDeletionReceipts.outcome, "deleted"),
+        // Keep PostgreSQL's microsecond precision at the admission boundary.
+        gte(messageDeletionReceipts.committedAt, sql`(SELECT created_at FROM ${memoryReviewTurns}
+          WHERE id = ${turn.id})`),
+        notExists(tx.select({ id: sessionMessages.id }).from(sessionMessages)
+          .where(eq(sessionMessages.id, messageDeletionReceipts.messageId))),
+      )).for("share");
+    return deleted.length === turn.sourceIds.length && deleted.every(row => row.actorId === turn.actorId);
+  }
+
+  private async recheckUnboundSourceFailure(tx: Tx, head: Turn, scope: readonly Turn[], now: Date, headIsIntact: boolean) {
+    // Old input-load failures marked the whole attempt, even when only one
+    // turn was missing a source. A turn already released between two members
+    // prevents the later member from becoming a claim head for its own recheck.
+    const attemptAt = head.lastAttemptAt;
+    if (head.attemptId === null || attemptAt === null) return false;
+    const members = scope.filter(turn => turn.attemptId === head.attemptId);
+    if (members.some(turn =>
+      turn.failurePhase !== "input" || turn.failureCode !== "source_changed"
+      || turn.acceptedModelBinding !== null || turn.roomId !== head.roomId
+      || turn.actorId !== head.actorId || turn.threadId !== head.threadId
+      || turn.lastAttemptAt?.getTime() !== attemptAt.getTime()
+      || (turn.state !== "completed" && turn.state !== "interrupted")
+    )) return false;
+    const due = members.filter(turn => turn.retryAt !== null && turn.retryAt <= now);
+    const canConcludeDeletions = members.every(turn => isAuthorDeletedMemoryReviewGap(turn)
+      || turn.retryAt !== null && turn.retryAt <= now);
+    if (!headIsIntact && !canConcludeDeletions && due.length === 1) return false;
+
+    // Include already-released turns from that reservation in the history
+    // check. A previous approval or model outcome cannot become fresh work
+    // under a different head merely because the membership became noncontiguous.
+    const original = scope.filter(turn => turn.lastAttemptAt?.getTime() === attemptAt.getTime());
+    if (original.some(turn => turn.acceptedModelBinding !== null
+      || turn.attemptId !== null && turn.attemptId !== head.attemptId)) return false;
+    const firstCreatedAt = original.reduce((earliest, turn) => turn.createdAt < earliest ? turn.createdAt : earliest, head.createdAt);
+    const workIds = sql.param(original.map(turn => turn.generationId));
+    const turnIds = sql.param(original.map(turn => turn.id));
+    const [history] = await tx.execute<{ blocked: boolean }>(sql`
+      SELECT EXISTS (SELECT 1 FROM ${memoryReviewTurns}
+        WHERE session_id = ${head.sessionId} AND agent_id = ${head.agentId} AND owner_id = ${head.ownerId}
+          AND access_scope = ${head.accessScope} AND receipt_id IS NOT NULL
+          AND (attempt_id = ${head.attemptId} OR last_attempt_at = ${attemptAt.toISOString()}))
+      OR EXISTS (SELECT 1 FROM ${memoryReviewModelRecoveries}
+        WHERE work_id = ANY(${workIds}::uuid[]) OR turn_ids && ${turnIds}::uuid[]
+          OR blocked_attempt_id = ${head.attemptId} OR recovery_attempt_id = ${head.attemptId})
+      OR EXISTS (SELECT 1 FROM ${memoryReviewReceipts}
+        WHERE (work_id = ANY(${workIds}::uuid[]) OR id = ${head.attemptId})
+          AND NOT (outcome='failed' AND phase IS NOT DISTINCT FROM 'input' AND code IS NOT DISTINCT FROM 'source_changed'))
+      OR EXISTS (SELECT 1 FROM ${llmUsageEvents}
+        WHERE call_type='memory_review' AND (metadata->>'attemptId' = ${head.attemptId}
+          OR metadata->>'workId' = ANY(${workIds}::text[])
+          OR (room_id = ${head.roomId} AND occurred_at >= ${firstCreatedAt.toISOString()}
+            AND (metadata->>'attemptId' IS NULL OR metadata->>'workId' IS NULL)))) AS blocked
+    `);
+    if (history?.blocked !== false) return false;
+
+    const intact: string[] = [];
+    const authorDeleted: string[] = [];
+    for (const turn of due) {
+      if ((turn.id !== head.id || headIsIntact) && await readMemoryReviewSourceRevisionSnapshot(tx, {
+        head: turn, turns: [turn], observedThrough: attemptAt, rejectAtObservedThrough: true,
+      })) {
+        intact.push(turn.id);
+      } else if (canConcludeDeletions && await this.allSourcesDeletedByAuthor(tx, turn)) {
+        authorDeleted.push(turn.id);
+      }
+    }
+    if (intact.length > 0) {
+      await tx.update(memoryReviewTurns).set({
+        attemptId: null, retryAt: null, failurePhase: null, failureCode: null,
+        holdFingerprint: null, updatedAt: now,
+      }).where(and(inArray(memoryReviewTurns.id, intact), eq(memoryReviewTurns.attemptId, head.attemptId),
+        isNull(memoryReviewTurns.receiptId)));
+    }
+
+    if (authorDeleted.length > 0) {
+      // Preserve the old reservation and its sources for history and overlap checks.
+      await tx.update(memoryReviewTurns).set({
+        retryAt: null, leaseUntil: null, holdFingerprint: MEMORY_REVIEW_AUTHOR_DELETED, updatedAt: now,
+      }).where(and(inArray(memoryReviewTurns.id, authorDeleted), eq(memoryReviewTurns.attemptId, head.attemptId),
+        isNull(memoryReviewTurns.receiptId)));
+    }
+    return authorDeleted.includes(head.id) || intact.includes(head.id);
+  }
+
   private async holdInvalidSources(
     tx: Tx,
     invalid: readonly { turn: Turn; fingerprint: string }[],
@@ -498,7 +607,7 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
           : previousRequest.recoveryAttemptId !== head.attemptId)
         || (head.leaseUntil && head.leaseUntil > input.now))) return "already_requested";
       if (!head.attemptId || head.failureCode !== "provider_outcome_unknown") return "blocked";
-      const turns = claimableScopeSuffix(scopeTurns, head, input.now);
+      const turns = selectIndependentMemoryReviewSuffix(scopeTurns, head, input.now);
       const prefix = recoveryPrefix(turns, head.attemptId, input.now);
       if (prefix[0]?.id !== head.id
         || (previousRequest && !matchesRecoveryTurns(prefix, previousRequest.turnIds))) return "blocked";
@@ -586,7 +695,8 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
           WHERE p.session_id=t.session_id AND p.agent_id=t.agent_id AND p.owner_id=t.owner_id
             AND p.access_scope=t.access_scope AND p.receipt_id IS NULL
             AND (p.first_message_id,p.id)<(t.first_message_id,t.id)
-            AND NOT (coalesce(p.failure_code=ANY(ARRAY['provider_outcome_unknown','source_changed','input_too_large']::text[]),false)
+            AND NOT (coalesce((p.failure_code=ANY(ARRAY['provider_outcome_unknown','source_changed','input_too_large']::text[])
+                    OR (p.failure_code='invalid_proposal' AND p.retry_at IS NULL)),false)
               AND p.state IN ('completed','interrupted') AND p.attempt_id IS NOT NULL
               AND (p.lease_until IS NULL OR p.lease_until <= ${now.toISOString()})
               AND NOT EXISTS (
@@ -619,7 +729,8 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
                   barrier.failure_code IS NOT NULL AND NOT (
                     (t.retry_at IS NOT NULL AND t.retry_at <= ${now.toISOString()}
                       AND barrier.attempt_id=t.attempt_id AND barrier.failure_code=t.failure_code)
-                    OR (barrier.failure_code=ANY(ARRAY['provider_outcome_unknown','source_changed','input_too_large']::text[])
+                    OR ((barrier.failure_code=ANY(ARRAY['provider_outcome_unknown','source_changed','input_too_large']::text[])
+                    OR (barrier.failure_code='invalid_proposal' AND barrier.retry_at IS NULL))
                       AND barrier.state IN ('completed','interrupted')
                       AND barrier.attempt_id IS NOT NULL
                       AND (barrier.lease_until IS NULL OR barrier.lease_until <= ${now.toISOString()})))))))
@@ -654,7 +765,7 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
         && head.holdFingerprint !== null && head.retryAt === null;
       if (!recovering && !legacyRecoveryNeedsHold && !automaticRecoveryCandidate
         && !legacyInputHold && !normallyDue) return null;
-      const turns = claimableScopeSuffix(scopeTurns, head, now);
+      const turns = selectIndependentMemoryReviewSuffix(scopeTurns, head, now);
       if (turns[0]?.id !== head.id) return null;
       let capacityRecheck: { attemptId: string; fingerprint: string } | null = null;
       if (!recovering && !legacyRecoveryNeedsHold
@@ -674,7 +785,14 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
         // an accepted payer. Re-measure each once after upgrade through fresh
         // live admission; this does not authorize a provider dispatch.
         const legacyUnboundHold = held === null && acceptedServiceModel === null;
-        if (sourceChanged || serviceCapacityChanged || legacyServiceModelChanged || legacyUnboundHold) {
+        if (serviceCapacityChanged && !sourceChanged && snapshot !== null
+          && recovery === undefined && head.acceptedModelBinding === null
+          && head.attemptId !== null && head.holdFingerprint !== null) {
+          // This exact turn previously reached ordinary admission and was held
+          // before dispatch. Re-measure it alone when capacity changes, even
+          // if subsequent turns cannot form another threshold-sized batch.
+          capacityRecheck = { attemptId: head.attemptId, fingerprint: head.holdFingerprint };
+        } else if (sourceChanged || serviceCapacityChanged || legacyServiceModelChanged || legacyUnboundHold) {
           await tx.update(memoryReviewTurns).set({
             ...(legacyServiceModelChanged ? { acceptedModelBinding: null } : {}),
             attemptId: null,
@@ -701,8 +819,12 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
       }
       if (!recovering && !legacyRecoveryNeedsHold
         && head.failureCode === "source_changed" && head.retryAt !== null && head.retryAt <= now) {
-        const invalid = await this.sourceHolds(tx, [head]);
-        if (invalid.length === 0) {
+        const [invalid] = await this.sourceHolds(tx, [head]);
+        // An intact member may be scanned while the old head is still held.
+        // Clearing its grouped reservation still requires the attempt history check.
+        const grouped = head.attemptId !== null && scopeTurns.some(turn =>
+          turn.id !== head.id && turn.attemptId === head.attemptId);
+        if (!invalid && !grouped) {
           await tx.update(memoryReviewTurns).set({
             attemptId: null,
             retryAt: null,
@@ -712,7 +834,8 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
             updatedAt: now,
           }).where(and(eq(memoryReviewTurns.id, head.id), isNull(memoryReviewTurns.receiptId)));
         } else {
-          const fingerprint = invalid[0]!.fingerprint;
+          if (await this.recheckUnboundSourceFailure(tx, head, scopeTurns, now, invalid === undefined)) return null;
+          const fingerprint = invalid?.fingerprint ?? head.holdFingerprint;
           await tx.update(memoryReviewTurns).set({
             retryAt: new Date(now.getTime() + this.policy.retryMs),
             holdFingerprint: fingerprint,
@@ -1069,13 +1192,23 @@ export class PostgresMemoryReviewRepository implements MemoryReviewRepository {
   }
 
   async renew(claim: MemoryReviewClaim): Promise<void> {
-    const leaseUntil = new Date(Date.now() + this.policy.leaseMs);
-    const rows = await this.db.update(memoryReviewTurns).set({ leaseUntil }).where(and(
-      inArray(memoryReviewTurns.id, claim.turnIds), eq(memoryReviewTurns.attemptId, claim.attemptId),
-      isNull(memoryReviewTurns.receiptId), sql`${memoryReviewTurns.leaseUntil} > now()`,
-    )).returning({ id: memoryReviewTurns.id });
-    if (rows.length !== claim.turnIds.length) throw new Error("lease_lost");
-    claim.leaseUntil = leaseUntil;
+    const ids = [...claim.turnIds];
+    claim.leaseUntil = await this.db.transaction(async (tx) => {
+      // Lock the whole prefix first. A lock wait must not let transaction-start
+      // time resurrect a lease that expired before this renewal acquired it.
+      const livePrefix = and(inArray(memoryReviewTurns.id, ids),
+        eq(memoryReviewTurns.attemptId, claim.attemptId), isNull(memoryReviewTurns.receiptId));
+      const locked = await tx.select({ id: memoryReviewTurns.id }).from(memoryReviewTurns)
+        .where(livePrefix).orderBy(asc(memoryReviewTurns.firstMessageId), asc(memoryReviewTurns.id)).for("update");
+      if (locked.length !== ids.length) throw new Error("lease_lost");
+      const rows = await tx.update(memoryReviewTurns).set({
+        leaseUntil: sql`statement_timestamp() + ${this.policy.leaseMs} * interval '1 millisecond'`,
+      }).where(and(
+        livePrefix, sql`${memoryReviewTurns.leaseUntil} > statement_timestamp()`,
+      )).returning({ leaseUntil: memoryReviewTurns.leaseUntil });
+      if (!rows[0]?.leaseUntil || rows.length !== ids.length) throw new Error("lease_lost");
+      return rows[0].leaseUntil;
+    });
   }
 
   async load(claim: MemoryReviewClaim) {

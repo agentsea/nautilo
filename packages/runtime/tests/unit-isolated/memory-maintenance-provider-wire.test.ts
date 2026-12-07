@@ -160,7 +160,11 @@ describe("Journal and Reflection Surplus billing boundary", () => {
     test(`${lane.name} persists one successful marketplace settlement`, async () => {
       const expected = `${lane.name} synthetic result`;
       const transport = wire("success", expected);
-      const result = await invoker(lane, transport.fetchImpl)("Process synthetic maintenance input");
+      const phases: string[] = [];
+      const result = await invoker(lane, transport.fetchImpl, async () => { phases.push("authorized"); })(
+        "Process synthetic maintenance input", undefined, () => { phases.push("dispatched"); },
+      );
+      expect(phases).toEqual(["authorized", "dispatched"]);
 
       expect(result).toBe(expected);
       expect(transport.calls).toHaveLength(1);
@@ -212,6 +216,38 @@ describe("Journal and Reflection Surplus billing boundary", () => {
   }
 });
 
+describe("single Reflection recovery at provider dispatch", () => {
+  for (const [route, modelId] of [
+    ["Surplus", MODEL_ID], ["OpenAI", MODEL_ID], ["Venice", "venice:minimax-m3-preview"],
+  ] as const) {
+    test(`${route} sends zero requests when authority changes during routing`, async () => {
+      preferSurplus = route === "Surplus";
+      const transport = wire("success");
+      globalThis.fetch = transport.fetchImpl;
+      const checks: string[] = [];
+      const invoke = createRoomSideModelInvoker({
+        modelId, roomId: "synthetic-room", laneKey: "synthetic-recovery",
+        callType: "room_reflection", operationId: "single-summary-recovery",
+        surplusFetchImpl: transport.fetchImpl,
+        invocationPolicy: { maximumElapsedMs: 5_000, modelFallbackMode: "none", sameModelRetryMode: "none" },
+        assertCurrent: async () => {
+          expect(directBegins.length + surplusBegins.length).toBe(0);
+          checks.push("admission");
+        },
+        beforeProviderDispatch: async () => {
+          checks.push("dispatch");
+          throw new Error("single-summary source authority changed");
+        },
+      });
+      const failure = await invoke("Synthetic summary evidence").then(() => null, (error: unknown) => error);
+      expect(failure).toBeInstanceOf(Error);
+      expect(checks).toEqual(["admission", "dispatch"]);
+      expect(transport.calls).toHaveLength(0);
+      expect(directBegins.length + surplusBegins.length).toBe(1);
+    });
+  }
+});
+
 describe("direct provider maintenance wires", () => {
   for (const [provider, modelId] of [["openai", MODEL_ID], ["venice", "venice:minimax-m3-preview"]] as const) {
     for (const lane of LANES) {
@@ -240,7 +276,9 @@ describe("direct provider maintenance wires", () => {
           callType: lane.callType, operationId: lane.operationId,
           invocationPolicy: { maximumElapsedMs: 5_000, modelFallbackMode: "none", sameModelRetryMode: "none" },
         });
-        expect(await invoke("Synthetic maintenance evidence")).toBe(result);
+        let dispatched = 0;
+        expect(await invoke("Synthetic maintenance evidence", undefined, () => { dispatched++; })).toBe(result);
+        expect(dispatched).toBe(1);
         expect(endpoints).toEqual([provider === "openai" ? "api.openai.com" : "api.venice.ai"]);
         expect(directBegins).toHaveLength(1);
         expect(directBegins[0]).toMatchObject({ userId: null, roomId: "synthetic-room", callType: lane.callType });

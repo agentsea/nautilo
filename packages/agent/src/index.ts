@@ -1236,6 +1236,8 @@ export {
 } from "./tools/memory/share-memory";
 export {
   EmbeddingProviderError,
+  ReflectionEmbeddingCooldown,
+  isEmbeddingRouteRefusal,
   embedText,
   embedTexts,
   embedTextWithProvenance,
@@ -1414,6 +1416,7 @@ export {
   getHealthyModels,
   clearHealthCache,
   markModelInvokeFailure,
+  INVOKE_FAILURE_COOLDOWN_MS,
   modelInvokeCooldownRemainingMs,
 } from "./utils/model-health";
 

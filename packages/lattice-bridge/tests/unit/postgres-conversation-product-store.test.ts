@@ -391,6 +391,7 @@ test("publication authority uses serializable transactionOnce without nested own
     prepareAuthority: async connection => {
       escaped = () => connection.transactionOnce(async () => true, {isolationLevel: "serializable"});
       expect(await escaped()).toBe(true);
+      expect(await connection.transactionOnce(async () => true, {isolationLevel: "repeatable read"})).toBe(true);
       expect(canonical.events).toEqual([]);
       return null;
     },

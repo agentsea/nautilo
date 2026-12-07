@@ -133,13 +133,28 @@ export function summarizeStenographer(status: StenographerAdminStatus): Recovery
 
 export function summarizeReflection(status: ReflectionAdminStatus): RecoverySummary {
   const summary = reflectionHealth(status);
-  if (status.providerSucceededResultMissing !== undefined) return summary;
   const held = status.unresolvedProviderOutcomes;
-  return {
+  const result: RecoverySummary = status.providerSucceededResultMissing !== undefined ? summary : {
     ...summary,
     ...(held && { state: "needs_attention", detail: `${held.toLocaleString()} Reflection ${held === 1 ? "job is" : "jobs are"} held pending provider reconciliation.` }),
     recovery: "Detailed recovery evidence is unavailable.",
   };
+  const reasons = status.assessmentReasons;
+  if (reasons) {
+    const count = (n: number) => (reasons.limited ? "at least " : "") + n.toLocaleString();
+    const evidence = [
+      reasons.disabledSourceOwner && `${count(reasons.disabledSourceOwner)} with a disabled source owner`,
+      reasons.incompleteSourceExposure && `${count(reasons.incompleteSourceExposure)} whose source has incomplete memory-access history`,
+      reasons.requiresOrganizer && `${count(reasons.requiresOrganizer)} requiring a decision involving other records`,
+    ].filter(Boolean).join(", ");
+    const stale = reasons.staleAfterDependencyLoss ?? 0;
+    if (stale) result.detail += ` ${stale.toLocaleString()} held ${stale === 1 ? "job belongs" : "jobs belong"} to stale records that lost a dependency.`;
+    if (evidence) result.detail += ` Current holds include ${evidence}.`;
+  }
+  const retired = status.retiredProviderOutcomes ?? 0;
+  if (retired === 0) return result;
+  const history = `${retired.toLocaleString()} retired Reflection ${retired === 1 ? "job retains" : "jobs retain"} provider history. No retry is needed for retired jobs.`;
+  return { ...result, recovery: [result.recovery, history].filter(Boolean).join(" ") };
 }
 
 function reflectionHealth(status: ReflectionAdminStatus): RecoverySummary {
@@ -148,6 +163,7 @@ function reflectionHealth(status: ReflectionAdminStatus): RecoverySummary {
   const ambiguous = Math.max(0, unresolved - succeededWithoutResult);
   const holds = status.quarantinedByReason;
   const sourceHolds = [
+    holds?.embeddingUnavailable ? `${holds.embeddingUnavailable.toLocaleString()} waiting for search embeddings` : null,
     holds?.invalidSelection ? `${holds.invalidSelection.toLocaleString()} with invalid source links` : null,
     holds?.missingAuthority ? `${holds.missingAuthority.toLocaleString()} missing current access evidence` : null,
     holds?.stalePlan ? `${holds.stalePlan.toLocaleString()} with outdated publication plans` : null,
@@ -173,9 +189,12 @@ function reflectionHealth(status: ReflectionAdminStatus): RecoverySummary {
         ? `${ambiguous.toLocaleString()} ${ambiguous === 1 ? "job has" : "jobs have"} an unknown provider outcome`
         : null,
     ].filter((value): value is string => value !== null).join(". ");
+    const paidAction = succeededWithoutResult > 0
+      ? " If part of the original batch already finished, Recover all memory checks whether current records can settle the unfinished work without a model call. A record stays held if that check needs a model decision or its sources are inaccessible."
+      : "";
     return {
       state: "needs_attention",
-      detail: `${reasons}. Automatic retries are on hold.${sourceHolds ? ` Quarantined: ${sourceHolds}.` : ""}${planAction}${capacityAction}`,
+      detail: `${reasons}. Automatic retries are on hold.${paidAction}${sourceHolds ? ` Quarantined: ${sourceHolds}.` : ""}${planAction}${capacityAction}`,
       ...(recovery === undefined ? {} : { recovery }),
     };
   }
@@ -193,7 +212,11 @@ function reflectionHealth(status: ReflectionAdminStatus): RecoverySummary {
   }
   const active = reflectionActiveWork(status);
   if (active > 0) return { state: "catching_up", detail: "Reflection or projection work is waiting, recovering, or processing automatically.", ...(recovery === undefined ? {} : { recovery }) };
-  if (status.current.totalRecords === 0 || status.scheduler.state === "cooldown") {
+  if (status.projections.incompatible > 0) {
+    return { state: "needs_attention", detail: "Some Reflection search projections use an outdated record or embedding format.", ...(recovery === undefined ? {} : { recovery }) };
+  }
+  if (status.current.totalRecords === 0 || (status.scheduler.state === "cooldown"
+    && (status.current.backlog > 0 || status.projections.availableRecords !== status.projections.current))) {
     return { state: "waiting", detail: "Healthy and waiting for eligible Stenographer work or the next scheduler poll.", ...(recovery === undefined ? {} : { recovery }) };
   }
   return { state: "healthy", detail: "Reflection records and search projections are caught up.", ...(recovery === undefined ? {} : { recovery }) };
@@ -216,6 +239,10 @@ export function summarizeMemory(status: MemoryAdminStatus): RecoverySummary {
   }
   const active = memoryActiveWork(status);
   if (active > 0) return { state: "catching_up", detail: "Memory review or follow-up work is queued, retrying, or processing automatically." };
+  if (status.current.accumulating > 0 && status.trackedSince !== null && status.lastSuccessfulReviewAt !== null
+    && (status.health === "waiting" || status.health === "healthy")) {
+    return { state: "healthy", detail: "Memory reviews are caught up. New conversation is accumulating for the next review." };
+  }
   if (status.current.accumulating > 0 || status.trackedSince === null || status.health === "waiting") {
     return { state: "waiting", detail: "Healthy and waiting for enough eligible conversation to review." };
   }
@@ -279,6 +306,11 @@ function OperatorMemoryRecoveryCard({ operatorId }: { operatorId: string | null 
   type Read = Lane | "receipt";
   const [summaries, setSummaries] = useState<Partial<Record<Lane, RecoverySummary | null>>>({});
   const [running, setRunning] = useState(false);
+  const [ownerCounts, setOwnerCounts] = useState<MemoryAdminStatus["ownerRetirement"]>();
+  const [journalRetirement, setJournalRetirement] = useState<{held: number; retired: number}>();
+  const [preview, setPreview] = useState<{lane: "memory" | "journal"; count: number; commitment: string} | null>(null);
+  const [retirementBusy, setRetirementBusy] = useState(false);
+  const [retirementMessage, setRetirementMessage] = useState("");
   const [receiptKnown, setReceiptKnown] = useState(false);
   const [run, setRun] = useState<MemoryRecoveryRun | null>(null);
   const [activity, setActivity] = useState<Partial<Record<Read, { active: boolean; failures: number }>>>({});
@@ -313,23 +345,34 @@ function OperatorMemoryRecoveryCard({ operatorId }: { operatorId: string | null 
         if (pendingReads.current.get(key) === controller) pendingReads.current.delete(key);
       }
     };
-    void read("stenographer", signal => apiClient.admin.stenographerStatus.get({ includeRecovery: true, includeRecoverySources: true, includeAuthorityHolds: true, signal }), value => {
+    void read("stenographer", signal => apiClient.admin.stenographerStatus.get({ includeRecovery: true, includeRecoverySources: true, includeAuthorityHolds: true, includeOwnerRetirement: true, signal }), value => {
+      setJournalRetirement(value.retiredOwnerWindows === undefined ? undefined : {held: value.disabledSourceOwnerRooms ?? 0, retired: value.retiredOwnerWindows});
       const work = observeStenographerActiveWork(value, heldStenographerObservation.current);
       heldStenographerObservation.current = work.observation;
+      const summary = summarizeStenographer(value);
       setSummaries(previous => ({ ...previous, stenographer: {
-        ...summarizeStenographer(value),
+        ...summary,
         counts: `${value.current.caughtUpRooms.toLocaleString()} of ${value.current.eligibleRooms.toLocaleString()} Rooms caught up · ${value.last24h.eventsWritten.toLocaleString()} events written in 24h`,
+        detail: [summary.detail, summary.counts].filter(Boolean).join(" "),
       } }));
       return work.active;
     });
     void read("reflection", signal => apiClient.admin.reflectionStatus.get({ includeRecovery: true, signal }), value => {
       setSummaries(previous => ({ ...previous, reflection: {
         ...summarizeReflection(value),
-        counts: `${value.current.claimed.toLocaleString()} processing · ${value.current.deferred.toLocaleString()} deferred · ${value.current.quarantined.toLocaleString()} quarantined · ${value.last24h.completedWork.toLocaleString()} completed in 24h`,
+        counts: [
+          `${value.current.due.toLocaleString()} queued`,
+          `${value.current.claimed.toLocaleString()} processing`,
+          `${value.current.checkpointed.toLocaleString()} at a saved checkpoint`,
+          `${value.current.deferred.toLocaleString()} deferred`,
+          `${value.current.quarantined.toLocaleString()} quarantined`,
+          `${value.last24h.completedWork.toLocaleString()} completed in 24h`,
+        ].join(" · "),
       } }));
       return reflectionActiveWork(value) > 0;
     });
     void read("memory", signal => apiClient.admin.memoryStatus.get({ signal, includeRecovery: true }), value => {
+      setOwnerCounts(value.ownerRetirement);
       const completed = value.last24h.completedReviews;
       setSummaries(previous => ({ ...previous, memory: {
         ...summarizeMemory(value),
@@ -372,6 +415,25 @@ function OperatorMemoryRecoveryCard({ operatorId }: { operatorId: string | null 
       document.removeEventListener("visibilitychange", schedule);
     };
   }, [activity, canRead, running, refresh]);
+  async function reviewRetirement(lane: "memory" | "journal", confirm: boolean) {
+    if (!canManage || retirementBusy || (confirm && preview?.lane !== lane)) return;
+    setRetirementBusy(true);
+    setRetirementMessage("");
+    try {
+      const retire = lane === "journal" ? apiClient.admin.memoryRecovery.journalOwnerRetirement : apiClient.admin.memoryRecovery.ownerRetirement;
+      const result = await retire(confirm ? preview!.commitment : undefined);
+      setPreview(confirm || !result.count ? null : {lane, ...result});
+      if (confirm) {
+        setRetirementMessage(`Retired ${result.count} ${lane === "journal" ? "Journal windows" : "Memory reviews"}. The source messages are preserved.`);
+        refresh();
+      } else if (!result.count) setRetirementMessage("No eligible disabled-owner holds were found.");
+    } catch {
+      setPreview(null);
+      setRetirementMessage("Retirement could not be verified. Review the eligible holds again.");
+    } finally {
+      setRetirementBusy(false);
+    }
+  }
   function refreshNow() {
     for (const controller of pendingReads.current.values()) controller.abort();
     pendingReads.current.clear();
@@ -420,6 +482,18 @@ function OperatorMemoryRecoveryCard({ operatorId }: { operatorId: string | null 
             aria-describedby="memory-recovery-cost" onClick={() => void recover()}>{running ? "Starting recovery…" : "Recover all memory"}</button> : null}
         </div>
       </div>
+      {ownerCounts && ownerCounts.retired > 0 ? <p className="mt-3 text-xs">Memory reviews retired for disabled owners: {ownerCounts.retired}.</p> : null}
+      {canManage && !!ownerCounts?.disabledOwnerHolds && !preview ? <button type="button" className={buttonClass} disabled={retirementBusy}
+        onClick={() => void reviewRetirement("memory", false)}>Review disabled-owner holds</button> : null}
+      {journalRetirement && journalRetirement.retired > 0 ? <p className="mt-3 text-xs">Journal windows retired for disabled owners: {journalRetirement.retired}.</p> : null}
+      {canManage && !!journalRetirement?.held && !preview ? <button type="button" className={buttonClass} disabled={retirementBusy}
+        onClick={() => void reviewRetirement("journal", false)}>Review disabled-owner Journal holds</button> : null}
+      {canManage && preview ? <div className="mt-3 text-xs">
+        {preview.lane === "journal" ? <p>{preview.count} Journal windows are eligible. Retirement skips the verified messages in this rebuild generation and preserves their source and billing history. It makes no model calls. A new Journal rebuild can reconsider them after access is restored.</p> : <p>{preview.count} Memory reviews are eligible for retirement. Retirement preserves the source messages and billing history and makes no model calls. If access is restored, Recover all memory can admit a fresh review after checking the sources again.</p>}
+        <button className={buttonClass} disabled={retirementBusy} onClick={() => void reviewRetirement(preview.lane, true)}>Retire {preview.count} {preview.lane === "journal" ? "Journal windows" : "Memory reviews"}</button>
+        <button className={buttonClass} disabled={retirementBusy} onClick={() => setPreview(null)}>Cancel</button>
+      </div> : null}
+      {retirementMessage ? <p role="status" className="mt-3 text-xs">{retirementMessage}</p> : null}
       {canManage && activity.receipt !== undefined && !receiptKnown ? <p role="alert" className="mt-3 text-xs text-error">Refresh to load the last recovery request before starting another.</p> : null}
       {canManage && pendingRequest && !running ? <p role="alert" className="mt-3 text-xs text-error">The server could not confirm the request. Press Recover all memory to resume the same request.</p> : null}
       {run ? <div role="status" className="mt-3 text-xs">

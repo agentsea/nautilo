@@ -112,9 +112,9 @@ describe("manual Memory recovery encryption review", () => {
   });
 
   test("classifies only the exact new operational metadata surfaces", () => {
-    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(93);
-    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(93);
-    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(95);
+    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(152);
+    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(152);
+    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(156);
 
     for (const entry of REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE) {
       expect(validateCoverageEntry(entry)).toEqual({ ok: true });
@@ -188,7 +188,7 @@ describe("manual Memory recovery encryption review", () => {
   });
 
   test("declares the exact closed GET and POST wire shapes", () => {
-    expect(REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS).toHaveLength(5);
+    expect(REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS).toHaveLength(7);
     expect(REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS.map((entry) =>
       entry.locator
     )).toEqual([
@@ -197,12 +197,18 @@ describe("manual Memory recovery encryption review", () => {
       "http:request_response:GET /api/admin/memory-status",
       "http:request_response:GET /api/admin/reflection-status",
       "http:request_response:GET /api/admin/stenographer-status",
+      "http:request_response:POST /api/admin/memory-owner-retirement",
+      "http:request_response:POST /api/admin/journal-owner-retirement",
     ]);
     for (const declaration of REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS) {
       expect(declaration.arbitraryPayloads).toEqual([]);
+      if (declaration.locator.endsWith("-owner-retirement")) {
+        expect(declaration.structuralSignatures).toEqual(["response.body:{commitment:string;count:number}", "response.body:{error:string}"]);
+        continue;
+      }
       if (declaration.locator.endsWith("memory-status")) {
         expect(declaration.structuralSignatures).toContain(
-          "request.query:{recovery?:string}",
+          "request.query:{ownerRetirement?:string;recovery?:string}",
         );
         expect(declaration.structuralSignatures?.join("\n")).toContain(
           "heldTurns?:{inputTooLarge:number;sourceChanged:number}",
@@ -213,7 +219,10 @@ describe("manual Memory recovery encryption review", () => {
         continue;
       }
       if (declaration.locator.endsWith("reflection-status")) {
-        expect(declaration.structuralSignatures).toContain("request.query:{recovery?:string}");
+        expect(declaration.structuralSignatures).toContain("request.query:{assessment?:string;embeddings?:string;recovery?:string;retired?:string}");
+        expect(declaration.structuralSignatures?.join("\n")).toContain(
+          "assessmentReasons?:{disabledSourceOwner:number;incompleteSourceExposure:number;limited:boolean;requiresOrganizer:number;staleAfterDependencyLoss?:number}",
+        );
         expect(declaration.structuralSignatures?.join("\n")).toContain(
           'phase?:"authority"|"candidate"|"model"|"organization"|"projection"|"publication"|"unknown"',
         );
@@ -229,7 +238,8 @@ describe("manual Memory recovery encryption review", () => {
         continue;
       }
       if (declaration.locator.endsWith("stenographer-status")) {
-        expect(declaration.structuralSignatures).toContain("request.query:{holds?:string;recovery?:string;sources?:string}");
+        expect(declaration.structuralSignatures).toContain("request.query:{holds?:string;recovery?:string;retirements?:string;sources?:string}");
+        expect(declaration.structuralSignatures?.join("\n")).toContain("retiredOwnerWindows?:number");
         expect(declaration.structuralSignatures?.join("\n")).toContain(
           "disabledSourceOwnerRooms?:number",
         );
@@ -299,10 +309,10 @@ describe("manual Memory recovery encryption review", () => {
     );
     const sweep = coldProofStore.slice(
       coldProofStore.indexOf("async sweepExpired"),
-      coldProofStore.indexOf("async clear"),
+      coldProofStore.indexOf("async run(", coldProofStore.indexOf("async sweepExpired")),
     );
     expect(sweep).toContain("DELETE FROM reflection_record_cold_proof_cells");
-    expect(sweep).toContain("m.expires_at<=clock_timestamp()");
+    expect(sweep).toContain("m.expires_at<=statement_timestamp()");
     expect(sweep).toContain("LIMIT $1");
     expect(sweep).toContain("[Math.min(limit, PAGE)]");
     expect(sweep).not.toContain("sealed_value =");

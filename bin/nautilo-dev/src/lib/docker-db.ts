@@ -293,6 +293,7 @@ export const DATA_TABLES = [
   "public.message_backfill_tool_contexts",
   "public.message_backfill_tool_pending_calls",
   "public.memory_review_turns",
+  "public.memory_review_owner_retirements",
   "public.memory_review_model_recoveries",
   "public.memory_recovery_runs",
   // Per-click deferred work references its recovery run and must survive an
@@ -348,6 +349,7 @@ export const DATA_TABLES = [
   // room_events.source_batch_id is a required FK.
   "public.room_journal_state",
   "public.room_journal_batches",
+  "public.room_journal_owner_retirements",
   "public.room_journal_model_recoveries",
   "public.room_events",
   "public.room_event_rollups",
@@ -390,6 +392,8 @@ export const DATA_TABLES = [
   "public.reflection_record_source_dependency_index",
   "public.reflection_record_semantic_work_admissions",
   "public.reflection_record_semantic_work",
+  "public.reflection_record_fresh_assessments",
+  "public.reflection_summary_recoveries",
   // Encrypted, authenticated cold-proof scratch is generation-scoped durable
   // work state. Restore it after semantic work so an accepted in-flight proof
   // can resume without losing its fixed authority coordinates.
@@ -758,10 +762,13 @@ export async function restoreFromGzip(
       // triggers/FKs here: the restore table order must be dependency-safe,
       // and seeded tables must be skipped coherently. A FK failure is a
       // restore bug, not something to bypass.
+      const restoreInput = table === "public.memory_review_owner_retirements"
+        ? `SET nautilo.restore_memory_owner_retirements = 'v1';\n${copyBlock}`
+        : copyBlock;
       const out = execSync(
         `docker exec -i ${pgContainer} psql -U ${DB_USER} -v ON_ERROR_STOP=1 ${DB_NAME}`,
         {
-          input: copyBlock,
+          input: restoreInput,
           encoding: "utf8",
           stdio: ["pipe", "pipe", "pipe"],
           maxBuffer: 512 * 1024 * 1024,

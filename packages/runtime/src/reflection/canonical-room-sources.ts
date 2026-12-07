@@ -1,6 +1,10 @@
 import { createHash, createHmac } from "node:crypto";
 
 import {
+  and,
+  eq,
+  isNotNull,
+  roomEvents,
   findReflectionMemorySourceWith,
   findReflectionMessageSourceWith,
   sql,
@@ -20,6 +24,7 @@ import type {
   CrossRoomMemoryCandidate,
   CrossRoomMemoryOpenPort,
   DeclaredInheritedMemorySourceReadPort,
+  NativeJournalMessageVerificationPort,
   RecordRepositorySelection,
   RoomLocalMemoryCandidate,
   RoomLocalMemoryCandidatePort,
@@ -30,6 +35,7 @@ import type { CanonicalRoomEvidenceBindingPort } from "./canonical-product-autho
 const MEMORY_SOURCE_KIND = "memory";
 const MESSAGE_SOURCE_KIND = "message";
 const MEMORY_REF = /^memory:([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/iu;
+const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const MESSAGE_REF = /^message:([1-9][0-9]*)$/u;
 
 export interface OrdinaryMemorySourceRow {
@@ -68,6 +74,11 @@ export interface OrdinaryRoomSourceQueryPort {
     memoryId: string;
     namespaceId: string;
   }>): Promise<OrdinaryMemorySourceRow | null>;
+  isCurrentJournalOrigin?(input: Readonly<{
+    recordRef: string;
+    roomId: string;
+    sourceOwnedKind: string;
+  }>): Promise<boolean>;
   readMessage(input: Readonly<{
     messageId: number;
     roomId: string;
@@ -206,6 +217,22 @@ export function createDirectDatabaseOrdinaryRoomSourceQueries(
       if (row === null || row.content === null || row.type === null) return null;
       return { ...row, type: row.type, content: row.content };
     },
+    async isCurrentJournalOrigin(
+      { recordRef, roomId, sourceOwnedKind }: Parameters<NonNullable<OrdinaryRoomSourceQueryPort["isCurrentJournalOrigin"]>>[0],
+    ) {
+      if (!CANONICAL_UUID.test(recordRef) || !CANONICAL_UUID.test(roomId)) return false;
+      const [event] = await db.select({ kind: roomEvents.kind })
+        .from(roomEvents)
+        .where(and(
+          eq(roomEvents.id, recordRef),
+          eq(roomEvents.recordId, recordRef),
+          eq(roomEvents.roomId, roomId),
+          eq(roomEvents.status, "active"),
+          eq(roomEvents.projectionKind, "native"),
+          isNotNull(roomEvents.nativeAttachedAt),
+        ));
+      return event !== undefined && sourceOwnedKind === `journal_event:${event.kind}`;
+    },
     async readMessage(
       input: Parameters<OrdinaryRoomSourceQueryPort["readMessage"]>[0],
     ) {
@@ -215,7 +242,7 @@ export function createDirectDatabaseOrdinaryRoomSourceQueries(
         input.roomId,
         input.namespaceId,
       );
-      if (row === null || row.content === null) return null;
+      if (row === null || row.content === null || row.sourceUserDisabledAt !== null) return null;
       return { ...row, content: row.content };
     },
   });
@@ -328,11 +355,14 @@ CrossRoomMemoryOpenPort, DeclaredInheritedMemorySourceReadPort {
     }
     if (input.signal?.aborted) return { status: "unavailable" };
     const binding = await this.ports.bindings.resolve(input.evidenceBindingRef);
-    if (
-      binding === null
-      || input.dependency.terminalAuthorityLeafHandle !== binding.namespaceId
-      || !input.dependency.authorityBearing
-    ) return { status: "unavailable" };
+    if (binding === null || !input.dependency.authorityBearing) {
+      return { status: "unavailable" };
+    }
+    if (input.dependency.terminalAuthorityLeafHandle !== binding.namespaceId) {
+      // No source lookup occurred. This caller's access cannot establish that
+      // the source has changed or disappeared for its native dependents.
+      return { status: "unavailable", reason: "outside_binding" };
+    }
     if (input.dependency.sourceKind === MEMORY_SOURCE_KIND) {
       return this.#readMemory(input.dependency, binding.namespaceId, input.returnedBytesMaximum);
     }
@@ -344,6 +374,36 @@ CrossRoomMemoryOpenPort, DeclaredInheritedMemorySourceReadPort {
       );
     }
     return { status: "unavailable" };
+  }
+
+  async verifyNativeJournalMessage(
+    input: Parameters<NativeJournalMessageVerificationPort["verifyNativeJournalMessage"]>[0],
+  ): ReturnType<NativeJournalMessageVerificationPort["verifyNativeJournalMessage"]> {
+    const { dependency } = input;
+    if (
+      this.ports.selection.selectedRepresentation !== "ordinary" || input.signal?.aborted
+      || dependency.sourceKind !== MESSAGE_SOURCE_KIND || !dependency.authorityBearing
+      || !dependency.observedRevision || !dependency.observedContentFingerprint
+      || this.ports.authorityBlocks === undefined || !this.ports.ordinary.isCurrentJournalOrigin
+    ) return { status: "unavailable" };
+    const origin = await this.ports.bindings.resolveNamespace(dependency.terminalAuthorityLeafHandle);
+    if (
+      origin === null || origin.roomId !== input.originRoomId
+      || origin.namespaceId !== dependency.terminalAuthorityLeafHandle
+      || origin.bindingRef !== input.originBindingRef
+      || !await this.ports.ordinary.isCurrentJournalOrigin({
+        recordRef: input.owningRecordRef, roomId: origin.roomId, sourceOwnedKind: input.sourceOwnedKind,
+      })
+      || !invocationAudienceIsEligible(input.invocationAudience, [origin.audience])
+      || await this.ports.authorityBlocks.isImmediatelyBlocked({
+        recordRef: input.owningRecordRef, terminalAuthorityLeafHandles: [origin.namespaceId],
+      }) !== null
+    ) return { status: "unavailable" };
+    const result = await this.#readMessage(dependency, origin, 0);
+    if (result.status === "available" || result.status === "verified") {
+      return { status: "verified", kind: "message" };
+    }
+    return result;
   }
 
   async readExactDeclaredMemory(

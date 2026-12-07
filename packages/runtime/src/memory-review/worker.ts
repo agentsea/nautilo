@@ -285,6 +285,7 @@ export class MemoryReviewWorker {
               (messages) => measureMemoryReviewInputTokens(
                 mergeMessagesPreservingInvariants(input.baseMessages!, Array.from(messages)),
                 {
+                  modelId: planned.modelId,
                   ...(input.assistantName === undefined ? {} : { assistantName: input.assistantName }),
                   ...(input.soulFile === undefined ? {} : { soulFile: input.soulFile }),
                 },
@@ -475,6 +476,7 @@ export class MemoryReviewWorker {
           `room:${claim.roomId}`,
           invocation.signal ? { signal: invocation.signal } : undefined,
           {
+            ...(invocation.requireTool ? { toolBindingOptions: { tool_choice: "required" } } : {}),
             serverFundedService: "shared_memory_maintenance",
             modelFallbackMode: "none",
             sameModelRetryMode: "none",

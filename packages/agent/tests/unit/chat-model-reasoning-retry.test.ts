@@ -5,10 +5,24 @@ import {
 } from "../../src/utils/chat-model-invocation";
 import { classifyError } from "../../src/utils/errors";
 import {
+  directGatewayMemoryFirstProgressMs,
   resolveModelAttemptPolicy,
   TEMPORARY_LEGACY_FIRST_PROGRESS_MS,
   TEMPORARY_LEGACY_REASONING_FIRST_PROGRESS_MS,
 } from "../../src/utils/model-attempt-policy";
+
+test("only an explicitly configured direct gateway extends background memory first progress", () => {
+  for (const type of ["room_stenographer", "room_event_compaction", "room_reflection", "memory_review"] as const) {
+    expect(directGatewayMemoryFirstProgressMs("gateway:local", type, "210000")).toBe(210000);
+    for (const model of ["openai:gpt-4.1-mini", "venice:model", "surplus:model"]) {
+      expect(directGatewayMemoryFirstProgressMs(model, type, "210000")).toBeUndefined();
+    }
+  }
+  expect(directGatewayMemoryFirstProgressMs("gateway:local", "chat", "210000")).toBeUndefined();
+  for (const value of [undefined, "", "210000ms", "0", "-1", "600001"]) {
+    expect(directGatewayMemoryFirstProgressMs("gateway:local", "memory_review", value)).toBeUndefined();
+  }
+});
 
 describe("thinking-config rejection (D331)", () => {
   test("messageImpliesThinkingConfigRejection matches thinking invalid_request wording", () => {

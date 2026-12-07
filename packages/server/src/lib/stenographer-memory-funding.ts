@@ -268,7 +268,7 @@ export function createStenographerMemoryFunding(input: Common) {
     }
     const readPredecessor = input.readRetiredJournalPredecessor;
     const readRetiredJournalPredecessor =
-      !protectedEvidence && extraction && readPredecessor !== undefined
+      !protectedEvidence && readPredecessor !== undefined
         ? (dependency: RecordDependency) => readPredecessor(dependency, claim.roomId)
         : undefined;
     if (!protectedEvidence && extraction) {
@@ -552,7 +552,7 @@ export function createStenographerMemoryFunding(input: Common) {
       });
     const invoke: AdmittedStenographerModel["invoke"] = manualRecoveryId === undefined
       ? createInvoker()
-      : (prompt, signal) => createInvoker(createRecoveryGuard(manualRecoveryId))(prompt, signal);
+      : (prompt, signal, onDispatch) => createInvoker(createRecoveryGuard(manualRecoveryId))(prompt, signal, onDispatch);
     return {
       modelId: admitted.modelId,
       assertCurrent: () => admitted.assertCurrent(),

@@ -35,6 +35,8 @@ import {
   sessionMessages,
   sessions,
   sql,
+  markRetirementAwareJournalExtraction,
+  journalSourceOutsideOwnerRetirement,
   stenographerDisabledSourceAuthorityReady,
   type DirectDatabase,
   type StenographerExtractionLaneScanProgress,
@@ -98,6 +100,7 @@ export interface ExtractionClaim {
   roomId: string;
   ownerId: string;
   leaseToken: string;
+  providerLease?: Readonly<{ durationMs: number; expiresAt: Date }>;
   attemptCount: number;
   /** Durable job state proves the previous provider result was rejected before publication. */
   previousModelResultKnownNonusable?: true;
@@ -122,6 +125,7 @@ export interface CompactionClaim {
   roomId: string;
   ownerId: string;
   leaseToken: string;
+  providerLease?: Readonly<{ durationMs: number; expiresAt: Date }>;
   attemptCount: number;
   modelOperationId: string;
   acceptedPlan: Extract<
@@ -524,6 +528,7 @@ async function reconstructExactExtractionSourceWindow(
         lte(sessionMessages.id, input.fromMessageIdExclusive),
         eq(sessionMessages.role, "user"),
         inArray(sessionMessages.fingerprint, currentFingerprints),
+        journalSourceOutsideOwnerRetirement(sessions.roomId, sessionMessages.id),
       ));
     for (const match of matches) {
       if (match.fingerprint !== null) priorFingerprints.add(match.fingerprint);
@@ -1186,6 +1191,7 @@ async function loadPriorContextRows(
       LEFT JOIN actors ua ON ua.owner_id = s.owner_id AND ua.kind = 'user'
       WHERE s.room_id = ${input.roomId}
         AND sm.id <= ${input.cursorMessageIdInclusive}
+        AND ${journalSourceOutsideOwnerRetirement(sql`s.room_id`, sql`sm.id`)}
         AND sm.transcript_origin = 'main'
         AND sm.role IN ('user', 'assistant', 'tool')
         AND (sm.metadata->>'originatedBy') IS DISTINCT FROM 'task' AND (sm.metadata->>'originatedBy') IS DISTINCT FROM 'connected_web_operation'
@@ -1460,7 +1466,8 @@ export async function advanceExtractionMetadataScan(
         .where(and(eq(sessions.roomId, roomId),
           lte(sessionMessages.id, progress.scannedThroughMessageId),
           eq(sessionMessages.role, "user"),
-          inArray(sessionMessages.fingerprint, fingerprints)));
+          inArray(sessionMessages.fingerprint, fingerprints),
+          journalSourceOutsideOwnerRetirement(sessions.roomId, sessionMessages.id)));
       for (const match of matches) {
         if (match.fingerprint !== null) priorFingerprints.add(match.fingerprint);
       }
@@ -1491,6 +1498,7 @@ export async function advanceExtractionMetadataScan(
       totalMessageCount: total, conversationalMessageCount: count,
       newestEligibleSourceAt: newest?.toISOString() ?? null,
       completedThroughMessageId: completed };
+    await markRetirementAwareJournalExtraction(tx);
     await tx.update(roomJournalState).set({
       extractionScanProgress: { ...envelope, [lane]: progress },
     }).where(eq(roomJournalState.roomId, roomId));
@@ -1531,6 +1539,7 @@ export async function tryClaimRoom(
       await tx.execute(
         sql`SELECT id FROM rooms WHERE id = ${roomId} FOR UPDATE NOWAIT`,
       );
+      await markRetirementAwareJournalExtraction(tx);
     const cursorExpression =
       lane === "live"
         ? sql`rjs.last_processed_message_id`
@@ -2091,6 +2100,7 @@ export async function tryClaimRoom(
         roomId,
         ownerId: state.owner_id,
         leaseToken,
+        providerLease: { durationMs: leaseMs, expiresAt: leaseExpiresAt },
         attemptCount: asNumber(batch.attempt_count),
       ...(previousModelResultKnownNonusable
         ? { previousModelResultKnownNonusable: true as const }
@@ -2116,7 +2126,10 @@ export async function tryClaimRoom(
   } catch (error) {
     if (isRetryableContention(error)) return null;
     if (error instanceof StenographerSourceRepresentationUnavailableError) {
-      await holdUnavailableExtractionSource(db, roomId, now);
+      await db.transaction(async tx => {
+        await markRetirementAwareJournalExtraction(tx);
+        await holdUnavailableExtractionSource(tx, roomId, now);
+      });
       return null;
     }
     throw error;
@@ -2299,6 +2312,29 @@ export async function prepareNextJournalRebuild(
     if (prepared) return candidate.room_id;
   }
   return null;
+}
+
+/** Renewal locks the holder first and tests the wall clock after lock acquisition.
+ * A request waiting on another poll cannot resuscitate an expired lease. */
+export async function renewStenographerProviderLease(
+  db: DirectDatabase,
+  claim: Pick<ExtractionClaim, "roomId" | "leaseToken" | "providerLease"> & { readonly batchId?: string },
+): Promise<boolean> {
+  if (!claim.providerLease) return false;
+  const extraction = "batchId" in claim;
+  const token = extraction ? sql`lease_token` : sql`compaction_lease_token`;
+  const expires = extraction ? sql`lease_expires_at` : sql`compaction_lease_expires_at`;
+  const duration = claim.providerLease.durationMs;
+  return db.transaction(async tx => {
+    await tx.execute(sql`SELECT set_config('lock_timeout', ${String(Math.max(1, Math.floor(duration / 3)))}, true)`);
+    const rows = await tx.execute(sql`WITH holder AS MATERIALIZED (
+      SELECT room_id FROM room_journal_state WHERE room_id=${claim.roomId} AND ${token}=${claim.leaseToken} FOR UPDATE
+    ) UPDATE room_journal_state state
+      SET ${expires}=GREATEST(${expires}, clock_timestamp()+${duration}::double precision * interval '1 millisecond')
+      FROM holder WHERE state.room_id=holder.room_id AND ${token}=${claim.leaseToken} AND ${expires}>clock_timestamp()
+      RETURNING state.room_id`);
+    return rows.length === 1;
+  });
 }
 
 export async function claimJournalRebuildExtraction(
@@ -3045,6 +3081,7 @@ export async function retireDigestBoundExtractionGrant(
     eq(roomJournalBatches.roomId, claim.roomId),
   )).returning({ id: roomJournalBatches.id });
   if (restored.length !== 1) throw new Error("Extraction recovery batch changed");
+  await markRetirementAwareJournalExtraction(tx);
   const released = await tx.update(roomJournalState).set({
     leaseToken: null,
     leaseExpiresAt: null,
@@ -3113,6 +3150,7 @@ export async function retireLegacyExtractionGrantForLateReceipt(
     )).returning({ id: roomJournalBatches.id });
     if (restored.length !== 1) throw new Error("Extraction recovery batch changed");
   }
+  await markRetirementAwareJournalExtraction(tx);
   const released = await tx.update(roomJournalState).set({
     leaseToken: null,
     leaseExpiresAt: null,
@@ -3189,6 +3227,7 @@ export async function failExtraction(input: {
     );
     const current = rows[0];
     if (!current) return;
+    await markRetirementAwareJournalExtraction(tx);
     const failureCount = asNumber(current.extraction_failure_count) + 1;
     const authoritySources = input.errorCode === "input_authority_unavailable"
       ? [...(input.claim.sourceRows ?? []), ...(input.claim.priorContextRows ?? [])]
@@ -3201,8 +3240,7 @@ export async function failExtraction(input: {
       ? input.claim.lane ?? "live"
       : "rebuild" as const;
     if ((input.errorCode === "input_evidence_changed"
-        || input.errorCode === "input_authority_unavailable")
-      && input.claim.requiresCurrentServicePayer
+        || (input.errorCode === "input_authority_unavailable" && input.claim.requiresCurrentServicePayer))
       && input.claim.manualModelRecoveryId
       && await retireDigestBoundExtractionGrant(
         tx,
@@ -3735,6 +3773,7 @@ export async function tryClaimCompactionRoom(
         roomId,
         ownerId: state.owner_id,
         leaseToken,
+        providerLease: { durationMs: leaseMs, expiresAt: new Date(now.getTime() + leaseMs) },
         attemptCount: asNumber(state.compaction_failure_count) + 1,
         modelOperationId,
         acceptedPlan: claimPlan,

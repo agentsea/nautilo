@@ -1,6 +1,7 @@
 import { HumanMessage, type BaseMessage } from "@langchain/core/messages";
 import {
   invokeChatModelWithFallback,
+  isPreparedContextExceededError,
   MemoryProviderOutcomeUnknownError,
   SurplusOutcomeUnknownError,
   type UsageCallType,
@@ -62,10 +63,17 @@ export function createRoomSideModelInvoker(opts: {
   /** Final live fence at the direct or marketplace provider-attempt seam. */
   beforeProviderDispatch?: (signal?: AbortSignal) => Promise<void>;
   assertCurrent?: () => Promise<void>;
-}): (prompt: string, signal?: AbortSignal) => Promise<string> {
-  return async (prompt, signal) => {
+}): (prompt: string, signal?: AbortSignal, onDispatch?: () => void) => Promise<string> {
+  return async (prompt, signal, onDispatch) => {
     if (signal?.aborted) throw new Error("room_side_model_aborted");
     await opts.assertCurrent?.();
+    const beforeProviderDispatch = onDispatch === undefined ? opts.beforeProviderDispatch : async (wireSignal?: AbortSignal) => {
+      // Routing can wait past the original authorization. Recheck before a
+      // recovery guard spends its one approved attempt.
+      await opts.assertCurrent?.();
+      await opts.beforeProviderDispatch?.(wireSignal);
+      onDispatch();
+    };
     try {
       const { response } = await runBackgroundModelInvocation({
         usage: {
@@ -94,9 +102,7 @@ export function createRoomSideModelInvoker(opts: {
               ...(opts.allowUnpinnedSurplusRetry === true
                 ? { allowUnpinnedSurplusRetry: true as const }
                 : {}),
-              ...(opts.beforeProviderDispatch === undefined ? {} : {
-                beforeProviderDispatch: opts.beforeProviderDispatch,
-              }),
+              ...(beforeProviderDispatch === undefined ? {} : { beforeProviderDispatch }),
               ...(opts.surplusFetchImpl === undefined ? {} : {
                 surplusFetchImpl: opts.surplusFetchImpl,
               }),
@@ -120,13 +126,14 @@ export function createRoomSideModelInvoker(opts: {
 
 export function mapModelFailure(
   error: unknown,
-): "provider" | "provider_outcome_unknown" | "input_authority_unavailable" | "timeout" | "unknown" {
+): "provider" | "provider_outcome_unknown" | "input_authority_unavailable" | "input_too_large" | "timeout" | "unknown" {
   if (error instanceof StenographerInputAuthorityUnavailableError) {
     return "input_authority_unavailable";
   }
   if (error instanceof SurplusOutcomeUnknownError || error instanceof MemoryProviderOutcomeUnknownError) {
     return "provider_outcome_unknown";
   }
+  if (isPreparedContextExceededError(error)) return "input_too_large";
   const text = error instanceof Error
     ? error.message.toLowerCase()
     : String(error).toLowerCase();

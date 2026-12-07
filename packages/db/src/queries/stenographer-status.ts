@@ -1,3 +1,4 @@
+import { journalSourceOutsideOwnerRetirement } from "./stenographer-disabled-source-authority";
 import type { StenographerAdminStatus } from "@nautilo/types";
 import { and, desc, eq, gt, gte, isNotNull, lte, notExists, sql } from "drizzle-orm";
 import { stenographerDisabledSourceAuthorityHold, type StenographerExtractionAuthorityLane } from "./stenographer-disabled-source-authority";
@@ -12,6 +13,7 @@ import {
 interface CurrentRow {
   eligible_rooms: number | string;
   disabled_source_owner_rooms: number | string;
+  retired_owner_windows?: number | string;
   caught_up_rooms: number | string;
   accumulating_rooms: number | string;
   processing_rooms: number | string;
@@ -223,6 +225,7 @@ export async function queryStenographerAdminStatus(
     includeRecovery?: boolean;
     includeRecoverySources?: boolean;
     includeAuthorityHolds?: boolean;
+    includeOwnerRetirement?: boolean;
   },
   db: DirectDatabase = getSharedDirectDb(),
 ): Promise<StenographerAdminStatus> {
@@ -238,20 +241,23 @@ export async function queryStenographerAdminStatus(
       extractionAuthorizationWaitLane: sql`rjs.extraction_authorization_wait_lane`,
       extractionAuthorizationWaitingSince: sql`rjs.extraction_authorization_waiting_since`,
     });
-  const disabledSourceOwnerHold = input.includeAuthorityHolds === true ? sql`CASE
+  const heldLane = (lane: "live" | "historical") => input.includeAuthorityHolds === true ? sql`CASE
     WHEN rjs.last_extraction_error_code = 'input_authority_unavailable'
       OR rjs.extraction_authorization_waiting_since IS NOT NULL THEN
-        (CASE WHEN rjs.rebuild_requested_at IS NULL THEN ${holdForLane("live")}
-          ELSE ${holdForLane("rebuild")} END)
-        OR (rjs.historical_backfill_status = 'pending' AND ${holdForLane("historical")})
+        ${lane === "historical"
+          ? sql`rjs.historical_backfill_status = 'pending' AND ${holdForLane("historical")}`
+          : sql`CASE WHEN rjs.rebuild_requested_at IS NULL THEN ${holdForLane("live")}
+              ELSE ${holdForLane("rebuild")} END`}
     ELSE false END` : sql`false`;
   const current = rows<CurrentRow>(
     await db.execute(sql`
-      WITH eligible_rooms AS (
+      WITH authority_rooms AS MATERIALIZED (
         SELECT
           r.id AS room_id,
-          ${disabledSourceOwnerHold} AS disabled_source_owner_hold,
+          ${heldLane("live")} AS current_lane_hold,
+          ${heldLane("historical")} AS historical_lane_hold,
           rjs.last_processed_message_id,
+          rjs.last_processed_at,
           rjs.lease_token,
           rjs.lease_expires_at,
           rjs.extraction_retry_after,
@@ -272,6 +278,44 @@ export async function queryStenographerAdminStatus(
             WHERE rm.room_id = r.id AND a.kind = 'agent'
           )
       ),
+      eligible_rooms AS MATERIALIZED (
+        SELECT ar.*,
+          -- failExtraction parks a fresh token on both the room and its
+          -- unspent grant so that restoring the source can resume the claim.
+          CASE WHEN (ar.current_lane_hold OR ar.historical_lane_hold) AND ar.lease_token IS NOT NULL THEN EXISTS (
+              SELECT 1
+              FROM room_journal_state rjs
+              JOIN room_journal_model_recoveries grant_row
+                ON grant_row.room_id = rjs.room_id AND grant_row.work_kind = 'extraction'
+                AND grant_row.rebuild_generation = rjs.rebuild_generation
+                AND grant_row.claim_lease_token = rjs.lease_token
+                AND grant_row.spent_at IS NULL AND grant_row.source_changed_at IS NULL
+              JOIN room_journal_batches batch ON batch.id = grant_row.source_batch_id
+                AND batch.room_id = rjs.room_id AND batch.id::text = grant_row.work_id
+                AND batch.status = 'running' AND batch.started_at = grant_row.claimed_at
+                AND batch.attempt_count > grant_row.observed_attempt
+              WHERE rjs.room_id = ar.room_id
+                AND rjs.last_extraction_error_code = 'input_authority_unavailable'
+                AND rjs.last_extraction_error_at >= batch.started_at
+                AND rjs.lease_expires_at IS NOT NULL
+                AND CASE WHEN batch.lane = 'historical' THEN
+                  rjs.historical_backfill_status = 'pending'
+                  AND batch.from_message_id_exclusive = rjs.historical_backfill_cursor_message_id
+                  AND ar.historical_lane_hold
+                ELSE batch.from_message_id_exclusive = rjs.last_processed_message_id
+                  AND ar.current_lane_hold
+                END
+                AND (rjs.extraction_retry_after = rjs.lease_expires_at
+                  OR rjs.extraction_authorization_waiting_since >= batch.started_at)
+                AND NOT EXISTS (SELECT 1 FROM llm_usage_events usage
+                  WHERE usage.metadata->>'operationId' = grant_row.work_id
+                    AND usage.occurred_at >= grant_row.claimed_at)
+                AND NOT EXISTS (SELECT 1 FROM room_events event WHERE event.source_batch_id = batch.id)
+                AND NOT EXISTS (SELECT 1 FROM room_journal_crypto_publications publication
+                  WHERE publication.source_batch_id = batch.id)
+          ) ELSE false END AS parked_authority_lease
+        FROM authority_rooms ar
+      ),
       eligible_source AS (
         SELECT
           er.room_id,
@@ -288,6 +332,7 @@ export async function queryStenographerAdminStatus(
                 WHERE prior_s.room_id = er.room_id
                   AND prior_sm.role = 'user'
                   AND prior_sm.fingerprint = sm.fingerprint
+                  AND ${journalSourceOutsideOwnerRetirement(sql`prior_s.room_id`,sql`prior_sm.id`)}
                   AND (
                     prior_sm.created_at < sm.created_at
                     OR (prior_sm.created_at = sm.created_at AND prior_sm.id < sm.id)
@@ -350,11 +395,13 @@ export async function queryStenographerAdminStatus(
       pending AS (
         SELECT
           er.room_id,
-          er.disabled_source_owner_hold,
+          er.parked_authority_lease,
+          (er.current_lane_hold OR er.historical_lane_hold) AS disabled_source_owner_hold,
           COALESCE(ss.source_count, 0) AS source_count,
           COALESCE(cs.conversation_count_capped, 0) AS conversation_count_capped,
           ss.newest_source_at,
           cs.fifth_at,
+          er.last_processed_at,
           er.lease_token,
           er.lease_expires_at,
           er.extraction_retry_after,
@@ -378,7 +425,7 @@ export async function queryStenographerAdminStatus(
             ELSE NULL
           END AS due_at,
           CASE
-            WHEN lease_token IS NOT NULL AND lease_expires_at > ${now}
+            WHEN lease_token IS NOT NULL AND lease_expires_at > ${now} AND NOT parked_authority_lease
               THEN 'processing'
             WHEN disabled_source_owner_hold THEN 'authority_hold'
             WHEN extraction_failure_count > 0
@@ -407,6 +454,7 @@ export async function queryStenographerAdminStatus(
       SELECT
         COUNT(*)::integer AS eligible_rooms,
         COUNT(*) FILTER (WHERE category = 'authority_hold')::integer AS disabled_source_owner_rooms,
+        ${input.includeOwnerRetirement ? sql`(SELECT count(*)::integer FROM room_journal_owner_retirements)` : sql`0`} AS retired_owner_windows,
         COUNT(*) FILTER (WHERE category = 'caught_up')::integer AS caught_up_rooms,
         COUNT(*) FILTER (WHERE category = 'accumulating')::integer AS accumulating_rooms,
         COUNT(*) FILTER (WHERE category = 'processing')::integer AS processing_rooms,
@@ -415,10 +463,15 @@ export async function queryStenographerAdminStatus(
         COUNT(*) FILTER (
           WHERE lease_token IS NOT NULL
             AND (lease_expires_at IS NULL OR lease_expires_at <= ${now})
+            AND NOT parked_authority_lease
         )::integer AS stale_leases,
         COALESCE(MAX(
-          CASE WHEN category = 'due'
-            THEN EXTRACT(EPOCH FROM (${now} - due_at)) * 1000
+          CASE
+            WHEN category = 'due' AND rebuild_requested_at IS NOT NULL THEN
+              GREATEST(0, EXTRACT(EPOCH FROM (
+                ${now} - GREATEST(due_at, rebuild_requested_at, last_processed_at)
+              )) * 1000)
+            WHEN category = 'due' THEN EXTRACT(EPOCH FROM (${now} - due_at)) * 1000
             ELSE 0
           END
         ), 0)::bigint AS oldest_overdue_ms,
@@ -534,7 +587,8 @@ export async function queryStenographerAdminStatus(
             WHEN rjs.compaction_failure_count > 0
               AND rjs.compaction_retry_after > ${now}
               THEN 'retrying'
-            WHEN rjs.compaction_due_at IS NOT NULL THEN 'awaiting'
+            WHEN rjs.compaction_due_at IS NOT NULL AND rjs.rebuild_requested_at IS NULL
+              THEN 'awaiting'
             ELSE 'idle'
           END AS category
         FROM room_journal_state rjs
@@ -656,6 +710,7 @@ export async function queryStenographerAdminStatus(
     ...(input.includeRecovery === true ? { unresolvedProviderOutcomes: n(current.unresolved_provider_outcomes) + n(journalCompaction.unresolved_provider_outcomes) } : {}),
     ...(input.includeRecovery === true ? { changedInputHolds: n(current.changed_input_holds) } : {}),
     ...(input.includeAuthorityHolds === true ? { disabledSourceOwnerRooms: n(current.disabled_source_owner_rooms) } : {}),
+    ...(input.includeOwnerRetirement === true ? {retiredOwnerWindows: n(current.retired_owner_windows ?? 0)} : {}),
     ...(input.includeRecovery === true && input.includeRecoverySources === true
       ? { staleAuthorizedSourceRooms: n(journalCompaction.stale_authorized_source_rooms) }
       : {}),

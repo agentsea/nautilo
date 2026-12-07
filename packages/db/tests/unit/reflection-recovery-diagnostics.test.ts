@@ -135,7 +135,7 @@ describe("Reflection recovery diagnostics", () => {
                 return Promise.resolve(evidence).then(resolve, reject);
               }
               if (kind === "reasons") return Promise.resolve([{
-                invalidSelection: 7, missingAuthority: 8, stalePlan: 9,
+                embeddingUnavailable: 391, invalidSelection: 7, missingAuthority: 8, stalePlan: 9,
                 unavailableSource: 10, capacity: 12, unknown: 13,
               }]).then(resolve, reject);
               return Promise.resolve([{ count: 11 }]).then(resolve, reject);
@@ -164,7 +164,7 @@ describe("Reflection recovery diagnostics", () => {
       providerOutcomeUnknown: 95,
       resumedFromSavedProposal: 11,
       quarantinedByReason: {
-        invalidSelection: 7, missingAuthority: 8, stalePlan: 9, unavailableSource: 10,
+        embeddingUnavailable: 391, invalidSelection: 7, missingAuthority: 8, stalePlan: 9, unavailableSource: 10,
         capacity: 12, unknown: 13,
       },
     });

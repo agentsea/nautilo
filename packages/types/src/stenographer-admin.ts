@@ -33,6 +33,7 @@ export const stenographerAdminStatusSchema = z
     changedInputHolds: nonNegativeInteger.optional(),
     staleAuthorizedSourceRooms: nonNegativeInteger.optional(),
     disabledSourceOwnerRooms: nonNegativeInteger.optional(),
+    retiredOwnerWindows: nonNegativeInteger.optional(),
     current: z
       .object({
         eligibleRooms: nonNegativeInteger,

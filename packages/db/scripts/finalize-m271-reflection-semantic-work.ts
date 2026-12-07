@@ -217,6 +217,93 @@ ${recordDependencyRepairFinalizer}
 `;
 }
 
+/** The product role may append an assessment, but a later work admission or
+ * cleanup must never mutate its record of the earlier charge. */
+function finalizeFreshReflectionAssessment(migration: string): string {
+  if (!migration.includes('CREATE TABLE "reflection_record_fresh_assessments"')
+    || migration.includes('-- Immutable fresh Reflection assessments')) return migration;
+  // Released historical migrations 0034–0064 can commit the migration runner's
+  // transaction on brand-new databases. Reopen it here and leave the ledger
+  // INSERT and final COMMIT to Drizzle, including on a fresh bootstrap.
+  return `-- Keep the assessment DDL and canonical migration ledger INSERT atomic.
+BEGIN;
+--> statement-breakpoint
+${migration.replaceAll(" WHERE \n", " WHERE\n")}
+--> statement-breakpoint
+-- Immutable fresh Reflection assessments
+ALTER TABLE public.reflection_record_fresh_assessments FORCE ROW LEVEL SECURITY;
+--> statement-breakpoint
+CREATE FUNCTION public.reflection_fresh_assessment_immutable() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+BEGIN
+  RAISE EXCEPTION 'Reflection fresh assessment is immutable' USING ERRCODE='42501';
+END;
+$$;
+--> statement-breakpoint
+CREATE TRIGGER reflection_fresh_assessment_immutable BEFORE UPDATE OR DELETE OR TRUNCATE
+ON public.reflection_record_fresh_assessments FOR EACH STATEMENT
+EXECUTE FUNCTION public.reflection_fresh_assessment_immutable();
+--> statement-breakpoint
+CREATE FUNCTION public.reflection_fresh_assessment_worker_guard() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE
+  grant_id uuid;
+  claiming boolean := false;
+BEGIN
+  IF TG_OP='UPDATE' THEN
+    claiming := (NEW.state='claimed' AND (OLD.state<>'claimed' OR NEW.lease_token IS DISTINCT FROM OLD.lease_token));
+  END IF;
+  SELECT recovery_id INTO grant_id FROM public.reflection_record_fresh_assessments
+    WHERE record_id=NEW.record_id AND source_generation=NEW.generation-1;
+  IF grant_id IS NULL THEN RETURN NEW; END IF;
+  IF NEW.manual_recovery_id IS DISTINCT FROM grant_id THEN
+    RAISE EXCEPTION 'Reflection fresh assessment grant changed' USING ERRCODE='23514';
+  END IF;
+  IF claiming AND current_setting('nautilo.reflection_assessment_claims',true) IS DISTINCT FROM 'v1' THEN
+    -- The old worker has already picked this due/expired row. Revoke any
+    -- expired token and park it once, so its next scan serves other Records.
+    IF OLD.state='quarantined' THEN
+      UPDATE public.reflection_record_semantic_work SET recover_after='9999-12-31T00:00:00Z',
+        recovery_policy_version=greatest(OLD.recovery_policy_version,NEW.recovery_policy_version)
+        WHERE record_id=OLD.record_id AND generation=OLD.generation;
+    ELSIF OLD.state='claimed' THEN
+      IF OLD.lease_expires_at > NEW.updated_at THEN RETURN NULL; END IF;
+      UPDATE public.reflection_record_semantic_work SET state='due', claim_generation=NULL,
+        lease_token=NULL,lease_expires_at=NULL, next_attempt_at='9999-12-31T00:00:00Z'
+        WHERE record_id=OLD.record_id AND generation=OLD.generation;
+    ELSE
+      UPDATE public.reflection_record_semantic_work SET next_attempt_at='9999-12-31T00:00:00Z'
+        WHERE record_id=OLD.record_id AND generation=OLD.generation;
+    END IF;
+    RETURN NULL;
+  END IF;
+  IF NEW.manual_recovery_spent_at IS NOT NULL OR NEW.accepted_model_binding IS NOT NULL
+     OR NEW.accepted_model_binding_generation IS NOT NULL THEN
+    RAISE EXCEPTION 'Reflection fresh assessment cannot bind or spend a model attempt' USING ERRCODE='23514';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+--> statement-breakpoint
+CREATE TRIGGER reflection_fresh_assessment_worker_guard BEFORE UPDATE ON public.reflection_record_semantic_work
+FOR EACH ROW WHEN (((NEW.manual_recovery_id IS NOT NULL OR OLD.manual_recovery_id IS NOT NULL) AND (
+  (NEW.state='claimed' AND (OLD.state<>'claimed' OR NEW.lease_token IS DISTINCT FROM OLD.lease_token))
+  OR (OLD.generation=NEW.generation AND OLD.manual_recovery_id IS DISTINCT FROM NEW.manual_recovery_id)))
+  OR OLD.manual_recovery_spent_at IS DISTINCT FROM NEW.manual_recovery_spent_at
+  OR OLD.accepted_model_binding IS DISTINCT FROM NEW.accepted_model_binding
+  OR OLD.accepted_model_binding_generation IS DISTINCT FROM NEW.accepted_model_binding_generation)
+EXECUTE FUNCTION public.reflection_fresh_assessment_worker_guard();
+--> statement-breakpoint
+CREATE TRIGGER reflection_fresh_assessment_insert_guard BEFORE INSERT ON public.reflection_record_semantic_work
+FOR EACH ROW WHEN (NEW.generation>1 OR NEW.accepted_model_binding IS NOT NULL OR NEW.manual_recovery_spent_at IS NOT NULL)
+EXECUTE FUNCTION public.reflection_fresh_assessment_worker_guard();
+--> statement-breakpoint
+REVOKE ALL ON TABLE public.reflection_record_fresh_assessments FROM PUBLIC, nautilo, nautilo_agent, nautilo_crypto;
+--> statement-breakpoint
+GRANT SELECT, INSERT ON TABLE public.reflection_record_fresh_assessments TO nautilo;
+`;
+}
+
 function run(): void {
   const migrationsDirectory = resolve(import.meta.dir, "../src/migrations");
   const journal = JSON.parse(
@@ -226,9 +313,9 @@ function run(): void {
   if (latest === undefined) throw new Error("Migration journal is empty");
   const migrationPath = resolve(migrationsDirectory, `${latest.tag}.sql`);
   const migration = readFileSync(migrationPath, "utf8");
-  const finalized = finalizeM287RecordDependencyRepairMigration(
+  const finalized = finalizeFreshReflectionAssessment(finalizeM287RecordDependencyRepairMigration(
     finalizeM271ReflectionSemanticWorkMigration(migration),
-  );
+  ));
   if (finalized !== migration) writeFileSync(migrationPath, finalized, "utf8");
 }
 

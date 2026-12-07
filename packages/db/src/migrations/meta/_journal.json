@@ -2864,6 +2864,97 @@
       "when": 1796226436174,
       "tag": "0408_journal_input_evidence_hold",
       "breakpoints": true
+    },
+    {
+      "idx": 409,
+      "version": "7",
+      "when": 1796382729015,
+      "tag": "0409_reflection_fresh_assessment",
+      "breakpoints": true
+    },
+    {
+      "idx": 410,
+      "version": "7",
+      "when": 1796403805041,
+      "tag": "0410_reflection_exact_proof_owner",
+      "breakpoints": true
+    },
+    {
+      "idx": 411,
+      "version": "7",
+      "when": 1796406295941,
+      "tag": "0411_reflection_proof_waiters",
+      "breakpoints": true
+    },
+    {
+      "idx": 412,
+      "version": "7",
+      "when": 1796632245547,
+      "tag": "0412_memory_review_disabled_owner_retirement",
+      "breakpoints": true
+    },
+    {
+      "idx": 413,
+      "version": "7",
+      "when": 1796633167986,
+      "tag": "0413_guard_disabled_owner_retirement",
+      "breakpoints": true
+    },
+    {
+      "idx": 414,
+      "version": "7",
+      "when": 1796634990558,
+      "tag": "0414_journal_disabled_owner_retirement",
+      "breakpoints": true
+    },
+    {
+      "idx": 415,
+      "version": "7",
+      "when": 1796635041111,
+      "tag": "0415_guard_journal_disabled_owner_retirement",
+      "breakpoints": true
+    },
+    {
+      "idx": 416,
+      "version": "7",
+      "when": 1796639324585,
+      "tag": "0416_reflection_summary_recovery",
+      "breakpoints": true
+    },
+    {
+      "idx": 417,
+      "version": "7",
+      "when": 1796646534529,
+      "tag": "0417_fence_owner_retirement_during_upgrade",
+      "breakpoints": true
+    },
+    {
+      "idx": 418,
+      "version": "7",
+      "when": 1796647186467,
+      "tag": "0418_guard_retired_memory_source_replay",
+      "breakpoints": true
+    },
+    {
+      "idx": 419,
+      "version": "7",
+      "when": 1796647295554,
+      "tag": "0419_journal_owner_retirement_aware_requests",
+      "breakpoints": true
+    },
+    {
+      "idx": 420,
+      "version": "7",
+      "when": 1796648042361,
+      "tag": "0420_preserve_journal_membership_during_upgrade",
+      "breakpoints": true
+    },
+    {
+      "idx": 421,
+      "version": "7",
+      "when": 1796648548101,
+      "tag": "0421_restore_memory_retirement_history",
+      "breakpoints": true
     }
   ]
 }

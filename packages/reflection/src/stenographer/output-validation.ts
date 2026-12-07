@@ -89,6 +89,26 @@ function parseUnknownResponse(response: unknown): unknown {
   }
 }
 
+// Some chat models serialize an event sequence as digits, with or without JSON quotes. It names
+// the same E reference. Sources use call-local aliases and remain strict.
+function canonicalizeEventSequences(response: unknown): unknown {
+  if (response === null || typeof response !== "object" || !("operations" in response)
+    || !Array.isArray(response.operations)) return response;
+  return {
+    ...response,
+    operations: response.operations.map((operation: unknown) => {
+      if (operation === null || typeof operation !== "object" || !("op" in operation)
+        || (operation.op !== "resolve" && operation.op !== "supersede")
+        || !("eventSequence" in operation)) return operation;
+      const value = operation.eventSequence;
+      if (typeof value !== "string" && typeof value !== "number") return operation;
+      const sequence = Number(value);
+      if (!Number.isSafeInteger(sequence) || sequence < 1 || String(sequence) !== String(value)) return operation;
+      return { ...operation, eventSequence: `E${sequence}` };
+    }),
+  };
+}
+
 export function validateStenographerOutput(
   response: unknown,
   context: StenographerValidationContext,
@@ -97,7 +117,7 @@ export function validateStenographerOutput(
   if (parsedResponse === undefined) {
     return { ok: false, errorCode: "invalid_output", reason: "invalid_json" };
   }
-  const parsed = ModelStenographerOutputSchema.safeParse(parsedResponse);
+  const parsed = ModelStenographerOutputSchema.safeParse(canonicalizeEventSequences(parsedResponse));
   if (!parsed.success) {
     return { ok: false, errorCode: "invalid_output", reason: "schema" };
   }

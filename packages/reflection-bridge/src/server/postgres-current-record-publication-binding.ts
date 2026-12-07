@@ -52,7 +52,7 @@ function publicationBindingNamespace(binding: unknown): string | null {
 /**
  * Correlated metadata join for the bounded protected Organizer queries. The
  * aliases are fixed by that query owner. Keep origin/tie and current-head proof
- * semantics identical to readImmutableOrigin/read below; no origin envelope is
+ * semantics identical to readImmutableRecordPublicationOrigin/read below; no origin envelope is
  * selected, and an authority reprojection is not a new logical publication.
  */
 export function protectedRecordCurrentHeadOriginJoinSql(input: Readonly<{
@@ -123,7 +123,7 @@ export function protectedRecordCurrentHeadOriginJoinSql(input: Readonly<{
     )`;
 }
 
-async function readImmutableOrigin(
+export async function readImmutableRecordPublicationOrigin(
   tx: RecordProductPostgresExecutor,
   recordRef: string,
 ): Promise<string | null> {
@@ -202,7 +202,7 @@ implements CurrentRecordPublicationBindingPort {
 
   async readOrigin(recordRef: string): Promise<string | null> {
     return this.handle.transaction(
-      (tx) => readImmutableOrigin(tx, recordRef),
+      (tx) => readImmutableRecordPublicationOrigin(tx, recordRef),
       { isolationLevel: "serializable" },
     );
   }
@@ -244,7 +244,7 @@ implements CurrentRecordPublicationBindingPort {
               ),
             ))
             .limit(2)),
-        readImmutableOrigin(tx, recordRef),
+        readImmutableRecordPublicationOrigin(tx, recordRef),
       ]);
       if (headRows.length !== 1 || originPublicationBindingRef === null) return null;
       const head = headRows[0]!;

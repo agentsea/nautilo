@@ -11,6 +11,7 @@ import {
 } from "@nautilo/reflection";
 import {
   PostgresSemanticWorkStore,
+  PostgresColdAuthorityProof,
   PostgresCrossRoomOrganizerStore,
   createHmacAuthorityProjectionCheckpointPort,
   createHmacRecordSemanticCommitmentPort,
@@ -373,6 +374,62 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
         [firstRecordRef],
       );
       expect(new Date(String(row?.["due_since"])).getTime()).toBe(preservedDueSince);
+    });
+  }, 15_000);
+
+  test.each([false, true])("E358 waiters share proof owners without starving an older prerequisite (aged owner: %s)", async agedOwner => {
+    if (connectionString === undefined) throw new Error("missing integration database URL");
+    process.env["DB_DIRECT_CONNECTION"] = connectionString;
+    await withIsolatedRecordProductTransaction(async ({handle, executor}) => {
+      let now = new Date("1900-01-01T01:00:00Z");
+      const prefix = `000-e358-queue:${randomUUID()}:`;
+      const names = ["0-a-wait", "0-z-wait-1", "0-z-wait-2", "1-normal", "2-normal", "a-owner", "z-owner"];
+      for (const name of names) {
+        const id = prefix + name;
+        const target = name.startsWith("0-") ? prefix + name.slice(2, 3) : null;
+        const ownerAge = agedOwner && name === "a-owner" ? 40_000 : 0;
+        const updated = new Date(+now - (target ? 90_000 : name.endsWith("owner") ? ownerAge : 60_000));
+        await executor.query(`INSERT INTO reflection_records
+          (record_id,lifecycle,structural_height,producer_policy_version,processing_generation,payload_version,disposition)
+          VALUES ($1,'current',0,'fixture',1,1,'available')`, [id]);
+        await executor.query(`INSERT INTO reflection_record_semantic_work
+          (record_id,generation,completed_generation,change_reason,stage,state,waiting_reason,
+           waiting_proof_target,waiting_proof_generation,next_attempt_at,due_since,updated_at)
+          VALUES ($1,1,0,'dependency_lost','organization','checkpointed','authority',$2,
+            CASE WHEN $2::text IS NULL THEN NULL ELSE 1 END,$3,$3,$3)`, [id, target, updated]);
+        if (name.endsWith("owner")) {
+          // Only scheduling metadata is consumed by claimNext. No authority
+          // proof or projection can be obtained from these fixture bytes.
+          await executor.query(`INSERT INTO reflection_record_cold_proof_cells
+            (root_record_id,generation,kind,cell_key,sealed_value,expires_at,proof_target_key,proof_owner_until)
+            VALUES ($1,1,'state','manifest',decode('00','hex'),$2,$3,$2)`,
+          [id, new Date(+now+600_000), prefix+name[0]]);
+        }
+      }
+      const store = new PostgresSemanticWorkStore({handle, clock: () => now, leaseMilliseconds: 600_000,
+        commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(31))});
+      const next = async () => {
+        const result = await store.claimNext();
+        return result.status === "claimed" ? result.claim.recordRef : result.status;
+      };
+      expect(await next()).toBe(prefix+"1-normal");
+      expect(await next()).toBe(prefix+"2-normal");
+      if (agedOwner) {
+        // E348 had fewer waiters. Under an uninterrupted stream of busier
+        // proofs its owner repeatedly lost six verified records at takeover.
+        expect(await next()).toBe(prefix+"a-owner");
+        return;
+      }
+      expect(await next()).toBe(prefix+"z-owner");
+      await executor.query("DELETE FROM reflection_record_cold_proof_cells WHERE root_record_id=$1", [prefix+"z-owner"]);
+      expect(await next()).toBe(prefix+"0-z-wait-1");
+      expect(await next()).toBe(prefix+"0-z-wait-2");
+      const [cleared] = await executor.query("SELECT waiting_proof_target FROM reflection_record_semantic_work WHERE record_id=$1", [prefix+"0-z-wait-1"]);
+      expect(cleared?.["waiting_proof_target"]).toBeNull();
+      // A live but unproductive dependency cannot suppress a fresh check forever.
+      now = new Date(+now+121_000);
+      expect(await next()).toBe(prefix+"a-owner");
+      expect(await next()).toBe(prefix+"0-a-wait");
     });
   }, 15_000);
 
@@ -1751,4 +1808,38 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       );
     }
   }, 15_000);
+
+  test("an idle cold-proof sweep can use the expiry index as a range scan", async () => {
+    if (connectionString === undefined) throw new Error("missing integration database URL");
+    process.env["DB_DIRECT_CONNECTION"] = connectionString;
+    await withIsolatedRecordProductTransaction(async ({ handle, executor }) => {
+      // Real indexes and an analyzed population of live proofs reproduce an
+      // empty sweep without relying on timing or another suite's fixtures.
+      await executor.query("CREATE TEMP TABLE reflection_record_cold_proof_cells (LIKE public.reflection_record_cold_proof_cells INCLUDING INDEXES) ON COMMIT DROP");
+      await executor.query(`INSERT INTO pg_temp.reflection_record_cold_proof_cells
+        (root_record_id,generation,kind,cell_key,sealed_value,expires_at)
+        SELECT i::text,1,'state','manifest',decode('00','hex'),now()+interval '1 day'
+        FROM generate_series(1,4096) i`);
+      await executor.query("ANALYZE pg_temp.reflection_record_cold_proof_cells");
+      const lines: string[] = [];
+      const planning = await verifyRecordProductPostgresHandle({
+        transaction: handle.transaction.bind(handle),
+        async query<Row extends RecordProductPostgresRow>(statement: string, parameters?: readonly RecordProductPostgresScalar[]) {
+          if (!statement.includes("DELETE FROM reflection_record_cold_proof_cells")) return executor.query<Row>(statement, parameters);
+          const plan = await executor.query(`EXPLAIN (COSTS OFF) ${statement}`, parameters);
+          lines.push(...plan.map(row => String(row["QUERY PLAN"])));
+          return [];
+        },
+      });
+      const key = new Uint8Array(32).fill(17);
+      const store = new PostgresColdAuthorityProof({
+        handle: planning, key, selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
+        commitments: createHmacAuthorityProjectionCheckpointPort(key),
+        sourceFingerprints: { memory: () => { throw new Error("unexpected source read"); },
+          profileSoul: () => { throw new Error("unexpected source read"); } },
+      });
+      await store.sweepExpired(4);
+      expect(lines.join("\n")).toMatch(/Index Cond:.*expires_at\s*<=/);
+    });
+  });
 });

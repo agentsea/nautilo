@@ -2,10 +2,10 @@
 // November 30. The full daemon environment, unresolved credential transport,
 // and OfficeCLI scratch payloads remain explicit release-blocking alarm debt
 // in the review manifest.
-// Enrollment resume adds two fixed-string observer warnings.
+// Enrollment resume and optional Reflection diagnostics emit fixed-string warnings.
 export const SOURCE_ALARM_BASELINE = {
-  "count": 3372,
-  "sha256": "bc0fc3c59d9e5468997a159f05806860325b21e1303b76ca91adcfc7e008fe90"
+  "count": 3373,
+  "sha256": "ea314f46bb5a1efed4324f368e7c659e0c32b05f53cae08b683301fc92962bd9"
 } as const;
 
 // The complete immutable migration tree includes the reviewed protected-Task
@@ -25,11 +25,14 @@ export const SOURCE_ALARM_BASELINE = {
 // migration inventory pins those exact generated SQL and snapshot bytes and
 // proves the earlier schema/snapshot tree remains byte-identical without a DB.
 // Journal recovery widens the extraction digest and failure-code constraints.
+// Reflection adds a fresh-assessment ledger, checkpoint ownership and wake indexes.
+// Migrations 0412–0413 add an immutable disabled-owner retirement audit and account transition fence.
+// Migrations 0417–0421 preserve retired source exclusions during worker upgrades and full-instance restore.
 export const MIGRATION_TREE_BASELINE = {
-  "migrations": 409,
-  "snapshots": 380,
-  "tip": 408,
-  "sha256": "e19baf7da2a224436d16a40295f1a24d15c578eb759194f16ae5e0c83134e90d"
+  "migrations": 422,
+  "snapshots": 393,
+  "tip": 421,
+  "sha256": "d92c79796f7ab9fb675b705e8d3c3a64db3eb309eeed12b85c3c70249c40b494"
 } as const;
 
 /**
@@ -107,13 +110,17 @@ export const MIGRATION_TREE_BASELINE = {
 // retirement writers. The final dispatch guard moves the spend update and
 // two deletes into its per-invocation closure.
 // Invite completion reuses the same 12 writers under the shared completion function.
+// Manual Reflection appends a content-free assessment receipt. Memory retires
+// proven author deletions using two guarded turn updates. Stenographer renews
+// its active provider lease under the matching Room token.
+// Settled sunset closures claim and complete existing work without touching content or billing.
 export const DATABASE_WRITER_BASELINE = {
-  "count": 1782,
-  "insert": 556,
-  "update": 1004,
+  "count": 1801,
+  "insert": 560,
+  "update": 1019,
   "delete": 203,
   "unresolved": 19,
-  "sha256": "b45b26c761ea556cff4bce0daa105d40977c223e7d585f1ded29d824e1a9ead1"
+  "sha256": "a084ede9d8b3bfdf51480e6d06e543780aeeb68fb575d84fb5ee547a5b6c3b80"
 } as const;
 
 /**

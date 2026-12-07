@@ -1,3 +1,4 @@
+import { classifyPersonalMemoryEvidence, PersonalMemoryEvidenceChangedError } from "@nautilo/reflection-bridge/server";
 import { createProtectedTaskOpenCodeExecution } from "./routes/protected-task-opencode-execution";
 import { createProtectedTaskDeepResearchExecution } from "./routes/protected-task-deep-research-execution";
 import { createProtectedTaskCodexExecution } from "./routes/protected-task-codex-execution";
@@ -688,6 +689,7 @@ import {
   queryStenographerAdminStatus,
   queryReflectionAdminStatus,
   readReflectionRecoveryDiagnostics,
+  readReflectionAssessmentReasons,
   getAccountSecurityRowByUserId,
   acquireEncryptionConsumptionFence,
   getEncryptionTransitionPolicy,
@@ -2273,6 +2275,20 @@ export async function createApp(options?: CreateAppOptions) {
             app.log.warn("[reflection] automatic provider recovery scan failed");
           }
         },
+        summaryServicePayer: async dependencies => {
+          if (getCurrentProtectedMemoryEvidence()) return false;
+          try {
+            const payer = await classifyPersonalMemoryEvidence({ dependencies, ports: memoryEvidence,
+              budget: REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.budget.hierarchy,
+              readHistoricalOrganizerPredecessor: async d => (await reflectionRuntime()).readHistoricalOrganizerEvidenceRecord(d),
+              readRetiredJournalPredecessor: async d => (await reflectionRuntime()).readHistoricalJournalEvidenceRecord(d),
+            });
+            return payer.kind === "service";
+          } catch (error) {
+            if (error instanceof PersonalMemoryEvidenceChangedError) return false;
+            throw error;
+          }
+        },
         resolveMemoryModelBatchKey: async (request) => {
           const protectedEvidence = getCurrentProtectedMemoryEvidence();
           const current = await withReflectionFundingEvidence(() => memoryOperationBatchCompatibilityKey({
@@ -2302,6 +2318,7 @@ export async function createApp(options?: CreateAppOptions) {
           const protectedEvidence = getCurrentProtectedMemoryEvidence();
           const operation = await withReflectionFundingEvidence(() => openMemoryOperation({
             role: "memoryReflection", bindingScope: "claim_family",
+            requireCurrentServicePayer: request.claims.some(claim => claim.singleSummaryRecovery),
             operationKey: `reflection:${[...request.claims].sort((left, right) => left.recordRef.localeCompare(right.recordRef)).map(claim => `${claim.recordRef}:${claim.generation}`).join(":")}`,
             dependencies: () => Promise.resolve(request.dependencies),
             ports: protectedEvidence ?? memoryEvidence,
@@ -2767,7 +2784,9 @@ export async function createApp(options?: CreateAppOptions) {
           serverSurplus: { policyEnabled: config?.preferSurplus === true },
         });
         if (exact !== input.modelId) throw new Error("Pinned Reflection model is unavailable");
-        return { state: "assessed", ...await requestManualReflectionRecovery(input) };
+        return { state: "assessed", ...await requestManualReflectionRecovery({ ...input,
+          previewSingleSummary: async (...args) => (await reflectionRuntime()).previewSingleSummary(...args),
+        }) };
       },
       memory: async input => {
         try {
@@ -2803,6 +2822,7 @@ export async function createApp(options?: CreateAppOptions) {
             REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.scanIntervalMilliseconds,
           ),
       }, getServerDirectDb()),
+    queryAssessmentReasons: () => readReflectionAssessmentReasons(getServerDirectDb()),
     queryRecoveryStatus: async (input) => {
       const diagnostics = await readReflectionRecoveryDiagnostics({
         ...input,

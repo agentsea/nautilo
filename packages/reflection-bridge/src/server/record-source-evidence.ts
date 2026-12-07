@@ -16,7 +16,7 @@ export type CanonicalRecordSourceReadResult =
       kind: "memory" | "message" | "observation";
     }>
   | Readonly<{ status: "changed" }>
-  | Readonly<{ status: "unavailable" }>;
+  | Readonly<{ status: "unavailable"; reason?: "outside_binding" }>;
 
 /** Selected-mode exact source owner; implementations must never fallback. */
 export interface CanonicalRecordSourceReadPort {
@@ -66,10 +66,12 @@ implements SyntheticRecordEvidenceReaderPort {
       return { status: "unavailable", reason: "source_changed" };
     }
     if (result.status === "unavailable") {
-      await this.ports.invalidation.admit({
-        dependency: input.sourceDependency,
-        reason: "unavailable",
-      });
+      if (result.reason !== "outside_binding") {
+        await this.ports.invalidation.admit({
+          dependency: input.sourceDependency,
+          reason: "unavailable",
+        });
+      }
       return { status: "unavailable", reason: "source_unavailable" };
     }
     if (result.status === "verified") {

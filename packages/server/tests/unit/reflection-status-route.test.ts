@@ -149,7 +149,7 @@ describe("GET /api/admin/reflection-status", () => {
     server.decorateRequest("sessionUserId", null);
     server.addHook("preHandler", async (request) => { request.sessionUserId = "owner"; });
     reflectionStatusRoutes(server, {
-      queryStatus: async () => ({ ...fixture(), unresolvedProviderOutcomes: 4 }),
+      queryStatus: async () => ({ ...fixture(), unresolvedProviderOutcomes: 4, retiredProviderOutcomes: 91 }),
       queryRecoveryStatus,
       now: () => new Date(NOW),
       hasCapability: async () => true,
@@ -159,6 +159,8 @@ describe("GET /api/admin/reflection-status", () => {
       expect(ordinary.statusCode).toBe(200);
       expect(queryRecoveryStatus).not.toHaveBeenCalled();
       const recovery = await server.inject({ method: "GET", url: "/api/admin/reflection-status?recovery=1" });
+      expect(ordinary.json()).not.toHaveProperty("retiredProviderOutcomes");
+      expect(recovery.json()).not.toHaveProperty("retiredProviderOutcomes");
       expect(recovery.statusCode).toBe(200);
       expect(recovery.json()).toMatchObject({
         unresolvedProviderOutcomes: 4,
@@ -166,6 +168,37 @@ describe("GET /api/admin/reflection-status", () => {
         resumedFromSavedProposal: 3,
       });
       expect(queryRecoveryStatus).toHaveBeenCalledTimes(1);
+      const history = await server.inject({ method: "GET", url: "/api/admin/reflection-status?recovery=1&retired=1" });
+      expect(history.json()).toMatchObject({ unresolvedProviderOutcomes: 4, retiredProviderOutcomes: 91 });
+    } finally { await server.close(); }
+  });
+
+  test("negotiates assessment reasons independently and isolates diagnostic errors", async () => {
+    const reasons = { disabledSourceOwner: 2, incompleteSourceExposure: 1, requiresOrganizer: 0, limited: false };
+    let fail = false;
+    const query = mock(async () => {
+      if (fail) throw Error("unavailable");
+      return reasons;
+    });
+    const server = Fastify();
+    server.decorateRequest("sessionUserId", null);
+    server.addHook("preHandler", async request => { request.sessionUserId = "owner"; });
+    reflectionStatusRoutes(server, {
+      queryStatus: async () => fixture(), hasCapability: async () => true, queryAssessmentReasons: query,
+    });
+    try {
+      for (const suffix of ["?assessment=1", "?recovery=1&retired=1"]) {
+        const response = await server.inject({ method: "GET", url: "/api/admin/reflection-status" + suffix });
+        expect(response.json()).not.toHaveProperty("assessmentReasons");
+      }
+      expect(query).not.toHaveBeenCalled();
+      const url = "/api/admin/reflection-status?recovery=1&assessment=1";
+      const extended = await server.inject({ method: "GET", url });
+      expect(reflectionAdminStatusSchema.parse(extended.json()).assessmentReasons).toEqual(reasons);
+      fail = true;
+      const response = await server.inject({ method: "GET", url });
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).not.toHaveProperty("assessmentReasons");
     } finally { await server.close(); }
   });
 

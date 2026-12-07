@@ -35,10 +35,14 @@ const TABLES_ADDED_SINCE_THE_PRIOR_MIGRATION_ASSERTION = [
   "public.group_moderation_scopes",
   "public.message_deletion_receipts",
   "public.reflection_record_cold_proof_cells",
+  "public.reflection_record_fresh_assessments",
+  "public.reflection_summary_recoveries",
   "public.memory_recovery_deferred_items",
   "public.memory_review_effect_deliveries",
   "public.memory_recovery_runs",
   "public.memory_review_model_recoveries",
+  "public.memory_review_owner_retirements",
+  "public.room_journal_owner_retirements",
   "public.moderation_actions",
   "public.moderation_restrictions",
   "public.moderation_subjects",
@@ -319,11 +323,11 @@ describe("migration inventory", () => {
     expect(inventory.missingSnapshotIndices).toContain(6);
     expect(inventory.missingSnapshotIndices).toContain(118);
     expect(inventory.latestSnapshotIndex).toBe(MIGRATION_TREE_BASELINE.tip);
-    expect(inventory.currentTables).toHaveLength(247);
+    expect(inventory.currentTables).toHaveLength(251);
     const currentTableLocators = new Set(
       inventory.currentTables.map((table) => table.locator),
     );
-    expect(TABLES_ADDED_SINCE_THE_PRIOR_MIGRATION_ASSERTION).toHaveLength(35);
+    expect(TABLES_ADDED_SINCE_THE_PRIOR_MIGRATION_ASSERTION).toHaveLength(39);
     for (const locator of TABLES_ADDED_SINCE_THE_PRIOR_MIGRATION_ASSERTION) {
       expect(currentTableLocators).toContain(locator);
     }
@@ -334,8 +338,8 @@ describe("migration inventory", () => {
       schema: "public",
       name: "session_messages",
     });
-    expect(inventory.currentColumns).toHaveLength(3380);
-    expect(inventory.currentConstraints).toHaveLength(951);
+    expect(inventory.currentColumns).toHaveLength(3435);
+    expect(inventory.currentConstraints).toHaveLength(959);
     expect(inventory.currentConstraints).toContainEqual({
       locator: "public.actors#foreign_key:actors_owner_id_users_id_fk",
       tableLocator: "public.actors",
@@ -347,7 +351,7 @@ describe("migration inventory", () => {
       onDelete: "cascade",
       onUpdate: "no action",
     });
-    expect(inventory.historicalCreatedTables).toHaveLength(263);
+    expect(inventory.historicalCreatedTables).toHaveLength(267);
     expect(inventory.historicalDroppedTables).toEqual([
       "public.collaboration_sessions",
       "public.grant_domain_envelope_acknowledgements",
@@ -555,6 +559,19 @@ describe("migration inventory", () => {
       { path: "0406_spooky_the_captain.sql", sha256: "5c557fcd02130d87c7f5083dc9242d72055f8aaf9f58774688c935b2b77fb21e" },
       { path: "0407_journal_extraction_recovery_inputs.sql", sha256: "caabba2a07efaa757abcec4477aa67d4862c088076d44f81e52ce01f81b1c430" },
       { path: "0408_journal_input_evidence_hold.sql", sha256: "476b9baaa170277c5317178812df683ad483478e82e37e890fbd1f7d771161d4" },
+      { path: "0409_reflection_fresh_assessment.sql", sha256: "c8155edb09010d00e1d2c700714dc7f7d71a2eecfae91f422a872e6bde78e994" },
+      { path: "0410_reflection_exact_proof_owner.sql", sha256: "958a3dbc9ea95e3f5f2c0b400305bd84e23b38a03e5af00d02b33719fa4dc413" },
+      { path: "0411_reflection_proof_waiters.sql", sha256: "61c6917e6bab2a6ee15715b8b08fd59e304bbf7bd89a7ba4eb3c79748d0e3548" },
+      { path: "0412_memory_review_disabled_owner_retirement.sql", sha256: "8d3e51873c9a01c4c2f2f3ac7254f0dc2ef05eb1b44504e1c977f19ca3f3f18c" },
+      { path: "0413_guard_disabled_owner_retirement.sql", sha256: "d3334930cf6466f3f483c929f0cd79bbdc3777eed5f3bc20c3bb8e60eef32cac" },
+      { path: "0414_journal_disabled_owner_retirement.sql", sha256: "3286149b067aecfcbb9aab0f1acea4f275ffcca453c520a5668baf0068c68eb6" },
+      { path: "0415_guard_journal_disabled_owner_retirement.sql", sha256: "567aa6d85a46ec32e593b668b0327f033c09795e60733020b13b5a1d31126710" },
+      { path: "0416_reflection_summary_recovery.sql", sha256: "206e7108a7759a94a699226d3dc357ff8f6dd949fa6edbc460989da336971ccb" },
+      { path: "0417_fence_owner_retirement_during_upgrade.sql", sha256: "73025f62bd28734a64431f3d64a1b664553d2e798960a7b0d145bbeac8f69eba" },
+      { path: "0418_guard_retired_memory_source_replay.sql", sha256: "eace9866f463d11d8cd0da44af626350dad694ed5cf8eebf7a4a346c847884c6" },
+      { path: "0419_journal_owner_retirement_aware_requests.sql", sha256: "66d7ddea515ce92cf68cca26908194baafcd95685f9552b42032c8dd96c89694" },
+      { path: "0420_preserve_journal_membership_during_upgrade.sql", sha256: "4269433c0616ee5b3c5adabbfeb2462a9fe61197a7c313396029b2fd4fdb42bb" },
+      { path: "0421_restore_memory_retirement_history.sql", sha256: "2297122108eb32e0ff9a9267ee281459a823c053191133075a93b76aa8c19d63" },
     ]);
 
     const comparison = compareSchemaAndMigrationInventory(

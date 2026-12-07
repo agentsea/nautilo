@@ -1,3 +1,5 @@
+import type { UsageCallType } from "../usage/usage-context";
+import { modelRouteProvider } from "../providers/model-route";
 import { modelSupportsFeature } from "@nautilo/model-capabilities";
 
 /**
@@ -7,6 +9,22 @@ import { modelSupportsFeature } from "@nautilo/model-capabilities";
  */
 export const TEMPORARY_LEGACY_FIRST_PROGRESS_MS = 60_000;
 export const TEMPORARY_LEGACY_REASONING_FIRST_PROGRESS_MS = 180_000;
+
+/** A self-hosted gateway can buffer a maintenance completion until it has
+ * generated the full answer. Apply an operator override only on its direct
+ * route. Foreground calls and the marketplace use their own progress policy. */
+export function directGatewayMemoryFirstProgressMs(
+  modelId: string,
+  callType: UsageCallType | undefined,
+  configured: string | undefined,
+): number | undefined {
+  if (modelRouteProvider(modelId) !== "gateway" || !configured) return undefined;
+  if (callType !== "room_stenographer" && callType !== "room_event_compaction"
+    && callType !== "room_reflection" && callType !== "memory_review") return undefined;
+  if (!/^[1-9]\d{0,5}$/.test(configured)) return undefined;
+  const duration = Number(configured);
+  return duration <= 600_000 ? duration : undefined;
+}
 
 export type ModelAttemptPolicyProvenance = Readonly<{
   kind: "temporary_legacy" | "caller_override";

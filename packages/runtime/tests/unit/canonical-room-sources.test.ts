@@ -7,6 +7,7 @@ import type {
 
 import {
   SelectedRoomLocalSourceAdapter,
+  createDirectDatabaseOrdinaryRoomSourceQueries,
   createHmacOrdinarySourceFingerprintPort,
   type OrdinaryMemorySourceRow,
   type OrdinaryRoomSourceQueryPort,
@@ -282,6 +283,68 @@ describe("selected Room-local Memory and Message source adapter", () => {
     })).toEqual({ status: "stale" });
   });
 
+  test("refuses noncanonical Journal UUIDs before querying native events", async () => {
+    const origin = createDirectDatabaseOrdinaryRoomSourceQueries({
+      select() { throw new Error("Unexpected database read"); },
+    } as never).isCurrentJournalOrigin!;
+    const id = "4fd73c1d-9175-415b-9430-c333117eba4e";
+    for (const invalid of ["event:opaque", id.toUpperCase(), `{${id}}`, id.replaceAll("-", ""), `${id} `]) {
+      expect(await origin({ recordRef: invalid, roomId: id, sourceOwnedKind: "journal_event:fact" })).toBe(false);
+      expect(await origin({ recordRef: id, roomId: invalid, sourceOwnedKind: "journal_event:fact" })).toBe(false);
+    }
+  });
+
+  test("only verifies a declared Journal message at its immutable origin", async () => {
+    const content = "private evidence";
+    const request = {
+      owningRecordRef: "journal-event", sourceOwnedKind: "journal_event:decision",
+      originRoomId: ROOM,
+      originBindingRef: BINDING,
+      invocationAudience: { humanRefs: [HUMAN], includesPublicBoundary: false },
+      dependency: {
+        sourceKind: "message", logicalSourceRef: "message:42", observedRevision: "2",
+        observedContentFingerprint: messageFingerprint(content, 2),
+        terminalAuthorityLeafHandle: NAMESPACE, authorityBearing: true,
+      },
+    };
+    let reads = 0;
+    const row = { id: 42, roomId: ROOM, namespaceId: NAMESPACE, content, editRevision: 2 };
+    const ordinary = queries({ isCurrentJournalOrigin: async origin => (
+      origin.recordRef === request.owningRecordRef && origin.roomId === ROOM
+      && origin.sourceOwnedKind === request.sourceOwnedKind
+    ), readMessage: async coordinate => {
+      expect(coordinate).toEqual({ messageId: 42, roomId: ROOM, namespaceId: NAMESPACE });
+      reads += 1;
+      return row;
+    } });
+    for (const value of [
+      { ...request, originRoomId: "foreign-room" },
+      { ...request, owningRecordRef: "other-event" },
+      { ...request, sourceOwnedKind: "journal_event:wrong" },
+      { ...request, originBindingRef: "foreign-publication" },
+      { ...request, invocationAudience: { humanRefs: ["outsider"], includesPublicBoundary: false } },
+      { ...request, invocationAudience: { humanRefs: [HUMAN], includesPublicBoundary: true } },
+      { ...request, dependency: { ...request.dependency, terminalAuthorityLeafHandle: "foreign-namespace" } },
+      { ...request, dependency: { ...request.dependency, observedContentFingerprint: "" } },
+      { ...request, dependency: { ...request.dependency, authorityBearing: false } },
+    ]) expect(await adapter({ ordinary }).verifyNativeJournalMessage(value)).toEqual({ status: "unavailable" });
+    expect(await adapter({ ordinary, representation: "protected" }).verifyNativeJournalMessage(request))
+      .toEqual({ status: "unavailable" });
+    expect(await adapter({ ordinary, blocked: true }).verifyNativeJournalMessage(request))
+      .toEqual({ status: "unavailable" });
+    expect(reads).toBe(0);
+    expect(await adapter({ ordinary }).verifyNativeJournalMessage(request)).toEqual({ status: "verified", kind: "message" });
+    expect(await adapter({ ordinary }).verifyNativeJournalMessage({
+      ...request, dependency: { ...request.dependency, observedRevision: "1" },
+    })).toEqual({ status: "changed" });
+    expect(await adapter({ ordinary }).verifyNativeJournalMessage({
+      ...request, dependency: { ...request.dependency, observedContentFingerprint: "different" },
+    })).toEqual({ status: "changed" });
+    expect(reads).toBe(3);
+    expect(await adapter({ ordinary: { ...ordinary, readMessage: async () => null } })
+      .verifyNativeJournalMessage(request)).toEqual({ status: "unavailable" });
+  });
+
   test("reopens declared inherited Memory only through its native eligible audience", async () => {
     const dependency = {
       sourceKind: "memory",
@@ -398,11 +461,23 @@ describe("selected Room-local Memory and Message source adapter", () => {
       evidenceBindingRef: BINDING,
       returnedBytesMaximum: 8_192,
     })).toEqual({ status: "changed" });
-    expect(await adapter().readExact({
+    let reads = 0;
+    const missing = adapter({ ordinary: queries({ readMessage: async () => {
+      reads += 1;
+      return null;
+    } }) });
+    expect(await missing.readExact({
       dependency: { ...dependency, terminalAuthorityLeafHandle: "other" },
       evidenceBindingRef: BINDING,
       returnedBytesMaximum: 8_192,
+    })).toEqual({ status: "unavailable", reason: "outside_binding" });
+    expect(reads).toBe(0);
+    expect(await missing.readExact({
+      dependency,
+      evidenceBindingRef: BINDING,
+      returnedBytesMaximum: 8_192,
     })).toEqual({ status: "unavailable" });
+    expect(reads).toBe(1);
   });
 
   test("verifies an intact oversized Message without returning its body", async () => {

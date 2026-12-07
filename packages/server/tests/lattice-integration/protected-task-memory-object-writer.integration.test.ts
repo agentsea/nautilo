@@ -758,7 +758,7 @@ function canonicalProductConnection(
   const transaction: PostgresJsBridgeConnection["transaction"] =
     (use, options) => runner.transaction(
       (_tx, executor) => use(executor),
-      options ?? { isolationLevel: "read committed" },
+      { isolationLevel: !options || options.isolationLevel === "read committed" ? "read committed" : "serializable" },
     );
   const query: PostgresJsBridgeConnection["query"] =
     <Row extends PostgresJsBridgeRow = PostgresJsBridgeRow>(

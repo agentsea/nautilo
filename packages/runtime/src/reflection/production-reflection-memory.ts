@@ -1,9 +1,13 @@
+import { readSummaryRecoveryFingerprint, type SummaryRecoveryCheck, type SummaryRecoveryPreview } from "@nautilo/reflection-bridge/server";
 import { getExternalRoomPolicy } from "@nautilo/trust";
 import { log } from "@nautilo/logger";
 import { createHmac } from "node:crypto";
 
 import {
   embedTextWithProvenance,
+  ReflectionEmbeddingCooldown,
+  isEmbeddingRouteRefusal,
+  INVOKE_FAILURE_COOLDOWN_MS,
   markModelInvokeFailure,
   modelInvokeCooldownRemainingMs,
   type AuthoredMemorySemanticChange,
@@ -192,6 +196,7 @@ function sameAuthorityLeaves(
 }
 
 export interface ProductionReflectionMemoryRuntime {
+  readonly previewSingleSummary: SummaryRecoveryPreview;
   readonly readMemoryEvidenceRecord: (dependency: MemoryEvidenceRecordDependency) => Promise<DurableRecordEnvelope | null>;
   readonly readHistoricalOrganizerEvidenceRecord: (dependency: MemoryEvidenceRecordDependency) => Promise<DurableRecordEnvelope | null>;
   readonly readHistoricalJournalEvidenceRecord: (dependency: MemoryEvidenceRecordDependency) => Promise<DurableRecordEnvelope | null>;
@@ -237,6 +242,7 @@ export interface ProductionReflectionMemoryInput {
     }>): Promise<void>;
   }>;
   readonly resolveModelId: () => string;
+  readonly summaryServicePayer?: (dependencies: readonly DurableModelExposureDependency[]) => Promise<boolean>;
   readonly recoverProviderRefusals?: (input: { now: Date; limit: number; signal: AbortSignal }) => Promise<void>;
   readonly admitMemoryModel?: (
     request: AdmitReflectionMemoryModelRequest,
@@ -358,13 +364,15 @@ export class ReflectionModelInvocationState<T extends object> {
 }
 
 function recordEmbedding(): RecordEmbeddingPort {
+  const cooldown = new ReflectionEmbeddingCooldown(INVOKE_FAILURE_COOLDOWN_MS);
   return Object.freeze({
     async embed(input: RecordEmbeddingRequest): Promise<RecordEmbeddingResult> {
       if (input.signal?.aborted) {
         return { status: "unavailable", reason: "cancelled" };
       }
       try {
-        const value = await embedTextWithProvenance(input.plaintext, input.signal);
+        const statement = input.purpose === "record.statement_embedding";
+        const value = await embedTextWithProvenance(input.plaintext, input.signal, undefined, statement ? cooldown : undefined);
         if (value.dimensions !== 1_536) {
           return { status: "unavailable", reason: "invalid_response" };
         }
@@ -380,7 +388,10 @@ function recordEmbedding(): RecordEmbeddingPort {
             vector: canonicalizeRecordEmbeddingV1(value.vector),
           },
         };
-      } catch {
+      } catch (error) {
+        if (!input.signal?.aborted && input.purpose === "record.statement_embedding" && isEmbeddingRouteRefusal(error)) {
+          return { status: "unavailable", reason: "embedding_route_refused" };
+        }
         return {
           status: "unavailable" as const,
           reason: input.signal?.aborted ? "cancelled" : "provider_unavailable",
@@ -434,7 +445,13 @@ export async function createProductionReflectionMemoryRuntime(
   const semanticCommitments = createHmacRecordSemanticCommitmentPort(
     input.commitmentKey,
   );
+  const sourceFingerprints = createHmacOrdinarySourceFingerprintPort(input.commitmentKey);
+  const coldSourceFingerprints = { memory: (row: Parameters<typeof sourceFingerprints.memory>[0]) => sourceFingerprints.memory(row), profileSoul: createHmacProfileSoulFingerprint(input.commitmentKey) };
+  const summaryRecoveryCheck: SummaryRecoveryCheck = (tx, recordRef, dependencies, sourceReadOptions) =>
+    input.selection.selectedRepresentation !== "ordinary" ? Promise.resolve(null)
+      : readSummaryRecoveryFingerprint(tx, recordRef, dependencies, input.commitmentKey, coldSourceFingerprints, sourceReadOptions);
   const semanticWork = new PostgresSemanticWorkStore({
+    summaryRecoveryCheck,
     handle,
     commitments: semanticCommitments,
     leaseMilliseconds: REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.leaseMilliseconds,
@@ -509,7 +526,7 @@ export async function createProductionReflectionMemoryRuntime(
       if (reserved.reserved) workerHolder.current?.wakeup(1);
     },
   };
-  const sourceFingerprints = createHmacOrdinarySourceFingerprintPort(input.commitmentKey);
+
   const sources = new SelectedRoomLocalSourceAdapter({
     selection: input.selection,
     bindings: bindings.evidence,
@@ -724,6 +741,7 @@ export async function createProductionReflectionMemoryRuntime(
     assertAdditionalCurrent?: () => Promise<void>,
   ): Promise<string> => {
     if (claims.length < 1) throw new TypeError("Record model batch cannot be empty");
+    if (claims.some(claim => claim.freshAssessmentId !== undefined)) throw new DurableSleepOrganizationUnavailableError();
     const contexts = await resolveContexts();
     if (contexts.length !== claims.length) {
       throw new DurableSleepOrganizationUnavailableError();
@@ -811,8 +829,9 @@ export async function createProductionReflectionMemoryRuntime(
       }
       const hasOperatorAttempt = claims.some(claim => claim.operatorAuthorizedAttempt);
       const manualAttempt = hasOperatorAttempt
-        ? await semanticWork.consumeManualProviderAttempt(claims)
+        ? await semanticWork.consumeManualProviderAttempt(claims, { dependencies, wireKind })
         : "not_applicable";
+      if (manualAttempt === "evidence_changed") throw new DurableSleepOrganizationUnavailableError();
       if (
         hasOperatorAttempt
         && (
@@ -827,6 +846,7 @@ export async function createProductionReflectionMemoryRuntime(
       if (wireKind === "repair" && "binding" in admitted) {
         consumedRepairs.add(admitted);
       }
+      const singleSummaryClaim = claims[0]?.singleSummaryRecovery ? claims[0] : undefined;
       const response = await createRoomSideModelInvoker({
         modelId,
         ...(admitted.humanUserId === null
@@ -848,6 +868,12 @@ export async function createProductionReflectionMemoryRuntime(
           ? {}
           : { fundingSession: admitted.fundingSession }),
         assertCurrent: assertInvocationCurrent,
+        ...(singleSummaryClaim ? {
+          beforeProviderDispatch: async () => {
+            await assertInvocationCurrent();
+            await semanticWork.assertSummaryDispatchCurrent(singleSummaryClaim, dependencies);
+          },
+        } : {}),
       })(prompt, signal);
       try {
         await assertInvocationCurrent();
@@ -1036,10 +1062,7 @@ export async function createProductionReflectionMemoryRuntime(
     selection: input.selection,
     key: input.commitmentKey,
     commitments: authorityReconciliation.commitments,
-    sourceFingerprints: {
-      memory: row => sourceFingerprints.memory(row),
-      profileSoul: createHmacProfileSoulFingerprint(input.commitmentKey),
-    },
+    sourceFingerprints: coldSourceFingerprints,
   });
   const readinessPorts = {
     commitments: searchCommitments,
@@ -1142,6 +1165,14 @@ export async function createProductionReflectionMemoryRuntime(
           ...(input.selection.selectedRepresentation === "ordinary"
             ? {
                 replacementAuthority: {
+                  async ensureHistoricalJournalInput({ ownerProcessingGeneration, historicalRecordRef, signal }) {
+                    const result = await readiness.ensureHistoricalJournalInput(
+                      lossInput.claim, ownerProcessingGeneration, historicalRecordRef, signal,
+                    );
+                    return result.status === "waiting"
+                      ? { status: "waiting", retryAt: result.retryAt }
+                      : { status: result.status };
+                  },
                   async ensureCurrentAuthority({
                     recordRef,
                     processingGeneration,
@@ -1161,7 +1192,7 @@ export async function createProductionReflectionMemoryRuntime(
             : {}),
           source: sources,
           ...(input.selection.selectedRepresentation === "ordinary"
-            ? { inheritedMemorySource: sources }
+            ? { inheritedMemorySource: sources, nativeJournalSource: sources }
             : {}),
           invalidation,
           statements: {
@@ -1412,6 +1443,14 @@ export async function createProductionReflectionMemoryRuntime(
     });
   };
   return {
+    async previewSingleSummary(tx, recordRef, generation) {
+      if (input.selection.selectedRepresentation !== "ordinary") return null;
+      const loaded = await semantic.loadOrganizerView({recordRef, logicalObjectRef: recordRef, generation, changeReason: "scheduled_review"});
+      if (loaded.status !== "ready") return null;
+      const dependencies = loaded.view.modelExposureDependencies;
+      if (!dependencies?.length || !await input.summaryServicePayer?.(dependencies)) return null;
+      return summaryRecoveryCheck(tx, recordRef, dependencies);
+    },
     async readMemoryEvidenceRecord(dependency) {
       const context = await contextForRecord(dependency.recordRef);
       if (context === null || context.opened.processingGeneration !== dependency.observedProcessingGeneration

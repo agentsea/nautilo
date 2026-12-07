@@ -20,6 +20,7 @@ import {
   failCompaction,
   failExtraction,
   prepareNextJournalRebuild,
+  renewStenographerProviderLease,
   publishCompaction,
   tryClaimCompactionRoom,
   tryClaimRoom,
@@ -37,6 +38,7 @@ import {
   runCompactionModel,
   runExtractionModel,
 } from "./semantic-adapter";
+import { withActiveProviderLease } from "../background-processing/active-provider-lease";
 import type { StenographerOperation } from "./types";
 
 type Logger = Readonly<{
@@ -63,7 +65,7 @@ type LegacyConverter = (input: Readonly<{ now: Date }>) => Promise<Readonly<{
 
 export interface AdmittedStenographerModel {
   readonly modelId: string;
-  readonly invoke: (prompt: string, signal?: AbortSignal) => Promise<string>;
+  readonly invoke: (prompt: string, signal?: AbortSignal, onDispatch?: () => void) => Promise<string>;
   assertCurrent(): Promise<void>;
 }
 
@@ -257,6 +259,16 @@ export function createOrdinaryStenographerIntentAdapter(
   const publishCompactionWork = options.publishCompaction ?? publishCompaction;
   const invoker = options.createInvoker ?? createRoomSideModelInvoker;
 
+  const invokeWithLease = async (claim: ExtractionClaim | CompactionClaim, signal: AbortSignal,
+    invoke: AdmittedStenographerModel["invoke"], prompt: string, admitted?: AdmittedStenographerModel) => {
+    await admitted?.assertCurrent();
+    if (!claim.providerLease) return invoke(prompt, signal);
+    return withActiveProviderLease({ signal, leaseMs: claim.providerLease.durationMs,
+      leaseExpiresAt: claim.providerLease.expiresAt, renew: () => renewStenographerProviderLease(db(), claim),
+      invoke: (active, onDispatch) => invoke(prompt, active, onDispatch),
+    });
+  };
+
   return Object.freeze({
     async prepareExtraction(input: StenographerExtractionAdapterInput) {
       const claim = await claimExtraction(input);
@@ -325,7 +337,7 @@ export function createOrdinaryStenographerIntentAdapter(
         });
         const result = await runExtractionModel({
           claim,
-          invoke: async (prompt) => { await admitted?.assertCurrent(); return rawInvoke(prompt, input.signal); },
+          invoke: prompt => invokeWithLease(claim, input.signal, rawInvoke, prompt, admitted),
         });
         if (!result.ok) {
           await failExtractionWork({
@@ -431,7 +443,7 @@ export function createOrdinaryStenographerIntentAdapter(
         });
         const result = await runCompactionModel({
           claim,
-          invoke: async (prompt) => { await admitted?.assertCurrent(); return rawInvoke(prompt, input.signal); },
+          invoke: prompt => invokeWithLease(claim, input.signal, rawInvoke, prompt, admitted),
         });
         if (!result.ok) {
           await failCompactionWork({

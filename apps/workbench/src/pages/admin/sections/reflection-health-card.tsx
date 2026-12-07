@@ -297,6 +297,12 @@ function StatusBody({
         </p>
       ) : null}
 
+      {(status.retiredProviderOutcomes ?? 0) > 0 && (
+        <p className="mt-4 text-xs text-foreground-muted">
+          Retired jobs with provider history ({status.retiredProviderOutcomes})
+        </p>
+      )}
+
       {status.currentFailures.length > 0 ? (
         <div className="mt-4 border-t border-border/60 pt-3">
           <h4 className="text-xs font-semibold uppercase tracking-wide text-foreground-muted">

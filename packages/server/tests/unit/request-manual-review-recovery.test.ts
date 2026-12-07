@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
-  encryptionTransitionPolicy, memoryReviewModelRecoveries, memoryReviewReceipts, memoryReviewTurns,
+  encryptionTransitionPolicy, memoryReviewModelRecoveries, memoryReviewOwnerRetirements, memoryReviewReceipts, memoryReviewTurns,
   sessionMessages, users,
 } from "@nautilo/db";
 import {
@@ -58,7 +58,7 @@ function fakeDb(input: {
       from: (table: unknown) => {
         const rows = table === encryptionTransitionPolicy
           ? [input.policy ?? { mode: "plaintext_only", shadowBehavior: "fallback", revision: 1 }]
-          : table === memoryReviewTurns && selection?.["sourceIds"] ? []
+          : table === memoryReviewTurns && (selection?.["sourceIds"] || selection?.["audit"]) ? []
           : table === memoryReviewTurns ? input.turns
           : table === sessionMessages ? input.turns.flatMap(value => value.sourceIds.map(id => ({
               id, sessionId: value.sessionId, editRevision: 0, cryptoObjectId: null, createdAt: OLD, editedAt: null,
@@ -69,6 +69,10 @@ function fakeDb(input: {
           : [];
         calls.push(table === encryptionTransitionPolicy ? "policy-read" : "work-read");
         const builder: Record<string, unknown> = {};
+        builder["innerJoin"] = (joined: unknown) => {
+          expect(joined === memoryReviewOwnerRetirements || joined === users).toBe(true);
+          return builder;
+        };
         builder["where"] = () => builder;
         builder["orderBy"] = () => builder;
         builder["for"] = () => builder;

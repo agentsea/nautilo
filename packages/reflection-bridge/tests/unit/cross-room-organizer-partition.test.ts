@@ -122,12 +122,12 @@ describe("cross-Room Organizer partition", () => {
     const partition = new OrdinaryCrossRoomOrganizerPartition({
       selection,
       store: {
-        async discover() {
+        async discover(input: {intent: string}) {
           events.push("discover");
           return {
             status: "available",
             changed: changedCoordinate,
-            candidates: [recordCandidate, memoryCandidate],
+            candidates: input.intent === "promotion" ? [recordCandidate] : [recordCandidate, memoryCandidate],
             metrics: {
               recordRowsConsidered: 1,
               memoryRowsConsidered: 1,
@@ -188,7 +188,7 @@ describe("cross-Room Organizer partition", () => {
       },
     });
 
-    const result = await partition.augment({
+    const question = {
       claim,
       changed: record("record:changed", 0),
       binding,
@@ -197,7 +197,8 @@ describe("cross-Room Organizer partition", () => {
       sameRoomParents: [],
       sameRoomPlanInputs: [],
       authorityParentSeeds: [],
-    });
+    };
+    const result = await partition.augment(question);
 
     expect(events).toEqual(["discover", "fence", "open:record", "open:memory"]);
     expect(result.status).toBe("available");
@@ -206,6 +207,10 @@ describe("cross-Room Organizer partition", () => {
       .toEqual(["record:parent"]);
     expect(result.candidates.map((entry) => entry.snapshot.recordRef))
       .toEqual(["memory:cccccccc-cccc-4ccc-8ccc-cccccccccccc"]);
+    const promotion = await partition.augment({...question, claim:{...claim,changeReason:"scheduled_review"}});
+    if (promotion.status !== "available") throw new Error("expected promotion");
+    expect(promotion.existingParents).toEqual([]);
+    expect(promotion.candidates.map(c=>c.snapshot.recordRef)).toEqual(["record:parent"]);
     const plan = codec.open(result.applicationPlanToken);
     expect(plan.inputs).toHaveLength(3);
     expect(plan.inputs[0]).toMatchObject({ role: "changed", recordRef: "record:changed" });
@@ -671,6 +676,37 @@ describe("cross-Room Organizer partition", () => {
       });
     }
     expect(exposurePlans).toHaveLength(2);
+    const fencedMemory = (id: string) => ({
+      kind: "source" as const, role: "candidate" as const, sourceKind: "memory" as const,
+      logicalSourceRef: `memory:${id}`, contentGeneration: 3, representationGeneration: 3, authorityGeneration: 1,
+      read: { namespaceRef: memoryCandidate.readNamespaceRef, bindingRef: memoryCandidate.readBindingRef },
+      crossRoomFence: { memoryRef: id, embeddingRevision: 3, embeddingProvenance: embedding.provenance,
+        updatedAtCoordinate: memoryCandidate.updatedAtCoordinate, audience: memoryCandidate.audience,
+        authorityNamespaceRefs: memoryCandidate.authorityNamespaceRefs },
+    });
+    const paidToken = (base: CrossRoomCandidatePlan, ids: string[]) => codec.seal({
+      ...base, inputs: [base.inputs[0]!, ...ids.map(fencedMemory)],
+      budget: { ...base.budget, maxInputItems: ids.length + 1 },
+    });
+    const memoryExposures = (ids: string[]) => [...dependencies, ...ids.map(id => ({
+      kind: "source" as const, sourceKind: "memory" as const, logicalSourceRef: `memory:${id}`,
+      observedRevision: "3", observedContentFingerprint: `fingerprint:${id}`,
+      terminalAuthorityLeafHandle: memoryCandidate.readNamespaceRef,
+    }))];
+    const primary = paidToken(planA, ["one", "two"]);
+    const proposal = { operation: "create_parent" as const, statement: "Synthetic parent",
+      childRecordRefs: ["record:a", "record:b"], sourceDependencies: [] };
+    const plannedSoFar = exposurePlans.length;
+    expect(await partition.planPublication({ applicationPlanToken: primary,
+      applicationPlanTokens: [primary, paidToken(planB, ["one", "three"])], proposal,
+      modelExposureDependencies: memoryExposures(["one", "two", "three"]),
+    })).toEqual({ status: "stale", failureDetail: "publication_plan_stale" });
+    expect(exposurePlans).toHaveLength(plannedSoFar);
+    expect(await partition.planPublication({ applicationPlanToken: primary,
+      applicationPlanTokens: [primary, paidToken(planB, ["one", "two"])], proposal,
+      modelExposureDependencies: memoryExposures(["one", "two"]),
+    })).toMatchObject({ status: "planned" });
+    expect(exposurePlans.at(-1)?.inputs.filter(input => input.kind === "source")).toHaveLength(2);
 
     const retargeted = codec.seal({ ...planB, workRef: "record:other" });
     expect(await partition.planPublication({

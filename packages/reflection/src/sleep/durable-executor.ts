@@ -3,6 +3,7 @@ import type {
   HierarchyBudgetUsage,
   RecordRef,
 } from "../contracts/hierarchy";
+import { CANDIDATE_POLICY_V1 } from "../organizer/candidate-policy";
 import type { DurableModelExposureDependency } from "../persistence/repository";
 import {
   ORGANIZER_BATCH_MAX_ITEMS,
@@ -110,6 +111,10 @@ export interface DurableSleepClaim {
   readonly modelBatchFamilyKey?: string;
   /** The operator authorized one fresh provider attempt for this held work. */
   readonly operatorAuthorizedAttempt?: true;
+  /** Recovery of one unfinished summary sharing an earlier paid result. */
+  readonly singleSummaryRecovery?: string;
+  /** A new singleton assessment of current evidence following a mixed paid batch. */
+  readonly freshAssessmentId?: string;
   /** Durable admission and first-claim coordinates for exact queue/service time. */
   readonly timing?: Readonly<{
     readonly admittedAtEpochMs: number;
@@ -160,6 +165,7 @@ export type DurableSleepFailureDetail =
   | "parent_conflict_capacity_exceeded"
   | "parent_conflict_storage_unavailable"
   | "publication_source_unavailable"
+  | "assessment_requires_organizer"
   | "publication_evidence_unavailable"
   | "publication_validation_unavailable"
   | "publication_budget_exhausted"
@@ -297,7 +303,7 @@ export interface DurableSleepWorkPort {
   complete(input: {
     readonly claim: DurableSleepClaim;
     readonly ordinaryFallbackReason?: DurableSleepOrdinaryFallbackReason;
-    readonly completionOutcome?: "completed" | "provider_outcome_unknown" | "dependency_repaired" | "dependency_retired";
+    readonly completionOutcome?: "completed" | "already_covered" | "provider_outcome_unknown" | "dependency_repaired" | "dependency_retired";
     readonly resumedOrganizerProposal?: true;
   }): Promise<DurableSleepLeaseResult>;
   defer(input: {
@@ -322,13 +328,14 @@ export interface DurableSleepWorkPort {
   }): Promise<void>;
 }
 
+export type DurableSleepSearchReadinessResult = DurableSleepReadinessResult | { readonly status: "waiting_for_embedding_provider" };
+
 export type DurableSleepReadinessResult =
   | { readonly status: "ready" }
   | {
-      /** Current authority/key material is expected to become available later. */
       readonly status: "waiting";
-      /** Absolute epoch milliseconds; the durable work store owns eligibility. */
-      readonly retryAt: number;
+      /** Epoch milliseconds for an external wait, or a committed proof cursor ready for the next lease. */
+      readonly retryAt: number | "after_checkpoint";
     }
   | {
       readonly status: "unavailable";
@@ -351,6 +358,8 @@ export interface DurableSleepOrganizerView {
   readonly modelExposureBatchMaximum?: number;
   /** Ephemeral exact read/generation coordinates. Never placed in the prompt or checkpoint. */
   readonly batchCoordinates?: ReadonlyMap<string, string>;
+  /** Cross-Room Memories selected for mandatory checks before publication. */
+  readonly batchFencedMemoryRefs?: readonly string[];
   /**
    * Opaque bridge-owned exact-plan token. Reflection neither opens nor derives
    * product authority from it; it only returns the token with the accepted
@@ -402,12 +411,7 @@ export type DurableSleepOrganizerViewResult =
 
 export type DurableDependencyLossResolutionResult =
   | { readonly status: "not_applicable" }
-  | {
-      /** Current authority/key material is expected to become available later. */
-      readonly status: "waiting";
-      /** Absolute epoch milliseconds; the durable work store owns eligibility. */
-      readonly retryAt: number;
-    }
+  | Extract<DurableSleepReadinessResult, { status: "waiting" }>
   | {
       readonly status: "unavailable";
       readonly failureCode: DurableSleepFailureCode;
@@ -526,7 +530,7 @@ export interface DurableSleepSemanticPort {
   ensureSearchProjection(
     claim: DurableSleepClaim,
     signal?: AbortSignal,
-  ): Promise<DurableSleepReadinessResult>;
+  ): Promise<DurableSleepSearchReadinessResult>;
   /** Returns only eligible same-Room Records/Memories after both projections. */
   loadOrganizerView(
     claim: DurableSleepClaim,
@@ -884,19 +888,19 @@ function requireClaim(claim: DurableSleepClaim): void {
 const MAXIMUM_DATE_EPOCH_MILLISECONDS = 8_640_000_000_000_000;
 
 function requireReadinessWaitingRetryAt(
-  readiness: Readonly<{ retryAt: number }>,
+  retryAt: number,
   currentTime: number,
 ): number {
   if (
-    !Number.isSafeInteger(readiness.retryAt)
-    || readiness.retryAt <= currentTime
-    || readiness.retryAt > MAXIMUM_DATE_EPOCH_MILLISECONDS
+    !Number.isSafeInteger(retryAt)
+    || retryAt <= currentTime
+    || retryAt > MAXIMUM_DATE_EPOCH_MILLISECONDS
   ) {
     throw new RangeError(
       "durable Sleep readiness retryAt must be a future bounded timestamp",
     );
   }
-  return readiness.retryAt;
+  return retryAt;
 }
 
 function viewFitsWorstCaseOperation(
@@ -1254,7 +1258,7 @@ export async function runDurableHierarchySleep(input: {
     nextAttemptAt?: number,
     waitingReason: DurableSleepWaitingReason = "capacity",
     retryAfterSchedulerDelay = false,
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     const result = await input.work.pause({
       claim,
       ...(nextAttemptAt === undefined ? {} : { nextAttemptAt }),
@@ -1264,6 +1268,7 @@ export async function runDurableHierarchySleep(input: {
     if (result.status === "accepted") paused += 1;
     else if (result.status === "superseded") superseded += 1;
     else leaseLost += 1;
+    return result.status === "accepted";
   };
   const completeTerminalClaim = async (
     claim: DurableSleepClaim,
@@ -1396,10 +1401,16 @@ export async function runDurableHierarchySleep(input: {
     let batchLength = pendingOrganizer.length;
     const exposureIdentities = new Set<string>();
     const batchCoordinates = new Map<string, string>();
+    const fencedMemories = new Set<string>();
     let exposureMaximum = Number.POSITIVE_INFINITY;
     for (const [index, item] of pendingOrganizer.entries()) {
       // A record can be readable through different Namespaces in two plans.
       // Such plans cannot share a model answer or pass the merged publication fence.
+      for (const ref of item.view.batchFencedMemoryRefs ?? []) fencedMemories.add(ref);
+      if (index > 0 && fencedMemories.size > CANDIDATE_POLICY_V1.crossRoomBound) {
+        batchLength = index;
+        break;
+      }
       const coordinates = item.view.batchCoordinates;
       if (coordinates) {
         let compatible = true;
@@ -1873,6 +1884,18 @@ export async function runDurableHierarchySleep(input: {
       break;
     }
     attemptedClaims.add(attemptCoordinate);
+    const yieldReadiness = async (
+      readiness: Extract<DurableSleepReadinessResult, { status: "waiting" }>,
+      reason: DurableSleepWaitingReason,
+    ) => {
+      if (readiness.retryAt === "after_checkpoint") {
+        // Only a committed proof cursor with a released lease may revisit this
+        // coordinate in this poll. The queue, elapsed and claim budgets still apply.
+        if (await pauseClaim(claim, undefined, reason)) attemptedClaims.delete(attemptCoordinate);
+      } else {
+        await pauseClaim(claim, requireReadinessWaitingRetryAt(readiness.retryAt, now()), reason);
+      }
+    };
 
     let attempt: DurableSleepOrganizationAttempt | undefined;
     let attemptOutcome: DurableSleepOrganizationOutcome = "failed";
@@ -1952,11 +1975,7 @@ export async function runDurableHierarchySleep(input: {
           continue;
         }
         if (authority.status === "waiting") {
-          await pauseClaim(
-            claim,
-            requireReadinessWaitingRetryAt(authority, now()),
-            "authority",
-          );
+          await yieldReadiness(authority, "authority");
           continue;
         }
         if (authority.status !== "ready") {
@@ -1981,7 +2000,7 @@ export async function runDurableHierarchySleep(input: {
       if (claim.stage === "search_projection") {
         unexpectedFailureDetail = "unexpected_search_projection_stage_failure";
         const startedAt = now();
-        let projection: DurableSleepReadinessResult;
+        let projection: DurableSleepSearchReadinessResult;
         try {
           projection = claim.changeReason === "dependency_lost"
             ? { status: "ready" }
@@ -1996,16 +2015,16 @@ export async function runDurableHierarchySleep(input: {
             itemAccumulator.searchProjectionElapsedMs = elapsed;
           }
         }
+        if (projection.status === "waiting_for_embedding_provider") {
+          await pauseClaim(claim, undefined, "provider", true);
+          continue;
+        }
         if (projection.status === "unavailable") {
           await deferClaim(claim, projection.failureCode, projection.failureDetail);
           continue;
         }
         if (projection.status === "waiting") {
-          await pauseClaim(
-            claim,
-            requireReadinessWaitingRetryAt(projection, now()),
-            "search_projection",
-          );
+          await yieldReadiness(projection, "search_projection");
           continue;
         }
         if (projection.status !== "ready") {
@@ -2060,11 +2079,7 @@ export async function runDurableHierarchySleep(input: {
         }
         if (resolution.status === "waiting") {
           attemptOutcome = "unavailable";
-          await pauseClaim(
-            claim,
-            requireReadinessWaitingRetryAt(resolution, now()),
-            "authority",
-          );
+          await yieldReadiness(resolution, "authority");
           continue;
         }
         if (resolution.status === "not_applicable") {
@@ -2074,7 +2089,7 @@ export async function runDurableHierarchySleep(input: {
           const readiness = await input.semantic.ensureAuthority(claim, input.signal);
           if (readiness.status === "waiting") {
             attemptOutcome = "unavailable";
-            await pauseClaim(claim, requireReadinessWaitingRetryAt(readiness, now()), "authority");
+            await yieldReadiness(readiness, "authority");
             continue;
           }
           if (readiness.status === "unavailable") {
@@ -2133,6 +2148,11 @@ export async function runDurableHierarchySleep(input: {
         }
         const saved = await input.semantic.organizerCheckpoints?.read(claim, input.signal);
         if (saved != null) {
+          if (claim.freshAssessmentId) {
+            attemptOutcome = "unavailable";
+            await deferClaim(claim, "publication_unavailable", "publication_evidence_unavailable");
+            continue;
+          }
           unexpectedFailureDetail = "unexpected_publication_stage_failure";
           const resumed: Pick<PendingOrganizerItem, "claim" | "attempt" | "accumulator" | "outcome"> = {
             claim,
@@ -2153,7 +2173,7 @@ export async function runDurableHierarchySleep(input: {
                   (failureDetails[settlement.failureDetail] ?? 0) + 1;
                 await pauseClaim(
                   claim,
-                  requireReadinessWaitingRetryAt(loaded, now()),
+                  requireReadinessWaitingRetryAt(loaded.retryAt, now()),
                   "authority",
                 );
               } else if (loaded.status === "no_change") {
@@ -2225,18 +2245,25 @@ export async function runDurableHierarchySleep(input: {
         attemptOutcome = "unavailable";
         await pauseClaim(
           claim,
-          requireReadinessWaitingRetryAt(loaded, now()),
+          requireReadinessWaitingRetryAt(loaded.retryAt, now()),
           "authority",
         );
         continue;
       }
       if (loaded.status === "no_change") {
+        if (claim.freshAssessmentId && !["already_covered", "record_lifecycle_obsolete", "publication_reconciled"].includes(loaded.reason)) {
+          attemptOutcome = "unavailable";
+          await deferClaim(claim, "authority_unavailable");
+          continue;
+        }
         await attempt?.assertCurrent();
         operations.no_change += 1;
         diagnostics.deterministicNoChanges += 1;
         terminalOutcomes[loaded.reason] = (terminalOutcomes[loaded.reason] ?? 0) + 1;
         unexpectedFailureDetail = "unexpected_work_mutation_failure";
-        const completion = await input.work.complete({ claim });
+        const completion = await input.work.complete({ claim,
+          ...(claim.freshAssessmentId && loaded.reason === "already_covered" ? { completionOutcome: "already_covered" as const } : {}),
+        });
         if (!acceptLeaseResult(completion)) { attemptOutcome = "unavailable"; continue; }
         attemptOutcome = "completed";
         completed += 1;
@@ -2265,12 +2292,22 @@ export async function runDurableHierarchySleep(input: {
             loaded.view.planning.selectedOpenElapsedMs ?? 0;
         }
       }
-      if (organizerOperationFeasibility(loaded.view) !== "model_required") {
+      const feasibility = organizerOperationFeasibility(loaded.view);
+      const omitted = loaded.view.planning;
+      if (claim.freshAssessmentId && feasibility !== "already_covered" && omitted
+        && (omitted.authorityParentsSkipped > 0 || omitted.unsupportedAuthorityShapes > 0 || omitted.protectedExecutionUnavailable > 0)) {
+        attemptOutcome = "unavailable";
+        await deferClaim(claim, "authority_unavailable");
+        continue;
+      }
+      if (feasibility !== "model_required") {
         await attempt?.assertCurrent();
         operations.no_change += 1;
         diagnostics.deterministicNoChanges += 1;
         unexpectedFailureDetail = "unexpected_work_mutation_failure";
-        const completion = await input.work.complete({ claim });
+        const completion = await input.work.complete({ claim,
+          ...(claim.freshAssessmentId && feasibility === "already_covered" ? { completionOutcome: "already_covered" as const } : {}),
+        });
         if (!acceptLeaseResult(completion)) { attemptOutcome = "unavailable"; continue; }
         attemptOutcome = "completed";
         completed += 1;
@@ -2284,6 +2321,14 @@ export async function runDurableHierarchySleep(input: {
         } else {
           planning.crossRoomCompletions += 1;
         }
+        continue;
+      }
+      if (claim.freshAssessmentId) {
+        // A singleton assessment covers current deterministic settlement. A
+        // decision to create or change a parent would need another approved
+        // structural input; do not buy a proposal we could never publish.
+        attemptOutcome = "unavailable";
+        await deferClaim(claim, "publication_unavailable", "assessment_requires_organizer");
         continue;
       }
       const batchFamilyKey = input.semantic.resolveOrganizerBatchFamily === undefined
@@ -2357,6 +2402,11 @@ export async function runDurableHierarchySleep(input: {
       continue;
     } catch (error) {
       if (error instanceof DurableSleepProviderOutcomeUnknownError) {
+        if (claim.freshAssessmentId) {
+          attemptOutcome = "unavailable";
+          await deferClaim(claim, "publication_unavailable", "publication_evidence_unavailable");
+          continue;
+        }
         await completeTerminalClaim(claim, "provider_outcome_unknown");
         attemptOutcome = "failed";
         continue;

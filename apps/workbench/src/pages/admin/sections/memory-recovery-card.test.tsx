@@ -10,6 +10,9 @@ const receipt: MemoryRecoveryRun = { requestId: "11111111-1111-4111-8111-1111111
   stenographer: { state: "assessed" as const, queued: 2, held: 0 }, reflection: { state: "assessed" as const, queued: 8, held: 1 },
   memory: { state: "assessed" as const, queued: 1, held: 0 } };
 const recover = mock(async (_id: string) => receipt);
+const memoryCommitment = `v1.1796601600000.${"a".repeat(32)}.${"b".repeat(64)}`;
+const journalOwnerRetirement = mock(async (_commitment?: string) => ({count: 2, commitment: "b".repeat(64)}));
+const ownerRetirement = mock(async (_commitment?: string) => ({ count: 2, commitment: memoryCommitment }));
 const latest = mock(async (): Promise<{ run: MemoryRecoveryRun | null }> => ({ run: null }));
 const getStenographer = mock(async (): Promise<StenographerAdminStatus> => stenographerFixture());
 const getReflection = mock(async (): Promise<ReflectionAdminStatus> => reflectionFixture());
@@ -17,7 +20,7 @@ const getMemory = mock(async (): Promise<MemoryAdminStatus> => memoryFixture());
 mock.module("../../../hooks/use-can", () => ({ useCan: () => (capability: CapabilitySlug) => capabilities.has(capability) }));
 mock.module("../../../hooks/use-auth", () => ({ useAuth: () => ({ viewer: { sessionUserId: operatorId } }) }));
 mock.module("../../../lib/api", () => ({ apiClient: { admin: {
-  memoryRecovery: { latest, run: recover }, stenographerStatus: { get: getStenographer }, reflectionStatus: { get: getReflection }, memoryStatus: { get: getMemory },
+  memoryRecovery: { latest, ownerRetirement, journalOwnerRetirement, run: recover }, stenographerStatus: { get: getStenographer }, reflectionStatus: { get: getReflection }, memoryStatus: { get: getMemory },
 } } }));
 
 const { MemoryRecoveryCard, summarizeMemory, summarizeReflection, summarizeStenographer } = await import("./memory-recovery-card");
@@ -58,6 +61,8 @@ function memoryFixture(): MemoryAdminStatus {
 beforeEach(() => {
   reapplyHappyDomGlobals(); cleanup(); capabilities = new Set(["read_server_settings"]);
   sessionStorage.clear(); operatorId = "first-operator";
+  ownerRetirement.mockClear();
+  journalOwnerRetirement.mockClear();
   recover.mockClear(); latest.mockClear(); latest.mockImplementation(async () => ({ run: null }));
   getStenographer.mockClear(); getReflection.mockClear(); getMemory.mockClear();
   getStenographer.mockImplementation(async () => stenographerFixture());
@@ -68,6 +73,34 @@ afterEach(cleanup);
 const show = () => render(<MemoryRouter><MemoryRecoveryCard /></MemoryRouter>);
 
 describe("MemoryRecoveryCard", () => {
+  test("only an operator can preview retirement, cancel it or confirm the exact commitment", async () => {
+    getMemory.mockImplementation(async () => ({ ...memoryFixture(), ownerRetirement: { retired: 0, disabledOwnerHolds: 2 } }));
+    let view = show();
+    await waitFor(() => expect(view.getByTestId("memory-recovery-summary")).toBeTruthy());
+    expect(view.queryByRole("button", {name: "Review disabled-owner holds"})).toBeNull();
+    view.unmount();
+    capabilities.add("manage_server_operations");
+    view = show();
+    fireEvent.click(await view.findByRole("button", { name: "Review disabled-owner holds" }));
+    fireEvent.click(await view.findByRole("button", { name: "Cancel" }));
+    expect(ownerRetirement.mock.calls).toEqual([[undefined]]);
+    fireEvent.click(view.getByRole("button", { name: "Review disabled-owner holds" }));
+    fireEvent.click(await view.findByRole("button", { name: "Retire 2 Memory reviews" }));
+    await waitFor(() => expect(view.getByText(/Retired 2 Memory reviews/)).toBeTruthy());
+    expect(ownerRetirement.mock.calls).toEqual([[undefined], [undefined], [memoryCommitment]]);
+    expect(recover).not.toHaveBeenCalled();
+  });
+  test("Journal retirement requires its own preview and confirmation without starting recovery or retiring Memory", async () => {
+    capabilities.add("manage_server_operations");
+    getStenographer.mockImplementation(async () => ({ ...stenographerFixture(), disabledSourceOwnerRooms: 2, retiredOwnerWindows: 0 }));
+    const view = show();
+    fireEvent.click(await view.findByRole("button", {name: "Review disabled-owner Journal holds"}));
+    fireEvent.click(await view.findByRole("button", {name: "Retire 2 Journal windows"}));
+    await waitFor(() => expect(view.getByText(/Retired 2 Journal windows/)).toBeTruthy());
+    expect(journalOwnerRetirement.mock.calls).toEqual([[undefined], ["b".repeat(64)]]);
+    expect(ownerRetirement).not.toHaveBeenCalled();
+    expect(recover).not.toHaveBeenCalled();
+  });
   test("explains present source and capacity holds even when another review is due", () => {
     const status = memoryFixture();
     const summary = summarizeMemory({ ...status, current: { ...status.current, due: 1 },
@@ -77,6 +110,16 @@ describe("MemoryRecoveryCard", () => {
     expect(summary.detail).toContain("1 turn exceeds");
     expect(summarizeMemory({ ...status, heldTurns: { sourceChanged: 0, inputTooLarge: 0 } }).state)
       .toBe(summarizeMemory(status).state);
+  });
+  test("a previously successful reviewer is healthy between reviews while real holds stay visible", () => {
+    const fixture = memoryFixture();
+    const idle = { ...fixture, health: "waiting" as const, current: { ...fixture.current, accumulating: 19 } };
+    expect(summarizeMemory(idle).state).toBe("healthy");
+    expect(summarizeMemory({ ...idle, lastSuccessfulReviewAt: null }).state).toBe("waiting");
+    expect(summarizeMemory({ ...idle, encryption: { ...idle.encryption, available: false } }).state).toBe("waiting");
+    expect(summarizeMemory({ ...idle, current: { ...idle.current, due: 1 } }).state).toBe("catching_up");
+    expect(summarizeMemory({ ...idle, current: { ...idle.current, blocked: 1 } }).state).toBe("needs_attention");
+    expect(summarizeMemory({ ...idle, heldTurns: { sourceChanged: 1, inputTooLarge: 0 } }).state).toBe("needs_attention");
   });
   test("shows a server-wide read-only summary without Room, job, or model controls", async () => {
     const view = show();
@@ -257,6 +300,17 @@ describe("MemoryRecoveryCard", () => {
     expect(summary.detail).not.toContain("one fresh model attempt");
   });
 
+  test("a poll cooldown preserves healthy status only for fully indexed, settled Reflection records", () => {
+    const empty = reflectionFixture();
+    const settled = { ...empty, current: { ...empty.current, totalRecords: 15, complete: 15 },
+      projections: { availableRecords: 12, current: 12, incompatible: 0, pending: 0 } };
+    expect(summarizeReflection(settled).state).toBe("healthy");
+    expect(summarizeReflection(empty).state).toBe("waiting");
+    expect(summarizeReflection({ ...settled, current: { ...settled.current, backlog: 1, deferred: 1 } }).state).toBe("waiting");
+    expect(summarizeReflection({ ...settled, projections: { ...settled.projections, current: 11, pending: 1 } }).state).toBe("catching_up");
+    expect(summarizeReflection({ ...settled, projections: { ...settled.projections, current: 11, incompatible: 1 } }).state).toBe("needs_attention");
+  });
+
   test("resolved historical failures do not keep the recovery indicators red", () => {
     expect(summarizeStenographer({ ...stenographerFixture(), unresolvedProviderOutcomes: 0,
       recentFailures: [{ stage: "extraction", errorCode: "provider_outcome_unknown", occurredAt: receipt.observedThrough, attemptCount: 1, modelId: null }] }).state).toBe("catching_up");
@@ -287,6 +341,14 @@ describe("MemoryRecoveryCard", () => {
     expect(waiting.detail).toContain("when source access is restored");
   });
 
+  test("keeps disabled-owner holds visible while other Journal work runs", async () => {
+    getStenographer.mockImplementation(async () => ({ ...stenographerFixture(), disabledSourceOwnerRooms: 2 }));
+    const view = show();
+    await waitFor(() => expect(view.getByText(/2 Rooms are waiting for a disabled source owner/)).toBeTruthy());
+    expect(view.getByText(/2 of 4 Rooms caught up/)).toBeTruthy();
+    expect(view.getByText(/Journal or compaction work is queued/)).toBeTruthy();
+  });
+
   test("refreshes all processor summaries", async () => {
     const view = show();
     await waitFor(() => expect(getMemory).toHaveBeenCalledTimes(1));
@@ -297,6 +359,7 @@ describe("MemoryRecoveryCard", () => {
       includeRecovery: true,
       includeRecoverySources: true,
       includeAuthorityHolds: true,
+      includeOwnerRetirement: true,
       signal: expect.any(AbortSignal),
     });
     expect(getReflection).toHaveBeenCalledTimes(2);
@@ -740,6 +803,37 @@ describe("MemoryRecoveryCard", () => {
     expect(summarizeReflection({ ...reflectionFixture(), scheduler: { ...reflectionFixture().scheduler, state: "pressure_paused", pauseReason: "repeated_failure" } }).state).toBe("paused");
   });
 
+  test("explains fresh assessment for a confirmed missing result and keeps ambiguous outcomes separate", () => {
+    const status = { ...reflectionFixture(), unresolvedProviderOutcomes: 1, resumedFromSavedProposal: 0 };
+    const paid = summarizeReflection({ ...status, providerSucceededResultMissing: 1 });
+    expect(paid.detail).toContain("original batch already finished");
+    expect(paid.detail).toContain("without a model call");
+    expect(paid.detail).toContain("stays held");
+    expect(summarizeReflection({ ...status, providerSucceededResultMissing: 0 }).detail).not.toContain("without a model call");
+  });
+
+  test("explains current held sources and distinguishes lower bounds", () => {
+    const reason = { disabledSourceOwner: 2, incompleteSourceExposure: 1, requiresOrganizer: 0, staleAfterDependencyLoss: 91, limited: true };
+    const status = { ...reflectionFixture(), providerSucceededResultMissing: 3, assessmentReasons: reason };
+    expect(summarizeReflection(status).detail).toContain("91 held jobs belong to stale records that lost a dependency");
+    expect(summarizeReflection(status).detail).toContain("at least 2 with a disabled source owner");
+    expect(summarizeReflection(status).detail).toContain("at least 1 whose source has incomplete memory-access history");
+    expect(summarizeReflection(status).detail).not.toContain("requiring a decision");
+    expect(summarizeReflection({ ...status, assessmentReasons: { ...reason, limited: false } }).detail).not.toContain("at least");
+  });
+
+  test("shows due and checkpointed work alongside an unrelated Reflection quarantine", async () => {
+    const status = reflectionFixture();
+    getReflection.mockImplementation(async () => ({
+      ...status,
+      current: { ...status.current, due: 13, claimed: 1, checkpointed: 1048, deferred: 9, quarantined: 3 },
+    }));
+    const view = show();
+    await waitFor(() => expect(view.getByText(
+      `13 queued · 1 processing · ${(1048).toLocaleString()} at a saved checkpoint · 9 deferred · 3 quarantined · 0 completed in 24h`,
+    )).toBeTruthy());
+  });
+
   test("retains the canonical Reflection hold count when its detailed evidence is unavailable", async () => {
     getReflection.mockImplementation(async () => ({ ...reflectionFixture(), unresolvedProviderOutcomes: 3 }));
     const view = show();
@@ -754,7 +848,7 @@ describe("MemoryRecoveryCard", () => {
       unresolvedProviderOutcomes: 3,
       providerSucceededResultMissing: 2,
       resumedFromSavedProposal: 4,
-      quarantinedByReason: { invalidSelection: 37, missingAuthority: 4 },
+      quarantinedByReason: { embeddingUnavailable: 391, invalidSelection: 37, missingAuthority: 4 },
       last24h: { completedWork: 6, syntheticParentsCreated: 0 },
     }));
     const view = show();
@@ -762,7 +856,19 @@ describe("MemoryRecoveryCard", () => {
     expect(view.getByText(/1 job has an unknown provider outcome/)).toBeTruthy();
     expect(view.getByText(/Automatic retries are on hold/)).toBeTruthy();
     expect(view.getByText(/4 resumed from a saved proposal. Completed in the past 24 hours: 6/)).toBeTruthy();
-    expect(view.getByText(/37 with invalid source links · 4 missing current access evidence/)).toBeTruthy();
+    expect(view.getByText(/391 waiting for search embeddings · 37 with invalid source links · 4 missing current access evidence/)).toBeTruthy();
+  });
+
+  test("distinguishes retired provider history from an active Reflection hold", () => {
+    const status = { ...reflectionFixture(), unresolvedProviderOutcomes: 0,
+      providerSucceededResultMissing: 0, retiredProviderOutcomes: 91 };
+    const historical = summarizeReflection(status);
+    expect(historical.state).toBe(summarizeReflection({ ...status, retiredProviderOutcomes: 0 }).state);
+    expect(historical.recovery).toContain("91 retired Reflection jobs retain provider history");
+    const mixed = summarizeReflection({ ...status, unresolvedProviderOutcomes: 1, providerSucceededResultMissing: 1 });
+    expect(mixed.state).toBe("needs_attention");
+    expect(mixed.detail).toContain("1 job has a successful provider call and a missing result");
+    expect(mixed.recovery).toContain("91 retired Reflection jobs");
   });
 
   test("requires read permission before requesting status", () => {

@@ -155,6 +155,18 @@ describe("backup restore target allowlists", () => {
     expect(journal).toBeGreaterThanOrEqual(0);
     expect(recoveries).toBeGreaterThan(journal);
   });
+  test("preserves retirement and Reflection recovery evidence after the work it refers to", () => {
+    const orderedPairs = [
+      ["public.memory_review_turns", "public.memory_review_owner_retirements"],
+      ["public.room_journal_batches", "public.room_journal_owner_retirements"],
+      ["public.reflection_record_semantic_work", "public.reflection_record_fresh_assessments"],
+      ["public.reflection_record_semantic_work", "public.reflection_summary_recoveries"],
+    ] as const;
+    for (const [work, audit] of orderedPairs) {
+      expect(DATA_TABLES.indexOf(work)).toBeGreaterThanOrEqual(0);
+      expect(DATA_TABLES.indexOf(audit)).toBeGreaterThan(DATA_TABLES.indexOf(work));
+    }
+  });
   test("restore and preflight cover every current Drizzle schema table", () => {
     const schemaTables = collectSchemaTableNames();
 

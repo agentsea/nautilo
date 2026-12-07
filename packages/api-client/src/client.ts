@@ -69,6 +69,7 @@ import {
 } from "./schemas/memory-processor-transport";
 import {
   memoryAdminStatusSchema,
+  memoryOwnerRetirementCommitmentSchema,
   memoryRetryResponseSchema,
   memoryRecoveryRunSchema,
   type MemoryRecoveryRun,
@@ -4699,7 +4700,7 @@ export class NautiloApiClient {
     // Requires `read_server_settings`.
     memoryStatus: {
       get: async (options?: { signal?: AbortSignal; includeRecovery?: boolean }): Promise<MemoryAdminStatus> => this.request({
-        path: options?.includeRecovery ? "/api/admin/memory-status?recovery=1" : "/api/admin/memory-status", schema: memoryAdminStatusSchema,
+        path: options?.includeRecovery ? "/api/admin/memory-status?recovery=1&ownerRetirement=1" : "/api/admin/memory-status", schema: memoryAdminStatusSchema,
         ...(options?.signal === undefined ? {} : { signal: options.signal }),
         defaultErrorPrefix: "GET /api/admin/memory-status",
       }),
@@ -4710,6 +4711,18 @@ export class NautiloApiClient {
       }),
     },
     memoryRecovery: {
+      ownerRetirement: async (commitment?: string): Promise<{count: number; commitment: string}> => this.request({
+        method: "POST", path: "/api/admin/memory-owner-retirement",
+        body: commitment === undefined ? {action: "preview"} : {action: "retire", commitment},
+        schema: z.object({count: z.number().int().nonnegative(), commitment: memoryOwnerRetirementCommitmentSchema}).strict(),
+        defaultErrorPrefix: "Review disabled-owner retirement",
+      }),
+      journalOwnerRetirement: async (commitment?: string): Promise<{count: number; commitment: string}> => this.request({
+        method: "POST", path: "/api/admin/journal-owner-retirement",
+        body: commitment === undefined ? {action: "preview"} : {action: "retire", commitment},
+        schema: z.object({count: z.number().int().nonnegative(), commitment: z.string().regex(/^[0-9a-f]{64}$/)}).strict(),
+        defaultErrorPrefix: "Review disabled-owner Journal retirement",
+      }),
       latest: async (options?: { signal?: AbortSignal; includeProgress?: boolean }): Promise<{ run: MemoryRecoveryRun | null }> => this.request({
         path: options?.includeProgress ? "/api/admin/memory-recovery?progress=1" : "/api/admin/memory-recovery", schema: z.object({ run: memoryRecoveryRunSchema.nullable() }),
         ...(options?.signal === undefined ? {} : { signal: options.signal }),
@@ -4721,12 +4734,12 @@ export class NautiloApiClient {
       }),
     },
     stenographerStatus: {
-      get: async (options?: { includeRecovery?: boolean; includeRecoverySources?: boolean; includeAuthorityHolds?: boolean; signal?: AbortSignal }): Promise<StenographerAdminStatus> => {
+      get: async (options?: { includeRecovery?: boolean; includeRecoverySources?: boolean; includeAuthorityHolds?: boolean; includeOwnerRetirement?: boolean; signal?: AbortSignal }): Promise<StenographerAdminStatus> => {
         const includeRecoverySources = options?.includeRecovery === true
           && options.includeRecoverySources === true;
         return this.request<StenographerAdminStatus>({
           path: `/api/admin/stenographer-status${options?.includeRecovery
-            ? `?recovery=1${includeRecoverySources ? "&sources=1" : ""}${options.includeAuthorityHolds ? "&holds=1" : ""}`
+            ? `?recovery=1${includeRecoverySources ? "&sources=1" : ""}${options.includeAuthorityHolds ? "&holds=1" : ""}${options.includeAuthorityHolds && options.includeOwnerRetirement ? "&retirements=1" : ""}`
             : ""}`,
           schema: stenographerAdminStatusSchema,
           ...(options?.signal === undefined ? {} : { signal: options.signal }),
@@ -4746,7 +4759,7 @@ export class NautiloApiClient {
     reflectionStatus: {
       get: async (options?: { includeRecovery?: boolean; signal?: AbortSignal }): Promise<ReflectionAdminStatus> => {
         return this.request<ReflectionAdminStatus>({
-          path: `/api/admin/reflection-status${options?.includeRecovery ? "?recovery=1" : ""}`,
+          path: `/api/admin/reflection-status${options?.includeRecovery ? "?recovery=1&retired=1&assessment=1&embeddings=1" : ""}`,
           schema: reflectionAdminStatusSchema,
           ...(options?.signal === undefined ? {} : { signal: options.signal }),
           defaultErrorPrefix: "GET /api/admin/reflection-status",

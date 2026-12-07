@@ -14,7 +14,7 @@ const locators = REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS.map(
 );
 
 describe("reviewed Memory recovery source alarms", () => {
-  test("closes only the seven bounded recovery warnings", async () => {
+  test("closes only the eight bounded recovery warnings", async () => {
     expect(locators).toEqual([
       "packages/server/src/app.ts#log_emitter:792992874340ea2f:1",
       "packages/server/src/app.ts#log_emitter:4653f2598ab1da64:1",
@@ -23,8 +23,9 @@ describe("reviewed Memory recovery source alarms", () => {
       "packages/server/src/lib/memory-review-runtime.ts#log_emitter:0b61bd7468613846:1",
       "packages/server/src/lib/memory-review-runtime.ts#log_emitter:89b81c36ea23316a:1",
       "packages/server/src/routes/reflection-status.ts#log_emitter:a90c23f4818770fe:3",
+      "packages/server/src/routes/reflection-status.ts#log_emitter:a90c23f4818770fe:4",
     ]);
-    expect(new Set(locators).size).toBe(7);
+    expect(new Set(locators).size).toBe(8);
 
     const scan = await scanSourceAlarms({
       repoRoot,
@@ -41,13 +42,14 @@ describe("reviewed Memory recovery source alarms", () => {
       "warn(",
       "warn(",
       "logError(",
+      "logError(",
     ]);
     expect(inspectSourceAlarmReviews(
       owned,
       REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS,
     )).toMatchObject({
       errors: [],
-      counts: { declaration: 0, baselineDebt: 0, reviewedExclusion: 7, unmapped: 0 },
+      counts: { declaration: 0, baselineDebt: 0, reviewedExclusion: 8, unmapped: 0 },
     });
 
     for (const review of REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS) {
@@ -60,6 +62,7 @@ describe("reviewed Memory recovery source alarms", () => {
   test("anchors the complete emitted shapes without caught errors", async () => {
     const reflectionStatus = await Bun.file(resolve(repoRoot, "packages/server/src/routes/reflection-status.ts")).text();
     expect(reflectionStatus).toMatch(/logError\("\[reflection-status\] supplemental recovery details unavailable", \{\s*failureCode: "reflection_recovery_diagnostics_unavailable",\s*\}\);/);
+    expect(reflectionStatus).toMatch(/logError\("\[reflection-status\] assessment reasons unavailable", \{\s*failureCode: "reflection_assessment_reasons_unavailable",\s*\}\);/);
     const app = await Bun.file(resolve(repoRoot, "packages/server/src/app.ts")).text();
     expect(app).toContain(
       'app.log.warn("[stenographer] automatic provider recovery scan failed")',

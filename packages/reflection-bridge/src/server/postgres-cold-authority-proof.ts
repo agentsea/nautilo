@@ -1,13 +1,14 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import {
   and, asc, encryptionTransitionPolicy, eq, gt, inArray, ne, or, reflectionRecordColdProofCells as table,
-  reflectionRecordSemanticWork as work, reflectionRecords, REFLECTION_RECORD_BYTE_LIMITS, sql,
+  reflectionRecordSemanticWork as work, reflectionRecordAuthorityProjections as projections, reflectionRecords, REFLECTION_RECORD_BYTE_LIMITS, sql,
 } from "@nautilo/db";
 import { selectLiveEncryptionRepresentationPolicy } from "@nautilo/lattice-bridge";
 import type { DurableSleepClaim } from "@nautilo/reflection/durable";
 
 import { InvalidColdProofCell, openColdProofCell, sealColdProofCell } from "./cold-proof-cell-codec";
 import type { AuthorityProjectionCommitmentPort } from "./authority-contracts";
+import { SHARED_PROOF_QUEUE_GRACE_SECONDS } from "./cold-authority-proof";
 import type { ColdCellKind, ColdProofCells, ColdProofObservation, ColdProofResult, ColdProofStore, ColdSource } from "./cold-authority-proof";
 import type { RecordRepositorySelection } from "./contracts";
 import { installInitialAuthorityClosureWithinTransaction } from "./postgres-authority-store";
@@ -17,6 +18,8 @@ import { executeTypedRecordProductQuery, recordProductTypedDb as db, verifyRecor
 
 const PAGE = 256;
 const RETENTION_MS = 24 * 60 * 60 * 1000;
+const IDLE_REPLACEMENT_PROBE_MS = 60_000;
+const RESUME_READSET_SAMPLE = 32;
 
 class LostClaim extends Error {}
 
@@ -24,6 +27,8 @@ function transactionConflict(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error
     && (error.code === "40001" || error.code === "40P01" || error.code === "55P03");
 }
+
+class NeedsSerializableInstallation extends Error {}
 
 export class PostgresColdAuthorityProof implements ColdProofStore {
   constructor(private readonly options: Readonly<{
@@ -41,7 +46,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
     if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError("Invalid cold proof sweep limit");
     await this.options.handle.query(`WITH expired AS MATERIALIZED (
       SELECT m.root_record_id,m.generation FROM reflection_record_cold_proof_cells m
-      WHERE m.kind='state' AND m.cell_key='manifest' AND m.expires_at<=clock_timestamp()
+      WHERE m.kind='state' AND m.cell_key='manifest' AND m.expires_at<=statement_timestamp()
       ORDER BY m.expires_at,m.root_record_id,m.generation LIMIT 1 FOR UPDATE SKIP LOCKED
     ), victims AS MATERIALIZED (
       SELECT c.ctid FROM reflection_record_cold_proof_cells c JOIN expired e USING(root_record_id,generation)
@@ -50,24 +55,30 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
       [Math.min(limit, PAGE)]);
   }
 
-  async run(claim: DurableSleepClaim, visit: (cells: ColdProofCells) => Promise<ColdProofResult>): Promise<ColdProofResult> {
+  async run(
+    claim: DurableSleepClaim,
+    visit: (cells: ColdProofCells) => Promise<ColdProofResult>,
+    options?: Readonly<{ replayableTraversal: true }>,
+  ): Promise<ColdProofResult> {
     return this.#run(claim, {
       recordRef: claim.recordRef,
       processingGeneration: claim.generation,
-    }, visit, false);
+    }, visit, false, options?.replayableTraversal === true);
   }
 
   runExactReplacement(
     owner: DurableSleepClaim,
     target: Readonly<{ recordRef: string; processingGeneration: number }>,
     visit: (cells: ColdProofCells) => Promise<ColdProofResult>,
+    options?: Readonly<{ replayableTraversal: true }>,
   ): Promise<ColdProofResult> {
     if (
       target.recordRef.trim().length === 0
       || !Number.isSafeInteger(target.processingGeneration)
       || target.processingGeneration < 1
     ) return Promise.resolve("unavailable");
-    return this.#run(owner, target, visit, true);
+    const scratchOnly = options?.replayableTraversal === true && owner.recordRef !== target.recordRef;
+    return this.#run(owner, target, visit, true, scratchOnly);
   }
 
   async #run(
@@ -75,6 +86,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
     target: Readonly<{ recordRef: string; processingGeneration: number }>,
     visit: (cells: ColdProofCells) => Promise<ColdProofResult>,
     delegated: boolean,
+    scratchOnly = false,
   ): Promise<ColdProofResult> {
     const { handle, selection, key, commitments, sourceFingerprints } = this.options;
     if (selection.selectedRepresentation !== "ordinary" || claim.logicalObjectRef !== claim.recordRef) return "unavailable";
@@ -91,7 +103,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
           ${work.manualRecoverySpentAt},${work.projectionRefreshOnly},${work.ordinaryFallbackReason}
         )::text,'UTF8')),'hex')`.as("grant") }).from(work).where(live);
         const [owner] = await executeTypedRecordProductQuery(tx, query.for("update", { skipLocked: true }));
-        if (!owner) return "progress";
+        if (!owner) return "waiting";
         const [policy] = await executeTypedRecordProductQuery(tx, db.select({
           mode: encryptionTransitionPolicy.mode, shadowBehavior: encryptionTransitionPolicy.shadowBehavior,
           revision: encryptionTransitionPolicy.revision,
@@ -100,6 +112,50 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
         const admission = selectLiveEncryptionRepresentationPolicy({mode: policy.mode, shadowBehavior: policy.shadow_behavior});
         if (admission.read !== "ordinary_only" && !admission.allowOrdinaryFallback) return "unavailable";
         const manifest = and(scope, eq(table.kind, "state"), eq(table.cellKey, "manifest"));
+        // Coordinate scheduling only. Each parent keeps its own authenticated
+        // evidence. Completion still requires fresh admission by the caller.
+        const targetKey = delegated && claim.recordRef !== target.recordRef
+          ? createHmac("sha256", key).update(JSON.stringify([
+            "ordinary-exact-proof-owner-v1", target.recordRef, target.processingGeneration,
+          ])).digest("hex")
+          : null;
+        if (targetKey !== null) {
+          const waitForOwner = async () => {
+            // A different prerequisite can become the first missing input.
+            // Release this parent's old scheduling priority in the same commit.
+            await executeTypedRecordProductQuery(tx, db.update(table)
+              .set({ proofTargetKey: null, proofOwnerUntil: null }).where(and(manifest, ne(table.proofTargetKey, targetKey))));
+            await executeTypedRecordProductQuery(tx, db.update(work)
+              .set({waitingProofTarget: targetKey, waitingProofGeneration: claim.generation}).where(live));
+            return "waiting" as const;
+          };
+          const [lock] = await tx.query<{acquired: boolean}>(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 1)) AS acquired", [targetKey]);
+          // A concurrent first slice may not have committed a manifest yet.
+          // Leave its serializable election free to commit before recording a waiter.
+          if (!lock?.acquired) return "waiting";
+          const [holder] = await executeTypedRecordProductQuery(tx, db.select({
+            rootRecordId: table.rootRecordId, generation: table.generation,
+            live: sql<boolean>`${table.proofOwnerUntil} > clock_timestamp() or (
+              ${table.proofOwnerUntil} + ${SHARED_PROOF_QUEUE_GRACE_SECONDS} * interval '1 second' > clock_timestamp()
+              and ${work.generation} = ${table.generation} and (
+                (${work.state} = 'checkpointed' and ${work.waitingReason} = 'authority'
+                  and ${work.nextAttemptAt} <= clock_timestamp())
+                or (${work.state} = 'claimed' and ${work.leaseExpiresAt} > clock_timestamp())
+              ))`.as("live"),
+          }).from(table).innerJoin(work, eq(work.recordId, table.rootRecordId)).where(eq(table.proofTargetKey, targetKey)));
+          if (holder && (holder.root_record_id !== claim.recordRef || holder.generation !== claim.generation)) {
+            if (holder.live) return waitForOwner();
+            // Relinquish scheduling priority only. A successor worker cannot
+            // open another parent's cells or publish from its partial proof.
+            await executeTypedRecordProductQuery(tx, db.update(table)
+              .set({ proofTargetKey: null, proofOwnerUntil: null }).where(eq(table.proofTargetKey, targetKey)));
+          }
+          const installed = await executeTypedRecordProductQuery(tx, db.select({ id: projections.recordId })
+            .from(projections).where(and(eq(projections.recordId, target.recordRef),
+              eq(projections.current, true), eq(projections.processingState, "current"))));
+          if (installed.length) return "changed";
+        }
         const [prior] = await executeTypedRecordProductQuery(tx, db.select({
           value: table.sealedValue, expires: sql<number>`extract(epoch from ${table.expiresAt}) * 1000`.as("expires"),
         }).from(table).where(manifest));
@@ -231,7 +287,48 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
           await writePage(page);
           pending.clear();
         };
+        type Receipt = Pick<ColdProofObservation, "recordRef" | "stamp" | "rooms">;
+        const receiptsStillMatch = async (receipts: readonly Receipt[]): Promise<boolean> => {
+          const stamps = await readColdProofRecordStamps(tx, receipts.map(receipt => receipt.recordRef));
+          for (const receipt of receipts) {
+            const current = stamps.get(receipt.recordRef);
+            if (current?.stamp === receipt.stamp) continue;
+            if (targetKey === null || !current?.projectionCurrent || current.initialStamp !== receipt.stamp) return false;
+            // Installing a neighboring current projection can select a newly
+            // materialized room with exactly the same effective audience.
+            // Re-open the complete record on this snapshot before accepting
+            // that transition. A retired record, changed source, revoked room
+            // or different invocation audience invalidates the traversal.
+            const saved = await cells.get<ColdProofObservation>("observation", receipt.recordRef);
+            if (!saved || saved.recordRef !== receipt.recordRef || saved.stamp !== receipt.stamp
+              || saved.lifecycle !== "current" || saved.immutableStamp !== current.immutableStamp
+              || !roomStampsMatch(receipt.rooms, await readColdProofRooms(tx, receipt.rooms.map(room => room.handle)))) return false;
+            const fresh = await evidence.observe(receipt.recordRef);
+            if (!fresh || fresh.stamp !== current.stamp) return false;
+            const {stamp: oldStamp, rooms: oldRooms, ...oldFacts} = saved;
+            const {stamp: newStamp, rooms: newRooms, ...newFacts} = fresh;
+            if (JSON.stringify(oldFacts) !== JSON.stringify(newFacts)) return false;
+          }
+          return true;
+        };
+        const prefetch: NonNullable<ColdProofCells["prefetch"]> = async coordinates => {
+          const missing = new Map<string, ColdCellKind>();
+          for (const [kind, k] of coordinates) {
+            const id = opaque(kind, k);
+            if (!cache.has(id)) missing.set(id, kind);
+          }
+          if (!missing.size) return;
+          const byKind = [...new Set(missing.values())].map(kind =>
+            and(eq(table.kind, kind), inArray(table.cellKey,
+              [...missing].filter(([, value]) => value === kind).map(([id]) => id))));
+          const rows = await executeTypedRecordProductQuery(tx, db.select({
+            kind: table.kind, key: table.cellKey, value: table.sealedValue,
+          }).from(table).where(and(scope, or(...byKind))));
+          for (const id of missing.keys()) cache.set(id, null);
+          for (const row of rows) cache.set(row.cell_key, await decode(row.kind, row.cell_key, row.sealed_value));
+        };
         const cells: ColdProofCells = {
+          ...(targetKey === null ? {} : {prefetch}),
           async get<T>(kind: ColdCellKind, k: string) {
             const id = opaque(kind, k);
             if (!cache.has(id)) {
@@ -279,6 +376,9 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
             return current && !current.external ? { handle, stamp: current.stamp, audience: current.audience } : null;
           },
           async install(input) {
+            // Scratch transactions cannot publish. Roll back their last slice
+            // and reopen all fences and evidence on a serializable snapshot.
+            if (scratchOnly) throw new NeedsSerializableInstallation();
             // The canonical installer acquires this same advisory lock and
             // inserts rows referencing the Record. Skip a busy candidate so
             // an unrelated semantic item can finish while the lock is held.
@@ -300,8 +400,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
                 const rooms = [];
                 if (kind === "readset") {
                   const observed = (await Promise.all(page.map(row => decode(kind, row.cell_key, row.sealed_value)))) as Pick<ColdProofObservation, "recordRef" | "stamp" | "rooms">[];
-                  const stamps = await readColdProofRecordStamps(tx, observed.map(o => o.recordRef));
-                  if (!observed.every(o => stamps.get(o.recordRef)?.stamp === o.stamp)) return "changed";
+                  if (!await receiptsStillMatch(observed)) return "changed";
                   rooms.push(...observed.flatMap(o => o.rooms));
                 } else if (kind === "source") {
                   const observed = (await Promise.all(page.map(row => decode(kind, row.cell_key, row.sealed_value)))) as { source: ColdSource; stamp: string }[];
@@ -351,22 +450,52 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
             return "installed";
           },
         };
+        // A paused replacement can have many peers installing the same prerequisites.
+        // Reject an already-stale sample before spending another slice on it. A matching
+        // sample grants nothing. Installation must still recheck the complete inventory.
+        const staleOnResume = async () => {
+          if (!delegated || !prior) return false;
+          const remainingRetention = Number(prior.expires) - Date.now();
+          if (remainingRetention <= 0 || remainingRetention > RETENTION_MS - IDLE_REPLACEMENT_PROBE_MS) return false;
+          const page = await executeTypedRecordProductQuery(tx, db.select({ key: table.cellKey, value: table.sealedValue })
+            .from(table).where(and(scope, eq(table.kind, "readset")))
+            .orderBy(asc(table.cellKey)).limit(RESUME_READSET_SAMPLE));
+          if (!page.length) return false;
+          const cursor = await cells.get<{refresh: string | null}>("state", "cursor");
+          const receipts = await Promise.all(page.map(async row =>
+            await decode("readset", row.cell_key, row.sealed_value) as Receipt));
+          // A successful historical installation changes its own access stamp. The
+          // next traversal step checks its immutable stamp and refreshes the receipt.
+          const sampled = receipts.filter(receipt => receipt.recordRef !== cursor?.refresh);
+          return !await receiptsStillMatch(sampled);
+        };
         let result;
         try {
-          result = await visit(cells);
+          result = await staleOnResume() ? "changed" : await visit(cells);
         } catch (error) {
           if (!(error instanceof InvalidColdProofCell)) throw error;
           result = "changed" as const;
         }
-        if (result === "progress") {
+        if (result === "progress" || result === "waiting") {
           await flush();
           await writePage([{kind: "state", cellKey: "manifest", sealedValue: seal(domain, [epoch, expectedInventory.toString("hex")])}]);
+          if (targetKey !== null && result === "progress") {
+            await executeTypedRecordProductQuery(tx, db.update(table).set({ proofTargetKey: targetKey,
+              proofOwnerUntil: sql`clock_timestamp() + interval '45 seconds'` }).where(manifest));
+          }
         } else await executeTypedRecordProductQuery(tx, db.delete(table).where(scope));
         if ((await executeTypedRecordProductQuery(tx, db.select({ id: work.recordId }).from(work).where(live))).length !== 1) throw new LostClaim();
         return result;
-      }, { isolationLevel: "serializable" });
+      }, { isolationLevel: scratchOnly ? "repeatable read" : "serializable" });
     } catch (error) {
-      if (error instanceof LostClaim || transactionConflict(error)) return "progress";
+      if (scratchOnly && error instanceof NeedsSerializableInstallation) {
+        return this.#run(claim, target, visit, delegated);
+      }
+      if (error instanceof LostClaim || transactionConflict(error)) return "waiting";
+      // A competing serializable snapshot can win the first manifest insert
+      // before this snapshot sees it. Only this scheduling constraint is retryable.
+      if (typeof error === "object" && error !== null && "code" in error && error.code === "23505"
+        && "constraint_name" in error && error.constraint_name === "uq_reflection_cold_proof_owner") return "waiting";
       throw error;
     }
   }

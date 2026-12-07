@@ -79,7 +79,7 @@ export interface RecordProductPostgresConnection
   extends RecordProductPostgresExecutor {
   transaction<Result>(
     callback: (transaction: RecordProductPostgresExecutor) => Promise<Result>,
-    options: Readonly<{ isolationLevel: "serializable" | "read committed" }>,
+    options: Readonly<{ isolationLevel: "serializable" | "repeatable read" | "read committed" }>,
   ): Promise<Result>;
 }
 
