@@ -131,10 +131,17 @@ implements DurableSemanticReadinessPort {
     // A shared replacement may contain thousands of edges. Reuse the
     // transaction cache for bounded slices once the first checkpoint exists.
     // Commit each installation separately so its refreshed stamps are visible.
-    let resumingReplacement = false;
+    let continueUnderLease = false;
+    const visitRoot = async (cells: ColdProofCells) => {
+      // Ordinary small proofs yield after their usual slice. A large saved root
+      // can use the remaining lease for more independently fenced transactions.
+      const cursor = await cells.get<{observations: number}>("state", "cursor");
+      continueUnderLease = (cursor?.observations ?? 0) >= AUTHORITY_WORK_MAXIMUM;
+      return visit(cells);
+    };
     const visitReplacement = async (cells: ColdProofCells) => {
       if (owner.recordRef === target.recordRef || !await cells.get("state", "cursor")) return visit(cells);
-      resumingReplacement = true;
+      continueUnderLease = true;
       const started = performance.now();
       let attemptedInstallation = false;
       const scoped: ColdProofCells = { ...cells, install(input) {
@@ -149,13 +156,13 @@ implements DurableSemanticReadinessPort {
     };
     const advance = () => delegated
       ? proof.runExactReplacement!(owner, target, visitReplacement, { replayableTraversal: true })
-      : proof.run(owner, visit);
+      : proof.run(owner, visitRoot);
     // Returning to the parent resolver reopens all preceding exposures. Do a
     // bounded amount of useful work while its lease is live. Each transaction
     // independently checks the lease, proof owner, representation and policy.
     const started = performance.now();
     let result = await advance();
-    for (let count = 1; resumingReplacement && result === "progress"
+    for (let count = 1; continueUnderLease && result === "progress"
       && count < 8 && performance.now() - started < 1_500; count++) {
       signal?.throwIfAborted();
       result = await advance();

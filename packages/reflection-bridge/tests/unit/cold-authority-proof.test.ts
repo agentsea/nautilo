@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { DurableRecordSemanticReadiness } from "../../src/server/durable-semantic-readiness";
+import type { ColdProofStore } from "../../src/server/cold-authority-proof";
+import type { DurableSleepClaim } from "@nautilo/reflection/durable";
 import type { EffectiveAudienceAlternative } from "@nautilo/reflection/authority";
 import { advanceColdAuthorityProof, type ColdProofCells, type ColdProofObservation, type ColdProofServices } from "../../src/server/cold-authority-proof";
 
@@ -277,3 +280,83 @@ test("stored cells seal exactly 256 KiB and split the next byte with tamper-chec
     }
   }
 });
+
+test.each(["complete", "takeover", "revoked"] as const)(
+  "a large root continues only under the same live claim and current access: %s",
+  async (mode) => {
+    const children = Array.from({ length: 1300 }, (_, i) => node("child-" + i));
+    const f = fixture([
+      node("root", { direct: [], children: children.map((c) => c.recordRef) }),
+      ...children,
+    ]);
+    const claim: DurableSleepClaim = {
+      recordRef: "root",
+      logicalObjectRef: "root",
+      generation: 1,
+      changeReason: "created",
+      stage: "authority_projection",
+      leaseToken: "original",
+    };
+    let transactions = 0,
+      withinClaim = 0,
+      fenced = false;
+    let rejectedInstallation = false;
+    const cells: ColdProofCells = {
+      ...f.cells,
+      async install(input) {
+        const result = await f.cells.install(input);
+        if (result === "changed") rejectedInstallation = true;
+        return result;
+      },
+    };
+    const store: ColdProofStore = {
+      async run(owner, visit) {
+        expect(owner).toBe(claim);
+        transactions++;
+        if (++withinClaim === 2 && mode === "takeover") fenced = true;
+        if (fenced) return "waiting";
+        if (withinClaim === 2 && mode === "revoked") {
+          const original = f.graph.get("child-0")!;
+          f.graph.set("child-0", { ...original, stamp: "revoked" });
+        }
+        return visit(cells);
+      },
+    };
+    const readiness = new DurableRecordSemanticReadiness({
+      coldProof: store,
+      authorityProjections: { readCurrent: async () => null } as never,
+      authorityReconciliation: {
+        selection: { selectedRepresentation: "ordinary" },
+        accessAudiences: { resolveOrCreateExact: async () => access },
+      } as never,
+      repository: {} as never,
+      bindings: {} as never,
+      eligibility: {} as never,
+      embedding: {} as never,
+      searchProjections: {} as never,
+      commitments: {} as never,
+      historicalRepairRetryAt: () => 1234,
+    });
+    expect(await readiness.ensureAuthority(claim)).toEqual({
+      status: "waiting",
+      retryAt: "after_checkpoint",
+    });
+    expect(transactions).toBe(1);
+    let continued = false,
+      ready = false;
+    for (let i = 0; i < 100; i++) {
+      withinClaim = 0;
+      const result = await readiness.ensureAuthority(claim);
+      continued ||= withinClaim > 1;
+      if (result.status === "ready") {
+        ready = true;
+        break;
+      }
+      if (fenced || rejectedInstallation) break;
+    }
+    expect(continued).toBe(true);
+    expect(rejectedInstallation).toBe(mode === "revoked");
+    expect(ready).toBe(mode === "complete");
+    expect(f.installed.has("root")).toBe(mode === "complete");
+  },
+);
