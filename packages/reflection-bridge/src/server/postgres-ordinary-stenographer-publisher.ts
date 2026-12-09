@@ -1,4 +1,5 @@
-import type { RoomEventKind } from "@nautilo/reflection";
+import { reconcileJournalIsolations } from "./postgres-journal-isolation";
+import { classifyCompactionTrigger, EVENT_COMPACTION_COUNT_TRIGGER, type RoomEventKind } from "@nautilo/reflection";
 import type { DurableModelExposureDependency } from "@nautilo/reflection/durable";
 import { stenographerOrdinaryOutputFingerprint } from "@nautilo/lattice-bridge";
 import {
@@ -37,6 +38,12 @@ import {
 import { encodeDurableRecordEnvelope } from "./record-mapping";
 import { PostgresRecordProductStore } from "./postgres-record-product-store";
 import type { RecordSemanticPublicationPort } from "./postgres-semantic-work-store";
+import {
+  readOrdinaryStenographerExtractionHistory,
+  sameOrdinaryJournalPromptEvent,
+  type OrdinaryJournalPromptEvent,
+  type OrdinaryStenographerExtractionHistory,
+} from "./postgres-ordinary-stenographer-journal";
 import {
   buildStenographerRecordPublication,
   type StenographerMessageBinding,
@@ -84,9 +91,16 @@ export interface OrdinaryStenographerExtractionPublicationV2 {
   readonly extractorVersion: string;
   readonly now: Date;
   readonly ordinaryFallbackReason?: "device" | "authority";
+  /** In-memory claim witness for native events included in modelExposureDependencies. */
+  readonly claimedJournalEvents?: readonly OrdinaryJournalPromptEvent[];
   /** Complete exact prompt exposure; absent only for legacy/incomplete work. */
   readonly modelExposureDependencies?: readonly DurableModelExposureDependency[];
 }
+
+export type OrdinaryStenographerExtractionPlanningRequest =
+  Omit<OrdinaryStenographerExtractionPublicationV2, "transition"> & {
+    readonly planTransition: (history: OrdinaryStenographerExtractionHistory) => OrdinaryStenographerTransitionPlanV2;
+  };
 
 export type OrdinaryStenographerExtractionPublicationResultV2 = Readonly<{
   published: boolean;
@@ -480,7 +494,7 @@ export class PostgresOrdinaryStenographerRecordPublisher {
   }
 
   async publishExtraction(
-    input: OrdinaryStenographerExtractionPublicationV2,
+    input: OrdinaryStenographerExtractionPublicationV2 | OrdinaryStenographerExtractionPlanningRequest,
   ): Promise<OrdinaryStenographerExtractionPublicationResultV2> {
     for (let attempt = 1; attempt <= MAX_TRANSACTION_ATTEMPTS; attempt += 1) {
       try {
@@ -624,13 +638,13 @@ export class PostgresOrdinaryStenographerRecordPublisher {
 
   async #publishExtraction(
     tx: RecordProductPostgresExecutor,
-    input: OrdinaryStenographerExtractionPublicationV2,
+    request: OrdinaryStenographerExtractionPublicationV2 | OrdinaryStenographerExtractionPlanningRequest,
   ): Promise<OrdinaryStenographerExtractionPublicationResultV2> {
     await tx.query(
       "SELECT set_config('nautilo.stenographer_writer_version', '2', true)",
     );
     await tx.query("SELECT id FROM rooms WHERE id = $1 FOR UPDATE", [
-      input.claim.roomId,
+      request.claim.roomId,
     ]);
     const states = await tx.query(
       `SELECT state.lease_token,
@@ -643,28 +657,58 @@ export class PostgresOrdinaryStenographerRecordPublisher {
                   JOIN actors actor ON actor.id = member.actor_id
                  WHERE member.room_id = state.room_id
                    AND actor.kind = 'agent'
-              ) AS has_agent
+              ) AS has_agent,
+              (SELECT coalesce(max(through_event_sequence), 0) FROM room_event_rollups
+                WHERE room_id = state.room_id) AS through_event_sequence
          FROM room_journal_state state
          JOIN rooms room ON room.id = state.room_id
         WHERE state.room_id = $1
         FOR UPDATE OF state`,
-      [input.claim.roomId],
+      [request.claim.roomId],
     );
     const state = states[0];
     if (
       state === undefined
-      || state["lease_token"] !== input.claim.leaseToken
+      || state["lease_token"] !== request.claim.leaseToken
       || state["suspended_at"] !== null
       || state["has_agent"] !== true
       || (
-        input.claim.rebuildGeneration !== null
+        request.claim.rebuildGeneration !== null
         && rowInteger(state, "rebuild_generation")
-          !== input.claim.rebuildGeneration
+          !== request.claim.rebuildGeneration
       )
     ) return { published: false, eventsWritten: 0 };
     const namespaceId = rowString(state, "namespace_id");
-    const rebuildGeneration = input.claim.rebuildGeneration
+    const rebuildGeneration = request.claim.rebuildGeneration
       ?? rowInteger(state, "rebuild_generation");
+
+    const history = await readOrdinaryStenographerExtractionHistory(tx, { roomId: request.claim.roomId });
+    if (history.unavailableIds.size > 0) {
+      // A previously disclosed record belongs to the entire answer.
+      const dependencies = request.modelExposureDependencies;
+      if (dependencies === undefined || dependencies.some(dependency =>
+        dependency.kind === "record" ? history.unavailableIds.has(dependency.recordRef)
+          : dependency.sourceKind === "journal_event"
+            && history.unavailableIds.has(dependency.logicalSourceRef.replace(/^journal-event:/, ""))
+      )) throw new Error("Stenographer prompt evidence changed before native publication");
+    }
+    // A representation rewrite can change a statement without advancing the Record processing generation.
+    const nativeRefs = new Set(request.modelExposureDependencies?.flatMap(dependency =>
+      dependency.kind === "record" ? [dependency.recordRef] : []));
+    if (nativeRefs.size > 0) {
+      const claimed = new Map(request.claimedJournalEvents?.filter(event => nativeRefs.has(event.id))
+        .map(event => [event.id, event]));
+      for (const current of history.events) {
+        if (sameOrdinaryJournalPromptEvent(claimed.get(current.id), current)) nativeRefs.delete(current.id);
+      }
+      if (nativeRefs.size > 0) throw new Error("Stenographer prompt evidence changed before native publication");
+    }
+    const input = "planTransition" in request
+      ? { ...request, transition: request.planTransition(history) } : request;
+    if (input.transition.statusUpdates.some(update => history.unavailableIds.has(update.eventId))) {
+      throw new Error("Stenographer transition target is unavailable");
+    }
+    await reconcileJournalIsolations(tx, request.claim.roomId, history);
 
     if (input.modelExposureDependencies !== undefined) {
       await assertCurrentModelExposureDependencies(tx, {
@@ -904,11 +948,19 @@ export class PostgresOrdinaryStenographerRecordPublisher {
         })),
       });
     }
+    const through = rowInteger(state, "through_event_sequence");
+    const closed = new Set(input.transition.statusUpdates.map(update => update.eventId));
+    const remaining = [
+      ...history.events.filter(event => event.sequence > through && !closed.has(event.id)),
+      ...input.transition.inserts.filter(event => event.sequence > through),
+    ];
     await this.#completeBatchAndCursor(
       tx,
       input,
       rebuildGeneration,
       ordinaryOutputFingerprint,
+      through,
+      classifyCompactionTrigger(remaining).byCodePoints,
     );
     return { published: true, eventsWritten: recordIds.length };
   }
@@ -1093,6 +1145,8 @@ export class PostgresOrdinaryStenographerRecordPublisher {
     input: OrdinaryStenographerExtractionPublicationV2,
     rebuildGeneration: number,
     ordinaryOutputFingerprint: Uint8Array | null,
+    through: number,
+    dueByStatementLength: boolean,
   ): Promise<void> {
     const emptyProvenance = and(
       isNull(roomJournalBatches.ordinaryFallbackReason),
@@ -1144,30 +1198,9 @@ export class PostgresOrdinaryStenographerRecordPublisher {
     }
     const live = input.claim.lane === "live";
     await tx.query(
-      `WITH latest_rollup AS (
-         SELECT COALESCE(MAX(through_event_sequence), 0) AS through_sequence
-           FROM room_event_rollups
-          WHERE room_id = $1
-       ), uncompacted AS (
-         SELECT COUNT(*)::integer AS event_count,
-                COALESCE(SUM(char_length(
-                  CASE
-                    WHEN event.projection_kind = 'legacy' THEN event.statement
-                    ELSE convert_from(payload.plaintext_payload_bytes, 'UTF8')::jsonb->>'statement'
-                  END
-                )), 0)::integer AS statement_chars
-           FROM room_events event
-           CROSS JOIN latest_rollup rollup
-           LEFT JOIN reflection_record_payload_representation_heads head
-             ON head.record_id = event.record_id
-            AND head.representation = 'ordinary'
-           LEFT JOIN reflection_record_payload_representations payload
-             ON payload.record_id = head.record_id
-            AND payload.representation = head.representation
-            AND payload.representation_generation = head.current_representation_generation
-          WHERE event.room_id = $1
-            AND event.status = 'active'
-            AND event.sequence > rollup.through_sequence
+      `WITH uncompacted AS (
+         SELECT COUNT(*) AS event_count FROM room_events
+          WHERE room_id = $1 AND status = 'active' AND sequence > $7
        )
        UPDATE room_journal_state state
           SET last_processed_message_id = CASE WHEN $4
@@ -1194,7 +1227,7 @@ export class PostgresOrdinaryStenographerRecordPublisher {
                 AND state.rebuild_generation = $6
                 AND $5 >= state.rebuild_target_message_id
                 THEN NULL ELSE state.rebuild_target_message_id END,
-              compaction_due_at = CASE WHEN work.event_count >= 200 OR work.statement_chars >= 40000
+              compaction_due_at = CASE WHEN work.event_count >= ${EVENT_COMPACTION_COUNT_TRIGGER} OR $8::boolean
                 THEN COALESCE(state.compaction_due_at, $3)
                 ELSE state.compaction_due_at END,
               updated_at = $3
@@ -1207,6 +1240,8 @@ export class PostgresOrdinaryStenographerRecordPublisher {
         live,
         input.claim.throughMessageIdInclusive,
         input.claim.rebuildGeneration,
+        through,
+        dueByStatementLength,
       ],
     );
   }

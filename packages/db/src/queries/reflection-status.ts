@@ -5,7 +5,7 @@ import type {
 import { asc, desc, isNotNull, sql } from "drizzle-orm";
 import type { DirectDatabase } from "../config/direct-database";
 import { getSharedDirectDb } from "../config/database";
-import { REFLECTION_FRESH_ASSESSMENT_PARKED_AT, reflectionRecordSemanticWork } from "../schema/reflection-records";
+import { REFLECTION_FRESH_ASSESSMENT_PARKED_AT, REFLECTION_RECORD_COLLECTION_LIMITS, reflectionRecordSemanticWork } from "../schema/reflection-records";
 import { retiredReflectionProviderOutcomeSql } from "./reflection-recovery-diagnostics";
 
 const DELAYED_OVERDUE_MS = 60_000;
@@ -18,6 +18,8 @@ interface SummaryRow {
   due: number | string;
   claimed: number | string;
   checkpointed: number | string;
+  disabled_owner_holds: number | string;
+  held_pending_projections: number | string;
   deferred: number | string;
   complete: number | string;
   unresolved_provider_outcomes: number | string;
@@ -161,7 +163,16 @@ export async function queryReflectionAdminStatus(
   const until = input.until.toISOString();
   const summaryRows = rows<SummaryRow>(await db.execute(sql`
     WITH work AS (
-      SELECT *, ${retiredReflectionProviderOutcomeSql()} AS retired_provider_outcome,
+      SELECT *, (state IN ('due', 'checkpointed') AND waiting_reason = 'source_owner_disabled') IS TRUE AS owner_hold,
+        (narrowed_organizer_question IS NOT NULL AND (
+          (state IN ('due', 'checkpointed', 'deferred')
+            AND attempt_count < ${REFLECTION_RECORD_COLLECTION_LIMITS.maximumAttempts}
+            AND next_attempt_at = ${REFLECTION_FRESH_ASSESSMENT_PARKED_AT}::timestamptz)
+          OR (state = 'quarantined' AND recover_after = ${REFLECTION_FRESH_ASSESSMENT_PARKED_AT}::timestamptz)
+        ) AND EXISTS (SELECT 1 FROM reflection_records record
+          WHERE record.record_id = reflection_record_semantic_work.record_id AND record.disposition = 'available')
+        ) IS TRUE AS parked_narrowed_question,
+        ${retiredReflectionProviderOutcomeSql()} AS retired_provider_outcome,
         (manual_recovery_id IS NOT NULL AND
           (next_attempt_at = ${REFLECTION_FRESH_ASSESSMENT_PARKED_AT}::timestamptz
             OR recover_after = ${REFLECTION_FRESH_ASSESSMENT_PARKED_AT}::timestamptz)
@@ -213,6 +224,12 @@ export async function queryReflectionAdminStatus(
       count(*) FILTER (WHERE state = 'due')::integer AS due,
       count(*) FILTER (WHERE state = 'claimed')::integer AS claimed,
       count(*) FILTER (WHERE state = 'checkpointed')::integer AS checkpointed,
+      count(*) FILTER (WHERE owner_hold)::integer AS disabled_owner_holds,
+      count(*) FILTER (WHERE owner_hold AND EXISTS (
+        SELECT 1 FROM reflection_records r
+        WHERE r.record_id = work.record_id AND r.disposition = 'available' AND r.lifecycle = 'current'
+          AND NOT EXISTS (SELECT 1 FROM reflection_record_search_projections p WHERE p.record_id = r.record_id)
+      ))::integer AS held_pending_projections,
       count(*) FILTER (WHERE state = 'deferred')::integer AS deferred,
       count(*) FILTER (WHERE state = 'complete')::integer AS complete,
       count(*) FILTER (
@@ -221,14 +238,14 @@ export async function queryReflectionAdminStatus(
       count(*) FILTER (WHERE retired_provider_outcome)::integer AS retired_provider_outcomes,
       count(*) FILTER (WHERE state = 'quarantined')::integer AS quarantined,
       count(*) FILTER (
-        WHERE state = 'quarantined' AND recover_after <= ${now}
+        WHERE state = 'quarantined' AND (recover_after <= ${now} OR parked_narrowed_question)
       )::integer AS recovery_eligible,
       coalesce(max(quarantine_round), 0)::integer AS maximum_recovery_round,
       count(*) FILTER (
         WHERE state = 'claimed' AND lease_expires_at <= ${now}
       )::integer AS stale_leases,
       coalesce(max(attempt_count) FILTER (
-        WHERE state IN ('due', 'claimed', 'checkpointed', 'deferred', 'quarantined')
+        WHERE state IN ('due', 'claimed', 'checkpointed', 'deferred', 'quarantined') AND NOT owner_hold
       ), 0)::integer AS maximum_attempts,
       (SELECT count(*)::integer
          FROM (
@@ -242,11 +259,11 @@ export async function queryReflectionAdminStatus(
            HAVING count(*) > 1
          ) AS violation
       ) AS current_parent_violations,
-      min(due_since) FILTER (
+      min(CASE WHEN owner_hold THEN next_attempt_at ELSE due_since END) FILTER (
         WHERE (
           state IN ('due', 'checkpointed', 'deferred')
           AND next_attempt_at <= ${now}
-        ) OR parked_assessment OR (state = 'claimed' AND lease_expires_at <= ${now})
+        ) OR parked_assessment OR parked_narrowed_question OR (state = 'claimed' AND lease_expires_at <= ${now})
           OR (state = 'quarantined' AND recover_after <= ${now})
       ) AS oldest_overdue_at,
       count(*) FILTER (WHERE stage = 'authority_projection')::integer
@@ -269,7 +286,7 @@ export async function queryReflectionAdminStatus(
       max(completed_at) FILTER (
         WHERE completion_outcome <> 'provider_outcome_unknown'
       ) AS last_completed_at,
-      min(CASE WHEN parked_assessment THEN ${now}::timestamptz ELSE recover_after END) FILTER (
+      min(CASE WHEN parked_assessment OR parked_narrowed_question THEN ${now}::timestamptz ELSE recover_after END) FILTER (
         WHERE state = 'quarantined' AND recover_after < 'infinity'::timestamptz
       ) AS next_recovery_at
     FROM projection LEFT JOIN work ON true
@@ -278,7 +295,7 @@ export async function queryReflectionAdminStatus(
   `));
   const summary: SummaryRow = summaryRows[0] ?? {
     total_records: 0, backlog: 0, due: 0, claimed: 0, checkpointed: 0,
-    deferred: 0, complete: 0, unresolved_provider_outcomes: 0, retired_provider_outcomes: 0, quarantined: 0, recovery_eligible: 0,
+    disabled_owner_holds: 0, held_pending_projections: 0, deferred: 0, complete: 0, unresolved_provider_outcomes: 0, retired_provider_outcomes: 0, quarantined: 0, recovery_eligible: 0,
     maximum_recovery_round: 0, stale_leases: 0,
     maximum_attempts: 0, current_parent_violations: 0,
     oldest_overdue_at: null, authority_projection: 0,
@@ -298,6 +315,7 @@ export async function queryReflectionAdminStatus(
     due: count(summary.due),
     claimed: count(summary.claimed),
     checkpointed: count(summary.checkpointed),
+    ...(count(summary.disabled_owner_holds) > 0 && { disabledOwnerHolds: count(summary.disabled_owner_holds) }),
     deferred: count(summary.deferred),
     complete: count(summary.complete),
     quarantined: count(summary.quarantined),
@@ -353,6 +371,7 @@ export async function queryReflectionAdminStatus(
       availableRecords: count(summary.available_records),
       current: count(summary.current_projections),
       pending: count(summary.pending_projections),
+      ...(count(summary.held_pending_projections) > 0 && { pendingDisabledOwner: count(summary.held_pending_projections) }),
       incompatible: count(summary.incompatible_projections),
     },
     last24h: {

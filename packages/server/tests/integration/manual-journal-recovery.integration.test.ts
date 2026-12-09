@@ -41,6 +41,8 @@ import type {
 } from "@nautilo/reflection/durable";
 import {
   encodeDurableRecordEnvelope,
+  readOrdinaryStenographerExtractionHistory,
+  readOrdinaryStenographerPromptHistory,
   type PersonalMemoryEvidence,
 } from "@nautilo/reflection-bridge/server";
 import {
@@ -54,11 +56,17 @@ import {
   compactionCandidateRooms,
   compactionModelExposureDependencies,
   createOrdinaryStenographerIntentAdapter,
+  createNativeStenographerExtractionPublisher,
+  createRecordProductPostgresConnection,
   extractionModelExposureDependencies,
   failCompaction,
   failExtraction,
   historicalCandidateRoomIds,
   REFLECTION_SEMANTIC_RUNTIME_POLICY_V1,
+  reflectionMessageSourceFingerprint,
+  publishCompaction,
+  runCompactionModel,
+  runExtractionModel,
   resolveCurrentOrdinaryExtractionCoordinates,
   resolveCurrentOrdinaryCompactionCoordinates,
   tryClaimCompactionRoom,
@@ -356,7 +364,7 @@ function funding(
           childRecordRefs: [],
           producer: {
             producerRef: "stenographer",
-            policyVersion: "manual-journal-recovery-fixture-v1",
+            policyVersion: TEST_EXTRACTOR_VERSION,
           },
           terminalAuthorityLeafHandles: dependency.terminalAuthorityLeafHandles,
           modelExposureDependencies: [],
@@ -476,7 +484,7 @@ async function addNativeCompactionEvents(
       recordId,
       lifecycle: "current" as const,
       structuralHeight: 0,
-      producerPolicyVersion: "manual-journal-recovery-fixture-v1",
+      producerPolicyVersion: TEST_EXTRACTOR_VERSION,
       processingGeneration: 1,
       payloadVersion: 1,
       disposition: "available" as const,
@@ -560,12 +568,21 @@ function nativeJournalRecord(
       observedContentFingerprint: `fixture:${recordId}`,
       statement,
       sourceOwnedKind: "journal_event:fact",
-      sourceDependencies: [],
+      observedLogicalObjectRef: recordId,
+      observedRevision: "1",
+      sourceDependencies: [{
+        sourceKind: "message", logicalSourceRef: `message:${f.messageId}`,
+        observedRevision: "0",
+        observedContentFingerprint: reflectionMessageSourceFingerprint({
+          id: f.messageId, editRevision: 0, content: "Synthetic Journal evidence",
+        }),
+        terminalAuthorityLeafHandle: f.namespaceId, authorityBearing: true,
+      }],
       anchors: [{ kind: "room", role: "origin", anchorRef: f.roomId }],
       childRecordRefs: [],
       producer: {
         producerRef: "stenographer",
-        policyVersion: "manual-journal-recovery-fixture-v1",
+        policyVersion: TEST_EXTRACTOR_VERSION,
       },
       terminalAuthorityLeafHandles: [f.namespaceId],
       modelExposureDependencies,
@@ -824,6 +841,108 @@ async function authorizeCompactionRecovery(
 }
 
 describe("manual Journal recovery on PostgreSQL", () => {
+  test("isolates competing legacy successors even when only one disputed branch is selected", async () => {
+    const f = await fixture("legacy-successor-fork");
+    const [batch] = await db.insert(roomJournalBatches).values({
+      roomId: f.roomId, lane: "historical", fromMessageIdExclusive: 0, throughMessageIdInclusive: f.messageId,
+      extractorVersion: TEST_EXTRACTOR_VERSION, observationPublicationVersion: 2, status: "completed", completedAt: BASE,
+    }).returning({ id: roomJournalBatches.id });
+    await addNativeCompactionEvents(f, batch!.id, 1, 8);
+    const [root, first, second, descendant, independent, nativeParent, nativeChild, challenger] =
+      f.recordIds as [string, string, string, string, string, string, string, string];
+    await db.transaction(async tx => {
+      await tx.execute(sql`select set_config('nautilo.stenographer_writer_version','2',true)`);
+      // Reconstruct historical legacy projections in this fixture even on a database
+      // where a previous test has already activated the forward-only writer fence.
+      await tx.update(roomEvents).set({
+        projectionKind: "legacy", recordId: null, nativeAttachedAt: null, statement: "Legacy observation",
+      }).where(inArray(roomEvents.id, [root, first, second, descendant, challenger]));
+      await tx.update(roomEvents).set({ status: "superseded" }).where(eq(roomEvents.id, root));
+      await tx.update(roomEvents).set({ supersedesEventId: root }).where(inArray(roomEvents.id, [first, second]));
+      await tx.update(roomEvents).set({ status: "resolved" }).where(eq(roomEvents.id, first));
+      await tx.update(roomEvents).set({ resolvesEventId: first }).where(eq(roomEvents.id, descendant));
+      await tx.update(roomEvents).set({ status: "resolved" }).where(eq(roomEvents.id, nativeParent));
+      await tx.update(roomEvents).set({ resolvesEventId: nativeParent }).where(inArray(roomEvents.id, [nativeChild, challenger]));
+      await tx.update(reflectionRecords).set({ lifecycle: "resolved", processingGeneration: 2 })
+        .where(eq(reflectionRecords.recordId, nativeParent));
+      await tx.insert(reflectionRecordSuccessors).values({
+        predecessorRecordId: nativeParent, successorRecordId: nativeChild, relation: "resolves",
+      });
+    });
+    const history = await readOrdinaryStenographerExtractionHistory(createRecordProductPostgresConnection(db), {
+      roomId: f.roomId,
+    });
+    expect(history.events.map(event => event.id)).toEqual([independent, nativeChild]);
+    expect([...history.unavailableReasons]).toEqual([first, second, descendant, challenger].map(
+      id => [id, "unverified_predecessor"],
+    ));
+    for (const id of [descendant, second, challenger]) {
+      const narrowed = await readOrdinaryStenographerPromptHistory(db, f.roomId, 0, [id]);
+      expect(narrowed.events).toHaveLength(0);
+      expect(narrowed.unavailableReasons.get(id)).toBe("unverified_predecessor");
+    }
+    const native = await readOrdinaryStenographerPromptHistory(db, f.roomId, 0, [nativeChild]);
+    expect(native.events.map(event => event.id)).toEqual([nativeChild]);
+  });
+
+  test.each(["unchanged", "changed"] as const)(
+    "checks %s native Journal statements at publication after model dispatch",
+    async scenario => {
+      const f = await fixture(`journal-publication-witness-${scenario}`);
+      const [contextBatch] = await db.insert(roomJournalBatches).values({
+        roomId: f.roomId, fromMessageIdExclusive: 0, throughMessageIdInclusive: f.messageId,
+        extractorVersion: TEST_EXTRACTOR_VERSION, lane: "historical", observationPublicationVersion: 2,
+        status: "completed", completedAt: BASE,
+      }).returning({ id: roomJournalBatches.id });
+      await addNativeCompactionEvents(f, contextBatch!.id, 1, 80);
+      await db.update(roomJournalState).set({ compactionDueAt: BASE }).where(eq(roomJournalState.roomId, f.roomId));
+      const now = new Date();
+      const extraction = await tryClaimRoom(db, f.roomId, now);
+      const compaction = await tryClaimCompactionRoom(db, f.roomId, now);
+      if (!extraction || !compaction) throw new Error("expected both Journal claims");
+      const exposed = compaction.plan.protectedTail.at(-1)!;
+      expect(extraction.visibleEvents.map(event => event.id)).toContain(exposed.id);
+      const extractResult = await runExtractionModel({ claim: extraction, invoke: async prompt => {
+        expect(prompt).toContain(exposed.statement);
+        return '{"operations":[]}';
+      } });
+      const compactResult = await runCompactionModel({ claim: compaction, invoke: async prompt => {
+        expect(prompt).toContain(exposed.statement);
+        return '{"content":"The observations were reviewed."}';
+      } });
+      if (!extractResult.ok || !compactResult.ok
+        || !extractResult.modelExposureDependencies || !compactResult.modelExposureDependencies) {
+        throw new Error("expected complete synthetic model responses and exposure");
+      }
+      await funding(() => async () => "unused", f.userId)
+        .admitCompactionModel(compaction, compactResult.modelExposureDependencies);
+      await rewriteNativeRecordRepresentation(f, exposed.id,
+        scenario === "changed" ? "Revised after the model answered" : exposed.statement, now);
+      const publisher = await createNativeStenographerExtractionPublisher({
+        db, selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
+        commitmentKey: COMMITMENT_KEY, semanticCommitmentKey: COMMITMENT_KEY,
+      });
+      const published = publisher.publishExtraction({
+        claim: extraction, modelId: MODEL, now, operations: extractResult.output.operations,
+        modelExposureDependencies: extractResult.modelExposureDependencies,
+      });
+      if (scenario === "changed") {
+        expect(await published.catch((error: unknown) => error)).toMatchObject({
+          message: "Stenographer prompt evidence changed before native publication",
+        });
+      } else {
+        expect(await published).toEqual({ published: true, eventsWritten: 0 });
+      }
+      expect(await publishCompaction({
+        db, claim: compaction, now, modelId: MODEL, content: compactResult.content,
+        modelExposureDependencies: compactResult.modelExposureDependencies,
+      })).toBe(scenario === "unchanged");
+      const rollups = await db.select({ id: roomEventRollups.id }).from(roomEventRollups)
+        .where(eq(roomEventRollups.roomId, f.roomId));
+      expect(rollups).toHaveLength(scenario === "unchanged" ? 1 : 0);
+    },
+  );
+
   test.each(["superseded", "resolved"] as const)(
     "verifies a %s Journal predecessor only beneath a current prompt record",
     async (lifecycle) => {
@@ -3549,6 +3668,20 @@ describe("manual Journal recovery on PostgreSQL", () => {
       .not.toBe(recovered?.manualModelRecoveryId);
   }, 30_000);
 
+  test("a missing ordinary rollup parks its room before a provider claim", async () => {
+    const affected = await fixture("missing-ordinary-rollup");
+    const healthy = await fixture("unrelated-rollup");
+    await db.insert(roomEventRollups).values({
+      roomId: affected.roomId, throughEventSequence: 1, content: null,
+      sourceEventCount: 1, compactorVersion: "fixture", modelId: MODEL,
+    });
+    const now = new Date();
+    expect(await tryClaimRoom(db, affected.roomId, now)).toBeNull();
+    expect((await tryClaimRoom(db, healthy.roomId, now))?.roomId).toBe(healthy.roomId);
+    expect(await db.select({ id: roomJournalBatches.id }).from(roomJournalBatches)
+      .where(eq(roomJournalBatches.roomId, affected.roomId))).toEqual([]);
+  });
+
   test("parks changed compaction inputs until a fresh service-authorized click", async () => {
     const f = await fixture("drifted-legacy-compaction");
     const other = await fixture("compaction-fairness");
@@ -3578,6 +3711,14 @@ describe("manual Journal recovery on PostgreSQL", () => {
     const coordinates = await db.transaction(tx =>
       resolveCurrentOrdinaryCompactionCoordinates(tx, f.roomId));
     if (!coordinates) throw new Error("expected legacy compaction coordinates");
+    const classifyPayer = () => db.transaction(tx => classifyTransactionalJournalInputs(
+      tx, coordinates.dependencies ?? [], f.roomId, REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.budget.hierarchy,
+    ));
+    // A journal of one enabled human's messages is personally funded. Give
+    // the service-recovery fixture a real, independently verifiable external source.
+    expect(await classifyPayer()).toMatchObject({ kind: "human", humanUserId: f.userId });
+    await db.update(sessionMessages).set({ externalAuthorship: true }).where(eq(sessionMessages.id, f.messageId));
+    expect(await classifyPayer()).toMatchObject({ kind: "service" });
     await recordUnknownAttempt({
       roomId: f.roomId,
       callType: "room_event_compaction",

@@ -207,6 +207,21 @@ describe("cross-Room Organizer partition", () => {
       .toEqual(["record:parent"]);
     expect(result.candidates.map((entry) => entry.snapshot.recordRef))
       .toEqual(["memory:cccccccc-cccc-4ccc-8ccc-cccccccccccc"]);
+    const omitted = { kind: "record", recordRef: recordCandidate.recordRef, observedProcessingGeneration: 1,
+      terminalAuthorityLeafHandles: ["authority:room"] } as const;
+    // An attachment's current parent is topology; keep it fenced.
+    const retained = await partition.augment({ ...question, omitCandidate: omitted });
+    expect(retained.status === "available" && retained.existingParents.length).toBe(1);
+    // At promotion this exact Record is only a candidate. Replanning removes
+    // its coordinate from both the question and the authenticated token.
+    const narrowed = await partition.augment({ ...question, claim: { ...claim, changeReason: "scheduled_review" }, omitCandidate: omitted });
+    expect(narrowed.status).toBe("available");
+    if (narrowed.status !== "available") throw new Error("expected a fresh plan");
+    expect(narrowed.candidates).toEqual([]);
+    expect(codec.open(narrowed.applicationPlanToken).inputs.map(c => c.kind === "record" ? c.recordRef : c.logicalSourceRef)).toEqual([changedCoordinate.recordRef]);
+    const newer = await partition.augment({ ...question, claim: { ...claim, changeReason: "scheduled_review" },
+      omitCandidate: { ...omitted, observedProcessingGeneration: 2 } });
+    expect(newer.status === "available" && newer.candidates.length).toBe(1);
     const promotion = await partition.augment({...question, claim:{...claim,changeReason:"scheduled_review"}});
     if (promotion.status !== "available") throw new Error("expected promotion");
     expect(promotion.existingParents).toEqual([]);
@@ -356,6 +371,7 @@ describe("cross-Room Organizer partition", () => {
     const exposureCalls: unknown[] = [];
     let ordinaryPlans = 0;
     let emptyAudience = false;
+    let includeExternal = false;
     const partition = new OrdinaryCrossRoomOrganizerPartition({
       selection,
       store: {
@@ -363,7 +379,7 @@ describe("cross-Room Organizer partition", () => {
           return {
             status: "available",
             changed: changedCoordinate,
-            candidates: [],
+            candidates: includeExternal ? [{ ...recordCandidate, structuralHeight: 0 }] : [],
             metrics: {
               recordRowsConsidered: 0,
               memoryRowsConsidered: 0,
@@ -540,6 +556,19 @@ describe("cross-Room Organizer partition", () => {
       reason: "no_effective_audience",
     });
     expect(seals).toBe(2);
+
+    emptyAudience = false;
+    includeExternal = true;
+    const denied = { kind: "record", recordRef: recordCandidate.recordRef, observedProcessingGeneration: 1,
+      terminalAuthorityLeafHandles: ["namespace:" + recordCandidate.recordRef] } as const;
+    const full = await partition.augment(augmentation);
+    const narrow = await partition.augment({ ...augmentation, omitCandidate: denied });
+    if (full.status !== "available" || narrow.status !== "available") throw new Error("expected sealed plans");
+    expect(full.applicationPlanToken).not.toBe(narrow.applicationPlanToken);
+    expect(partition.readModelExposureDependencies(full.applicationPlanToken)).toContainEqual(denied);
+    expect(partition.readModelExposureDependencies(narrow.applicationPlanToken)).toEqual(candidate.publicationPlan?.modelExposureDependencies);
+    expect(narrow.candidates).toEqual([]);
+    expect(narrow.batchCoordinates?.size).toBe(candidate.inputs.length);
   });
 
   test("merges reciprocal batch plans without treating changed and candidate roles as stale", async () => {

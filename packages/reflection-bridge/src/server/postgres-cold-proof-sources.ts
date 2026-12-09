@@ -1,5 +1,5 @@
 import type { DurableModelExposureDependency } from "@nautilo/reflection/durable";
-import type { RoomEventKind } from "@nautilo/reflection";
+import { DurableSleepSourceOwnerDisabledError, type RoomEventKind } from "@nautilo/reflection";
 import type { RecordProductPostgresExecutor } from "./product-postgres";
 import {
   stenographerJournalEventObservationFingerprint, stenographerJournalRollupObservationFingerprint,
@@ -12,7 +12,7 @@ export interface ColdSourceFingerprints {
   profileSoul(row: { agentId: string; profileId: string; userId: string; soulRevision: number; soulFile: string }): string;
 }
 
-export type ColdProofSourceReadOptions = Readonly<{ lockSourceRows: true }>;
+export type ColdProofSourceReadOptions = Readonly<{ lockSourceRows?: true; reportDisabledOwner?: true }>;
 
 const uuid = /^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu;
 const prefixes = new Map([["message","message:"], ["memory","memory:"], ["profile_soul","agent-soul:"],
@@ -38,14 +38,14 @@ export async function readColdProofSources(
   const coords = requests.map(coordinate).filter(c => c !== null);
   if (!coords.length) return result;
   const lock = (tables: "m, u" | "m, e" | "p, u" | "e") => options?.lockSourceRows ? `FOR SHARE OF ${tables}` : "";
-  const rows = await tx.query<{idx: number; stamp: string; revision: string; payload: string | null}>(`
+  const rows = await tx.query<{idx: number; stamp: string | null; revision: string; payload: string | null}>(`
     WITH requested AS MATERIALIZED (SELECT * FROM jsonb_to_recordset($1::text::jsonb)
       AS q(idx integer,k text,msg bigint,obj uuid,ns uuid))
     SELECT * FROM (
-    SELECT q.idx,jsonb_build_array(m.xmin::text,s.room_id,s.owner_id)::text AS stamp,m.edit_revision::text AS revision,
-      CASE WHEN $2::boolean THEN jsonb_build_array(m.id,m.edit_revision,m.content)::text END AS payload
+    SELECT q.idx,CASE WHEN u.disabled_at IS NULL THEN jsonb_build_array(m.xmin::text,s.room_id,s.owner_id)::text END AS stamp,m.edit_revision::text AS revision,
+      CASE WHEN $2::boolean AND u.disabled_at IS NULL THEN jsonb_build_array(m.id,m.edit_revision,m.content)::text END AS payload
       FROM requested q JOIN session_messages m ON m.id=q.msg JOIN sessions s ON s.id=m.session_id
-      JOIN rooms r ON r.id=s.room_id AND r.namespace_id=q.ns JOIN users u ON u.id=s.owner_id AND u.disabled_at IS NULL
+      JOIN rooms r ON r.id=s.room_id AND r.namespace_id=q.ns JOIN users u ON u.id=s.owner_id
       WHERE q.k='message' AND m.content IS NOT NULL ${lock("m, u")}
     ) messages
     UNION ALL SELECT * FROM (
@@ -55,11 +55,11 @@ export async function readColdProofSources(
       WHERE q.k='memory' AND m.tier<=2 AND m.type IS NOT NULL AND m.content IS NOT NULL ${lock("m, e")}
     ) memory_sources
     UNION ALL SELECT * FROM (
-    SELECT q.idx,jsonb_build_array(p.xmin::text,a.id,p.user_id)::text,p.soul_revision::text,
-      CASE WHEN $2 THEN jsonb_build_array(p.agent_id,p.id,p.user_id,p.soul_revision,p.soul_file)::text END
+    SELECT q.idx,CASE WHEN u.disabled_at IS NULL THEN jsonb_build_array(p.xmin::text,a.id,p.user_id)::text END,p.soul_revision::text,
+      CASE WHEN $2 AND u.disabled_at IS NULL THEN jsonb_build_array(p.agent_id,p.id,p.user_id,p.soul_revision,p.soul_file)::text END
       FROM requested q JOIN profiles p ON p.agent_id=q.obj
       JOIN actors a ON a.agent_id=p.agent_id AND a.owner_id=p.user_id AND a.kind='agent'
-      JOIN users u ON u.id=p.user_id AND u.disabled_at IS NULL
+      JOIN users u ON u.id=p.user_id
       WHERE q.k='profile_soul' AND p.soul_file IS NOT NULL ${lock("p, u")}
     ) profile_sources
     UNION ALL SELECT * FROM (
@@ -80,6 +80,11 @@ export async function readColdProofSources(
     if (seen.has(row.idx)) { result[row.idx] = null; continue; }
     seen.add(row.idx);
     if ((request.observedRevision ?? (request.sourceKind === "memory" ? "0" : undefined)) !== row.revision) continue;
+    // A matched owner with a disabled account returns neither a stamp nor a body.
+    if (row.stamp === null) {
+      if (options?.reportDisabledOwner) throw new DurableSleepSourceOwnerDisabledError();
+      continue;
+    }
     if (fingerprints) {
       if (!row.payload) continue;
       const v = JSON.parse(row.payload) as [string, string, string, string, unknown];

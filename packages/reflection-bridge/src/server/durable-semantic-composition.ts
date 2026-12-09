@@ -283,6 +283,7 @@ export interface CrossRoomOrganizerPartitionPort {
     sameRoomCandidates: readonly OrganizerRecordInput[];
     sameRoomParents: readonly OrganizerRecordInput[];
     sameRoomPlanInputs: readonly CrossRoomInputCoordinate[];
+    omitCandidate?: Extract<DurableModelExposureDependency, { kind: "record" }>;
     /** Same-binding ranked seeds whose unique current parent uses another binding. */
     authorityParentSeeds: readonly Readonly<{
       recordRef: string;
@@ -432,8 +433,9 @@ implements DurableSleepSemanticPort {
   }
 
   async loadOrganizerView(
-    claim: Pick<DurableSleepClaim, "recordRef" | "logicalObjectRef" | "generation" | "changeReason">,
+    claim: Pick<DurableSleepClaim, "recordRef" | "logicalObjectRef" | "generation" | "changeReason" | "modelBatchFamilyKey" | "freshAssessmentId" | "operatorAuthorizedAttempt" | "narrowedOrganizerQuestion">,
     signal?: AbortSignal,
+    denied?: Extract<DurableModelExposureDependency, { kind: "record" }>,
   ): Promise<DurableSleepOrganizerViewResult> {
     const now = this.ports.now ?? performance.now.bind(performance);
     const sameRoomStartedAt = now();
@@ -464,6 +466,8 @@ implements DurableSleepSemanticPort {
       return { status: "unavailable", failureCode: "candidate_unavailable" };
     }
 
+    const omitCandidate = (claim.modelBatchFamilyKey === "fresh" || claim.narrowedOrganizerQuestion !== undefined) && !claim.operatorAuthorizedAttempt
+      && !claim.freshAssessmentId && denied?.recordRef !== claim.recordRef ? denied : undefined;
     const promotion = claim.changeReason === "scheduled_review";
     const discovered = await this.ports.organizerNeighbors.discover({
       changed: changed.record,
@@ -525,7 +529,9 @@ implements DurableSleepSemanticPort {
         logicalSourceRef: candidate.logicalSourceRef,
         score: candidate.score,
       })),
-    });
+    }).filter(candidate => candidate.kind !== "record" || !omitCandidate
+      || candidate.coordinate.recordRef !== omitCandidate.recordRef
+      || candidate.coordinate.recordProcessingGeneration !== omitCandidate.observedProcessingGeneration);
     const memoryInputs = new Map(
       scoredMemories.map((candidate) => [candidate.selectionRef, candidate.input]),
     );
@@ -669,6 +675,7 @@ implements DurableSleepSemanticPort {
         sameRoomCandidates: candidates,
         sameRoomParents: existingParents,
         sameRoomPlanInputs,
+        ...(omitCandidate ? { omitCandidate } : {}),
         authorityParentSeeds: [
           ...selectedAuthorityParentCoordinates,
           ...discovered.discovery.authorityParentTargetCoordinates,

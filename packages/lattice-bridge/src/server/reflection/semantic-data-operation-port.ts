@@ -253,6 +253,7 @@ export function bindReflectionSemanticDataOperationPort(input: Readonly<{
       settleCurrentState: (operation: Parameters<NonNullable<DurableSleepWorkPort["settleCurrentState"]>>[0]) =>
         useSelection(selectionFor(operation.claim), undefined, () => input.work.settleCurrentState!(operation)),
     }),
+    ...(input.work.narrowedOrganizerQuestions && { narrowedOrganizerQuestions: input.work.narrowedOrganizerQuestions }),
     checkpoint: input.work.checkpoint.bind(input.work),
     pause: input.work.pause.bind(input.work),
     complete: (operation: Parameters<DurableSleepWorkPort["complete"]>[0]) => {
@@ -303,6 +304,12 @@ export function bindReflectionSemanticDataOperationPort(input: Readonly<{
   const semantic: DurableSleepSemanticPort = {
     ...(input.ordinary.organizerCheckpoints === undefined ? {} : {
       organizerCheckpoints: {
+        ownsNarrowedQuestion: (claim: DurableSleepClaim, signal?: AbortSignal) =>
+          useClaim(claim, "organization", signal, async selection => {
+            if (selection.snapshot.policy.mode !== "plaintext_only"
+              || selection.executionRepresentation !== "ordinary") return false;
+            return await input.ordinary.organizerCheckpoints!.ownsNarrowedQuestion?.(claim, signal) ?? false;
+          }),
         read: (claim: DurableSleepClaim, signal?: AbortSignal) =>
           useClaim(claim, "organization", signal, selection =>
             selection.snapshot.policy.mode === "plaintext_only" && selection.executionRepresentation === "ordinary"
@@ -362,17 +369,17 @@ export function bindReflectionSemanticDataOperationPort(input: Readonly<{
       }
       return useSemantic(claim, "search_projection", signal, port => port.ensureSearchProjection(claim, signal));
     },
-    async loadOrganizerView(claim, signal) {
+    async loadOrganizerView(claim, signal, omitCandidate) {
       readyQuestions.delete(claim);
       let result: Awaited<ReturnType<DurableSleepSemanticPort["loadOrganizerView"]>>;
       try {
-        result = await useSemantic(claim, "organization", signal, port => port.loadOrganizerView(claim, signal));
+        result = await useSemantic(claim, "organization", signal, port => port.loadOrganizerView(claim, signal, omitCandidate));
         if (result.status === "waiting" && await tryOrdinaryFallback(claim, "organization", signal)) {
-          result = await useSemantic(claim, "organization", signal, port => port.loadOrganizerView(claim, signal));
+          result = await useSemantic(claim, "organization", signal, port => port.loadOrganizerView(claim, signal, omitCandidate));
         }
       } catch (error) {
         if (!await tryOrdinaryFallback(claim, "organization", signal, classifyDataOperationFailure(error))) throw error;
-        result = await useSemantic(claim, "organization", signal, port => port.loadOrganizerView(claim, signal));
+        result = await useSemantic(claim, "organization", signal, port => port.loadOrganizerView(claim, signal, omitCandidate));
       }
       if (result.status === "ready") readyQuestions.add(claim);
       return result;

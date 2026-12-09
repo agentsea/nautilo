@@ -1,8 +1,9 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHmac, randomUUID } from "node:crypto";
-import type { DirectDatabase } from "@nautilo/db";
+import { createPostgresJsCanonicalBridgeExecutor, type DirectDatabase } from "@nautilo/db";
 import {
   DurableSleepOrganizationUnavailableError,
+  DurableSleepSourceOwnerDisabledError,
   runDurableHierarchySleep,
   type DurableSleepClaim,
   type DurableSleepOrganizerView,
@@ -24,6 +25,7 @@ import {
 
 import { createReflectionOrganizationAttemptOpener } from "../../src/reflection/organization-attempt";
 import { createProductionReflectionMemoryRuntime } from "../../src/reflection/production-reflection-memory";
+import { SavedOrganizerPublications } from "../../src/reflection/saved-organizer-publication";
 import { ReflectionSemanticWorker } from "../../src/reflection/semantic-sleep-worker";
 import { createRecordProductPostgresConnection } from "../../src/stenographer/native-record-publication";
 import {
@@ -374,6 +376,57 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
         [firstRecordRef],
       );
       expect(new Date(String(row?.["due_since"])).getTime()).toBe(preservedDueSince);
+    });
+  }, 15_000);
+
+  test("independent work finishes while followers recheck and can take over a failed owner", async () => {
+    if (connectionString === undefined) throw new Error("missing integration database URL");
+    process.env["DB_DIRECT_CONNECTION"] = connectionString;
+    await withIsolatedRecordProductTransaction(async ({handle, executor}) => {
+      const now = new Date("1900-01-01T01:00:00Z");
+      const prefix = `proof-fairness:${randomUUID()}:`;
+      const target = prefix + "target";
+      for (const [name, age] of [
+        ["old-follower", 140_000], ["young-follower", 60_000], ["first", 40_000],
+        ["second", 30_000], ["owner", 0],
+      ] as const) {
+        const id = prefix + name;
+        const stamp = new Date(+now - age);
+        await executor.query(`INSERT INTO reflection_records
+          (record_id,lifecycle,structural_height,producer_policy_version,processing_generation,payload_version,disposition)
+          VALUES ($1,'current',0,'fixture',1,1,'available')`, [id]);
+        await executor.query(`INSERT INTO reflection_record_semantic_work
+          (record_id,generation,completed_generation,change_reason,stage,state,waiting_reason,
+           waiting_proof_target,waiting_proof_generation,next_attempt_at,due_since,updated_at)
+          VALUES ($1,1,0,'dependency_lost','organization','checkpointed','authority',$2,
+           CASE WHEN $2::text IS NOT NULL THEN 1 END,$3,$3,$3)`,
+          [id, name.endsWith("follower") ? target : null, stamp]);
+      }
+      await executor.query(`INSERT INTO reflection_record_cold_proof_cells
+        (root_record_id,generation,kind,cell_key,sealed_value,expires_at,proof_target_key,proof_owner_until)
+        VALUES ($1,1,'state','manifest',decode('00','hex'),$2,$3,$4)`,
+        [prefix+"owner", new Date(+now+600_000), target, new Date(+now-10_000)]);
+
+      const store = new PostgresSemanticWorkStore({handle, clock: () => now,
+        commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(31))});
+      const claim = async (name: string) => {
+        const result = await store.claimNext();
+        expect(result).toMatchObject({status: "claimed", claim: {recordRef: prefix+name}});
+        if (result.status !== "claimed") throw new Error("expected claim");
+        return result.claim;
+      };
+      // The manifest is in its scheduling grace, not yet open for takeover.
+      // Independent work gets a turn even though both followers are older.
+      expect(await store.complete({claim: await claim("first")})).toMatchObject({status: "accepted"});
+      await claim("old-follower"); // Bounded recheck is still possible.
+      const owner = await claim("owner");
+      // A fresh manifest cannot continue reserving the target after a failed generation.
+      await executor.query(`UPDATE reflection_record_cold_proof_cells SET proof_owner_until=$1
+        WHERE proof_target_key=$2`, [new Date(+now+45_000), target]);
+      expect(await store.defer({claim: owner, failureCode: "candidate_unavailable"})).toMatchObject({status: "deferred"});
+      await claim("young-follower"); // No timing advance or foreign proof access required.
+      expect(await store.complete({claim: await claim("second")})).toMatchObject({status: "accepted"});
+      expect(await store.claimNext()).toMatchObject({status: "empty"});
     });
   }, 15_000);
 
@@ -1238,6 +1291,7 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       const liveSemantic: DurableSleepSemanticPort = {
         ...SEMANTIC,
         organizerCheckpoints: {
+          ownsNarrowedQuestion: async () => true,
           read: async () => null,
           save: async (items) => {
             await liveStore.pause({
@@ -1397,6 +1451,7 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       const restartedSemantic: DurableSleepSemanticPort = {
         ...SEMANTIC,
         organizerCheckpoints: {
+          ownsNarrowedQuestion: async () => true,
           read: async (claim, signal) => {
             checkpointReads += 1;
             const checkpoint = await checkpointOwner.read(claim, signal);
@@ -1842,4 +1897,243 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       expect(lines.join("\n")).toMatch(/Index Cond:.*expires_at\s*<=/);
     });
   });
+  test("a newly saved or restarted narrowed answer rechecks its checkpoint, owner and lease at publication", async () => {
+    if (!connectionString) throw new Error("missing integration database URL");
+    process.env["DB_DIRECT_CONNECTION"] = connectionString;
+    const rollback = new Error("rollback narrowed checkpoint fixture");
+    const outer = getDirectDb();
+    const outcome: unknown = await outer.transaction(async tx => {
+      const executor = createPostgresJsCanonicalBridgeExecutor(tx);
+      const handle = await verifyRecordProductPostgresHandle({query: executor.query, transaction: use => use(executor)});
+      // Route the checkpoint reader and the publication savepoint to this fixture's connection.
+      const db = new Proxy(outer, {get(target, property, receiver) {
+        if (property === "$client") return {unsafe: executor.query};
+        if (property === "transaction") return tx.transaction.bind(tx);
+        const value: unknown = Reflect.get(target, property, receiver);
+        return value;
+      }});
+      const key = new Uint8Array(32).fill(16);
+      const commitments = createHmacRecordSemanticCommitmentPort(key);
+      const store = new PostgresSemanticWorkStore({handle, commitments});
+      const id = "saved-narrowed:" + randomUUID();
+      const effect = id + ":published";
+      const claim: DurableSleepClaim = {logicalObjectRef: id, recordRef: id, generation: 1,
+        stage: "organization", changeReason: "created", leaseToken: randomUUID()};
+      const receipt = {generation: 1, omitted: store.narrowedOrganizerQuestions.commit(claim, "omitted", "optional"),
+        question: store.narrowedOrganizerQuestions.commit(claim, "question", "question")};
+      const binding = {version: 1 as const, kind: "service" as const, role: "memoryReflection" as const,
+        modelId: "unused", inputCommitment: "hmac-sha256:" + "D".repeat(43)};
+      const checkpoint: DurableOrganizerProposalCheckpoint = {proposal: {operation: "no_change"},
+        applicationPlanToken: "saved-plan", modelExposureDependencies: [{kind: "record", recordRef: id,
+          observedProcessingGeneration: 1, terminalAuthorityLeafHandles: ["leaf"]}]};
+      const seal = createHmacAuthorityProjectionCheckpointPort(createHmac("sha256", key)
+        .update("nautilo-reflection-organizer-proposal-v1").digest());
+      const sealed = seal.sealCheckpoint(JSON.stringify([["organizer-proposal/v1", id, 1, "created",
+        binding.modelId, binding.inputCommitment], checkpoint]));
+      const insertRecord = `INSERT INTO reflection_records (record_id,lifecycle,structural_height,
+        producer_policy_version,processing_generation,payload_version,disposition) VALUES ($1,'current',0,'fixture',1,1,'available')`;
+      await handle.query(insertRecord, [id]);
+      await handle.query(`INSERT INTO reflection_record_semantic_work (record_id,generation,change_reason,stage,
+        state,claim_generation,attempt_count,lease_token,lease_expires_at,due_since,started_at)
+        VALUES ($1,1,'created','organization','claimed',1,1,$2,now()+interval '10 minutes',now(),now())`, [id, claim.leaseToken]);
+      store.narrowedOrganizerQuestions.prepare(claim, receipt);
+      await store.bindAcceptedModelOperation([claim], async () => binding);
+      const fresh = new SavedOrganizerPublications(db, store, commitments);
+      let disabled = true;
+      const publish = (saved: SavedOrganizerPublications, current: DurableSleepClaim, outputId = effect) => saved.publish({
+        claim: current,
+        publishOrdinary: () => handle.query(insertRecord, [outputId]),
+        assertEvidence: async (_tx, savedBinding) => {
+          expect(savedBinding).toEqual(binding);
+          if (disabled) throw new DurableSleepSourceOwnerDisabledError();
+        },
+        publishSaved: async (held, assertCurrent) => { await assertCurrent(); return held.query(insertRecord, [outputId]); },
+      });
+      // The original claim has the prepared receipt but no narrowedOrganizerQuestion property.
+      // Its in-process model admission cannot authorize a write without the durable answer.
+      expect(await publish(fresh, claim).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+      await fresh.save(claim, binding, sealed);
+      expect(await publish(fresh, claim).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepSourceOwnerDisabledError);
+      disabled = false;
+      await handle.query("UPDATE reflection_record_semantic_work SET organizer_proposal_checkpoint = NULL WHERE record_id = $1", [id]);
+      expect(await publish(fresh, claim).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+      await fresh.save(claim, binding, sealed);
+      // A successful same-process application uses the retained lease and owner fence as well.
+      await publish(fresh, claim, effect + ":fresh");
+      expect(await handle.query("SELECT record_id FROM reflection_records WHERE record_id=$1", [effect + ":fresh"])).toHaveLength(1);
+
+      disabled = true;
+      let modelCalls = 0;
+      let owner: NonNullable<DurableSleepSemanticPort["organizerCheckpoints"]> | undefined;
+      await createProductionReflectionMemoryRuntime({
+        db, selection: {selectedRepresentation: "ordinary", migrationGeneration: 1}, commitmentKey: key,
+        maintenanceGate: {isAcceptingWork: async () => false},
+        resolveModelId: () => { modelCalls++; throw new Error("unexpected model selection"); },
+        assertSavedOrganizerEvidence: async request => {
+          expect(request.dependencies).toEqual(checkpoint.modelExposureDependencies!);
+          expect(request.binding).toEqual(binding);
+          if (disabled) throw new DurableSleepSourceOwnerDisabledError();
+        },
+        bindSemanticDataOperations({ordinary, work}) { owner = ordinary.organizerCheckpoints; return {semantic: ordinary, work}; },
+      });
+      if (!owner) throw new Error("missing production checkpoint owner");
+      const resumed = {...claim, narrowedOrganizerQuestion: receipt};
+      expect(await owner.read(resumed).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepSourceOwnerDisabledError);
+      disabled = false;
+      expect(await owner.read(resumed)).toEqual(checkpoint);
+      const reopened = new SavedOrganizerPublications(db, store, commitments);
+      reopened.remember(resumed, sealed);
+      disabled = true;
+      expect(await publish(reopened, resumed).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepSourceOwnerDisabledError);
+      disabled = false;
+      reopened.remember(resumed, Uint8Array.of(1));
+      expect(await publish(reopened, resumed).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+      reopened.remember(resumed, sealed);
+      const next = {...resumed, leaseToken: randomUUID()};
+      await handle.transaction(async tx => {
+        await tx.query("SELECT set_config('nautilo.reflection_narrowed_questions','v1',true)");
+        await tx.query("UPDATE reflection_record_semantic_work SET lease_token=$2 WHERE record_id=$1", [id, next.leaseToken]);
+      }, {isolationLevel: "read committed"});
+      expect(await publish(fresh, claim).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+      expect(await publish(reopened, resumed).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+      expect(await handle.query("SELECT record_id FROM reflection_records WHERE record_id=$1", [effect])).toHaveLength(0);
+      expect(await owner.read(next)).toEqual(checkpoint);
+      reopened.remember(next, sealed);
+      await publish(reopened, next);
+      expect(await handle.query("SELECT record_id FROM reflection_records WHERE record_id=$1", [effect])).toHaveLength(1);
+      expect(modelCalls).toBe(0);
+      throw rollback;
+    }).catch((error: unknown) => error);
+    expect(outcome).toBe(rollback);
+  });
+
+  test("a narrowed question survives restart and an older worker without crossing generations", async () => {
+    if (connectionString === undefined) throw new Error("missing integration database URL");
+    process.env["DB_DIRECT_CONNECTION"] = connectionString;
+    await withIsolatedRecordProductTransaction(async ({ handle, executor }) => {
+      const now = new Date("1901-01-01T00:00:00Z");
+      const id = `narrowed-question:${randomUUID()}`;
+      const commitments = createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(41));
+      const store = () => new PostgresSemanticWorkStore({handle, commitments, clock: () => now});
+      await executor.query(`INSERT INTO reflection_records
+        (record_id,lifecycle,structural_height,producer_policy_version,processing_generation,payload_version,disposition)
+        VALUES ($1,'current',0,'fixture',1,1,'available')`, [id]);
+      await executor.query(`INSERT INTO reflection_record_semantic_work
+        (record_id,generation,change_reason,stage,state,next_attempt_at,due_since,updated_at)
+        VALUES ($1,1,'created','organization','checkpointed',$2,$2,$2)`, [id, now]);
+      const first = await store().claimNext();
+      if (first.status !== "claimed") throw new Error("missing fixture claim");
+      expect(first.claim.recordRef).toBe(id);
+      const issuingStore = store();
+      const proof = issuingStore.narrowedOrganizerQuestions;
+      const receipt = { generation: 1, omitted: proof.commit(first.claim, "omitted", "optional"),
+        question: proof.commit(first.claim, "question", "selected inputs") };
+      const binding = {version: 1 as const, kind: "service" as const, role: "memoryReflection" as const,
+        inputCommitment: "hmac-sha256:" + "z".repeat(43), modelId: "fixture"};
+      const expired = {...first.claim, leaseToken: randomUUID()};
+      proof.prepare(expired, receipt);
+      expect(await issuingStore.bindAcceptedModelOperation([expired], async () => binding).catch((error: unknown) => error)).toBeInstanceOf(Error);
+      expect(issuingStore.hasNarrowedOrganizerQuestion(first.claim)).toBe(false);
+      proof.prepare(first.claim, receipt);
+      expect(issuingStore.hasNarrowedOrganizerQuestion(first.claim)).toBe(true);
+      expect(await issuingStore.bindAcceptedModelOperation([first.claim], async () => { throw new Error("interrupted funding"); })
+        .catch((error: unknown) => error)).toBeInstanceOf(Error);
+      const [unspent] = await executor.query("SELECT narrowed_organizer_question, accepted_model_binding FROM reflection_record_semantic_work WHERE record_id=$1", [id]);
+      expect(unspent).toEqual({narrowed_organizer_question: null, accepted_model_binding: null});
+      expect(await issuingStore.bindAcceptedModelOperation([first.claim], async () => binding)).toEqual(binding);
+      expect(await store().pause({claim: first.claim})).toMatchObject({status: "accepted"});
+      await executor.query("SELECT set_config('nautilo.reflection_narrowed_questions','',true)");
+      const legacy = await executor.query(`UPDATE reflection_record_semantic_work SET state='claimed',
+        claim_generation=generation,lease_token=$2,lease_expires_at=$3,next_attempt_at=NULL,
+        attempt_count=attempt_count+1 WHERE record_id=$1 RETURNING record_id`,
+        [id, randomUUID(), new Date(+now+60_000)]);
+      expect(legacy).toHaveLength(0);
+      const [parked] = await executor.query(`SELECT state,attempt_count,lease_token,
+        next_attempt_at > '9990-01-01'::timestamptz AS parked FROM reflection_record_semantic_work WHERE record_id=$1`, [id]);
+      expect(parked).toMatchObject({state: "checkpointed", attempt_count: 0, lease_token: null, parked: true});
+      const resumed = await store().claimNext();
+      expect(resumed).toMatchObject({status: "claimed", claim: {recordRef: id, narrowedOrganizerQuestion: receipt}});
+      if (resumed.status !== "claimed") throw new Error("missing resumed claim");
+      const nextStore = store();
+      expect(nextStore.hasNarrowedOrganizerQuestion(resumed.claim)).toBe(true);
+      expect(await nextStore.bindAcceptedModelOperation([resumed.claim], async () => binding).catch((error: unknown) => error))
+        .toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+      nextStore.narrowedOrganizerQuestions.prepare(resumed.claim, {
+        ...receipt, question: proof.commit(resumed.claim, "question", "broader inputs"),
+      });
+      expect(await nextStore.bindAcceptedModelOperation([resumed.claim], async () => binding).catch((error: unknown) => error))
+        .toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+      nextStore.narrowedOrganizerQuestions.prepare(resumed.claim, receipt);
+      expect(await nextStore.bindAcceptedModelOperation([resumed.claim], async () => { throw new Error("unexpected rebind"); })).toEqual(binding);
+      await store().enqueue({logicalObjectRef: id, generation: 2, recordRef: id, changeReason: "revised"});
+      const next = await store().claimNext();
+      expect(next).toMatchObject({status: "claimed", claim: {generation: 2, modelBatchFamilyKey: "fresh"}});
+      if (next.status !== "claimed") throw new Error("missing new generation");
+      expect(next.claim.narrowedOrganizerQuestion).toBeUndefined();
+      expect(await issuingStore.bindAcceptedModelOperation([first.claim], async () => binding).catch((error: unknown) => error)).toBeInstanceOf(Error);
+    });
+  });
+
+  test.each(["authority_projection", "organization"] as const)("a disabled source owner at %s releases the lease, preserves retries, and reopens on schedule", async stage => {
+    if (connectionString === undefined) throw new Error("missing integration database URL");
+    process.env["DB_DIRECT_CONNECTION"] = connectionString;
+    await withIsolatedRecordProductTransaction(async ({ handle, executor }) => {
+      let time = Date.parse("1971-01-01T00:00:00Z");
+      const store = new PostgresSemanticWorkStore({
+        handle, clock: () => new Date(time),
+        commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(19)),
+      });
+      const prefix = `runtime-integration:disabled-owner:${randomUUID()}`;
+      const ids = [prefix + ":a", prefix + ":b", prefix + ":c"];
+      for (const id of ids) {
+        const startingStage = id === ids[1] ? stage : "organization";
+        await executor.query(`INSERT INTO reflection_records
+          (record_id,lifecycle,structural_height,producer_policy_version,processing_generation,payload_version,disposition)
+          VALUES ($1,'current',0,'fixture',1,1,'available')`, [id]);
+        await executor.query(`INSERT INTO reflection_record_semantic_work
+          (record_id,generation,change_reason,stage,state,attempt_count,next_attempt_at,due_since,updated_at)
+          VALUES ($1,1,$3,$4,$5,3,$2,$2,$2)`, [id, new Date(time), startingStage === "organization" ? "dependency_lost" : "created",
+              startingStage, startingStage === "organization" ? "checkpointed" : "due"]);
+      }
+      const visits: string[] = [];
+      let disabled = true;
+      const run = (maxWorkItems = 3) => runDurableHierarchySleep({
+        work: store, now: () => time, semantic: {
+          ...SEMANTIC,
+          ensureAuthority: async claim => {
+            if (claim.stage === "authority_projection") visits.push(claim.recordRef);
+            if (stage === "authority_projection" && disabled && claim.recordRef === ids[1]) throw new DurableSleepSourceOwnerDisabledError();
+            return { status: "ready" };
+          },
+          resolveDependencyLoss: async ({ claim }) => {
+            visits.push(claim.recordRef);
+            if (disabled && claim.recordRef === ids[1]) throw new DurableSleepSourceOwnerDisabledError();
+            return { status: "not_applicable" };
+          },
+          invokeOrganizer: async () => { throw new Error("authority checking cannot call a model"); },
+        },
+        budget: { maxWorkItems, hierarchy: {
+          maxModelCalls: 3, maxVisitedRecords: 50, maxCreatedRecords: 5, maxTraversalWork: 50, maxStatementCharacters: 800,
+        } },
+      });
+      expect(await run()).toMatchObject({ completed: 2, paused: 1, deferred: 0 });
+      const [held] = await executor.query(`SELECT waiting_reason,attempt_count,next_attempt_at,
+        state,lease_token FROM reflection_record_semantic_work WHERE record_id=$1`, [ids[1]!]);
+      expect(held).toMatchObject({
+        waiting_reason: "source_owner_disabled", state: stage === "authority_projection" ? "due" : "checkpointed", attempt_count: 3, lease_token: null,
+      });
+      const recheck = new Date(String(held?.["next_attempt_at"])).getTime();
+      expect(recheck).toBeGreaterThan(time);
+      time = recheck - 1;
+      expect(await store.claimNext()).toEqual({ status: "empty" });
+      time = recheck;
+      disabled = false;
+      visits.length = 0;
+      expect(await run(1)).toMatchObject({
+        ...(stage === "authority_projection" ? { checkpointed: 1 } : { completed: 1 }), deferred: 0, paused: 0,
+      });
+      expect(visits).toEqual([ids[1]!]);
+    });
+  });
+
 });

@@ -58,8 +58,8 @@ export const REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS:
     observationId: "wire.http.request.response.get.api.admin.reflection.status.eqtoyg",
     locator: "http:request_response:GET /api/admin/reflection-status",
     structuralSignatures: [
-      "request.query:{assessment?:string;embeddings?:string;recovery?:string;retired?:string}",
-      "response.body:{assessmentReasons?:{disabledSourceOwner:number;incompleteSourceExposure:number;limited:boolean;requiresOrganizer:number;staleAfterDependencyLoss?:number};current:{backlog:number;checkpointed:number;claimed:number;complete:number;currentParentViolations:number;deferred:number;due:number;maximumAttempts:number;maximumRecoveryRound:number;oldestOverdueMs:number;quarantined:number;recoveryEligible:number;staleLeases:number;totalRecords:number};currentFailures:{attemptCount:number;cause?:\"access_unavailable\"|\"capacity\"|\"invalid_output\"|\"missing_proof\"|\"missing_source\"|\"provider_unavailable\"|\"stale_input\"|\"storage_unavailable\"|\"timeout\"|\"unknown\";errorCode:\"authority_unavailable\"|\"candidate_unavailable\"|\"embedding_unavailable\"|\"invalid_model_output\"|\"projection_unavailable\"|\"publication_unavailable\"|\"record_unavailable\"|\"retry_exhausted\"|\"unexpected_failure\";occurredAt:string;phase?:\"authority\"|\"candidate\"|\"model\"|\"organization\"|\"projection\"|\"publication\"|\"unknown\";stage:\"authority_projection\"|\"organization\"|\"search_projection\"}[];generatedAt:string;health:\"degraded\"|\"delayed\"|\"healthy\";last24h:{completedWork:number;syntheticParentsCreated:number};lastCompletedAt?:string;nextRecoveryAt?:string;projections:{availableRecords:number;current:number;incompatible:number;pending:number};protectedAuthority?:{current:{awaitingEligibleDeviceAndKeys:string;awaitingRecipient:string;readyOrRunning:string;reconciliationPending:string;retirementPending:string;terminalOrStale:string;verifiedAuthority:string};dtoVersion:1;last24h:{terminalOrStale:string;verifiedAuthority:string};scope:\"authority_maintenance_only\"};providerSucceededResultMissing?:number;quarantinedByReason?:{capacity?:number;embeddingUnavailable?:number;invalidSelection:number;missingAuthority:number;stalePlan?:number;unavailableSource?:number;unknown?:number};resumedFromSavedProposal?:number;retiredProviderOutcomes?:number;scheduler:{amplification:\"normal\"|\"pressure\"|\"watch\";backlog:{oldestAgeMs:number;size:number};lastPoll?:{authorityElapsedMs:number;candidateElapsedMs:number;candidatesOpened:number;capacityOutcomes:number;claims:number;crossRoomCompletions:number;crossRoomPlans:number;databaseWork:number;deterministicNoChanges:number;elapsedMs:number;modelCalls:number;modelElapsedMs:number;modelFailures:number;noEffectiveAudience:number;protectedExecutionUnavailable:number;publicationElapsedMs:number;sameRoomCompletions:number;sameRoomPlans:number;searchProjectionElapsedMs:number;stalePlans:number;unsupportedAuthorityShapes:number};latency:{crossRoom:{candidate:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};endToEnd:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};model:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};publication:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};queue:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number}};sameRoom:{candidate:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};endToEnd:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};model:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};publication:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};queue:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number}}};nextEligiblePollAt?:string;pauseReason?:\"backlog_growth\"|\"elapsed_budget\"|\"recursive_amplification\"|\"repeated_failure\";recoveryIntervalMs:number;state:\"cooldown\"|\"disabled\"|\"pressure_paused\"|\"running\";window:{admitted:number;completed:number;created:number;polls:number}};stages:{authorityProjection:number;organization:number;searchProjection:number};unresolvedProviderOutcomes?:number;window:{since:string;until:string}}",
+      "request.query:{assessment?:string;embeddings?:string;ownerHolds?:string;recovery?:string;retired?:string}",
+      "response.body:{assessmentReasons?:{disabledSourceOwner:number;incompleteSourceExposure:number;limited:boolean;requiresOrganizer:number;staleAfterDependencyLoss?:number};current:{backlog:number;checkpointed:number;claimed:number;complete:number;currentParentViolations:number;deferred:number;disabledOwnerHolds?:number;due:number;maximumAttempts:number;maximumRecoveryRound:number;oldestOverdueMs:number;quarantined:number;recoveryEligible:number;staleLeases:number;totalRecords:number};currentFailures:{attemptCount:number;cause?:\"access_unavailable\"|\"capacity\"|\"invalid_output\"|\"missing_proof\"|\"missing_source\"|\"provider_unavailable\"|\"stale_input\"|\"storage_unavailable\"|\"timeout\"|\"unknown\";errorCode:\"authority_unavailable\"|\"candidate_unavailable\"|\"embedding_unavailable\"|\"invalid_model_output\"|\"projection_unavailable\"|\"publication_unavailable\"|\"record_unavailable\"|\"retry_exhausted\"|\"unexpected_failure\";occurredAt:string;phase?:\"authority\"|\"candidate\"|\"model\"|\"organization\"|\"projection\"|\"publication\"|\"unknown\";stage:\"authority_projection\"|\"organization\"|\"search_projection\"}[];generatedAt:string;health:\"degraded\"|\"delayed\"|\"healthy\";last24h:{completedWork:number;syntheticParentsCreated:number};lastCompletedAt?:string;nextRecoveryAt?:string;projections:{availableRecords:number;current:number;incompatible:number;pending:number;pendingDisabledOwner?:number};protectedAuthority?:{current:{awaitingEligibleDeviceAndKeys:string;awaitingRecipient:string;readyOrRunning:string;reconciliationPending:string;retirementPending:string;terminalOrStale:string;verifiedAuthority:string};dtoVersion:1;last24h:{terminalOrStale:string;verifiedAuthority:string};scope:\"authority_maintenance_only\"};providerSucceededResultMissing?:number;quarantinedByReason?:{capacity?:number;embeddingUnavailable?:number;invalidSelection:number;missingAuthority:number;stalePlan?:number;unavailableSource?:number;unknown?:number};resumedFromSavedProposal?:number;retiredProviderOutcomes?:number;scheduler:{amplification:\"normal\"|\"pressure\"|\"watch\";backlog:{oldestAgeMs:number;size:number};lastPoll?:{authorityElapsedMs:number;candidateElapsedMs:number;candidatesOpened:number;capacityOutcomes:number;claims:number;crossRoomCompletions:number;crossRoomPlans:number;databaseWork:number;deterministicNoChanges:number;elapsedMs:number;modelCalls:number;modelElapsedMs:number;modelFailures:number;noEffectiveAudience:number;protectedExecutionUnavailable:number;publicationElapsedMs:number;sameRoomCompletions:number;sameRoomPlans:number;searchProjectionElapsedMs:number;stalePlans:number;unsupportedAuthorityShapes:number};latency:{crossRoom:{candidate:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};endToEnd:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};model:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};publication:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};queue:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number}};sameRoom:{candidate:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};endToEnd:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};model:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};publication:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number};queue:{maximumMs:number;p50Ms:number;p90Ms:number;samples:number}}};nextEligiblePollAt?:string;pauseReason?:\"backlog_growth\"|\"elapsed_budget\"|\"recursive_amplification\"|\"repeated_failure\";recoveryIntervalMs:number;state:\"cooldown\"|\"disabled\"|\"pressure_paused\"|\"running\";window:{admitted:number;completed:number;created:number;polls:number}};stages:{authorityProjection:number;organization:number;searchProjection:number};unresolvedProviderOutcomes?:number;window:{since:string;until:string}}",
       "response.body:{error:string}",
     ],
     arbitraryPayloads: [],
@@ -68,8 +68,8 @@ export const REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS:
     observationId: "wire.http.request.response.get.api.admin.stenographer.status.v9h5bb",
     locator: "http:request_response:GET /api/admin/stenographer-status",
     structuralSignatures: [
-      "request.query:{holds?:string;recovery?:string;retirements?:string;sources?:string}",
-      "response.body:{changedInputHolds?:number;compaction:{awaitingRooms:number;lastCompletedAt?:string;oldestOverdueMs:number;processingRooms:number;retryingRooms:number;staleLeases:number};current:{accumulatingRooms:number;caughtUpRooms:number;dueRooms:number;eligibleRooms:number;historicalCompletedRooms:number;historicalPendingRooms:number;oldestOverdueMs:number;processingRooms:number;rebuildingRooms:number;retryingRooms:number;staleLeases:number};disabledSourceOwnerRooms?:number;generatedAt:string;health:\"degraded\"|\"delayed\"|\"healthy\";journal:{projectedBodyCodePointsMax?:number;projectedBodyCodePointsP50?:number;projectedBodyCodePointsP95?:number};last24h:{completedExtractionBatches:number;eventsWritten:number;extractionBatchesWithErrors:number;extractionDurationP50Ms?:number;extractionDurationP95Ms?:number;retriedExtractionBatches:number;zeroEventExtractionBatches:number};recentFailures:{attemptCount:number;errorCode:\"input_authority_unavailable\"|\"input_evidence_changed\"|\"input_too_large\"|\"invalid_output\"|\"lease_lost\"|\"persistence\"|\"provider\"|\"provider_outcome_unknown\"|\"timeout\"|\"unknown\";modelId?:string;occurredAt:string;stage:\"compaction\"|\"extraction\"}[];retiredOwnerWindows?:number;staleAuthorizedSourceRooms?:number;unresolvedProviderOutcomes?:number;window:{since:string;until:string}}",
+      "request.query:{holds?:string;isolatedEvents?:string;recovery?:string;retirements?:string;sources?:string}",
+      "response.body:{changedInputHolds?:number;compaction:{awaitingRooms:number;lastCompletedAt?:string;oldestOverdueMs:number;processingRooms:number;retryingRooms:number;staleLeases:number};current:{accumulatingRooms:number;caughtUpRooms:number;dueRooms:number;eligibleRooms:number;historicalCompletedRooms:number;historicalPendingRooms:number;oldestOverdueMs:number;processingRooms:number;rebuildingRooms:number;retryingRooms:number;staleLeases:number};disabledSourceOwnerRooms?:number;generatedAt:string;health:\"degraded\"|\"delayed\"|\"healthy\";isolatedHistoryEvents?:number;journal:{projectedBodyCodePointsMax?:number;projectedBodyCodePointsP50?:number;projectedBodyCodePointsP95?:number};last24h:{completedExtractionBatches:number;eventsWritten:number;extractionBatchesWithErrors:number;extractionDurationP50Ms?:number;extractionDurationP95Ms?:number;retriedExtractionBatches:number;zeroEventExtractionBatches:number};recentFailures:{attemptCount:number;errorCode:\"input_authority_unavailable\"|\"input_evidence_changed\"|\"input_too_large\"|\"invalid_output\"|\"lease_lost\"|\"persistence\"|\"provider\"|\"provider_outcome_unknown\"|\"timeout\"|\"unknown\";modelId?:string;occurredAt:string;stage:\"compaction\"|\"extraction\"}[];retiredOwnerWindows?:number;staleAuthorizedSourceRooms?:number;unresolvedProviderOutcomes?:number;window:{since:string;until:string}}",
       "response.body:{error:string}",
     ],
     arbitraryPayloads: [],
@@ -102,6 +102,8 @@ export function reviewedManualRecoveryDtoReplacements(
   ];
 }
 
+const JOURNAL_ISOLATION_TABLE = "public.room_journal_event_isolations";
+const JOURNAL_ISOLATION_FIELDS = ["event_id", "room_id", "reason", "observed_at"] as const;
 const JOURNAL_RETIREMENT_TABLE = "public.room_journal_owner_retirements";
 const JOURNAL_RETIREMENT_FIELDS = ["batch_id", "room_id", "rebuild_generation", "from_message_id_exclusive",
   "through_message_id_inclusive", "source_ids", "owner_id", "disabled_at", "source_commitment", "preview_commitment",
@@ -204,9 +206,14 @@ const SYNTHETIC_INTEGRATION_DATABASE_WRITERS = [
   "packages/reflection-bridge/scripts/run-postgres-integration.ts#ensureIntegrationActors:raw_sql:insert:public.actors:2",
   "packages/reflection-bridge/scripts/run-postgres-integration.ts#ensureIntegrationActors:raw_sql:insert:public.agents:1",
   "packages/reflection-bridge/scripts/run-postgres-integration.ts#ensureIntegrationActors:raw_sql:insert:public.users:1",
+  "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:insert:public.users:2",
+  "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:update:public.users:1",
+  "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:update:public.users:2",
 ] as const;
 
 const SYNTHETIC_INTEGRATION_METADATA_ALLOWLIST = new Map<string, readonly string[]>([
+  [SYNTHETIC_INTEGRATION_DATABASE_WRITERS[27], ["disabled_at"]],
+  [SYNTHETIC_INTEGRATION_DATABASE_WRITERS[28], ["disabled_at"]],
   [SYNTHETIC_INTEGRATION_DATABASE_WRITERS[3], ["user_id", "admitted"]],
   [SYNTHETIC_INTEGRATION_DATABASE_WRITERS[11], [
     "mode", "shadow_behavior", "shadow_encryption_started_at", "revision",
@@ -352,6 +359,15 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
     includeTable: true,
   }),
   ...metadataEntries({
+    id: "journal-event-isolation", table: JOURNAL_ISOLATION_TABLE, fields: JOURNAL_ISOLATION_FIELDS, includeTable: true,
+    owner: "packages/reflection-bridge",
+    readers: ["packages/reflection-bridge/src/server/postgres-journal-isolation.ts", "packages/db/src/queries/stenographer-status.ts"],
+    writers: ["packages/reflection-bridge/src/server/postgres-journal-isolation.ts"],
+    retention: "Verification clears a recovered event's marker. Deleting the Room or event also removes its marker.",
+    tests: ["packages/runtime/tests/integration/m230-journal-rebuild.integration.test.ts", "packages/db/tests/integration/bolter-migration-privileges.integration.test.ts"],
+    reason: "The Room and event UUIDs identify the damaged history. A closed reason distinguishes a failed record check from a failed predecessor check, and a timestamp records the observation.",
+  }),
+  ...metadataEntries({
     id: "journal-owner-retirement", table: JOURNAL_RETIREMENT_TABLE, fields: JOURNAL_RETIREMENT_FIELDS, includeTable: true,
     owner: "packages/server",
     readers: ["packages/server/src/lib/disabled-owner-journal-retirement.ts", "packages/db/src/queries/stenographer-disabled-source-authority.ts", "packages/db/src/queries/stenographer-status.ts"],
@@ -368,6 +384,20 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
     tests: ["packages/server/tests/integration/disabled-owner-review-retirement.integration.test.ts", "packages/db/tests/integration/memory-review-status.integration.test.ts"],
     reason: "Operator and review coordinates, exact retired message IDs for replay prevention, disablement and authorization times, policy version, and SHA-256 commitments to source metadata and preview membership. Digests reveal equality.",
   }),
+  {
+    id: "db.manual-memory-recovery.narrowed-organizer-question",
+    surface: "db",
+    locator: `${REFLECTION_TABLE}.narrowed_organizer_question`,
+    owner: "packages/reflection-bridge",
+    readers: ["packages/reflection-bridge/src/server/postgres-semantic-work-store.ts", "packages/reflection/src/sleep/durable-executor.ts"],
+    writers: ["packages/reflection-bridge/src/server/postgres-semantic-work-store.ts", "packages/db/src/migrations/0425_narrowed_organizer_question.sql"],
+    migrationState: "not_applicable",
+    retention: "Cleared when the generation changes or the owning semantic work is deleted.",
+    testEvidence: ["packages/runtime/tests/integration/reflection-semantic-worker-liveness.integration.test.ts", "packages/reflection/tests/unit/durable-hierarchy-sleep.test.ts", SECURITY_TEST],
+    classification: "bounded_metadata",
+    metadataAllowlist: ["generation", "omitted", "question"],
+    plaintextReason: "A retry compares its work generation and keyed equality commitments to the omitted candidate and retained organizer question. Matching commitments reveal equality within that Record generation.",
+  },
   ...metadataEntries({
     id: "proof-wait", table: REFLECTION_TABLE, fields: PROOF_WAIT_FIELDS, includeTable: false, owner: "packages/reflection-bridge",
     readers: ["packages/reflection-bridge/src/server/postgres-semantic-work-store.ts"],
@@ -637,6 +667,9 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
 ];
 
 export const MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS = [
+  `${REFLECTION_TABLE}.narrowed_organizer_question`,
+  JOURNAL_ISOLATION_TABLE,
+  ...JOURNAL_ISOLATION_FIELDS.map(field => `${JOURNAL_ISOLATION_TABLE}.${field}`),
   JOURNAL_RETIREMENT_TABLE,
   ...JOURNAL_RETIREMENT_FIELDS.map(field => `${JOURNAL_RETIREMENT_TABLE}.${field}`),
   RETIREMENT_TABLE,

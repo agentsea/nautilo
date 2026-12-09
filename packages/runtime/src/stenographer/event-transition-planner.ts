@@ -82,6 +82,8 @@ function existingGraphIsAcyclic(events: readonly EffectiveRoomEvent[]): boolean 
 export function planEventTransitions(input: {
   roomId: string;
   events: readonly EffectiveRoomEvent[];
+  /** Includes sequence slots reserved by isolated records. */
+  maximumSequence?: number;
   operations: readonly StenographerOperation[];
 }): EventTransitionPlanResult {
   const roomEvents = input.events.filter((event) => event.roomId === input.roomId);
@@ -120,7 +122,7 @@ export function planEventTransitions(input: {
   const inserts: PlannedEventInsert[] = [];
   const foldedBatchLocalOrdinals: number[] = [];
   let sequence =
-    roomEvents.reduce((max, event) => Math.max(max, event.sequence), 0) + 1;
+    roomEvents.reduce((max, event) => Math.max(max, event.sequence), input.maximumSequence ?? 0) + 1;
 
   for (const [batchLocalOrdinal, operation] of input.operations.entries()) {
     if (operation.op === "append") {

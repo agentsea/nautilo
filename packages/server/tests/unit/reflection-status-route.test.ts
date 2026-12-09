@@ -173,6 +173,28 @@ describe("GET /api/admin/reflection-status", () => {
     } finally { await server.close(); }
   });
 
+  test("only returns disabled-owner counts to clients that requested them", async () => {
+    const server = Fastify();
+    server.decorateRequest("sessionUserId", null);
+    server.addHook("preHandler", async request => { request.sessionUserId = "owner"; });
+    reflectionStatusRoutes(server, {
+      hasCapability: async () => true,
+      queryStatus: async () => {
+        const status = fixture();
+        return { ...status, current: { ...status.current, disabledOwnerHolds: 2 },
+          projections: { ...status.projections, pendingDisabledOwner: 1 } };
+      },
+    });
+    try {
+      const legacy = await server.inject({ method: "GET", url: "/api/admin/reflection-status?recovery=1" });
+      expect(legacy.statusCode).toBe(200);
+      expect(legacy.json()).not.toHaveProperty("current.disabledOwnerHolds");
+      expect(legacy.json()).not.toHaveProperty("projections.pendingDisabledOwner");
+      const current = await server.inject({ method: "GET", url: "/api/admin/reflection-status?recovery=1&ownerHolds=1" });
+      expect(current.json()).toMatchObject({ current: { disabledOwnerHolds: 2 }, projections: { pendingDisabledOwner: 1 } });
+    } finally { await server.close(); }
+  });
+
   test("negotiates assessment reasons independently and isolates diagnostic errors", async () => {
     const reasons = { disabledSourceOwner: 2, incompleteSourceExposure: 1, requiresOrganizer: 0, limited: false };
     let fail = false;

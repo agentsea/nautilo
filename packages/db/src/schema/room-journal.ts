@@ -743,6 +743,23 @@ export const roomJournalRecordRebuildRetirements = pgTable(
   ],
 ).enableRLS();
 
+/** Current, content-free repair observations. Rebuilding or deleting the event removes its observation. */
+export const roomJournalEventIsolations = pgTable(
+  "room_journal_event_isolations",
+  {
+    eventId: uuid("event_id").primaryKey().references(() => roomEvents.id, { onDelete: "cascade" }),
+    roomId: uuid("room_id").notNull().references(() => rooms.id, { onDelete: "cascade" }),
+    reason: text("reason", { enum: ["invalid_record", "unverified_predecessor"] }).notNull(),
+    observedAt: timestamp("observed_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  table => [
+    index("idx_room_journal_event_isolations_room").on(table.roomId),
+    check("room_journal_event_isolations_reason",
+      sql`${table.reason} IN ('invalid_record', 'unverified_predecessor')`),
+    productPolicy("room_journal_event_isolations"),
+  ],
+).enableRLS();
+
 /** Cumulative, bounded prompt projection over the older effective journal. */
 export const roomEventRollups = pgTable(
   "room_event_rollups",

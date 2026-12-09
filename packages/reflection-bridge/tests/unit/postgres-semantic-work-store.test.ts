@@ -1714,9 +1714,7 @@ describe("PostgreSQL semantic work leases", () => {
     for (let poll = 0; poll < 6; poll++) await store.claimNext();
     const claims = value.queries.filter(query => query.statement.includes("WITH candidate AS"));
     expect(claims.map(query => query.parameters?.[7])).toEqual([false, false, true, false, false, true]);
-    expect(normalizedSql(claims[2]!.statement)).toContain(
-      "proof.kind = 'state' and proof.cell_key = 'manifest' and proof.proof_target_key is not null and ( proof.proof_owner_until > $1",
-    );
+    expect(claims.map(query => query.parameters?.[8])).toEqual([true, false, false, true, false, false]);
   });
 
   test("admits protected organization only when explicitly requested", async () => {

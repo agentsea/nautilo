@@ -7,6 +7,8 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Stenographer can publish healthy Journal updates when an unrelated historical event is damaged. Administrators can see how many events were isolated. Reflection parks work that requires a disabled account and rechecks access before resuming.
+
 - Update the vendored OpenMLS WASM to use patched JSON parsing and replace a yanked Rust dependency.
 
 - Update the server’s process-spawning dependency to the patched 7.1.2 release.

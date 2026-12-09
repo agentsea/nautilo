@@ -19,7 +19,6 @@ import { __resetSharedDirectCryptoDbForTests, getSharedDirectCryptoDb } from "..
 import { BACKGROUND_AUTHORIZATION_COLLECTION_LIMITS } from "../../src/schema/crypto-storage";
 import { buildFullLegacyRoleRepairSql } from "../../src/utils/legacy-role-repair";
 import { buildAgentRoleGrantsSql } from "../../src/utils/agent-role-grants";
-import { migrateWithMigrationPrivilegeCompat } from "../../src/utils/migration-privilege-compat";
 
 const image = "pgvector/pgvector@sha256:494dff7e67e7bc2c826b94c331364978d145ebb86fd338154138b084223b7f67";
 const owner = crypto.randomUUID();
@@ -130,17 +129,13 @@ describe.skipIf(process.env["NAUTILO_TEST_BOLTER_MIGRATIONS"] !== "1")("packaged
     const original = readFileSync(new URL("0341_bent_dust.sql", directory), "utf8");
     expect(sql(`SET ROLE nautilo; ${original}`, false)).toContain("permission denied for table bolter_connections");
     expect(sql("SELECT to_regclass('public.bolter_connections') IS NULL")).toBe("t");
-    const client = postgres(`postgres://nautilo@127.0.0.1:${port}/nautilo`, {
-      max: 1,
-      onnotice: () => {},
+    const restore = Bun.spawnSync(["bun", "scripts/migrate-restore.ts"], {
+      cwd: fileURLToPath(new URL("../../", import.meta.url)),
+      env: { ...process.env, DB_DIRECT_CONNECTION: `postgres://nautilo@127.0.0.1:${port}/nautilo` },
+      stdout: "pipe",
+      stderr: "pipe",
     });
-    try {
-      await migrateWithMigrationPrivilegeCompat(drizzle(client), {
-        migrationsFolder: fileURLToPath(directory),
-      });
-    } finally {
-      await client.end();
-    }
+    if (restore.exitCode !== 0) throw new Error(restore.stderr.toString());
     sql(`SET ROLE nautilo; ${buildAgentRoleGrantsSql()}`);
     const canonical = readMigrationFiles({ migrationsFolder: fileURLToPath(directory) });
     const expectedLedger = canonical
@@ -150,6 +145,13 @@ describe.skipIf(process.env["NAUTILO_TEST_BOLTER_MIGRATIONS"] !== "1")("packaged
     expect(sql("SELECT hash, created_at FROM drizzle.__drizzle_migrations ORDER BY hash, created_at"))
       .toBe(expectedLedger);
     expect(sql("SELECT rolsuper, rolcreaterole FROM pg_roles WHERE rolname = 'nautilo'")).toBe("f|f");
+    expect(sql("SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = 'public.room_journal_event_isolations'::regclass")).toBe("t|t");
+    for (const privilege of ["SELECT", "INSERT", "UPDATE", "DELETE"]) {
+      expect(sql(`SELECT has_table_privilege('nautilo', 'public.room_journal_event_isolations', '${privilege}'),
+        has_table_privilege('nautilo_agent', 'public.room_journal_event_isolations', '${privilege}'),
+        has_table_privilege('nautilo_crypto', 'public.room_journal_event_isolations', '${privilege}'),
+        has_table_privilege('nautilo_feed_reader', 'public.room_journal_event_isolations', '${privilege}')`)).toBe("t|f|f|f");
+    }
     for (const table of ["bolter_connections", "bolter_room_bindings", "bolter_inbox_receipts", "bolter_outbox", "bolter_explicit_shares"]) {
       expect(sql(`SELECT has_table_privilege('nautilo', 'public.${table}', 'TRIGGER'), has_table_privilege('nautilo_agent', 'public.${table}', 'TRIGGER'), has_table_privilege('nautilo_crypto', 'public.${table}', 'TRIGGER')`)).toBe("f|f|f");
       expect(sql(`SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = 'public.${table}'::regclass`)).toBe("t|t");
@@ -277,6 +279,14 @@ describe.skipIf(process.env["NAUTILO_TEST_BOLTER_MIGRATIONS"] !== "1")("packaged
       if (previousUrl === undefined) delete process.env["DB_CRYPTO_CONNECTION_STRING"];
       else process.env["DB_CRYPTO_CONNECTION_STRING"] = previousUrl;
     }
+  });
+
+  test("restores the exact Journal marker ACL after full role repair", () => {
+    sql(buildFullLegacyRoleRepairSql());
+    expect(sql(`SELECT grantee::regrole::text, string_agg(privilege_type, ',' ORDER BY privilege_type)
+      FROM pg_class c, aclexplode(c.relacl) acl
+      WHERE c.oid = 'public.room_journal_event_isolations'::regclass
+      GROUP BY grantee ORDER BY grantee`)).toBe("nautilo|DELETE,INSERT,SELECT,UPDATE");
   });
 
 });

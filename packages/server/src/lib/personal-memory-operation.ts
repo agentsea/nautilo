@@ -19,6 +19,7 @@ export interface OpenMemoryOperationInput {
   readonly commitmentKey: Uint8Array;
   /** A replacement compaction must qualify for service funding on every recheck. */
   readonly requireCurrentServicePayer?: boolean;
+  readonly requireCompleteEvidence?: boolean;
   /** Reflection batches retain one accepted payer/model across proven claim subsets. */
   readonly bindingScope?: "exact_operation" | "claim_family";
   /** CAS owner normally returns its binding; explicit manual service recovery may request a trusted rebind. */
@@ -82,6 +83,7 @@ export function ordinaryHistoricalMemoryEvidenceReaders(
 export async function memoryOperationBatchCompatibilityKey(input: Readonly<{
   role: MemoryCapabilityRole;
   origin: string;
+  requireCompleteEvidence?: boolean;
   dependencies: readonly DurableModelExposureDependency[] | undefined;
   ports: PersonalMemoryEvidencePort;
   readHistoricalOrganizerPredecessor?: PersonalMemoryEvidencePort["readRecord"];
@@ -98,6 +100,7 @@ export async function memoryOperationBatchCompatibilityKey(input: Readonly<{
     dependencies: input.dependencies,
     ports: input.ports,
     budget: input.budget,
+    ...(input.requireCompleteEvidence && { requireCompleteEvidence: true }),
     ...(input.readHistoricalOrganizerPredecessor === undefined ? {} : {
       readHistoricalOrganizerPredecessor:
         input.readHistoricalOrganizerPredecessor,
@@ -136,6 +139,23 @@ export async function memoryOperationBatchCompatibilityKey(input: Readonly<{
   ])).digest("base64url")}`;
 }
 
+/** Reauthorize a saved singleton answer without selecting a model or opening a funding session. */
+export async function assertSavedOrganizerExposure(input: Pick<OpenMemoryOperationInput,
+  "commitmentKey" | "operationKey" | "budget" | "ports" | keyof HistoricalMemoryEvidenceReaders
+> & Readonly<{
+  binding: MemoryOperationBinding;
+  dependencies: readonly DurableModelExposureDependency[];
+}>): Promise<void> {
+  if (input.binding.role !== "memoryReflection" || input.binding.inputCommitment !==
+    personalMemoryOperationInputCommitment({...input, role: "memoryReflection"})) {
+    throw new MemoryOperationInputCommitmentChangedError();
+  }
+  const current = await classifyPersonalMemoryEvidence({...input, requireCompleteEvidence: true});
+  if (input.binding.kind === "human") {
+    assertSamePersonalMemoryEvidence({kind: "human", humanUserId: input.binding.humanUserId}, current);
+  }
+}
+
 /** Personal eligibility is proved from actual inputs, never a Room owner. */
 export async function openMemoryOperation(input: OpenMemoryOperationInput): Promise<AdmittedMemoryOperation> {
   if (input.commitmentKey.byteLength < 32) throw new TypeError("Memory commitment key is unavailable");
@@ -146,6 +166,7 @@ export async function openMemoryOperation(input: OpenMemoryOperationInput): Prom
       dependencies: current,
       ports: input.ports,
       budget: input.budget,
+      ...(input.requireCompleteEvidence && { requireCompleteEvidence: true }),
       ...(input.readHistoricalOrganizerPredecessor === undefined ? {} : {
         readHistoricalOrganizerPredecessor:
           input.readHistoricalOrganizerPredecessor,
@@ -238,6 +259,9 @@ export async function openMemoryOperation(input: OpenMemoryOperationInput): Prom
     ...(admitted === undefined ? {} : { fundingSession: admitted.fundingSession }),
     assertCurrent,
     async assertExposure(exposure) {
+      if (input.requireCompleteEvidence && commitment(exposure) !== inputCommitment) {
+        throw new MemoryOperationInputCommitmentChangedError();
+      }
       await assertCurrent();
       if (input.requireCurrentServicePayer || reboundServiceOperation || binding.kind === "human") {
         assertSamePersonalMemoryEvidence(initial, await classify(exposure));

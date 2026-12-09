@@ -16,7 +16,7 @@ export type CanonicalRecordSourceReadResult =
       kind: "memory" | "message" | "observation";
     }>
   | Readonly<{ status: "changed" }>
-  | Readonly<{ status: "unavailable"; reason?: "outside_binding" }>;
+  | Readonly<{ status: "unavailable"; reason?: "outside_binding" | "source_owner_disabled" }>;
 
 /** Selected-mode exact source owner; implementations must never fallback. */
 export interface CanonicalRecordSourceReadPort {

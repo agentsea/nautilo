@@ -300,6 +300,19 @@ describe("MemoryRecoveryCard", () => {
     expect(summary.detail).not.toContain("one fresh model attempt");
   });
 
+  test("shows disabled-owner holds as waiting while independent Reflection work can catch up", () => {
+    const base = reflectionFixture();
+    const held = {
+      ...base,
+      current: { ...base.current, totalRecords: 2, backlog: 2, checkpointed: 2, disabledOwnerHolds: 2 },
+      projections: { ...base.projections, availableRecords: 2, pending: 1, pendingDisabledOwner: 1 },
+    };
+    expect(summarizeReflection(held)).toMatchObject({ state: "waiting", detail: expect.stringContaining("disabled accounts") });
+    expect(summarizeReflection({ ...held, current: { ...held.current, due: 1, checkpointed: 1 } }).state).toBe("waiting");
+    expect(summarizeReflection({ ...held, current: { ...held.current, due: 1 } }).state).toBe("catching_up");
+    expect(summarizeReflection({ ...held, projections: { ...held.projections, pending: 2 } }).state).toBe("catching_up");
+  });
+
   test("a poll cooldown preserves healthy status only for fully indexed, settled Reflection records", () => {
     const empty = reflectionFixture();
     const settled = { ...empty, current: { ...empty.current, totalRecords: 15, complete: 15 },
@@ -832,6 +845,16 @@ describe("MemoryRecoveryCard", () => {
     await waitFor(() => expect(view.getByText(
       `13 queued · 1 processing · ${(1048).toLocaleString()} at a saved checkpoint · 9 deferred · 3 quarantined · 0 completed in 24h`,
     )).toBeTruthy());
+  });
+
+  test("counts disabled-owner holds once across the due and checkpointed queues", async () => {
+    const status = reflectionFixture();
+    getReflection.mockImplementation(async () => ({
+      ...status,
+      current: { ...status.current, due: 2, claimed: 1, checkpointed: 7, disabledOwnerHolds: 3 },
+    }));
+    const view = show();
+    await waitFor(() => expect(view.getByText(/6 queued or checkpointed · 1 processing · 3 waiting for disabled accounts/)).toBeTruthy());
   });
 
   test("retains the canonical Reflection hold count when its detailed evidence is unavailable", async () => {

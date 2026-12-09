@@ -3,9 +3,10 @@
 // and OfficeCLI scratch payloads remain explicit release-blocking alarm debt
 // in the review manifest.
 // Enrollment resume and optional Reflection diagnostics emit fixed-string warnings.
+// Journal extraction logs the Room UUID and unreadable-event count. The two offline migration finalizers write fixed SQL.
 export const SOURCE_ALARM_BASELINE = {
-  "count": 3373,
-  "sha256": "ea314f46bb5a1efed4324f368e7c659e0c32b05f53cae08b683301fc92962bd9"
+  "count": 3376,
+  "sha256": "ccac16159bbb5372e46f1fb83fecc16ce544879be183caff161e9d2ad1dbfe0c"
 } as const;
 
 // The complete immutable migration tree includes the reviewed protected-Task
@@ -28,11 +29,12 @@ export const SOURCE_ALARM_BASELINE = {
 // Reflection adds a fresh-assessment ledger, checkpoint ownership and wake indexes.
 // Migrations 0412–0413 add an immutable disabled-owner retirement audit and account transition fence.
 // Migrations 0417–0421 preserve retired source exclusions during worker upgrades and full-instance restore.
+// Migrations 0422–0425 add the disabled-owner wait, Journal repair markers and access policy, and a generation-scoped organizer commitment.
 export const MIGRATION_TREE_BASELINE = {
-  "migrations": 422,
-  "snapshots": 393,
-  "tip": 421,
-  "sha256": "d92c79796f7ab9fb675b705e8d3c3a64db3eb309eeed12b85c3c70249c40b494"
+  "migrations": 426,
+  "snapshots": 397,
+  "tip": 425,
+  "sha256": "32b650d9adef988c2b8cfca18229b11886a8488c2ead5367f2bbac742f7e59e3"
 } as const;
 
 /**
@@ -114,13 +116,16 @@ export const MIGRATION_TREE_BASELINE = {
 // proven author deletions using two guarded turn updates. Stenographer renews
 // its active provider lease under the matching Room token.
 // Settled sunset closures claim and complete existing work without touching content or billing.
+// Journal verification adds a marker upsert and deletion. Reflection pins the narrowed question with the existing model-binding update.
+// The disposable cold-proof fixture creates and toggles a synthetic source owner.
+// Compaction completion clears work state through a lease-scoped typed update.
 export const DATABASE_WRITER_BASELINE = {
-  "count": 1801,
-  "insert": 560,
-  "update": 1019,
-  "delete": 203,
+  "count": 1806,
+  "insert": 562,
+  "update": 1021,
+  "delete": 204,
   "unresolved": 19,
-  "sha256": "a084ede9d8b3bfdf51480e6d06e543780aeeb68fb575d84fb5ee547a5b6c3b80"
+  "sha256": "c5a4968783545cdc500a96d60e88b3203dac9244a2f2e8089fc7d9d53739fec4"
 } as const;
 
 /**

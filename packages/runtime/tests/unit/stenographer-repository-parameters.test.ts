@@ -5,6 +5,7 @@ import {
   roomEventRollups,
   roomEvents,
   roomJournalBatches,
+  roomJournalState,
   type SQL,
 } from "@nautilo/db";
 import {
@@ -118,6 +119,18 @@ function resultBuilder(
 
 function scriptedSelect(results: unknown[][]) {
   return () => resultBuilder(() => results.shift() ?? []);
+}
+
+// PostgreSQL returns one aggregate row even for an empty room, then keyset pages.
+function journalHistoryResponses<Row extends { sequence: number }>(
+  events: readonly Row[],
+  upperSequence = events.at(-1)?.sequence ?? 0,
+): unknown[][] {
+  const responses: unknown[][] = [[{ high_water: upperSequence }]];
+  for (let offset = 0; offset < events.length; offset += 32) {
+    responses.push(events.slice(offset, offset + 32));
+  }
+  return responses;
 }
 
 function parameterValues(query: SQL): unknown[] {
@@ -266,7 +279,7 @@ describe("stenographer postgres-js parameters", () => {
         hasAgent: true,
       }],
       [],
-      eventRows,
+      ...journalHistoryResponses(eventRows),
       [{
         id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
         roomId,
@@ -285,6 +298,7 @@ describe("stenographer postgres-js parameters", () => {
     const tx = {
       execute: async () => [],
       select: selects,
+      update: () => resultBuilder(() => []),
       insert: () => resultBuilder(
         () => [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }],
         (values) => inserted.push(values as Record<string, unknown>),
@@ -360,6 +374,8 @@ describe("stenographer postgres-js parameters", () => {
     } as unknown as CompactionClaim;
     const inserted: Record<string, unknown>[] = [];
     const updated: Record<string, unknown>[] = [];
+    const stateUpdates: Record<string, unknown>[] = [];
+    const statePredicates: SQL[] = [];
     const executed: SQL[] = [];
     const selectResponses = [
       [{
@@ -403,8 +419,13 @@ describe("stenographer postgres-js parameters", () => {
           inserted.push(values as Record<string, unknown>);
         },
       ),
-      update: () => ({
+      update: (table: unknown) => ({
         set: (values: Record<string, unknown>) => {
+          if (table === roomJournalState) {
+            stateUpdates.push(values);
+            return { where: (predicate: SQL) => { statePredicates.push(predicate); } };
+          }
+          expect(table).toBe(roomEventRollups);
           updated.push({
             ...values,
             ordinaryOutputFingerprint:
@@ -434,14 +455,19 @@ describe("stenographer postgres-js parameters", () => {
       content: "Losing attempted rollup.",
       modelId: "attempted:model",
     });
-    expect(selectBuilds).toBe(4);
-    expect(executed).toHaveLength(2);
+    expect(selectBuilds).toBe(5);
+    expect(executed).toHaveLength(1);
     expect(queryText(executed[0]!)).toContain("SELECT id FROM rooms");
-    expect(queryText(executed[1]!)).toContain("WITH remaining");
-    expect(queryText(executed[1]!))
-      .toContain("compaction_accepted_model_binding = NULL");
-    expect(queryText(executed[1]!))
-      .toContain("compaction_accepted_plan = NULL");
+    expect(stateUpdates).toHaveLength(1);
+    expect(stateUpdates[0]).toMatchObject({
+      compactionAcceptedModelBinding: null,
+      compactionAcceptedPlan: null,
+      compactionLeaseToken: null,
+      lastCompactionCompletedAt: NOW,
+    });
+    expect(statePredicates).toHaveLength(1);
+    expect(new PgDialect().sqlToQuery(statePredicates[0]!).params)
+      .toEqual([roomId, claim.leaseToken]);
     if (!insertedByTransaction) {
       expect(updated).toEqual([]);
       return;
@@ -678,7 +704,7 @@ describe("stenographer postgres-js parameters", () => {
         return executeResponses.shift() ?? [];
       },
       selectDistinct: () => resultBuilder(() => []),
-      select: scriptedSelect([[], [], [
+      select: scriptedSelect([[], ...journalHistoryResponses([]), [
         {
           id: "88888888-8888-4888-8888-888888888888",
           attemptOutcome: "succeeded",
@@ -820,7 +846,7 @@ describe("stenographer postgres-js parameters", () => {
           authorizedInputDigest: null,
           authorizedAt: NOW,
         }],
-        [], [], // selected Journal context
+        [], ...journalHistoryResponses([]), // selected Journal context
         [], // no receipt newer than the recovery observation
         [{ binding: accepted }],
         [],
@@ -946,7 +972,7 @@ describe("stenographer postgres-js parameters", () => {
       }],
       select: scriptedSelect([
         [],
-        eventRows.slice(0, 52),
+        ...journalHistoryResponses(eventRows.slice(0, 52), 53),
         [{
         id: "attempt-1",
         attemptOutcome: "succeeded",
@@ -1025,7 +1051,7 @@ describe("stenographer postgres-js parameters", () => {
         compaction_accepted_model_binding: { version: 1 },
         compaction_accepted_plan: acceptedPlan,
       }],
-      select: scriptedSelect([[], eventRows, eventRows, [{
+      select: scriptedSelect([[], ...journalHistoryResponses(eventRows), eventRows, [{
         id: "attempt-1",
         attemptOutcome: "succeeded",
         failureCode: null,
@@ -1105,7 +1131,11 @@ describe("stenographer postgres-js parameters", () => {
     if (missing === "prior context") executeResponses.push([{ ...validSource, content: null }]);
     const tx = {
       execute: async () => executeResponses.shift() ?? [],
-      select: scriptedSelect([[], missing === "active event" ? [{ sequence: 1, statement: null }] : []]),
+      select: scriptedSelect([[], ...journalHistoryResponses(missing === "active event" ? [{
+        id: "77777777-7777-4777-8777-777777777777", room_id: roomId,
+        sequence: 1, kind: "fact", projection_kind: "legacy", statement: null,
+        status: "active", supersedes_event_id: null, resolves_event_id: null,
+      }] : [])]),
       selectDistinct: () => resultBuilder(() => []),
       insert: () => {
         writes.push({ kind: "insert" });
@@ -1158,6 +1188,7 @@ describe("stenographer postgres-js parameters", () => {
     }));
     let executes = 0;
     const tx = {
+      transaction<T>(read: (executor: object) => Promise<T>): Promise<T> { return read(this); },
       execute: async () =>
         ++executes === 1
           ? []
@@ -1187,7 +1218,7 @@ describe("stenographer postgres-js parameters", () => {
         [],
         metadataRows,
         metadataRows.slice(-50).reverse(),
-        eventRows,
+        ...journalHistoryResponses(eventRows),
       ]),
     };
     const db = {
@@ -1234,13 +1265,15 @@ describe("stenographer postgres-js parameters", () => {
       [],
       metadataRows,
       metadataRows.slice(-50).reverse(),
-      eventRows,
+      ...journalHistoryResponses(eventRows),
       [],
     ];
     const selectedFields: string[][] = [];
     const limits: unknown[] = [];
+    const historyPredicates: SQL[] = [];
     let executes = 0;
     const tx = {
+      transaction<T>(read: (executor: object) => Promise<T>): Promise<T> { return read(this); },
       execute: async () =>
         ++executes === 1
           ? []
@@ -1273,6 +1306,9 @@ describe("stenographer postgres-js parameters", () => {
           undefined,
           (property, value) => {
             if (property === "limit") limits.push(value);
+            if (property === "where" && fields["plaintext_payload_bytes"]) {
+              historyPredicates.push(value as SQL);
+            }
           },
         );
       },
@@ -1289,7 +1325,7 @@ describe("stenographer postgres-js parameters", () => {
     expect(claim?.plan.protectedTail).toHaveLength(50);
     expect(
       selectedFields.filter((fields) => fields.includes("statement")),
-    ).toHaveLength(1);
+    ).toHaveLength(7);
     expect(
       selectedFields.filter((fields) =>
         fields.includes("statement_code_points"),
@@ -1297,7 +1333,15 @@ describe("stenographer postgres-js parameters", () => {
     ).toHaveLength(2);
     expect(limits).toContain(100_001);
     expect(limits).toContain(50);
-    expect(limits).toContain(200);
+    expect(limits.filter(limit => limit === 32)).toHaveLength(7);
+    expect(historyPredicates).toHaveLength(7);
+    const dialect = new PgDialect();
+    const ids = eventRows.map(row => row.id);
+    for (const [page, predicate] of historyPredicates.entries()) {
+      const compiled = dialect.sqlToQuery(predicate);
+      expect(compiled.sql).toContain("with recursive lineage");
+      expect(compiled.params).toEqual([roomId, roomId, 0, 200, ...ids, roomId, page * 32, 200]);
+    }
   });
 
   test("plans the live window from metadata before opening selected bodies", async () => {
@@ -1359,7 +1403,7 @@ describe("stenographer postgres-js parameters", () => {
         return executeResponses.shift() ?? [];
       },
       selectDistinct: () => resultBuilder(() => []),
-      select: scriptedSelect([[], []]),
+      select: scriptedSelect([[], ...journalHistoryResponses([])]),
       insert: () => resultBuilder(() => [{ id: batchId, attempt_count: 1 }]),
       update: () => ({ set: () => ({ where: async () => [] }) }),
     };
@@ -1476,7 +1520,7 @@ describe("stenographer postgres-js parameters", () => {
         resultBuilder(() =>
           scenario === "prior duplicate" ? [{ fingerprint: "seen" }] : [],
         ),
-      select: scriptedSelect([[], []]),
+      select: scriptedSelect([[], ...journalHistoryResponses([])]),
       insert: () => resultBuilder(() => [{ id: batchId, attempt_count: 1 }]),
       update: () => ({ set: () => ({ where: async () => [] }) }),
     };
@@ -1565,7 +1609,7 @@ describe("stenographer postgres-js parameters", () => {
     const tx = {
       execute: async () => executeResponses.shift() ?? [],
       selectDistinct: () => resultBuilder(() => []),
-      select: scriptedSelect([[], []]),
+      select: scriptedSelect([[], ...journalHistoryResponses([])]),
       insert: () => resultBuilder(() => [{ id: batchId, attempt_count: 2 }]),
       update: () => ({ set: () => ({ where: async () => [] }) }),
     };
@@ -1651,7 +1695,7 @@ describe("stenographer postgres-js parameters", () => {
     const tx = {
       execute: async () => executeResponses.shift() ?? [],
       selectDistinct: () => resultBuilder(() => []),
-      select: scriptedSelect([[], []]),
+      select: scriptedSelect([[], ...journalHistoryResponses([])]),
       insert: () => resultBuilder(() => [{ id: batchId, attempt_count: 1 }]),
       update: () => ({ set: () => ({ where: async () => [] }) }),
     };
@@ -1918,7 +1962,7 @@ describe("stenographer postgres-js parameters", () => {
         excluded_from_evidence: false,
       }],
     ];
-    const selectResponses: unknown[][] = [[], [], []];
+    const selectResponses: unknown[][] = [[], ...journalHistoryResponses([]), []];
     const insertedValues: unknown[] = [];
     const tx = {
       execute: async (query: SQL) => {

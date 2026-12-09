@@ -14,8 +14,11 @@ const locators = REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS.map(
 );
 
 describe("reviewed Memory recovery source alarms", () => {
-  test("closes only the eight bounded recovery warnings", async () => {
+  test("closes the reviewed recovery diagnostics and offline migration writes", async () => {
     expect(locators).toEqual([
+      "packages/db/scripts/finalize-journal-isolation-access.ts#filesystem_write:ff2763bae2791e66:1",
+      "packages/db/scripts/finalize-narrowed-organizer-question.ts#filesystem_write:81e26de15ec35440:1",
+      "packages/runtime/src/stenographer/repository.ts#log_emitter:dd9ce09822966263:1",
       "packages/server/src/app.ts#log_emitter:792992874340ea2f:1",
       "packages/server/src/app.ts#log_emitter:4653f2598ab1da64:1",
       "packages/server/src/app.ts#log_emitter:4653f2598ab1da64:2",
@@ -25,16 +28,19 @@ describe("reviewed Memory recovery source alarms", () => {
       "packages/server/src/routes/reflection-status.ts#log_emitter:a90c23f4818770fe:3",
       "packages/server/src/routes/reflection-status.ts#log_emitter:a90c23f4818770fe:4",
     ]);
-    expect(new Set(locators).size).toBe(8);
+    expect(new Set(locators).size).toBe(11);
 
     const scan = await scanSourceAlarms({
       repoRoot,
-      scanRoots: ["packages/server/src"],
+      scanRoots: ["packages/db/scripts", "packages/runtime/src/stenographer", "packages/server/src"],
     });
     expect(scan.errors).toEqual([]);
     const owned = scan.alarms.filter((alarm) => locators.includes(alarm.locator));
     expect(owned.map((alarm) => alarm.locator)).toEqual(locators);
     expect(owned.map((alarm) => alarm.evidence)).toEqual([
+      "writeFileSync(",
+      "writeFileSync(",
+      "warn(",
       "log.warn(",
       "log.warn(",
       "log.warn(",
@@ -49,7 +55,7 @@ describe("reviewed Memory recovery source alarms", () => {
       REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS,
     )).toMatchObject({
       errors: [],
-      counts: { declaration: 0, baselineDebt: 0, reviewedExclusion: 8, unmapped: 0 },
+      counts: { declaration: 0, baselineDebt: 0, reviewedExclusion: 11, unmapped: 0 },
     });
 
     for (const review of REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS) {
@@ -60,6 +66,11 @@ describe("reviewed Memory recovery source alarms", () => {
   });
 
   test("anchors the complete emitted shapes without caught errors", async () => {
+    const repository = await Bun.file(resolve(repoRoot, "packages/runtime/src/stenographer/repository.ts")).text();
+    expect(repository).toMatch(/warn\("\[stenographer\] isolated unreadable Journal history from extraction context", \{\s*roomId, unavailableEvents: history.unavailableIds.size,\s*\}\);/);
+    const finalizer = await Bun.file(resolve(repoRoot, "packages/db/scripts/finalize-journal-isolation-access.ts")).text();
+    expect(finalizer).toContain('source.trim() !== "-- Custom SQL migration file, put your code below! --"');
+    expect(finalizer).toContain("if (result !== source) writeFileSync(path, result)");
     const reflectionStatus = await Bun.file(resolve(repoRoot, "packages/server/src/routes/reflection-status.ts")).text();
     expect(reflectionStatus).toMatch(/logError\("\[reflection-status\] supplemental recovery details unavailable", \{\s*failureCode: "reflection_recovery_diagnostics_unavailable",\s*\}\);/);
     expect(reflectionStatus).toMatch(/logError\("\[reflection-status\] assessment reasons unavailable", \{\s*failureCode: "reflection_assessment_reasons_unavailable",\s*\}\);/);

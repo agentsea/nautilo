@@ -1,3 +1,4 @@
+import { DurableSleepSourceOwnerDisabledError } from "@nautilo/reflection";
 import type {
   DurableModelExposureDependency,
   DurableRecordEnvelope,
@@ -61,7 +62,7 @@ export interface NativeJournalMessageVerificationPort {
     signal?: AbortSignal;
   }>): Promise<
     | Readonly<{ status: "verified"; kind: "message" }>
-    | Readonly<{ status: "changed" | "unavailable" }>
+    | Extract<CanonicalRecordSourceReadResult, { status: "changed" | "unavailable" }>
   >;
 }
 
@@ -649,6 +650,7 @@ implements GroundedDependencyLossPort {
         if (!opened.inherited && exact.reason !== "outside_binding") {
           await this.ports.invalidation.admit({ dependency, reason: "unavailable" });
         }
+        if (exact.reason === "source_owner_disabled") throw new DurableSleepSourceOwnerDisabledError();
         return "unavailable";
       }
       if (exact.status === "changed") {

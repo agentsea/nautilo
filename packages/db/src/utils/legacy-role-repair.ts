@@ -178,6 +178,16 @@ ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
 ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
   GRANT ALL ON SEQUENCES TO ${NAUTILO_APP_ROLE};
 
+-- Journal verification updates current repair markers with ordinary DML.
+DO $journal_isolation$
+BEGIN
+  IF to_regclass('public.room_journal_event_isolations') IS NOT NULL THEN
+    REVOKE ALL PRIVILEGES ON TABLE public.room_journal_event_isolations FROM ${NAUTILO_APP_ROLE};
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.room_journal_event_isolations TO ${NAUTILO_APP_ROLE};
+  END IF;
+END
+$journal_isolation$;
+
 -- A free Reflection assessment is append-only, including on a restored DB.
 DO $reflection_assessment$
 BEGIN

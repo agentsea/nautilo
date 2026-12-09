@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import {
   actors, agents, createDirectDb, ensureDatabase, eq, inArray, llmUsageEvents,
@@ -9,7 +9,8 @@ import {
   rooms, sessionMessages, sessions, sql, users,
 } from "@nautilo/db";
 import { bootstrapTestDbInstance } from "@nautilo/db/testing";
-import { isCurrentOrdinaryCompactionAcceptedPlan, tryClaimCompactionRoom } from "@nautilo/runtime";
+import { buildStenographerRecordPublication, encodeDurableRecordEnvelope } from "@nautilo/reflection-bridge/server";
+import { compactionModelExposureDependencies, isCurrentOrdinaryCompactionAcceptedPlan, publishCompaction, reflectionMessageSourceFingerprint, resolveAcceptedOrdinaryCompactionCoordinates, tryClaimCompactionRoom } from "@nautilo/runtime";
 import { createAutomaticMemoryRecovery } from "../../src/lib/memory-recovery-service";
 
 const OLD_MODEL = "openai:compaction-old";
@@ -33,7 +34,7 @@ afterAll(async () => {
   await db?.end();
 });
 
-async function refusedCompaction(label: string) {
+async function refusedCompaction(label: string, eventCount = 90) {
   const suffix = randomUUID();
   const [user] = await db.insert(users).values({
     name: `Automatic compaction ${label}`,
@@ -77,8 +78,7 @@ async function refusedCompaction(label: string) {
     status: "completed", attemptCount: 1, operationCount: 0,
     completedAt: BASE, createdAt: BASE,
   }).returning({ id: roomJournalBatches.id });
-  const recordIds = Array.from({ length: 80 }, () => randomUUID());
-  const encoder = new TextEncoder();
+  const recordIds = Array.from({ length: eventCount }, () => randomUUID());
   await db.transaction(async tx => {
     await tx.insert(reflectionRecords).values(recordIds.map(recordId => ({
       recordId, lifecycle: "current" as const, structuralHeight: 0,
@@ -88,9 +88,14 @@ async function refusedCompaction(label: string) {
     await tx.insert(reflectionRecordPayloadRepresentations).values(recordIds.map((recordId, index) => ({
       recordId, representation: "ordinary" as const, representationGeneration: 1,
       payloadVersion: 1, createdAt: BASE,
-      plaintextPayloadBytes: encoder.encode(JSON.stringify({
-        statement: `Compaction fact ${index + 1} ${"x".repeat(520)}`,
-      })),
+      plaintextPayloadBytes: encodeDurableRecordEnvelope(buildStenographerRecordPublication({
+        eventId: recordId, roomId, namespaceId: namespace!.id, kind: "fact",
+        statement: `Compaction fact ${index + 1} ${"x".repeat(460)}`,
+        sources: [{ messageId: message!.id, editRevision: 0,
+          observedContentFingerprint: reflectionMessageSourceFingerprint({ id: message!.id, editRevision: 0, content: "Compaction source" }) }],
+        sourceBatchId: batch!.id, batchLocalOrdinal: index, extractorVersion: EXTRACTOR,
+        rebuildGeneration: 0, transition: { operation: "append" }, publicationBindingRef: "fixture",
+      }).record),
     })));
     await tx.insert(reflectionRecordPayloadRepresentationHeads).values(recordIds.map(recordId => ({
       recordId, representation: "ordinary" as const,
@@ -167,6 +172,100 @@ async function readState(roomId: string) {
   }).from(roomJournalState).where(eq(roomJournalState.roomId, roomId));
   return state!;
 }
+
+test("malformed Journal bytes hold only their contiguous compaction range", async () => {
+  const damaged = await refusedCompaction("malformed");
+  const healthy = await refusedCompaction("independent");
+  await db.transaction(async tx => {
+    const recordId = damaged.recordIds[0]!;
+    await tx.insert(reflectionRecordPayloadRepresentations).values({
+      recordId, representation: "ordinary", representationGeneration: 2,
+      payloadVersion: 1, plaintextPayloadBytes: new Uint8Array([255]), createdAt: NOW,
+    });
+    await tx.update(reflectionRecordPayloadRepresentationHeads)
+      .set({ currentRepresentationGeneration: 2 })
+      .where(eq(reflectionRecordPayloadRepresentationHeads.recordId, recordId));
+    await tx.update(roomJournalState).set({
+      compactionAcceptedPlan: null, compactionAcceptedModelBinding: null,
+      compactionRetryAfter: null, lastCompactionErrorCode: null,
+    }).where(inArray(roomJournalState.roomId, [damaged.roomId, healthy.roomId]));
+  });
+  expect(await tryClaimCompactionRoom(db, damaged.roomId, NOW)).toBeNull();
+  const [hold] = await db.select({
+    code: roomJournalState.lastCompactionErrorCode, retry: roomJournalState.compactionRetryAfter,
+  }).from(roomJournalState).where(eq(roomJournalState.roomId, damaged.roomId));
+  expect(hold?.code).toBe("input_authority_unavailable");
+  expect(hold?.retry).toBeInstanceOf(Date);
+  expect((await tryClaimCompactionRoom(db, healthy.roomId, NOW))?.roomId).toBe(healthy.roomId);
+});
+
+test("a malformed middle event leaves the exact earlier compaction prefix publishable", async () => {
+  const f = await refusedCompaction("isolated-middle", 320);
+  const recordId = f.recordIds[250]!;
+  expect(f.claim.acceptedPlan.selectedEventIds).not.toContain(recordId);
+  expect(f.claim.acceptedPlan.protectedTailEventIds).not.toContain(recordId);
+  await db.transaction(async tx => {
+    await tx.insert(reflectionRecordPayloadRepresentations).values({
+      recordId, representation: "ordinary", representationGeneration: 2,
+      payloadVersion: 1, plaintextPayloadBytes: new Uint8Array([255]), createdAt: NOW,
+    });
+    await tx.update(reflectionRecordPayloadRepresentationHeads).set({ currentRepresentationGeneration: 2 })
+      .where(eq(reflectionRecordPayloadRepresentationHeads.recordId, recordId));
+    await tx.update(roomJournalState).set({
+      compactionAcceptedPlan: null, compactionAcceptedModelBinding: null,
+      compactionRetryAfter: null, lastCompactionErrorCode: null,
+    }).where(eq(roomJournalState.roomId, f.roomId));
+  });
+  const claimed = await tryClaimCompactionRoom(db, f.roomId, NOW);
+  if (!claimed) throw new Error("expected the earlier prefix to remain claimable");
+  expect(claimed.acceptedPlan).toEqual(f.claim.acceptedPlan);
+  await db.update(roomJournalState).set({
+    compactionAcceptedModelBinding: f.binding, compactionAcceptedPlan: claimed.acceptedPlan,
+  })
+    .where(eq(roomJournalState.roomId, f.roomId));
+  const dependencies = compactionModelExposureDependencies(claimed);
+  if (!dependencies) throw new Error("missing ordinary compaction model exposure");
+  expect(await publishCompaction({
+    db, claim: claimed, content: "Earlier observations", modelId: OLD_MODEL, now: NOW,
+    modelExposureDependencies: dependencies,
+  })).toBe(true);
+  // The surviving native events still exceed the statement trigger alone;
+  // keeping them due ensures the newly reached malformed range records a hold.
+  expect(f.recordIds.length - claimed.plan.throughEventSequence).toBeLessThan(200);
+  expect(await tryClaimCompactionRoom(db, f.roomId, NOW)).toBeNull();
+  expect((await readState(f.roomId)).errorCode).toBe("input_authority_unavailable");
+});
+
+test("a frozen compaction event leaving the active tail records a bounded hold", async () => {
+  const f = await refusedCompaction("missing-frozen");
+  await db.transaction(async tx => {
+    await tx.execute(sql`select set_config('nautilo.stenographer_writer_version','2',true)`);
+    await tx.update(roomEvents).set({ status: "superseded" })
+      .where(eq(roomEvents.id, f.claim.acceptedPlan.protectedTailEventIds[0]!));
+    await tx.update(roomJournalState).set({ compactionRetryAfter: null, lastCompactionErrorCode: null })
+      .where(eq(roomJournalState.roomId, f.roomId));
+  });
+  expect(await tryClaimCompactionRoom(db, f.roomId, NOW)).toBeNull();
+  const hold = await readState(f.roomId);
+  expect(hold.errorCode).toBe("input_authority_unavailable");
+  expect(hold.retryAfter!.getTime()).toBeGreaterThan(NOW.getTime());
+});
+
+test("reopening an accepted compaction preserves pre-upgrade grant digests", async () => {
+  const f = await refusedCompaction("digest-compatibility");
+  type Event = typeof f.claim.plan.selectedEvents[number];
+  const oldEvent = (event: Event) => ({
+    id: event.id, roomId: event.roomId, sequence: event.sequence, kind: event.kind,
+    statement: event.statement, status: event.status, supersedesEventId: event.supersedesEventId,
+    resolvesEventId: event.resolvesEventId, modelExposureDependency: event.modelExposureDependency,
+  });
+  const digest = createHash("sha256").update(JSON.stringify([
+    f.claim.modelOperationId, f.claim.previousRollup,
+    f.claim.plan.selectedEvents.map(oldEvent), f.claim.plan.protectedTail.map(oldEvent),
+  ])).digest("hex");
+  const coordinates = await db.transaction(tx => resolveAcceptedOrdinaryCompactionCoordinates(tx, f.roomId));
+  expect(coordinates?.inputDigest).toBe(digest);
+});
 
 test("automatic Journal recovery rebinds only an exact current refused-service compaction plan", async () => {
   const f = await refusedCompaction("eligible");

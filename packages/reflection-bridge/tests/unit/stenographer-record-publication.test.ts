@@ -173,6 +173,28 @@ describe("Stenographer Record publication mapping", () => {
     }, binding)).toThrow("payload binding is invalid");
   });
 
+  test("authenticates distinct message IDs across decimal widths after a codec round trip", () => {
+    const { record } = buildStenographerRecordPublication({
+      ...base,
+      sources: [9999, 10002].map(messageId => ({ ...base.sources[0]!, messageId })),
+    });
+    const opened = decodeDurableRecordEnvelope({
+      ...record, payloadBytes: encodeDurableRecordEnvelope(record),
+    });
+    const binding = {
+      eventId: base.eventId, roomId: base.roomId, namespaceId: base.namespaceId,
+      kind: base.kind, status: "active" as const, extractorVersion: base.extractorVersion,
+      sourceMessageIds: [9999, 10002],
+    };
+    expect(opened.semantic.sourceDependencies.map(d => d.logicalSourceRef))
+      .toEqual(["message:10002", "message:9999"]);
+    expect(() => assertStenographerRecordPayloadBinding(opened, binding)).not.toThrow();
+    for (const sourceMessageIds of [[9999], [9999, 9999], [9999, 10003]]) {
+      expect(() => assertStenographerRecordPayloadBinding(opened, { ...binding, sourceMessageIds }))
+        .toThrow("payload binding is invalid");
+    }
+  });
+
   test("accepts only current-to-terminal lifecycle lag during bounded legacy conversion", () => {
     const record = buildStenographerRecordPublication(base).record;
     const terminalBinding = {

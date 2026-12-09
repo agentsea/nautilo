@@ -19,7 +19,7 @@ Baseline debt blocks applicable release claims.
 
 | Surface | Observed | Classified | Reviewed debt links | Baseline debt |
 |---|---:|---:|---:|---:|
-| db | 3874 | 3280 | 126 | 767 |
+| db | 3882 | 3289 | 126 | 767 |
 | file | 20 | 4 | 2 | 14 |
 | wire | 1489 | 434 | 322 | 733 |
 | cache | 7 | 0 | 0 | 7 |
@@ -34,31 +34,31 @@ Baseline debt blocks applicable release claims.
 | Scanner | Metric | Value |
 |---|---|---:|
 | source | Semantic declarations | 67 |
-| source | Alarms | 3373 |
-| source | Alarm fingerprint | `ea314f46bb5a1efed4324f368e7c659e0c32b05f53cae08b683301fc92962bd9` |
+| source | Alarms | 3376 |
+| source | Alarm fingerprint | `ccac16159bbb5372e46f1fb83fecc16ce544879be183caff161e9d2ad1dbfe0c` |
 | source | Alarm baseline debt | 2041 |
-| source | Reviewed alarm exclusions | 497 |
+| source | Reviewed alarm exclusions | 500 |
 | source | Unmapped alarms | 0 |
 | source | Scan exclusions | 16 |
-| schema | Objects | 252 |
-| schema | Tables | 251 |
+| schema | Objects | 253 |
+| schema | Tables | 252 |
 | schema | Views | 1 |
-| schema | Columns | 3441 |
-| migrations | Files | 422 |
-| migrations | Snapshots | 393 |
-| migrations | Tail index | 421 |
-| migrations | Tree fingerprint | `d92c79796f7ab9fb675b705e8d3c3a64db3eb309eeed12b85c3c70249c40b494` |
-| migrations | Current tables | 251 |
-| migrations | Current columns | 3435 |
-| migrations | Historical created tables | 267 |
+| schema | Columns | 3446 |
+| migrations | Files | 426 |
+| migrations | Snapshots | 397 |
+| migrations | Tail index | 425 |
+| migrations | Tree fingerprint | `32b650d9adef988c2b8cfca18229b11886a8488c2ead5367f2bbac742f7e59e3` |
+| migrations | Current tables | 252 |
+| migrations | Current columns | 3440 |
+| migrations | Historical created tables | 268 |
 | migrations | Historical dropped tables | 21 |
-| database writers | Total | 1801 |
-| database writers | Inserts | 560 |
-| database writers | Updates | 1019 |
-| database writers | Deletes | 203 |
+| database writers | Total | 1806 |
+| database writers | Inserts | 562 |
+| database writers | Updates | 1021 |
+| database writers | Deletes | 204 |
 | database writers | Unresolved SQL | 19 |
-| database writers | Raw SQL | 177 |
-| database writers | Fingerprint | `a084ede9d8b3bfdf51480e6d06e543780aeeb68fb575d84fb5ee547a5b6c3b80` |
+| database writers | Raw SQL | 179 |
+| database writers | Fingerprint | `c5a4968783545cdc500a96d60e88b3203dac9244a2f2e8089fc7d9d53739fec4` |
 | database writers | Audit errors | 0 |
 | DTO | Observations | 936 |
 | DTO | Declarations | 936 |
@@ -91,8 +91,8 @@ Baseline debt blocks applicable release claims.
 | protected | 275 |
 | server_encrypted | 2 |
 | server_readable | 15 |
-| bounded_metadata | 3308 |
-| public | 19 |
+| bounded_metadata | 3316 |
+| public | 20 |
 | operator_secret | 55 |
 | device_local | 27 |
 | authorized_plaintext | 25 |
@@ -332,6 +332,7 @@ Baseline debt blocks applicable release claims.
 | `db.manual-memory-recovery.synthetic-integration-writer.5` | db | `packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:insert:public.session_messages:1` | public | packages/reflection-bridge | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.manual-memory-recovery.synthetic-integration-writer.6` | db | `packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:insert:public.sessions:1` | public | packages/reflection-bridge | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.manual-memory-recovery.synthetic-integration-writer.7` | db | `packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:insert:public.users:1` | public | packages/reflection-bridge | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.synthetic-integration-writer.27` | db | `packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:insert:public.users:2` | public | packages/reflection-bridge | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.manual-memory-recovery.synthetic-integration-writer.12` | db | `packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:update:public.encryption_transition_policy:1` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.manual-memory-recovery.synthetic-integration-writer.13` | db | `packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:update:public.reflection_record_authority_reconciliations:1` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.manual-memory-recovery.synthetic-integration-writer.8` | db | `packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:update:public.reflection_record_cold_proof_cells:1` | public | packages/reflection-bridge | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
@@ -342,6 +343,8 @@ Baseline debt blocks applicable release claims.
 | `db.manual-memory-recovery.synthetic-integration-writer.15` | db | `packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:update:public.server_admission:1` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.manual-memory-recovery.synthetic-integration-writer.16` | db | `packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:update:public.server_admission:2` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.manual-memory-recovery.synthetic-integration-writer.17` | db | `packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:update:public.session_messages:1` | public | packages/reflection-bridge | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.synthetic-integration-writer.28` | db | `packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:update:public.users:1` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.synthetic-integration-writer.29` | db | `packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:update:public.users:2` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.manual-memory-recovery.synthetic-integration-writer.18` | db | `packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#lease:raw_sql:insert:public.reflection_record_semantic_work:1` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.manual-memory-recovery.synthetic-integration-writer.19` | db | `packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#query:raw_sql:unresolved:unresolved.dynamic_sql:1` | public | packages/reflection-bridge | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.main-2026-08-21.reflection-fixture-memory-namespace` | db | `packages/reflection-bridge/scripts/run-postgres-integration.ts#<module>:raw_sql:insert:public.memory_namespaces:1` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-08-21-security.test.ts` |
@@ -2860,6 +2863,7 @@ Baseline debt blocks applicable release claims.
 | `db.manual-memory-recovery.reflection.5` | db | `public.reflection_record_semantic_work.manual_recovery_service_model_id` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/reflection-bridge/tests/unit/postgres-semantic-work-store.test.ts`<br>`packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.manual-memory-recovery.reflection.6` | db | `public.reflection_record_semantic_work.manual_recovery_source_generation` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/reflection-bridge/tests/unit/postgres-semantic-work-store.test.ts`<br>`packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.manual-memory-recovery.reflection.7` | db | `public.reflection_record_semantic_work.manual_recovery_spent_at` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/reflection-bridge/tests/unit/postgres-semantic-work-store.test.ts`<br>`packages/server/tests/integration/manual-reflection-recovery.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.narrowed-organizer-question` | db | `public.reflection_record_semantic_work.narrowed_organizer_question` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/runtime/tests/integration/reflection-semantic-worker-liveness.integration.test.ts`<br>`packages/reflection/tests/unit/durable-hierarchy-sleep.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.main-2026-08-15.reflection-work-public-reflection-record-semantic-work-next-attempt-at` | db | `public.reflection_record_semantic_work.next_attempt_at` | bounded_metadata | packages/db | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-main-2026-08-15-security.test.ts`<br>`packages/db/tests/unit/reflection-record-schema.test.ts`<br>`packages/encryption-invariants/tests/integration/migration-inventory.test.ts`<br>`packages/reflection-bridge/tests/unit/postgres-semantic-work-store.test.ts` |
 | `db.main-2026-09-12.reflection-replay.public.reflection_record_semantic_work.ordinary_fallback_reason` | db | `public.reflection_record_semantic_work.ordinary_fallback_reason` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/db/tests/unit/m327-reflection-replay-authority-schema.test.ts`<br>`packages/db/tests/unit/m327-reflection-replay-authority-finalizer.test.ts`<br>`packages/reflection-bridge/tests/unit/postgres-semantic-work-store.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-reflection-replay-security.test.ts` |
 | `db.manual-memory-recovery.reflection-organizer-checkpoint` | db | `public.reflection_record_semantic_work.organizer_proposal_checkpoint` | server_encrypted | packages/runtime | ciphertext_only | `packages/reflection-bridge/tests/unit/authority-commitment.test.ts`<br>`packages/reflection-bridge/tests/unit/postgres-semantic-work-store.test.ts`<br>`packages/runtime/tests/integration/reflection-semantic-worker-liveness.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
@@ -3014,6 +3018,11 @@ Baseline debt blocks applicable release claims.
 | `db.wave10.room-journal-publications.work-id` | db | `public.room_journal_crypto_publications.work_id` | bounded_metadata | packages/runtime | not_applicable | `packages/db/tests/unit/m241-background-authorization-schema.test.ts`<br>`packages/db/tests/unit/migration-0142-m241-background-authorization.test.ts` |
 | `db.wave10.room-journal-publications.work-identity-hash` | db | `public.room_journal_crypto_publications.work_identity_hash` | bounded_metadata | packages/runtime | not_applicable | `packages/db/tests/unit/m241-background-authorization-schema.test.ts`<br>`packages/db/tests/unit/migration-0142-m241-background-authorization.test.ts` |
 | `db.wave10.room-journal-publications` | db | `public.room_journal_crypto_publications` | bounded_metadata | packages/runtime | not_applicable | `packages/db/tests/unit/m241-background-authorization-schema.test.ts`<br>`packages/db/tests/unit/migration-0142-m241-background-authorization.test.ts` |
+| `db.manual-memory-recovery.journal-event-isolation.2` | db | `public.room_journal_event_isolations.event_id` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/runtime/tests/integration/m230-journal-rebuild.integration.test.ts`<br>`packages/db/tests/integration/bolter-migration-privileges.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.journal-event-isolation.5` | db | `public.room_journal_event_isolations.observed_at` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/runtime/tests/integration/m230-journal-rebuild.integration.test.ts`<br>`packages/db/tests/integration/bolter-migration-privileges.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.journal-event-isolation.4` | db | `public.room_journal_event_isolations.reason` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/runtime/tests/integration/m230-journal-rebuild.integration.test.ts`<br>`packages/db/tests/integration/bolter-migration-privileges.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.journal-event-isolation.3` | db | `public.room_journal_event_isolations.room_id` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/runtime/tests/integration/m230-journal-rebuild.integration.test.ts`<br>`packages/db/tests/integration/bolter-migration-privileges.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.journal-event-isolation.1` | db | `public.room_journal_event_isolations` | bounded_metadata | packages/reflection-bridge | not_applicable | `packages/runtime/tests/integration/m230-journal-rebuild.integration.test.ts`<br>`packages/db/tests/integration/bolter-migration-privileges.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.manual-memory-recovery.journal.2` | db | `public.room_journal_model_recoveries.authorized_at` | bounded_metadata | packages/runtime | not_applicable | `packages/server/tests/integration/manual-journal-recovery.integration.test.ts`<br>`packages/server/tests/unit/request-manual-journal-recovery.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.manual-memory-recovery.journal.3` | db | `public.room_journal_model_recoveries.authorized_by` | bounded_metadata | packages/runtime | not_applicable | `packages/server/tests/integration/manual-journal-recovery.integration.test.ts`<br>`packages/server/tests/unit/request-manual-journal-recovery.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.manual-memory-recovery.journal.12` | db | `public.room_journal_model_recoveries.authorized_input_digest` | bounded_metadata | packages/runtime | not_applicable | `packages/server/tests/integration/manual-journal-recovery.integration.test.ts`<br>`packages/server/tests/unit/request-manual-journal-recovery.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
@@ -8290,6 +8299,7 @@ These exact heuristic call sites were reviewed as alarms; their semantic payload
 - `db:packages/runtime/src/stenographer/repository.ts#prepareNextJournalRebuild:raw_sql:update:public.room_journal_state:1`
 - `db:packages/runtime/src/stenographer/repository.ts#prepareNextJournalRebuild:raw_sql:update:public.room_journal_state:2`
 - `db:packages/runtime/src/stenographer/repository.ts#publishCompaction:raw_sql:insert:public.room_event_rollups:1`
+- `db:packages/runtime/src/stenographer/repository.ts#publishCompaction:raw_sql:update:public.room_journal_state:1`
 - `db:packages/runtime/src/stenographer/repository.ts#tryClaimCompactionRoom:raw_sql:update:public.room_journal_state:1`
 - `db:packages/runtime/src/stenographer/repository.ts#tryClaimCompactionRoom:raw_sql:update:public.room_journal_state:2`
 - `db:packages/runtime/src/stenographer/repository.ts#tryClaimCompactionRoom:raw_sql:update:public.room_journal_state:3`

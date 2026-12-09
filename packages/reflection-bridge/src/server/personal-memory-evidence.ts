@@ -2,7 +2,7 @@ import type {
   DurableModelExposureDependency,
   DurableRecordEnvelope,
 } from "@nautilo/reflection/durable";
-import type { OrganizerEvidenceBudget } from "@nautilo/reflection";
+import { DurableSleepSourceOwnerDisabledError, type OrganizerEvidenceBudget } from "@nautilo/reflection";
 
 /** Exact producer evidence; a current audience alone cannot authenticate authorship. */
 export type MemorySourceDerivation = Readonly<{
@@ -48,6 +48,8 @@ export async function classifyPersonalMemoryEvidence(input: Readonly<{
   dependencies: readonly DurableModelExposureDependency[] | undefined;
   ports: PersonalMemoryEvidencePort;
   budget: OrganizerEvidenceBudget;
+  /** A narrowed question may only disclose inputs whose complete ancestry was checked. */
+  requireCompleteEvidence?: boolean;
   /**
    * Ordinary Reflection may retain an immutable Organizer input after that
    * exact Record acquired one terminal successor. The caller must authenticate
@@ -65,13 +67,20 @@ export async function classifyPersonalMemoryEvidence(input: Readonly<{
   if (![input.budget.maxVisitedRecords, input.budget.maxTraversalWork].every((value) => Number.isSafeInteger(value) && value >= 0)) {
     throw new TypeError("Memory evidence budget must use nonnegative safe integers");
   }
-  if (input.dependencies === undefined || input.dependencies.length === 0) return { kind: "service", reason: "incomplete" };
+  if (!input.dependencies?.length) {
+    if (input.requireCompleteEvidence) throw new PersonalMemoryEvidenceChangedError();
+    return { kind: "service", reason: "incomplete" };
+  }
   const seen = new Set<string>();
   const visiting = new Set<string>();
   let work = 0;
   let records = 0;
   let human: string | undefined;
   let reason: "incomplete" | "mixed" | "shared" | undefined;
+  const incomplete = (): void => {
+    if (input.requireCompleteEvidence) throw new PersonalMemoryEvidenceChangedError();
+    reason ??= "incomplete";
+  };
   const directRecordRefs = new Set(input.dependencies.flatMap((dependency) =>
     dependency.kind === "record" ? [dependency.recordRef] : []));
   const sameAuthority = (
@@ -86,28 +95,28 @@ export async function classifyPersonalMemoryEvidence(input: Readonly<{
     human ??= exact[0];
   };
   const visit = async (dependency: DurableModelExposureDependency): Promise<void> => {
-    if (++work > input.budget.maxTraversalWork) { reason ??= "incomplete"; return; }
+    if (++work > input.budget.maxTraversalWork) { incomplete(); return; }
     const key = JSON.stringify(dependency);
-    if (visiting.has(key)) { reason ??= "incomplete"; return; }
+    if (visiting.has(key)) { incomplete(); return; }
     if (seen.has(key)) return;
     visiting.add(key);
     try {
       if (dependency.kind === "source") {
         if (!dependency.observedRevision || !dependency.observedContentFingerprint) {
-          reason ??= "incomplete"; return;
+          incomplete(); return;
         }
         const source = await input.ports.readSource(dependency);
         if (!source) throw new PersonalMemoryEvidenceChangedError();
         mergeAudience(source.audienceHumanIds, source.includesPublicBoundary);
-        if (source.kind === "unknown") reason ??= "incomplete";
+        if (source.kind === "unknown") incomplete();
         else if (source.kind === "human") {
           if (!source.authorHumanId || source.audienceHumanIds.some((id) => id !== source.authorHumanId)) reason ??= "shared";
           else if (human && human !== source.authorHumanId) reason ??= "mixed";
           else human = source.authorHumanId;
-        } else if (source.modelExposureDependencies.length === 0) reason ??= "incomplete";
+        } else if (source.modelExposureDependencies.length === 0) incomplete();
         else for (const child of source.modelExposureDependencies) await visit(child);
       } else {
-        if (++records > input.budget.maxVisitedRecords) { reason ??= "incomplete"; return; }
+        if (++records > input.budget.maxVisitedRecords) { incomplete(); return; }
         let record = await input.ports.readRecord(dependency);
         let historical: "organizer" | "journal" | undefined;
         if (record === null && !directRecordRefs.has(dependency.recordRef)) {
@@ -135,19 +144,19 @@ export async function classifyPersonalMemoryEvidence(input: Readonly<{
         // A Journal rebuild proves explainability, not the original payer.
         // An authenticated Organizer predecessor retains its complete exposure
         // ancestry and may still prove the same exclusive Human recursively.
-        if (historical === "journal") reason ??= "incomplete";
+        if (historical === "journal") incomplete();
         for (const leaf of record.semantic.terminalAuthorityLeafHandles) {
           const audience = await input.ports.readAudience(leaf);
           if (!audience) throw new PersonalMemoryEvidenceChangedError();
           mergeAudience(audience.humanIds, audience.includesPublicBoundary);
         }
         const exposure = record.semantic.modelExposureDependencies;
-        if (record.semantic.posture === "derived" && exposure === undefined) reason ??= "incomplete";
+        if (record.semantic.posture === "derived" && exposure === undefined) incomplete();
         for (const child of exposure ?? []) await visit(child);
         if (record.semantic.sourceDependencies.length === 0 && record.semantic.childRecordRefs.length === 0
-          && (exposure === undefined || exposure.length === 0)) reason ??= "incomplete";
+          && (exposure === undefined || exposure.length === 0)) incomplete();
         for (const source of record.semantic.sourceDependencies) {
-          if (!source.authorityBearing) { reason ??= "incomplete"; continue; }
+          if (!source.authorityBearing) { incomplete(); continue; }
           await visit({
           kind: "source", sourceKind: source.sourceKind, logicalSourceRef: source.logicalSourceRef,
           ...(source.observedRevision === undefined ? {} : { observedRevision: source.observedRevision }),
@@ -158,13 +167,24 @@ export async function classifyPersonalMemoryEvidence(input: Readonly<{
         // Child generations must occur in the exact exposure plan. A hierarchy
         // edge by itself has no immutable generation or complete disclosure proof.
         for (const child of record.semantic.childRecordRefs) {
-          if (!exposure?.some((value) => value.kind === "record" && value.recordRef === child)) reason ??= "incomplete";
+          if (!exposure?.some((value) => value.kind === "record" && value.recordRef === child)) incomplete();
         }
       }
       seen.add(key);
     } finally { visiting.delete(key); }
   };
-  for (const dependency of input.dependencies) await visit(dependency);
+  for (const dependency of input.dependencies) {
+    try {
+      await visit(dependency);
+    } catch (error) {
+      // Name the actual top-level question input whose proof failed. Nested
+      // leaves need not be optional even when this input itself is.
+      if (error instanceof DurableSleepSourceOwnerDisabledError && dependency.kind === "record") {
+        throw new DurableSleepSourceOwnerDisabledError(dependency);
+      }
+      throw error;
+    }
+  }
   return reason || !human ? { kind: "service", reason: reason ?? "incomplete" }
     : { kind: "human", humanUserId: human };
 }

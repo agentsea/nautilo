@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import type { RecordSnapshot } from "../../src/contracts/hierarchy";
 import {
   DURABLE_SLEEP_QUARANTINE_RECOVERY_POLICY_V1,
+  DurableSleepSourceOwnerDisabledError,
   DurableSleepModelLaneUnavailableError,
   DurableSleepProviderOutcomeUnknownError,
   durableSleepQuarantineRecoveryDelayMilliseconds,
@@ -84,6 +86,10 @@ function mixedView(): DurableSleepOrganizerView {
 function workHarness(claims: DurableSleepClaim[], events: string[]) {
   const enqueued: unknown[] = [];
   const port: DurableSleepWorkPort = {
+    narrowedOrganizerQuestions: {
+      commit: (item, kind, value) => createHash("sha256").update(JSON.stringify([item.recordRef, item.generation, kind, value])).digest("hex"),
+      prepare: () => {},
+    },
     claimNext: () => {
       const next = claims.shift();
       if (!next) return Promise.resolve({ status: "empty" });
@@ -471,6 +477,7 @@ describe("durable hierarchy Sleep state machine", () => {
       };
     };
     semantic.organizerCheckpoints = {
+      ownsNarrowedQuestion: async () => true,
       read: async (current) => {
         events.push(`read:${current.leaseToken}`);
         return checkpoints.get(keyFor(current)) ?? null;
@@ -602,6 +609,7 @@ describe("durable hierarchy Sleep state machine", () => {
     };
     const semantic = semanticHarness(events);
     semantic.organizerCheckpoints = {
+      ownsNarrowedQuestion: async () => true,
       read: async () => checkpoint,
       save: async () => {
         throw new Error("a resumed proposal must not be saved again");
@@ -652,6 +660,7 @@ describe("durable hierarchy Sleep state machine", () => {
     const resumedClaim = claim("record:stale-billable", "organization", 4);
     const semantic = semanticHarness(events);
     semantic.organizerCheckpoints = {
+      ownsNarrowedQuestion: async () => true,
       read: async () => ({
         proposal: {
           operation: "create_parent",
@@ -725,6 +734,7 @@ describe("durable hierarchy Sleep state machine", () => {
       failureDetail: "publication_budget_exhausted",
     }));
     semantic.organizerCheckpoints = {
+      ownsNarrowedQuestion: async () => true,
       read: async () => null,
       save: async () => undefined,
     };
@@ -757,6 +767,7 @@ describe("durable hierarchy Sleep state machine", () => {
     const semantic = semanticHarness(events);
     const saved = new Map<string, DurableOrganizerProposalCheckpoint>();
     semantic.organizerCheckpoints = {
+      ownsNarrowedQuestion: async () => true,
       read: async () => null,
       save: async (items) => {
         events.push(`save:${items.length}`);
@@ -847,6 +858,7 @@ describe("durable hierarchy Sleep state machine", () => {
     const validClaim = claims[1]!;
     const semantic = semanticHarness(events);
     semantic.organizerCheckpoints = {
+      ownsNarrowedQuestion: async () => true,
       read: async () => null,
       save: async () => [validClaim],
     };
@@ -897,6 +909,176 @@ describe("durable hierarchy Sleep state machine", () => {
       usage: { modelCalls: 1 },
       failures: { authority_unavailable: 1 },
     });
+  });
+
+  test("a disabled owner parks only the dependent record and restoration rechecks its evidence", async () => {
+    const events: string[] = [];
+    const sent: string[] = [];
+    const pauses: Parameters<DurableSleepWorkPort["pause"]>[0][] = [];
+    const held = claim("record:held", "organization");
+    const queue = [claim("record:before", "organization"), held, claim("record:after", "organization")];
+    const { port } = workHarness(queue, events);
+    port.pause = async (input) => { pauses.push(input); return { status: "accepted" }; };
+    let enabled = false;
+    const semantic = semanticHarness(events, mixedView(), undefined, async (item) => {
+      sent.push(item.recordRef);
+      return '{"operation":"no_change"}';
+    });
+    semantic.resolveOrganizerBatchFamily = async ({ claim: item }) => {
+      if (item.recordRef === held.recordRef && !enabled) throw new DurableSleepSourceOwnerDisabledError();
+      return "family";
+    };
+    const run = () => runDurableHierarchySleep({
+      work: port, semantic, now: () => 1_000, budget: { hierarchy: hierarchyBudget, maxWorkItems: 5 },
+    });
+    expect(await run()).toMatchObject({ completed: 2, deferred: 0, paused: 1 });
+    expect(pauses).toEqual([{ claim: held, waitingReason: "source_owner_disabled", nextAttemptAt: 86_401_000 }]);
+    expect(sent).toEqual(["record:before", "record:after"]);
+    enabled = true;
+    queue.push(held);
+    expect(await run()).toMatchObject({ completed: 1, deferred: 0, paused: 0 });
+    expect(sent).toEqual(["record:before", "record:after", held.recordRef]);
+  });
+
+  test("only an unbound, unspent question may rebuild around an optional disabled input", async () => {
+    const denied = { kind: "record", recordRef: "record:optional-disabled", observedProcessingGeneration: 2, terminalAuthorityLeafHandles: ["leaf"] } as const;
+    const other = { ...denied, recordRef: "record:another-disabled" };
+    for (const mode of ["fresh", "retained", "manual", "changed-record", "parent", "missing-plan", "second-denial"] as const) {
+      const recordRef = mode === "changed-record" ? denied.recordRef : "record:enabled";
+      const root = { ...denied, recordRef };
+      const item = { ...claim(recordRef, "organization"), modelBatchFamilyKey: mode === "retained" ? "binding:old" : "fresh",
+        ...(mode === "manual" ? { operatorAuthorizedAttempt: true as const } : {}) };
+      const port = workHarness([item], []).port;
+      const prompts: string[] = [];
+      const proofs: string[][] = [];
+      const loads: string[] = [];
+      const semantic = semanticHarness([], mixedView(), undefined, async (_, prompt) => {
+        prompts.push(prompt);
+        return '{"operation":"no_change"}';
+      });
+      semantic.organizerCheckpoints = {
+        ownsNarrowedQuestion: async () => true,
+        read: async () => null,
+        save: async () => undefined,
+      };
+      semantic.loadOrganizerView = async (_, _signal, omit) => {
+        loads.push(omit?.recordRef ?? "full");
+        const base = mixedView();
+        const candidate = {handle: "C2", snapshot: snapshot(denied.recordRef), dependency: { kind: "record" as const, recordRef: denied.recordRef }};
+        return { status: "ready", view: {...base, changed: { handle: "R1", snapshot: snapshot(recordRef) },
+          candidates: [
+            ...base.candidates,
+            ...(omit ? [] : [candidate]),
+            ...(mode === "second-denial" ? [{handle: "C3", snapshot: snapshot(other.recordRef), dependency: {kind: "record" as const, recordRef: other.recordRef}}] : []),
+          ],
+          existingParents: mode === "parent" ? [candidate] : [],
+          applicationPlanToken: omit && mode === "missing-plan" ? "" : omit ? "narrow-token" : "full-token",
+          modelExposureDependencies: [root, ...(omit ? [] : [denied]), ...(mode === "second-denial" ? [other] : [])] } };
+      };
+      semantic.resolveOrganizerBatchFamily = async ({modelExposureDependencies}) => {
+        const refs = modelExposureDependencies?.map(d => d.kind === "record" ? d.recordRef : d.logicalSourceRef) ?? [];
+        proofs.push(refs);
+        if (refs.includes(denied.recordRef)) throw new DurableSleepSourceOwnerDisabledError(denied);
+        if (refs.includes(other.recordRef)) throw new DurableSleepSourceOwnerDisabledError(other);
+        return "new-family";
+      };
+      const result = await runDurableHierarchySleep({ work: port, semantic, budget: {hierarchy: hierarchyBudget,maxWorkItems: 1} });
+      if (mode === "fresh") {
+        expect(result.completed).toBe(1);
+        expect(loads).toEqual(["full", denied.recordRef]);
+        expect(proofs).toEqual([[recordRef, denied.recordRef], [recordRef]]);
+        expect(prompts).toHaveLength(1);
+        expect(prompts[0]).not.toContain(denied.recordRef);
+      } else {
+        expect(result.paused).toBe(1);
+        expect(loads).toEqual(mode === "missing-plan" || mode === "second-denial" ? ["full", denied.recordRef] : ["full"]);
+        if (mode === "second-denial") expect(proofs).toEqual([
+          [recordRef, denied.recordRef, other.recordRef], [recordRef, other.recordRef],
+        ]);
+        expect(prompts).toHaveLength(0);
+      }
+    }
+  });
+
+  test.each(["disabled", "enabled", "changed input"] as const)(
+    "a narrowed question retains its exact dispatch after interruption (%s)", async mode => {
+      const root = { kind: "record", recordRef: "root", observedProcessingGeneration: 1, terminalAuthorityLeafHandles: ["room"] } as const;
+      const denied = { ...root, recordRef: "excluded" };
+      const keep = { ...root, recordRef: "kept" };
+      const first = { ...claim(root.recordRef, "organization"), modelBatchFamilyKey: "fresh" };
+      const queue: DurableSleepClaim[] = [first];
+      const { port } = workHarness(queue, []);
+      let receipt: DurableSleepClaim["narrowedOrganizerQuestion"];
+      port.narrowedOrganizerQuestions!.prepare = (_item, value) => { receipt = value; };
+      let retry = false;
+      const dispatched: string[][] = [];
+      const proofs: string[][] = [];
+      const semantic = semanticHarness([]);
+      semantic.organizerCheckpoints = {
+        ownsNarrowedQuestion: async () => true,
+        read: async () => null,
+        save: async () => undefined,
+      };
+      semantic.loadOrganizerView = async (_, _signal, omit) => {
+        const candidate = (d: typeof root | typeof denied | typeof keep) => ({
+          handle: d === root ? "R1" : d === keep ? "C1" : "C2",
+          snapshot: snapshot(d.recordRef),
+          dependency: {kind: "record" as const, recordRef: d.recordRef},
+        });
+        const selected = retry && mode === "changed input" ? { ...keep, observedProcessingGeneration: 2 } : keep;
+        return { status: "ready", view: {
+          changed: candidate(root), candidates: [candidate(keep), ...(omit ? [] : [candidate(denied)])], existingParents: [],
+          maxSelectedChildren: 2, applicationPlanToken: retry ? "newly-sealed-plan" : "plan",
+          modelExposureDependencies: [root, selected, ...(omit ? [] : [denied])],
+        } };
+      };
+      semantic.resolveOrganizerBatchFamily = async ({ modelExposureDependencies }) => {
+        const ids = modelExposureDependencies!.map(d => d.kind === "record" ? d.recordRef : d.logicalSourceRef);
+        proofs.push(ids);
+        // The funding adapter must see the prepared receipt on the very first
+        // narrowed compatibility check, before a payer has been persisted.
+        if (!ids.includes(denied.recordRef)) expect(receipt).toBeDefined();
+        if (ids.includes(denied.recordRef) && (!retry || mode === "disabled")) throw new DurableSleepSourceOwnerDisabledError(denied);
+        return "payer";
+      };
+      semantic.invokeOrganizer = async (_, _prompt, _signal, dependencies) => {
+        expect(receipt).toBeDefined();
+        dispatched.push(dependencies!.map(d => d.kind === "record" ? d.recordRef : d.logicalSourceRef));
+        if (!retry) throw new DurableSleepModelLaneUnavailableError(100, "exact_binding");
+        return '{"operation":"no_change"}';
+      };
+      const run = () => runDurableHierarchySleep({work: port, semantic, budget: { hierarchy: hierarchyBudget, maxWorkItems: 1 }});
+      const firstRun = await run();
+      expect(firstRun.paused).toBe(1);
+      retry = true;
+      queue.push({...first, leaseToken: "next", modelBatchFamilyKey: "binding:accepted", narrowedOrganizerQuestion: receipt!});
+      const secondRun = await run();
+      if (mode === "changed input") {
+        expect(secondRun.deferred).toBe(1);
+        expect(dispatched).toEqual([["kept", "root"]]);
+      } else {
+        expect(secondRun.completed).toBe(1);
+        expect(proofs.at(-1)).toEqual(["root","kept"]);
+        expect(dispatched).toEqual([["kept", "root"], ["kept", "root"]]);
+      }
+    },
+  );
+
+  test("revocation discovered on combined inputs rechecks siblings independently", async () => {
+    const events: string[] = [];
+    const claims = [claim("record:first", "organization"), claim("record:second", "organization")];
+    const { port } = workHarness(claims, events);
+    const pauses: Parameters<DurableSleepWorkPort["pause"]>[0][] = [];
+    port.pause = async (input) => { pauses.push(input); return { status: "accepted" }; };
+    const semantic = semanticHarness(events);
+    semantic.invokeOrganizerBatch = async () => { throw new DurableSleepSourceOwnerDisabledError(); };
+    const result = await runDurableHierarchySleep({
+      work: port, semantic, budget: { hierarchy: hierarchyBudget, maxWorkItems: 2 },
+    });
+    expect(result).toMatchObject({ completed: 0, paused: 2, deferred: 0 });
+    expect(pauses.map(p => [p.waitingReason, p.retryAfterSchedulerDelay])).toEqual([
+      ["authority", true], ["authority", true],
+    ]);
   });
 
   test("partitions fresh and retained model-binding families before admission", async () => {

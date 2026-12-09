@@ -112,9 +112,9 @@ describe("manual Memory recovery encryption review", () => {
   });
 
   test("classifies only the exact new operational metadata surfaces", () => {
-    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(152);
-    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(152);
-    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(156);
+    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(162);
+    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(162);
+    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(166);
 
     for (const entry of REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE) {
       expect(validateCoverageEntry(entry)).toEqual({ ok: true });
@@ -157,13 +157,13 @@ describe("manual Memory recovery encryption review", () => {
         "db.manual-memory-recovery.synthetic-integration-writer.",
       ),
     );
-    expect(syntheticIntegrationWriters).toHaveLength(26);
+    expect(syntheticIntegrationWriters).toHaveLength(29);
     expect(syntheticIntegrationWriters.filter(
       (entry) => entry.classification === "public",
-    )).toHaveLength(18);
+    )).toHaveLength(19);
     expect(syntheticIntegrationWriters.filter(
       (entry) => entry.classification === "bounded_metadata",
-    )).toHaveLength(8);
+    )).toHaveLength(10);
     expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE.filter((entry) =>
       entry !== checkpoint
       && entry !== coldCell
@@ -219,7 +219,9 @@ describe("manual Memory recovery encryption review", () => {
         continue;
       }
       if (declaration.locator.endsWith("reflection-status")) {
-        expect(declaration.structuralSignatures).toContain("request.query:{assessment?:string;embeddings?:string;recovery?:string;retired?:string}");
+        expect(declaration.structuralSignatures?.join("\n")).toContain("disabledOwnerHolds?:number");
+        expect(declaration.structuralSignatures?.join("\n")).toContain("pendingDisabledOwner?:number");
+        expect(declaration.structuralSignatures).toContain("request.query:{assessment?:string;embeddings?:string;ownerHolds?:string;recovery?:string;retired?:string}");
         expect(declaration.structuralSignatures?.join("\n")).toContain(
           "assessmentReasons?:{disabledSourceOwner:number;incompleteSourceExposure:number;limited:boolean;requiresOrganizer:number;staleAfterDependencyLoss?:number}",
         );
@@ -238,7 +240,8 @@ describe("manual Memory recovery encryption review", () => {
         continue;
       }
       if (declaration.locator.endsWith("stenographer-status")) {
-        expect(declaration.structuralSignatures).toContain("request.query:{holds?:string;recovery?:string;retirements?:string;sources?:string}");
+        expect(declaration.structuralSignatures).toContain("request.query:{holds?:string;isolatedEvents?:string;recovery?:string;retirements?:string;sources?:string}");
+        expect(declaration.structuralSignatures?.join("\n")).toContain("isolatedHistoryEvents?:number");
         expect(declaration.structuralSignatures?.join("\n")).toContain("retiredOwnerWindows?:number");
         expect(declaration.structuralSignatures?.join("\n")).toContain(
           "disabledSourceOwnerRooms?:number",

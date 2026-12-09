@@ -13,6 +13,7 @@ import {
 interface CurrentRow {
   eligible_rooms: number | string;
   disabled_source_owner_rooms: number | string;
+  isolated_history_events: number | string;
   retired_owner_windows?: number | string;
   caught_up_rooms: number | string;
   accumulating_rooms: number | string;
@@ -226,6 +227,7 @@ export async function queryStenographerAdminStatus(
     includeRecoverySources?: boolean;
     includeAuthorityHolds?: boolean;
     includeOwnerRetirement?: boolean;
+    includeIsolatedEvents?: boolean;
   },
   db: DirectDatabase = getSharedDirectDb(),
 ): Promise<StenographerAdminStatus> {
@@ -454,6 +456,7 @@ export async function queryStenographerAdminStatus(
       SELECT
         COUNT(*)::integer AS eligible_rooms,
         COUNT(*) FILTER (WHERE category = 'authority_hold')::integer AS disabled_source_owner_rooms,
+        ${input.includeIsolatedEvents ? sql`(SELECT count(*)::integer FROM room_journal_event_isolations)` : sql`0`} AS isolated_history_events,
         ${input.includeOwnerRetirement ? sql`(SELECT count(*)::integer FROM room_journal_owner_retirements)` : sql`0`} AS retired_owner_windows,
         COUNT(*) FILTER (WHERE category = 'caught_up')::integer AS caught_up_rooms,
         COUNT(*) FILTER (WHERE category = 'accumulating')::integer AS accumulating_rooms,
@@ -521,6 +524,7 @@ export async function queryStenographerAdminStatus(
   )[0] ?? {
     eligible_rooms: 0,
     disabled_source_owner_rooms: 0,
+    isolated_history_events: 0,
     caught_up_rooms: 0,
     accumulating_rooms: 0,
     processing_rooms: 0,
@@ -709,6 +713,7 @@ export async function queryStenographerAdminStatus(
           : "healthy",
     ...(input.includeRecovery === true ? { unresolvedProviderOutcomes: n(current.unresolved_provider_outcomes) + n(journalCompaction.unresolved_provider_outcomes) } : {}),
     ...(input.includeRecovery === true ? { changedInputHolds: n(current.changed_input_holds) } : {}),
+    ...(input.includeIsolatedEvents ? { isolatedHistoryEvents: n(current.isolated_history_events) } : {}),
     ...(input.includeAuthorityHolds === true ? { disabledSourceOwnerRooms: n(current.disabled_source_owner_rooms) } : {}),
     ...(input.includeOwnerRetirement === true ? {retiredOwnerWindows: n(current.retired_owner_windows ?? 0)} : {}),
     ...(input.includeRecovery === true && input.includeRecoverySources === true

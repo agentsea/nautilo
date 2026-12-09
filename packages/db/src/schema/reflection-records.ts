@@ -149,6 +149,7 @@ export const REFLECTION_RECORD_SEMANTIC_WORK_WAITING_REASONS = Object.freeze([
   "search_projection",
   "provider",
   "capacity",
+  "source_owner_disabled",
 ] as const);
 
 export const REFLECTION_RECORD_SEMANTIC_WORK_COMPLETION_OUTCOMES = Object.freeze([
@@ -1060,6 +1061,9 @@ export const reflectionRecordSemanticWork = pgTable(
     acceptedModelBindingGeneration: integer(
       "accepted_model_binding_generation",
     ),
+    /** Generation-scoped keyed commitments to the omitted coordinate and the exact retained question. */
+    narrowedOrganizerQuestion: jsonb("narrowed_organizer_question")
+      .$type<{ generation: number; omitted: string; question: string }>(),
     /** Latest operator-authorized fresh computation after an ambiguous wire
      * outcome. The canonical claim-time admission still derives and verifies
      * the new server-keyed input commitment before any provider dispatch. */
@@ -1243,7 +1247,7 @@ export const reflectionRecordSemanticWork = pgTable(
       sql`${table.waitingReason} is null
         or (
           ${table.state} in ('due', 'checkpointed', 'deferred')
-          and ${table.waitingReason} in ('authority', 'search_projection', 'provider', 'capacity')
+          and ${table.waitingReason} in ('authority', 'search_projection', 'provider', 'capacity', 'source_owner_disabled')
         )`,
     ),
     check(

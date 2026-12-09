@@ -208,6 +208,7 @@ export const reflectionAdminStatusSchema = z.object({
     due: nonNegativeInteger,
     claimed: nonNegativeInteger,
     checkpointed: nonNegativeInteger,
+    disabledOwnerHolds: nonNegativeInteger.optional(),
     deferred: nonNegativeInteger,
     complete: nonNegativeInteger,
     quarantined: nonNegativeInteger,
@@ -227,6 +228,7 @@ export const reflectionAdminStatusSchema = z.object({
     availableRecords: nonNegativeInteger,
     current: nonNegativeInteger,
     pending: nonNegativeInteger,
+    pendingDisabledOwner: nonNegativeInteger.optional(),
     incompatible: nonNegativeInteger,
   }).strict(),
   last24h: z.object({

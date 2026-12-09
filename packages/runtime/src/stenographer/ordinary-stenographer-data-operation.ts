@@ -284,6 +284,7 @@ export function createOrdinaryStenographerIntentAdapter(
                 claim,
                 operations: [],
                 modelId: null,
+                modelExposureDependencies: [],
                 now: currentTime(),
                 ...(context.ordinaryFallbackReason === undefined
                   ? {}

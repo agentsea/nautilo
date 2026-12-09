@@ -66,6 +66,8 @@ type Audience = Readonly<{
 
 export interface PersonalMemoryEvidencePortOptions {
   readonly db: ReflectionSourceReader;
+  readonly onDisabledOwner?: () => void;
+  readonly observeOwners?: (ids: readonly string[]) => void;
   readonly selected: () => RecordRepositorySelection;
   readonly fingerprints?: Pick<OrdinarySourceFingerprintPort, "memory">;
   readonly fingerprintProfileSoul: (input: ProfileSoulFingerprintInput) => string;
@@ -387,8 +389,10 @@ export function createPersonalMemoryEvidencePort(
     const humanIds = await findReflectionEnabledHumanOwnersWith(
       options.db,
       access.humanActorIds,
+      options.onDisabledOwner,
     );
     if (humanIds === null) return null;
+    options.observeOwners?.(humanIds);
     return Object.freeze({
       roomId: room.roomId,
       namespaceId,
@@ -416,10 +420,13 @@ export function createPersonalMemoryEvidencePort(
         audience.roomId,
         audience.namespaceId,
       );
+      if (row !== null && row.sourceUserDisabledAt !== null) {
+        options.onDisabledOwner?.();
+        return null;
+      }
       if (
         row === null
         || row.content === null
-        || row.sourceUserDisabledAt !== null
         || !exactObservedSource(
           dependency,
           String(row.editRevision),
@@ -430,6 +437,7 @@ export function createPersonalMemoryEvidencePort(
           }),
         )
       ) return null;
+      options.observeOwners?.([row.sourceUserId]);
       if (row.role === "user" && row.externalAuthorship === false) {
         return sourceResult(audience, {
           kind: "human",
@@ -470,9 +478,12 @@ export function createPersonalMemoryEvidencePort(
         options.db,
         match[1]!,
       );
+      if (row && row.disabledAt !== null) {
+        options.onDisabledOwner?.();
+        return null;
+      }
       if (
         row === null
-        || row.disabledAt !== null
         || row.soulFile === null
         || !exactObservedSource(
           dependency,
@@ -486,6 +497,7 @@ export function createPersonalMemoryEvidencePort(
           }),
         )
       ) return null;
+      options.observeOwners?.([row.userId]);
       return sourceResult(audience, {
         kind: "human",
         authorHumanId: row.userId,

@@ -89,6 +89,9 @@ describe("reviewed 2026-08-15 encryption inventory", () => {
               "humanUserId", "preferenceRevision", "funding.kind",
               "funding.providerRoute", "funding.credentialId", "funding.credentialRevision"],
         );
+      } else if (entry.locator === "public.reflection_record_semantic_work.narrowed_organizer_question") {
+        expect(entry.metadataAllowlist).toEqual(["generation", "omitted", "question"]);
+        expect(entry.plaintextReason).toContain("keyed equality commitments");
       } else if (MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS.some(locator => locator === entry.locator)
         && entry.locator.startsWith("public.")) {
         expect(entry.metadataAllowlist).toEqual([entry.locator.split(".").at(-1)!]);
