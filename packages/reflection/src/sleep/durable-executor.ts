@@ -2428,12 +2428,6 @@ export async function runDurableHierarchySleep(input: {
         await deferClaim(claim, "publication_unavailable", "assessment_requires_organizer");
         continue;
       }
-      const resolvedFamilyKey = preparedFamilyKey ?? (input.semantic.resolveOrganizerBatchFamily === undefined
-        ? claim.modelBatchFamilyKey ?? "fresh"
-        : await input.semantic.resolveOrganizerBatchFamily({
-            claim,
-            modelExposureDependencies: loaded.view.modelExposureDependencies,
-          }));
       if (newlyOmitted && receipts) {
         receipts.prepare(claim, {
           generation: claim.generation,
@@ -2443,6 +2437,12 @@ export async function runDurableHierarchySleep(input: {
       } else if (pinned && receipts) {
         receipts.prepare(claim, pinned);
       }
+      const resolvedFamilyKey = preparedFamilyKey ?? (input.semantic.resolveOrganizerBatchFamily === undefined
+        ? claim.modelBatchFamilyKey ?? "fresh"
+        : await input.semantic.resolveOrganizerBatchFamily({
+            claim,
+            modelExposureDependencies: loaded.view.modelExposureDependencies,
+          }));
       // Keep the accepted input commitment reproducible on every retry,
       // independently of which other work happens to be ready at the time.
       const batchFamilyKey = newlyOmitted || pinned

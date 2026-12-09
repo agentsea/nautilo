@@ -1019,6 +1019,9 @@ describe("durable hierarchy Sleep state machine", () => {
       semantic.resolveOrganizerBatchFamily = async ({ modelExposureDependencies }) => {
         const ids = modelExposureDependencies!.map(d => d.kind === "record" ? d.recordRef : d.logicalSourceRef);
         proofs.push(ids);
+        // The funding adapter must see the prepared receipt on the very first
+        // narrowed compatibility check, before a payer has been persisted.
+        if (!ids.includes(denied.recordRef)) expect(receipt).toBeDefined();
         if (ids.includes(denied.recordRef) && (!retry || mode === "disabled")) throw new DurableSleepSourceOwnerDisabledError(denied);
         return "payer";
       };

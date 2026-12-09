@@ -1001,6 +1001,10 @@ export class PostgresSemanticWorkStore
   }
 
   readonly #preparedQuestions = new WeakMap<DurableSleepClaim, NonNullable<DurableSleepClaim["narrowedOrganizerQuestion"]>>();
+  hasNarrowedOrganizerQuestion(claim: DurableSleepClaim): boolean {
+    return claim.narrowedOrganizerQuestion !== undefined || this.#preparedQuestions.has(claim);
+  }
+
   readonly narrowedOrganizerQuestions: NonNullable<DurableSleepWorkPort["narrowedOrganizerQuestions"]> = {
     commit: (claim, kind, value) => Buffer.from(this.options.commitments.recordChange({
       recordRef: claim.recordRef, changeRef: JSON.stringify(["narrowed-organizer-question-v1", claim.generation, kind, value]),

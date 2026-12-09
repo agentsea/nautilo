@@ -2298,6 +2298,7 @@ export async function createApp(options?: CreateAppOptions) {
           const current = await withReflectionFundingEvidence(() => memoryOperationBatchCompatibilityKey({
             role: "memoryReflection",
             origin: request.roomId,
+            ...(request.requireCompleteEvidence && { requireCompleteEvidence: true }),
             dependencies: request.dependencies,
             ports: protectedEvidence ?? reflectionFundingEvidence,
             budget: REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.budget.hierarchy,
@@ -2322,7 +2323,8 @@ export async function createApp(options?: CreateAppOptions) {
           const protectedEvidence = getCurrentProtectedMemoryEvidence();
           const operation = await withReflectionFundingEvidence(() => openMemoryOperation({
             role: "memoryReflection",
-            bindingScope: request.claims.some(claim => claim.narrowedOrganizerQuestion) ? "exact_operation" : "claim_family",
+            bindingScope: request.requireCompleteEvidence ? "exact_operation" : "claim_family",
+            ...(request.requireCompleteEvidence && { requireCompleteEvidence: true }),
             requireCurrentServicePayer: request.claims.some(claim => claim.singleSummaryRecovery),
             operationKey: `reflection:${[...request.claims].sort((left, right) => left.recordRef.localeCompare(right.recordRef)).map(claim => `${claim.recordRef}:${claim.generation}`).join(":")}`,
             dependencies: () => Promise.resolve(request.dependencies),

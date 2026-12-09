@@ -18,6 +18,37 @@ beforeAll(() => {
 });
 afterAll(async () => { await db?.end(); });
 
+test("Reflection status counts disabled-owner holds before and after authority projection", async () => {
+  const rollback = new Error("roll back status fixture");
+  await db.transaction(async tx => {
+    const now = new Date();
+    const status = () => queryReflectionAdminStatus({
+      now, since: now, until: now, scheduler: disabledReflectionSemanticSchedulerStatus(),
+    }, tx);
+    const previous = await status();
+    const stages = [
+      {stage: "authority_projection", state: "due"},
+      {stage: "organization", state: "checkpointed"},
+    ] as const;
+    const ids = stages.map(() => randomUUID());
+    for (const [i, stage] of stages.entries()) {
+      const recordId = ids[i]!;
+      await tx.insert(reflectionRecords).values({
+        recordId, producerPolicyVersion: "status-fixture", lifecycle: "current", structuralHeight: 0,
+        disposition: "available", processingGeneration: 1, payloadVersion: 1,
+      });
+      await tx.insert(reflectionRecordSemanticWork).values({
+        recordId, generation: 1, completedGeneration: 0, changeReason: "created",
+        ...stage, nextAttemptAt: now, waitingReason: "source_owner_disabled",
+      });
+    }
+    const held = await status();
+    expect(held.current.disabledOwnerHolds).toBe((previous.current.disabledOwnerHolds ?? 0) + 2);
+    expect(held.projections.pendingDisabledOwner).toBe((previous.projections.pendingDisabledOwner ?? 0) + 2);
+    throw rollback;
+  }).catch((error: unknown) => { if (error !== rollback) throw error; });
+});
+
 test("Reflection recovery finds refused service work past an ambiguous attempt and queues it once", async () => {
   const suffix = randomUUID();
   const [owner] = await db.insert(users).values({

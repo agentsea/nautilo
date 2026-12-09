@@ -250,6 +250,7 @@ export interface ProductionReflectionMemoryInput {
   readonly resolveMemoryModelBatchKey?: (input: Readonly<{
     claim: DurableSleepClaim;
     retainedFamilyKey?: string;
+    requireCompleteEvidence?: true;
     roomId: string;
     dependencies: readonly DurableModelExposureDependency[] | undefined;
   }>) => Promise<string>;
@@ -263,6 +264,7 @@ export interface ProductionReflectionMemoryInput {
 }
 
 export interface AdmitReflectionMemoryModelRequest {
+  readonly requireCompleteEvidence?: true;
   readonly claims: readonly DurableSleepClaim[];
   readonly dependencies: readonly DurableModelExposureDependency[] | undefined;
   readonly assertCurrent: () => Promise<void>;
@@ -781,6 +783,7 @@ export async function createProductionReflectionMemoryRuntime(
           assertExposure: () => Promise.resolve(),
         }
       : await input.admitMemoryModel({
+          ...(claims.some(claim => semanticWork.hasNarrowedOrganizerQuestion(claim)) && { requireCompleteEvidence: true }),
           claims,
           dependencies,
           assertCurrent,
@@ -1098,6 +1101,7 @@ export async function createProductionReflectionMemoryRuntime(
         throw new DurableSleepOrganizationUnavailableError();
       }
       return input.resolveMemoryModelBatchKey({
+        ...(semanticWork.hasNarrowedOrganizerQuestion(claim) && { requireCompleteEvidence: true }),
         claim,
         ...(retainedFamilyKey === undefined ? {} : { retainedFamilyKey }),
         roomId: binding.roomId,

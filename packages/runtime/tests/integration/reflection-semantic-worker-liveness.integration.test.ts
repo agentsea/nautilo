@@ -1920,7 +1920,9 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       const expired = {...first.claim, leaseToken: randomUUID()};
       proof.prepare(expired, receipt);
       expect(await issuingStore.bindAcceptedModelOperation([expired], async () => binding).catch((error: unknown) => error)).toBeInstanceOf(Error);
+      expect(issuingStore.hasNarrowedOrganizerQuestion(first.claim)).toBe(false);
       proof.prepare(first.claim, receipt);
+      expect(issuingStore.hasNarrowedOrganizerQuestion(first.claim)).toBe(true);
       expect(await issuingStore.bindAcceptedModelOperation([first.claim], async () => { throw new Error("interrupted funding"); })
         .catch((error: unknown) => error)).toBeInstanceOf(Error);
       const [unspent] = await executor.query("SELECT narrowed_organizer_question, accepted_model_binding FROM reflection_record_semantic_work WHERE record_id=$1", [id]);
@@ -1940,6 +1942,7 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       expect(resumed).toMatchObject({status: "claimed", claim: {recordRef: id, narrowedOrganizerQuestion: receipt}});
       if (resumed.status !== "claimed") throw new Error("missing resumed claim");
       const nextStore = store();
+      expect(nextStore.hasNarrowedOrganizerQuestion(resumed.claim)).toBe(true);
       expect(await nextStore.bindAcceptedModelOperation([resumed.claim], async () => binding).catch((error: unknown) => error))
         .toBeInstanceOf(DurableSleepOrganizationUnavailableError);
       nextStore.narrowedOrganizerQuestions.prepare(resumed.claim, {
