@@ -446,10 +446,9 @@ describe("stenographer postgres-js parameters", () => {
       content: "Losing attempted rollup.",
       modelId: "attempted:model",
     });
-    expect(selectBuilds).toBe(4);
+    expect(selectBuilds).toBe(5);
     expect(executed).toHaveLength(2);
     expect(queryText(executed[0]!)).toContain("SELECT id FROM rooms");
-    expect(queryText(executed[1]!)).toContain("WITH remaining");
     expect(queryText(executed[1]!))
       .toContain("compaction_accepted_model_binding = NULL");
     expect(queryText(executed[1]!))

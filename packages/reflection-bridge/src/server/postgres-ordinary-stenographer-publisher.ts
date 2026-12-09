@@ -40,6 +40,8 @@ import { PostgresRecordProductStore } from "./postgres-record-product-store";
 import type { RecordSemanticPublicationPort } from "./postgres-semantic-work-store";
 import {
   readOrdinaryStenographerExtractionHistory,
+  sameOrdinaryJournalPromptEvent,
+  type OrdinaryJournalPromptEvent,
   type OrdinaryStenographerExtractionHistory,
 } from "./postgres-ordinary-stenographer-journal";
 import {
@@ -89,6 +91,8 @@ export interface OrdinaryStenographerExtractionPublicationV2 {
   readonly extractorVersion: string;
   readonly now: Date;
   readonly ordinaryFallbackReason?: "device" | "authority";
+  /** In-memory claim witness for native events included in modelExposureDependencies. */
+  readonly claimedJournalEvents?: readonly OrdinaryJournalPromptEvent[];
   /** Complete exact prompt exposure; absent only for legacy/incomplete work. */
   readonly modelExposureDependencies?: readonly DurableModelExposureDependency[];
 }
@@ -687,6 +691,17 @@ export class PostgresOrdinaryStenographerRecordPublisher {
           : dependency.sourceKind === "journal_event"
             && history.unavailableIds.has(dependency.logicalSourceRef.replace(/^journal-event:/, ""))
       )) throw new Error("Stenographer prompt evidence changed before native publication");
+    }
+    // A representation rewrite can change a statement without advancing the Record processing generation.
+    const nativeRefs = new Set(request.modelExposureDependencies?.flatMap(dependency =>
+      dependency.kind === "record" ? [dependency.recordRef] : []));
+    if (nativeRefs.size > 0) {
+      const claimed = new Map(request.claimedJournalEvents?.filter(event => nativeRefs.has(event.id))
+        .map(event => [event.id, event]));
+      for (const current of history.events) {
+        if (sameOrdinaryJournalPromptEvent(claimed.get(current.id), current)) nativeRefs.delete(current.id);
+      }
+      if (nativeRefs.size > 0) throw new Error("Stenographer prompt evidence changed before native publication");
     }
     const input = "planTransition" in request
       ? { ...request, transition: request.planTransition(history) } : request;

@@ -140,8 +140,8 @@ export async function createNativeStenographerExtractionPublisher(
         ...(publication.modelExposureDependencies === undefined
           ? {}
           : {
-              modelExposureDependencies:
-                publication.modelExposureDependencies,
+              modelExposureDependencies: publication.modelExposureDependencies,
+              claimedJournalEvents: publication.claim.visibleEvents,
             }),
       };
       return publisher.publishExtraction(bridgeInput);

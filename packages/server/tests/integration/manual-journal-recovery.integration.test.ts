@@ -54,12 +54,16 @@ import {
   compactionCandidateRooms,
   compactionModelExposureDependencies,
   createOrdinaryStenographerIntentAdapter,
+  createNativeStenographerExtractionPublisher,
   extractionModelExposureDependencies,
   failCompaction,
   failExtraction,
   historicalCandidateRoomIds,
   REFLECTION_SEMANTIC_RUNTIME_POLICY_V1,
   reflectionMessageSourceFingerprint,
+  publishCompaction,
+  runCompactionModel,
+  runExtractionModel,
   resolveCurrentOrdinaryExtractionCoordinates,
   resolveCurrentOrdinaryCompactionCoordinates,
   tryClaimCompactionRoom,
@@ -834,6 +838,64 @@ async function authorizeCompactionRecovery(
 }
 
 describe("manual Journal recovery on PostgreSQL", () => {
+  test.each(["unchanged", "changed"] as const)(
+    "checks %s native Journal statements at publication after model dispatch",
+    async scenario => {
+      const f = await fixture(`journal-publication-witness-${scenario}`);
+      const [contextBatch] = await db.insert(roomJournalBatches).values({
+        roomId: f.roomId, fromMessageIdExclusive: 0, throughMessageIdInclusive: f.messageId,
+        extractorVersion: TEST_EXTRACTOR_VERSION, lane: "historical", observationPublicationVersion: 2,
+        status: "completed", completedAt: BASE,
+      }).returning({ id: roomJournalBatches.id });
+      await addNativeCompactionEvents(f, contextBatch!.id, 1, 80);
+      await db.update(roomJournalState).set({ compactionDueAt: BASE }).where(eq(roomJournalState.roomId, f.roomId));
+      const now = new Date();
+      const extraction = await tryClaimRoom(db, f.roomId, now);
+      const compaction = await tryClaimCompactionRoom(db, f.roomId, now);
+      if (!extraction || !compaction) throw new Error("expected both Journal claims");
+      const exposed = compaction.plan.protectedTail.at(-1)!;
+      expect(extraction.visibleEvents.map(event => event.id)).toContain(exposed.id);
+      const extractResult = await runExtractionModel({ claim: extraction, invoke: async prompt => {
+        expect(prompt).toContain(exposed.statement);
+        return '{"operations":[]}';
+      } });
+      const compactResult = await runCompactionModel({ claim: compaction, invoke: async prompt => {
+        expect(prompt).toContain(exposed.statement);
+        return '{"content":"The observations were reviewed."}';
+      } });
+      if (!extractResult.ok || !compactResult.ok
+        || !extractResult.modelExposureDependencies || !compactResult.modelExposureDependencies) {
+        throw new Error("expected complete synthetic model responses and exposure");
+      }
+      await funding(() => async () => "unused", f.userId)
+        .admitCompactionModel(compaction, compactResult.modelExposureDependencies);
+      await rewriteNativeRecordRepresentation(f, exposed.id,
+        scenario === "changed" ? "Revised after the model answered" : exposed.statement, now);
+      const publisher = await createNativeStenographerExtractionPublisher({
+        db, selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
+        commitmentKey: COMMITMENT_KEY, semanticCommitmentKey: COMMITMENT_KEY,
+      });
+      const published = publisher.publishExtraction({
+        claim: extraction, modelId: MODEL, now, operations: extractResult.output.operations,
+        modelExposureDependencies: extractResult.modelExposureDependencies,
+      });
+      if (scenario === "changed") {
+        expect(await published.catch((error: unknown) => error)).toMatchObject({
+          message: "Stenographer prompt evidence changed before native publication",
+        });
+      } else {
+        expect(await published).toEqual({ published: true, eventsWritten: 0 });
+      }
+      expect(await publishCompaction({
+        db, claim: compaction, now, modelId: MODEL, content: compactResult.content,
+        modelExposureDependencies: compactResult.modelExposureDependencies,
+      })).toBe(scenario === "unchanged");
+      const rollups = await db.select({ id: roomEventRollups.id }).from(roomEventRollups)
+        .where(eq(roomEventRollups.roomId, f.roomId));
+      expect(rollups).toHaveLength(scenario === "unchanged" ? 1 : 0);
+    },
+  );
+
   test.each(["superseded", "resolved"] as const)(
     "verifies a %s Journal predecessor only beneath a current prompt record",
     async (lifecycle) => {

@@ -55,6 +55,8 @@ import type {
   RoomEventRollupView,
 } from "./types";
 import {
+  EVENT_COMPACTION_CHAR_TRIGGER,
+  EVENT_COMPACTION_COUNT_TRIGGER,
   EVENT_COMPACTION_INPUT_MAX_CHARS,
   EVENT_COMPACTION_PROTECTED_TAIL,
   planJournalCompaction,
@@ -70,6 +72,7 @@ import {
   OrdinaryJournalRepresentationUnavailableError,
   readOrdinaryCompactionStatementSizes,
   readOrdinaryStenographerPromptHistory,
+  sameOrdinaryJournalPromptEvent,
   stenographerJournalEventObservationFingerprint,
   stenographerJournalRollupObservationFingerprint,
 } from "@nautilo/reflection-bridge/server";
@@ -1056,10 +1059,11 @@ async function loadVerifiedJournalEvents(
     }));
 }
 
-/** Recovery-only fence for ordinary native event payload head replacement. */
+/** Fence native representation head replacement during input validation. */
 async function lockOrdinaryCompactionRepresentationHeads(
   tx: JournalExecutor,
   roomId: string,
+  recordIds?: readonly string[],
 ): Promise<void> {
   await tx.select({
     recordId: reflectionRecordPayloadRepresentationHeads.recordId,
@@ -1070,6 +1074,7 @@ async function lockOrdinaryCompactionRepresentationHeads(
     ))
     .where(and(
       eq(roomEvents.roomId, roomId),
+      recordIds === undefined ? undefined : inArray(reflectionRecordPayloadRepresentationHeads.recordId, [...recordIds]),
       eq(reflectionRecordPayloadRepresentationHeads.representation, "ordinary"),
     ))
     .orderBy(reflectionRecordPayloadRepresentationHeads.recordId)
@@ -3779,6 +3784,31 @@ export async function claimNextCompaction(
   return null;
 }
 
+/** Check the live remainder under the Room lock, including events appended after the claim. */
+async function remainingCompactionIsDue(
+  tx: JournalExecutor,
+  roomId: string,
+  through: number,
+): Promise<boolean> {
+  const remaining = await tx.select({
+    id: roomEvents.id,
+    projectionKind: roomEvents.projectionKind,
+    legacyLength: sql<number>`coalesce(char_length(${roomEvents.statement}), 0)`,
+  }).from(roomEvents).where(and(
+    eq(roomEvents.roomId, roomId), eq(roomEvents.status, "active"), gt(roomEvents.sequence, through),
+  )).limit(EVENT_COMPACTION_COUNT_TRIGGER);
+  if (remaining.length >= EVENT_COMPACTION_COUNT_TRIGGER) return true;
+  let codePoints = remaining.reduce((sum, event) => sum + event.legacyLength, 0);
+  if (codePoints >= EVENT_COMPACTION_CHAR_TRIGGER) return true;
+
+  // Only this short remainder needs native statement sizes. Read it in bounded pages
+  // so damaged bytes outside the published range cannot abort an earlier rollup.
+  const nativeIds = remaining.filter(event => event.projectionKind === "native").map(event => event.id);
+  const sizes = await readOrdinaryCompactionStatementSizes(tx, roomId, nativeIds);
+  for (const length of sizes.values()) codePoints += length;
+  return codePoints >= EVENT_COMPACTION_CHAR_TRIGGER;
+}
+
 export async function publishCompaction(input: {
   claim: CompactionClaim;
   content: string;
@@ -3841,6 +3871,9 @@ export async function publishCompaction(input: {
     const selected = input.claim.plan.selectedEvents;
     if (selected.length === 0) return false;
     if (input.modelExposureDependencies !== undefined) {
+      const nativeRefs = input.modelExposureDependencies.flatMap(dependency =>
+        dependency.kind === "record" ? [dependency.recordRef] : []);
+      if (nativeRefs.length > 0) await lockOrdinaryCompactionRepresentationHeads(tx, input.claim.roomId, nativeRefs);
       const currentRollup = await loadLatestRollup(
         tx,
         input.claim.roomId,
@@ -3882,15 +3915,8 @@ export async function publishCompaction(input: {
         ) !== canonicalModelExposureDependencies(
           input.modelExposureDependencies,
         ) ||
-        selected.some((expected) => {
-          const current = currentBySequence.get(expected.sequence);
-          return (
-            current === undefined
-            || current.id !== expected.id
-            || current.statement !== expected.statement
-            || current.status !== expected.status
-          );
-        })
+        [...selected, ...input.claim.plan.protectedTail].some(expected =>
+          !sameOrdinaryJournalPromptEvent(expected, currentBySequence.get(expected.sequence)))
       )
         return false;
     }
@@ -4073,16 +4099,8 @@ export async function publishCompaction(input: {
         fingerprint.fill(0);
       }
     }
+    const stillDue = await remainingCompactionIsDue(tx, input.claim.roomId, input.claim.plan.throughEventSequence);
     await tx.execute(sql`
-      WITH remaining AS (
-        SELECT
-          COUNT(*)::integer AS event_count,
-          COALESCE(SUM(char_length(statement)), 0)::integer AS statement_chars
-        FROM room_events
-        WHERE room_id = ${input.claim.roomId}
-          AND status = 'active'
-          AND sequence > ${input.claim.plan.throughEventSequence}
-      )
       UPDATE room_journal_state rjs
       SET
         compaction_accepted_model_binding = NULL,
@@ -4094,12 +4112,11 @@ export async function publishCompaction(input: {
         compaction_retry_after = NULL,
         last_compaction_completed_at = ${timestampParam(now)},
         compaction_due_at = CASE
-          WHEN remaining.event_count >= 200 OR remaining.statement_chars >= 40000
+          WHEN ${stillDue}::boolean
             THEN rjs.compaction_due_at
           ELSE NULL
         END,
         updated_at = ${timestampParam(now)}
-      FROM remaining
       WHERE rjs.room_id = ${input.claim.roomId}
         AND rjs.compaction_lease_token = ${input.claim.leaseToken}
     `);

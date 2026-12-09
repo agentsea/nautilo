@@ -10,7 +10,7 @@ import {
 } from "@nautilo/db";
 import { bootstrapTestDbInstance } from "@nautilo/db/testing";
 import { buildStenographerRecordPublication, encodeDurableRecordEnvelope } from "@nautilo/reflection-bridge/server";
-import { isCurrentOrdinaryCompactionAcceptedPlan, reflectionMessageSourceFingerprint, resolveAcceptedOrdinaryCompactionCoordinates, tryClaimCompactionRoom } from "@nautilo/runtime";
+import { compactionModelExposureDependencies, isCurrentOrdinaryCompactionAcceptedPlan, publishCompaction, reflectionMessageSourceFingerprint, resolveAcceptedOrdinaryCompactionCoordinates, tryClaimCompactionRoom } from "@nautilo/runtime";
 import { createAutomaticMemoryRecovery } from "../../src/lib/memory-recovery-service";
 
 const OLD_MODEL = "openai:compaction-old";
@@ -217,7 +217,23 @@ test("a malformed middle event leaves the exact earlier compaction prefix publis
     }).where(eq(roomJournalState.roomId, f.roomId));
   });
   const claimed = await tryClaimCompactionRoom(db, f.roomId, NOW);
-  expect(claimed?.acceptedPlan).toEqual(f.claim.acceptedPlan);
+  if (!claimed) throw new Error("expected the earlier prefix to remain claimable");
+  expect(claimed.acceptedPlan).toEqual(f.claim.acceptedPlan);
+  await db.update(roomJournalState).set({
+    compactionAcceptedModelBinding: f.binding, compactionAcceptedPlan: claimed.acceptedPlan,
+  })
+    .where(eq(roomJournalState.roomId, f.roomId));
+  const dependencies = compactionModelExposureDependencies(claimed);
+  if (!dependencies) throw new Error("missing ordinary compaction model exposure");
+  expect(await publishCompaction({
+    db, claim: claimed, content: "Earlier observations", modelId: OLD_MODEL, now: NOW,
+    modelExposureDependencies: dependencies,
+  })).toBe(true);
+  // The surviving native events still exceed the statement trigger alone;
+  // keeping them due ensures the newly reached malformed range records a hold.
+  expect(f.recordIds.length - claimed.plan.throughEventSequence).toBeLessThan(200);
+  expect(await tryClaimCompactionRoom(db, f.roomId, NOW)).toBeNull();
+  expect((await readState(f.roomId)).errorCode).toBe("input_authority_unavailable");
 });
 
 test("a frozen compaction event leaving the active tail records a bounded hold", async () => {

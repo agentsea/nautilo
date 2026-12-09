@@ -92,7 +92,7 @@ describe("ordinary mixed Stenographer Journal reader", () => {
       plaintext_payload_bytes: new Uint8Array([0xff]), record_lifecycle: "current", structural_height: 0,
     };
     const rows = [
-      { ...base, id: "first", sequence: 1 },
+      { ...base, id: "first", sequence: 1, status: "resolved" },
       damaged,
       { ...base, id: "dependent", sequence: 3, supersedes_event_id: damaged.id },
       { ...base, id: "healthy", sequence: 4, resolves_event_id: "first" },
@@ -102,7 +102,7 @@ describe("ordinary mixed Stenographer Journal reader", () => {
       query: <Row extends RecordProductPostgresRow>(q: string) => Promise.resolve((q.includes("high_water") ? [{ high_water: 5 }] : rows) as unknown as readonly Row[]),
     };
     const history = await readOrdinaryStenographerExtractionHistory(executor, { roomId: "room" });
-    expect(history.events.map(event => event.id)).toEqual(["first", "healthy"]);
+    expect(history.events.map(event => event.id)).toEqual(["healthy"]);
     expect([...history.unavailableIds]).toEqual(["damaged", "dependent", "nested"]);
     expect([...history.unavailableReasons]).toEqual([
       ["damaged", "invalid_record"],
@@ -124,10 +124,36 @@ describe("ordinary mixed Stenographer Journal reader", () => {
       .catch((error: unknown) => error)).toMatchObject({ message: "Native ordinary Journal representation is unavailable" });
   });
 
+  test("isolates legacy transitions with contradictory target statuses and their descendants", async () => {
+    const base = {
+      room_id: "room", kind: "fact", statement: "observation", projection_kind: "legacy",
+      supersedes_event_id: null, resolves_event_id: null,
+    };
+    const rows = [
+      { ...base, sequence: 1, id: "open", status: "active" },
+      { ...base, sequence: 2, id: "closed", status: "superseded" },
+      { ...base, sequence: 3, id: "good", status: "active", supersedes_event_id: "closed" },
+      { ...base, sequence: 4, id: "wrong-open", status: "resolved", supersedes_event_id: "open" },
+      { ...base, sequence: 5, id: "wrong-kind", status: "active", resolves_event_id: "closed" },
+      { ...base, sequence: 6, id: "descendant", status: "active", resolves_event_id: "wrong-open" },
+    ];
+    const history = await readOrdinaryStenographerExtractionHistory({
+      query: <Row extends RecordProductPostgresRow>(query: string) => Promise.resolve(
+        (query.includes("high_water") ? [{ high_water: 6 }] : rows) as unknown as readonly Row[],
+      ),
+    }, { roomId: "room" });
+    expect(history.events.map(event => event.id)).toEqual(["open", "good"]);
+    expect([...history.unavailableReasons]).toEqual([
+      ["wrong-open", "unverified_predecessor"],
+      ["wrong-kind", "unverified_predecessor"],
+      ["descendant", "unverified_predecessor"],
+    ]);
+  });
+
   test("advances extraction history by sequence while retaining cross-page ancestors", async () => {
     const rows = Array.from({ length: 77 }, (_, index) => ({
       id: `event-${index + 1}`, room_id: "room", sequence: index + 1, kind: "fact",
-      status: "active", statement: "observation", projection_kind: "legacy",
+      status: index === 76 ? "active" : "superseded", statement: "observation", projection_kind: "legacy",
       supersedes_event_id: index === 0 ? null : `event-${index}`, resolves_event_id: null,
     }));
     const pages: number[] = [];
@@ -144,7 +170,7 @@ describe("ordinary mixed Stenographer Journal reader", () => {
       },
     };
     const history = await readOrdinaryStenographerExtractionHistory(executor, { roomId: "room" });
-    expect(history.events.map(event => event.id)).toEqual(rows.map(row => row.id));
+    expect(history.events.map(event => event.id)).toEqual(["event-77"]);
     expect(history.maximumSequence).toBe(77);
     expect(history.unavailableIds.size).toBe(0);
     expect(pages.length).toBeGreaterThan(1);

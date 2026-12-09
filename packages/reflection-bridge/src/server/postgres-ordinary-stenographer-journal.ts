@@ -40,6 +40,18 @@ export interface OrdinaryStenographerJournalEventView {
   readonly resolvesEventId: string | null;
 }
 
+export type OrdinaryJournalPromptEvent = Pick<OrdinaryStenographerJournalEventView,
+  "id" | "sequence" | "kind" | "statement" | "status">;
+
+export function sameOrdinaryJournalPromptEvent(
+  claimed: OrdinaryJournalPromptEvent | undefined,
+  current: OrdinaryJournalPromptEvent | undefined,
+): boolean {
+  return claimed !== undefined && current !== undefined
+    && claimed.id === current.id && claimed.sequence === current.sequence
+    && claimed.kind === current.kind && claimed.statement === current.statement && claimed.status === current.status;
+}
+
 export interface OrdinaryStenographerJournalRead {
   readonly roomId: string;
   readonly activeOnly?: boolean;
@@ -114,15 +126,15 @@ export async function readOrdinaryCompactionStatementSizes(
   db: Pick<DirectDatabase, "select">,
   roomId: string,
   eventIds: readonly string[],
-  promptLimit: number,
+  promptLimit?: number,
 ): Promise<Map<string, number>> {
-  // The caller orders the protected tail first, then the prefix oldest first.
+  // During prompt planning the caller orders the protected tail first, then the prefix oldest first.
   // Every event also needs a rendered reference. Once these known lower bounds
   // exceed the prompt limit, no later prefix entry can enter this plan.
   let minimumCodePoints = 0;
   const sizes = new Map<string, number>();
   for (let offset = 0; offset < eventIds.length; offset += HISTORY_PAGE_SIZE) {
-    if (minimumCodePoints > promptLimit) break;
+    if (promptLimit !== undefined && minimumCodePoints > promptLimit) break;
     const page = eventIds.slice(offset, offset + HISTORY_PAGE_SIZE);
     minimumCodePoints += page.length;
     const rows = await db.select({ id: roomEvents.id, bytes: boundedOrdinaryPayloadBytes() })
@@ -346,7 +358,7 @@ async function openExtractionHistory(
   requiredIds: readonly string[] | undefined,
   readPage: (page: { after: number; through: number }) => Promise<readonly RecordProductPostgresRow[]>,
 ): Promise<OrdinaryStenographerExtractionHistory> {
-  const openedIds = new Set<string>();
+  const openedStatuses = new Map<string, OrdinaryStenographerJournalEventView["status"]>();
   const unavailableIds = new Set<string>();
   const unavailableReasons = new Map<string, JournalIsolationReason>();
   const wanted = requiredIds && new Set(requiredIds);
@@ -376,12 +388,14 @@ async function openExtractionHistory(
       const edgeMismatch = row["projection_kind"] === "native"
         && (nullableString(row, "predecessor_record_id") !== predecessor
           || nullableString(row, "relation") !== relation);
-      if (edgeMismatch || (predecessor !== null && !openedIds.has(predecessor))) {
+      // The Journal writer closes the target in the same transaction as its successor.
+      const expectedStatus = event.supersedesEventId !== null ? "superseded" : "resolved";
+      if (edgeMismatch || (predecessor !== null && openedStatuses.get(predecessor) !== expectedStatus)) {
         unavailableReasons.set(id, "unverified_predecessor");
         unavailableIds.add(id);
         continue;
       }
-      openedIds.add(id);
+      openedStatuses.set(id, event.status);
       if (event.status === "active" && sequence > (input.afterSequence ?? 0) && (!wanted || wanted.has(id))) {
         events.push({
           ...event,
