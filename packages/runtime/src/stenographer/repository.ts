@@ -4100,26 +4100,21 @@ export async function publishCompaction(input: {
       }
     }
     const stillDue = await remainingCompactionIsDue(tx, input.claim.roomId, input.claim.plan.throughEventSequence);
-    await tx.execute(sql`
-      UPDATE room_journal_state rjs
-      SET
-        compaction_accepted_model_binding = NULL,
-        compaction_accepted_plan = NULL,
-        compaction_lease_token = NULL,
-        compaction_lease_expires_at = NULL,
-        compaction_failure_count = 0,
-        compaction_last_attempt_known_nonusable = FALSE,
-        compaction_retry_after = NULL,
-        last_compaction_completed_at = ${timestampParam(now)},
-        compaction_due_at = CASE
-          WHEN ${stillDue}::boolean
-            THEN rjs.compaction_due_at
-          ELSE NULL
-        END,
-        updated_at = ${timestampParam(now)}
-      WHERE rjs.room_id = ${input.claim.roomId}
-        AND rjs.compaction_lease_token = ${input.claim.leaseToken}
-    `);
+    await tx.update(roomJournalState).set({
+      compactionAcceptedModelBinding: null,
+      compactionAcceptedPlan: null,
+      compactionLeaseToken: null,
+      compactionLeaseExpiresAt: null,
+      compactionFailureCount: 0,
+      compactionLastAttemptKnownNonusable: false,
+      compactionRetryAfter: null,
+      lastCompactionCompletedAt: now,
+      ...(stillDue ? {} : { compactionDueAt: null }),
+      updatedAt: now,
+    }).where(and(
+      eq(roomJournalState.roomId, input.claim.roomId),
+      eq(roomJournalState.compactionLeaseToken, input.claim.leaseToken),
+    ));
     return true;
   });
 }

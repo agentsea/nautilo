@@ -5,6 +5,7 @@ import {
   roomEventRollups,
   roomEvents,
   roomJournalBatches,
+  roomJournalState,
   type SQL,
 } from "@nautilo/db";
 import {
@@ -297,6 +298,7 @@ describe("stenographer postgres-js parameters", () => {
     const tx = {
       execute: async () => [],
       select: selects,
+      update: () => resultBuilder(() => []),
       insert: () => resultBuilder(
         () => [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }],
         (values) => inserted.push(values as Record<string, unknown>),
@@ -372,6 +374,8 @@ describe("stenographer postgres-js parameters", () => {
     } as unknown as CompactionClaim;
     const inserted: Record<string, unknown>[] = [];
     const updated: Record<string, unknown>[] = [];
+    const stateUpdates: Record<string, unknown>[] = [];
+    const statePredicates: SQL[] = [];
     const executed: SQL[] = [];
     const selectResponses = [
       [{
@@ -415,8 +419,13 @@ describe("stenographer postgres-js parameters", () => {
           inserted.push(values as Record<string, unknown>);
         },
       ),
-      update: () => ({
+      update: (table: unknown) => ({
         set: (values: Record<string, unknown>) => {
+          if (table === roomJournalState) {
+            stateUpdates.push(values);
+            return { where: (predicate: SQL) => { statePredicates.push(predicate); } };
+          }
+          expect(table).toBe(roomEventRollups);
           updated.push({
             ...values,
             ordinaryOutputFingerprint:
@@ -447,12 +456,18 @@ describe("stenographer postgres-js parameters", () => {
       modelId: "attempted:model",
     });
     expect(selectBuilds).toBe(5);
-    expect(executed).toHaveLength(2);
+    expect(executed).toHaveLength(1);
     expect(queryText(executed[0]!)).toContain("SELECT id FROM rooms");
-    expect(queryText(executed[1]!))
-      .toContain("compaction_accepted_model_binding = NULL");
-    expect(queryText(executed[1]!))
-      .toContain("compaction_accepted_plan = NULL");
+    expect(stateUpdates).toHaveLength(1);
+    expect(stateUpdates[0]).toMatchObject({
+      compactionAcceptedModelBinding: null,
+      compactionAcceptedPlan: null,
+      compactionLeaseToken: null,
+      lastCompactionCompletedAt: NOW,
+    });
+    expect(statePredicates).toHaveLength(1);
+    expect(new PgDialect().sqlToQuery(statePredicates[0]!).params)
+      .toEqual([roomId, claim.leaseToken]);
     if (!insertedByTransaction) {
       expect(updated).toEqual([]);
       return;
