@@ -68,6 +68,7 @@ import type { DurableModelExposureDependency } from "@nautilo/reflection/durable
 import { warn } from "@nautilo/logger";
 import {
   OrdinaryJournalRepresentationUnavailableError,
+  readOrdinaryCompactionStatementSizes,
   readOrdinaryStenographerPromptHistory,
   stenographerJournalEventObservationFingerprint,
   stenographerJournalRollupObservationFingerprint,
@@ -1022,17 +1023,20 @@ async function loadVerifiedJournalEvents(
     if (!(error instanceof OrdinaryJournalRepresentationUnavailableError)) throw error;
     throw new StenographerSourceRepresentationUnavailableError(error.message);
   }
-  if (history.unavailableIds.size > 0) {
-    if (requiredIds?.some(id => history.unavailableIds.has(id))) {
-      throw new StenographerSourceRepresentationUnavailableError("Selected Journal compaction evidence is unreadable");
+  if (requiredIds !== undefined) {
+    const openedIds = new Set(history.events.map(event => event.id));
+    if (requiredIds.some(id => !openedIds.has(id))) {
+      throw new StenographerSourceRepresentationUnavailableError("Selected Journal compaction evidence is unavailable");
     }
+  }
+  if (history.unavailableIds.size > 0) {
     warn("[stenographer] isolated unreadable Journal history from extraction context", {
       roomId, unavailableEvents: history.unavailableIds.size,
     });
   }
-  return history.events.map(event => ({
+  return history.events.map(({ processingGeneration, ...event }) => ({
       ...event,
-      modelExposureDependency: event.processingGeneration === null
+      modelExposureDependency: processingGeneration === null
         ? {
             kind: "source",
             sourceKind: "journal_event",
@@ -1046,7 +1050,7 @@ async function loadVerifiedJournalEvents(
           }
         : {
             kind: "record", recordRef: event.id,
-            observedProcessingGeneration: event.processingGeneration,
+            observedProcessingGeneration: processingGeneration,
             terminalAuthorityLeafHandles: [namespaceId],
           },
     }));
@@ -2385,86 +2389,71 @@ async function loadCompactionEventMetadata(
   roomId: string,
   afterSequence: number,
 ): Promise<EffectiveRoomEvent[]> {
+  const loadMetadata = async (reader: JournalExecutor, measureNative: boolean) => {
+    const heads = reflectionRecordPayloadRepresentationHeads;
+    const bodies = reflectionRecordPayloadRepresentations;
+    const nativeStatement = measureNative
+      ? sql`convert_from(${bodies.plaintextPayloadBytes}, 'UTF8')::jsonb->>'statement'`
+      : sql`NULL`;
+    const selection = () => reader.select({
+      id: roomEvents.id,
+      room_id: roomEvents.roomId,
+      sequence: roomEvents.sequence,
+      kind: roomEvents.kind,
+      statement_code_points: sql<number | null>`char_length(CASE
+        WHEN ${roomEvents.projectionKind} = 'legacy' THEN ${roomEvents.statement}
+        ELSE ${nativeStatement} END)`,
+      status: roomEvents.status,
+      supersedes_event_id: roomEvents.supersedesEventId,
+      resolves_event_id: roomEvents.resolvesEventId,
+    }).from(roomEvents)
+      .leftJoin(heads, and(
+        eq(roomEvents.projectionKind, "native"),
+        eq(heads.recordId, roomEvents.recordId),
+        eq(heads.representation, "ordinary"),
+      ))
+      .leftJoin(bodies, and(
+        eq(bodies.recordId, heads.recordId),
+        eq(bodies.representation, heads.representation),
+        eq(bodies.representationGeneration, heads.currentRepresentationGeneration),
+      ))
+      .where(and(
+        eq(roomEvents.roomId, roomId),
+        eq(roomEvents.status, "active"),
+        gt(roomEvents.sequence, afterSequence),
+      ));
+    const oldest = await selection()
+      .orderBy(asc(roomEvents.sequence))
+      .limit(EVENT_COMPACTION_INPUT_MAX_CHARS + 1);
+    const newest = await selection()
+      .orderBy(desc(roomEvents.sequence))
+      .limit(EVENT_COMPACTION_PROTECTED_TAIL);
+    const byId = new Map<string, EventMetadataRow>();
+    for (const row of [...oldest, ...newest] as EventMetadataRow[]) {
+      byId.set(row.id, row);
+    }
+    return [...byId.values()]
+      .sort((left, right) => asNumber(left.sequence) - asNumber(right.sequence));
+  };
   try {
-    return await tx.transaction(async reader => {
-      const selection = () =>
-        reader
-          .select({
-            id: roomEvents.id,
-            room_id: roomEvents.roomId,
-            sequence: roomEvents.sequence,
-            kind: roomEvents.kind,
-            statement_code_points: sql<number | null>`char_length(CASE
-          WHEN ${roomEvents.projectionKind} = 'legacy' THEN ${roomEvents.statement}
-          ELSE convert_from(
-            ${reflectionRecordPayloadRepresentations.plaintextPayloadBytes},
-            'UTF8'
-          )::jsonb->>'statement'
-        END)`,
-            status: roomEvents.status,
-            supersedes_event_id: roomEvents.supersedesEventId,
-            resolves_event_id: roomEvents.resolvesEventId,
-          })
-          .from(roomEvents)
-          .leftJoin(
-          reflectionRecordPayloadRepresentationHeads,
-          and(
-            eq(roomEvents.projectionKind, "native"),
-            eq(
-              reflectionRecordPayloadRepresentationHeads.recordId,
-              roomEvents.recordId,
-            ),
-            eq(
-              reflectionRecordPayloadRepresentationHeads.representation,
-              "ordinary",
-            ),
-          ),
-          )
-          .leftJoin(
-          reflectionRecordPayloadRepresentations,
-          and(
-            eq(
-              reflectionRecordPayloadRepresentations.recordId,
-              reflectionRecordPayloadRepresentationHeads.recordId,
-            ),
-            eq(
-              reflectionRecordPayloadRepresentations.representation,
-              reflectionRecordPayloadRepresentationHeads.representation,
-            ),
-            eq(
-              reflectionRecordPayloadRepresentations.representationGeneration,
-              reflectionRecordPayloadRepresentationHeads.currentRepresentationGeneration,
-            ),
-          ),
-          )
-          .where(
-            and(
-              eq(roomEvents.roomId, roomId),
-              eq(roomEvents.status, "active"),
-              gt(roomEvents.sequence, afterSequence),
-            ),
-          );
-      const oldest = await selection()
-        .orderBy(asc(roomEvents.sequence))
-        .limit(EVENT_COMPACTION_INPUT_MAX_CHARS + 1);
-      const newest = await selection()
-        .orderBy(desc(roomEvents.sequence))
-        .limit(EVENT_COMPACTION_PROTECTED_TAIL);
-      const byId = new Map<string, EventMetadataRow>();
-      for (const row of [...oldest, ...newest] as EventMetadataRow[]) {
-        byId.set(row.id, row);
-      }
-      return [...byId.values()]
-        .sort((left, right) => asNumber(left.sequence) - asNumber(right.sequence))
-        .map(planningEvent);
-    });
+    const rows = await tx.transaction(reader => loadMetadata(reader, true));
+    return rows.map(planningEvent);
   } catch (error) {
     // PostgreSQL can reject malformed UTF-8 or JSON while measuring the
-    // candidate bodies. Roll back only this read before holding the Room.
+    // candidate bodies. Roll back the failed measurement and size the required
+    // prefix and tail through the Record codec, leaving exact admission below.
     const cause = error instanceof Error ? error.cause ?? error : error;
     if (cause && typeof cause === "object" && "code" in cause
-      && (cause.code === "22021" || cause.code === "22P02" || cause.code === "22P05")) {
-      throw new StenographerSourceRepresentationUnavailableError("Unreadable Journal compaction metadata");
+      && (cause.code === "22021" || cause.code === "22P02" || cause.code === "22P05" || cause.code === "22003")) {
+      const rows = await loadMetadata(tx, false);
+      const measurementOrder = [...rows.slice(-EVENT_COMPACTION_PROTECTED_TAIL),
+        ...rows.slice(0, -EVENT_COMPACTION_PROTECTED_TAIL)];
+      const sizes = await readOrdinaryCompactionStatementSizes(tx, roomId,
+        measurementOrder.filter(row => row.statement_code_points === null).map(row => row.id),
+        EVENT_COMPACTION_INPUT_MAX_CHARS);
+      return rows.map(row => planningEvent({ ...row,
+        statement_code_points: row.statement_code_points ?? sizes.get(row.id) ?? 0,
+      }));
     }
     throw error;
   }

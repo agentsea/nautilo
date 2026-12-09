@@ -1,4 +1,4 @@
-import type { RoomEventKind } from "@nautilo/reflection";
+import { countCodePoints, type RoomEventKind } from "@nautilo/reflection";
 import {
   and,
   asc,
@@ -9,6 +9,7 @@ import {
   reflectionRecordPayloadRepresentationHeads,
   reflectionRecordPayloadRepresentations,
   reflectionRecords,
+  reflectionRecordSuccessors,
   roomEvents,
   rooms,
   type DirectDatabase,
@@ -16,7 +17,7 @@ import {
 } from "@nautilo/db";
 
 import type { JournalIsolationReason } from "./postgres-journal-isolation";
-import { RECORD_PAYLOAD_V1_LIMITS, RecordPayloadCodecError } from "../record-payload-v1";
+import { decodeRecordPayloadV1, RECORD_PAYLOAD_V1_LIMITS, RecordPayloadCodecError } from "../record-payload-v1";
 import { decodeDurableRecordEnvelope } from "./record-mapping";
 import {
   assertVerifiedRecordProductPostgresHandle,
@@ -98,6 +99,60 @@ function journalHighWater(db: Pick<DirectDatabase, "select">, roomId: string) {
     .from(roomEvents).where(eq(roomEvents.roomId, roomId));
 }
 
+function boundedOrdinaryPayloadBytes() {
+  const bytes = reflectionRecordPayloadRepresentations.plaintextPayloadBytes;
+  return sql<Uint8Array | null>`case when octet_length(${bytes}) > ${RECORD_PAYLOAD_V1_LIMITS.payloadBytes}
+    then ''::bytea else ${bytes} end`.as("plaintext_payload_bytes");
+}
+
+/**
+ * Recover statement sizes when PostgreSQL cannot measure a mixed candidate page.
+ * Zero is a lower bound for an unreadable body. Its sequence remains in the plan
+ * and the exact reader must open it before that range can be admitted.
+ */
+export async function readOrdinaryCompactionStatementSizes(
+  db: Pick<DirectDatabase, "select">,
+  roomId: string,
+  eventIds: readonly string[],
+  promptLimit: number,
+): Promise<Map<string, number>> {
+  // The caller orders the protected tail first, then the prefix oldest first.
+  // Every event also needs a rendered reference. Once these known lower bounds
+  // exceed the prompt limit, no later prefix entry can enter this plan.
+  let minimumCodePoints = 0;
+  const sizes = new Map<string, number>();
+  for (let offset = 0; offset < eventIds.length; offset += HISTORY_PAGE_SIZE) {
+    if (minimumCodePoints > promptLimit) break;
+    const page = eventIds.slice(offset, offset + HISTORY_PAGE_SIZE);
+    minimumCodePoints += page.length;
+    const rows = await db.select({ id: roomEvents.id, bytes: boundedOrdinaryPayloadBytes() })
+      .from(roomEvents)
+      .innerJoin(reflectionRecordPayloadRepresentationHeads, and(
+        eq(reflectionRecordPayloadRepresentationHeads.recordId, roomEvents.recordId),
+        eq(reflectionRecordPayloadRepresentationHeads.representation, "ordinary"),
+      ))
+      .innerJoin(reflectionRecordPayloadRepresentations, and(
+        eq(reflectionRecordPayloadRepresentations.recordId, reflectionRecordPayloadRepresentationHeads.recordId),
+        eq(reflectionRecordPayloadRepresentations.representation, reflectionRecordPayloadRepresentationHeads.representation),
+        eq(reflectionRecordPayloadRepresentations.representationGeneration,
+          reflectionRecordPayloadRepresentationHeads.currentRepresentationGeneration),
+      ))
+      .where(and(eq(roomEvents.roomId, roomId), eq(roomEvents.projectionKind, "native"),
+        inArray(roomEvents.id, page)));
+    for (const row of rows) {
+      if (row.bytes === null) continue;
+      try {
+        const length = countCodePoints(decodeRecordPayloadV1(row.bytes).statement);
+        sizes.set(row.id, length);
+        minimumCodePoints += length;
+      } catch (error) {
+        if (!(error instanceof RecordPayloadCodecError)) throw error;
+      }
+    }
+  }
+  return sizes;
+}
+
 function journalRowsQuery(
   db: Pick<DirectDatabase, "select">,
   input: OrdinaryStenographerJournalRead,
@@ -132,6 +187,8 @@ function journalRowsQuery(
       status: roomEvents.status,
       supersedes_event_id: roomEvents.supersedesEventId,
       resolves_event_id: roomEvents.resolvesEventId,
+      predecessor_record_id: reflectionRecordSuccessors.predecessorRecordId,
+      relation: reflectionRecordSuccessors.relation,
       source_message_ids: roomEvents.sourceMessageIds,
       extractor_version: roomEvents.extractorVersion,
       projection_kind: roomEvents.projectionKind,
@@ -142,9 +199,7 @@ function journalRowsQuery(
       structural_height: reflectionRecords.structuralHeight,
       processing_generation: reflectionRecords.processingGeneration,
       plaintext_payload_bytes: page
-        ? sql<Uint8Array | null>`case when octet_length(${reflectionRecordPayloadRepresentations.plaintextPayloadBytes})
-            > ${RECORD_PAYLOAD_V1_LIMITS.payloadBytes} then ''::bytea
-            else ${reflectionRecordPayloadRepresentations.plaintextPayloadBytes} end`.as("plaintext_payload_bytes")
+        ? boundedOrdinaryPayloadBytes()
         : reflectionRecordPayloadRepresentations.plaintextPayloadBytes,
     })
       .from(roomEvents)
@@ -152,6 +207,10 @@ function journalRowsQuery(
       .leftJoin(reflectionRecords, and(
         eq(roomEvents.projectionKind, "native"),
         eq(reflectionRecords.recordId, roomEvents.recordId),
+      ))
+      .leftJoin(reflectionRecordSuccessors, and(
+        eq(roomEvents.projectionKind, "native"),
+        eq(reflectionRecordSuccessors.successorRecordId, roomEvents.recordId),
       ))
       .leftJoin(reflectionRecordPayloadRepresentationHeads, and(
         eq(roomEvents.projectionKind, "native"),
@@ -311,8 +370,13 @@ async function openExtractionHistory(
       }
       // New transitions always point to an earlier event in this Room. A missing,
       // cyclic or unreadable predecessor invalidates only its own descendants.
-      const predecessor = nullableString(row, "supersedes_event_id") ?? nullableString(row, "resolves_event_id");
-      if (predecessor !== null && !openedIds.has(predecessor)) {
+      const predecessor = event.supersedesEventId ?? event.resolvesEventId;
+      const relation = event.supersedesEventId !== null ? "supersedes"
+        : event.resolvesEventId !== null ? "resolves" : null;
+      const edgeMismatch = row["projection_kind"] === "native"
+        && (nullableString(row, "predecessor_record_id") !== predecessor
+          || nullableString(row, "relation") !== relation);
+      if (edgeMismatch || (predecessor !== null && !openedIds.has(predecessor))) {
         unavailableReasons.set(id, "unverified_predecessor");
         unavailableIds.add(id);
         continue;

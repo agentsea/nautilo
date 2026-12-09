@@ -38,6 +38,7 @@ describe("ordinary Stenographer native-Record publisher", () => {
     ): Promise<readonly Row[]> => {
       statements.push(statement);
       parametersByStatement.set(statement, parameters);
+      if (statement.includes("high_water")) return [{ high_water: 0 }] as unknown as readonly Row[];
       if (statement.includes("FROM room_journal_state state")) {
         return [{
           lease_token: "0198f40a-5058-7000-8000-000000000010",
@@ -45,6 +46,7 @@ describe("ordinary Stenographer native-Record publisher", () => {
           rebuild_generation: 0,
           namespace_id: "0198f40a-5058-7000-8000-000000000003",
           has_agent: true,
+          through_event_sequence: 0,
         }] as unknown as readonly Row[];
       }
       if (
@@ -235,9 +237,9 @@ describe("ordinary Stenographer native-Record publisher", () => {
       statement.includes("FROM uncompacted work")
     );
     expect(cursorUpdate).toBeDefined();
-    expect(parametersByStatement.get(cursorUpdate!)).toHaveLength(6);
-    expect(cursorUpdate).toContain("$6");
-    expect(cursorUpdate).not.toMatch(/\$[7-9]/);
+    expect(parametersByStatement.get(cursorUpdate!)).toHaveLength(8);
+    expect(parametersByStatement.get(cursorUpdate!)?.slice(-2)).toEqual([0, false]);
+    expect(cursorUpdate).not.toContain("convert_from");
   });
 
   test("refuses protected selection instead of silently writing plaintext", async () => {
@@ -261,6 +263,7 @@ describe("ordinary Stenographer native-Record publisher", () => {
       statement: string,
     ): Promise<readonly Row[]> => {
       statements.push(statement);
+      if (statement.includes("high_water")) return [{ high_water: 0 }] as unknown as readonly Row[];
       if (statement.includes("FROM room_journal_state state")) {
         return [{
           lease_token: "0198f40a-5058-7000-8000-000000000010",
@@ -268,6 +271,7 @@ describe("ordinary Stenographer native-Record publisher", () => {
           rebuild_generation: 0,
           namespace_id: "0198f40a-5058-7000-8000-000000000003",
           has_agent: true,
+          through_event_sequence: 0,
         }] as unknown as readonly Row[];
       }
       if (

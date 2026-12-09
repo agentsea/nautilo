@@ -47,6 +47,7 @@ import {
   PostgresSemanticWorkStore,
   createHmacRecordSemanticCommitmentPort,
   verifyRecordProductPostgresHandle,
+  readOrdinaryStenographerPromptHistory,
 } from "@nautilo/reflection-bridge/server";
 import { editHumanRoomMessage } from "@nautilo/trust";
 import { createProductionReflectionMemoryRuntime } from "../../src/reflection/production-reflection-memory";
@@ -777,7 +778,6 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
 
   test("publishes and advances a rebuild whose active journal exceeds the model input cap", async () => {
     const fixture = await makeFixture("oversized-active-journal");
-    const publishedRecordRefs: string[] = [];
     try {
       await initializeFixtureJournal(fixture);
       const additionalMessages = await db.insert(sessionMessages).values(
@@ -866,10 +866,6 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
       }).from(roomEvents)
         .where(eq(roomEvents.roomId, fixture.roomId))
         .orderBy(roomEvents.sequence);
-      publishedRecordRefs.push(...journalEvents.flatMap((event) =>
-        typeof event.recordId === "string" ? [event.recordId] : []
-      ));
-
       expect(outcome).toMatchObject({
         status: "completed",
         metrics: { operations: 1, eventsWritten: 1 },
@@ -905,18 +901,9 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
       });
       expect(typeof finalEvent?.recordId).toBe("string");
     } finally {
-      const roomRecords = await db.select({
-        recordId: reflectionRecordPayloadRepresentations.recordId,
-      }).from(reflectionRecordPayloadRepresentations).where(sql`
-        convert_from(
-          ${reflectionRecordPayloadRepresentations.plaintextPayloadBytes},
-          'UTF8'
-        )::jsonb #>> '{anchors,0,anchorRef}' = ${fixture.roomId}
-      `);
-      const cleanupRecordRefs = [...new Set([
-        ...publishedRecordRefs,
-        ...roomRecords.map((record) => record.recordId),
-      ])];
+      const roomRecords = await db.select({ recordId: roomEvents.recordId }).from(roomEvents)
+        .where(eq(roomEvents.roomId, fixture.roomId));
+      const cleanupRecordRefs = roomRecords.flatMap(row => row.recordId ? [row.recordId] : []);
       if (cleanupRecordRefs.length > 0) {
         await db.delete(reflectionRecordSemanticWork)
           .where(inArray(
@@ -987,7 +974,8 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
       const dependencies = extractionModelExposureDependencies(claim);
       if (!dependencies) throw new Error("missing exact prompt exposure");
 
-      const append = { op: "append" as const, kind: "fact" as const, statement: "independent result", sourceMessageIds: [msg.id] };
+      // The Record codec also accepts an embedded NUL, which PostgreSQL jsonb cannot represent.
+      const append = { op: "append" as const, kind: "fact" as const, statement: "independent\u0000result", sourceMessageIds: [msg.id] };
       const publication = { claim, modelId: null, now: SECOND_EXTRACTION_TIME, modelExposureDependencies: dependencies };
       expect(await publisher.publishExtraction({
         ...publication, operations: [append, { op: "resolve", eventSequence: broken.sequence,
@@ -1038,6 +1026,24 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
         .from(roomEvents).where(eq(roomEvents.roomId, fixture.roomId)).orderBy(roomEvents.sequence)).at(-1))
         .toEqual({ sequence: 6, resolves: broken.id });
       expect(await readIsolation()).toEqual([]);
+
+      // A projection must keep the immutable predecessor and operation written
+      // with the native successor, including when both candidate parents open.
+      const successor = events[4]!;
+      for (const link of [
+        { resolvesEventId: null, supersedesEventId: null },
+        { resolvesEventId: firstEvent.id, supersedesEventId: null },
+        { resolvesEventId: null, supersedesEventId: third.id },
+      ]) {
+        await db.transaction(async tx => {
+          await tx.execute(sql`select set_config('nautilo.stenographer_writer_version','2',true)`);
+          await tx.update(roomEvents).set(link).where(eq(roomEvents.id, successor.id));
+        });
+        const history = await readOrdinaryStenographerPromptHistory(db, fixture.roomId, 0);
+        expect(history.unavailableReasons.get(successor.id)).toBe("unverified_predecessor");
+        expect(history.events.map(event => event.id)).not.toContain(successor.id);
+        expect(history.events.map(event => event.id)).toContain(firstEvent.id);
+      }
     } finally {
       const rows = await db.select({ recordId: roomEvents.recordId }).from(roomEvents)
         .where(eq(roomEvents.roomId, fixture.roomId));
@@ -1045,6 +1051,10 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
       if (recordIds.length > 0) {
         await db.delete(reflectionRecordSemanticWork).where(inArray(reflectionRecordSemanticWork.recordId, recordIds));
         await db.update(reflectionRecords).set({ disposition: "purged" }).where(inArray(reflectionRecords.recordId, recordIds));
+        await db.delete(reflectionRecordPayloadRepresentationHeads)
+          .where(inArray(reflectionRecordPayloadRepresentationHeads.recordId, recordIds));
+        await db.delete(reflectionRecordPayloadRepresentations)
+          .where(inArray(reflectionRecordPayloadRepresentations.recordId, recordIds));
       }
       await cleanupFixture(fixture);
     }
