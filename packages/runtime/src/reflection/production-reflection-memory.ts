@@ -97,7 +97,7 @@ import {
 
 import { createHmacProfileSoulFingerprint } from "../executors/foreground-authored-context";
 import { BackgroundAttemptUnavailableError } from "../background-processing/attempt";
-import { withSavedOrganizerPublication } from "./saved-organizer-publication";
+import { SavedOrganizerPublications } from "./saved-organizer-publication";
 import { createReflectionOrganizationAttemptOpener } from "./organization-attempt";
 import type { MaintenanceGate } from "../maintenance-controller";
 import {
@@ -705,7 +705,7 @@ export async function createProductionReflectionMemoryRuntime(
     }
     await input.assertSavedOrganizerEvidence({db, claim, binding, dependencies: checkpoint.modelExposureDependencies, lockOwners});
   };
-  const reopenedNarrowedQuestions = new WeakMap<DurableSleepClaim, Uint8Array>();
+  const savedProposals = new SavedOrganizerPublications(input.db, semanticWork, semanticCommitments);
   const organizerCheckpoints: NonNullable<DurableSleepSemanticPort["organizerCheckpoints"]> = {
     async read(claim, signal) {
       signal?.throwIfAborted();
@@ -718,9 +718,9 @@ export async function createProductionReflectionMemoryRuntime(
       if (JSON.stringify(identity) !== JSON.stringify(checkpointIdentity(claim, saved.binding))) {
         throw new DurableSleepOrganizationUnavailableError();
       }
-      if (claim.narrowedOrganizerQuestion) {
+      if (semanticWork.hasNarrowedOrganizerQuestion(claim)) {
         await assertSavedExposure(input.db, claim, saved.binding, checkpoint, false);
-        reopenedNarrowedQuestions.set(claim, saved.sealed);
+        savedProposals.remember(claim, saved.sealed);
       }
       return checkpoint;
     },
@@ -732,7 +732,7 @@ export async function createProductionReflectionMemoryRuntime(
           // A complete authenticated plan is needed to revalidate all original
           // question evidence, including uncited inputs and batch siblings.
           if (checkpoint.applicationPlanToken === undefined || checkpoint.modelExposureDependencies === undefined) {
-            saved.push(claim);
+            if (!semanticWork.hasNarrowedOrganizerQuestion(claim)) saved.push(claim);
             continue;
           }
           const admitted = modelInvocationState.admissionFor(claim);
@@ -742,11 +742,7 @@ export async function createProductionReflectionMemoryRuntime(
             JSON.stringify([checkpointIdentity(claim, admitted.binding), checkpoint]),
           );
           if (ciphertext.byteLength > organizerCheckpointMaxBytes) throw new Error("Organizer checkpoint exceeds its bound");
-          await semanticWork.saveOrganizerProposalCheckpoints([{
-            claim,
-            binding: admitted.binding,
-            sealed: ciphertext,
-          }]);
+          await savedProposals.save(claim, admitted.binding, ciphertext);
           saved.push(claim);
         } catch (error) {
           if (signal?.aborted) throw error;
@@ -1080,18 +1076,14 @@ export async function createProductionReflectionMemoryRuntime(
               : { publicationPlan: application.publicationPlan }),
             ...(application.signal === undefined ? {} : { signal: application.signal }),
           });
-        const sealed = reopenedNarrowedQuestions.get(application.claim);
-        if (!sealed) {
-          if (application.claim.narrowedOrganizerQuestion && !admitted) throw new DurableSleepOrganizationUnavailableError();
-          return await publish(repository);
-        }
-        return await withSavedOrganizerPublication({
-          db: input.db, claim: application.claim, sealed, commitments: semanticCommitments,
+        return await savedProposals.publish({
+          claim: application.claim,
+          publishOrdinary: () => publish(repository),
           assertEvidence: async (tx, binding) => {
             if (!application.publicationPlan?.modelExposureDependencies) throw new DurableSleepOrganizationUnavailableError();
             await assertSavedExposure(tx, application.claim, binding, application.publicationPlan, true);
           },
-          publish: (held, assertCurrent) => publish(new DualModeRecordRepository({
+          publishSaved: (held, assertCurrent) => publish(new DualModeRecordRepository({
             selection: input.selection, product: new PostgresRecordProductStore(held, semanticWork),
             commitment: createHmacRecordRequestCommitmentPort(input.commitmentKey),
           }), assertCurrent),

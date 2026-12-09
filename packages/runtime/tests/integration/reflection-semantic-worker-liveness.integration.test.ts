@@ -25,7 +25,7 @@ import {
 
 import { createReflectionOrganizationAttemptOpener } from "../../src/reflection/organization-attempt";
 import { createProductionReflectionMemoryRuntime } from "../../src/reflection/production-reflection-memory";
-import { withSavedOrganizerPublication } from "../../src/reflection/saved-organizer-publication";
+import { SavedOrganizerPublications } from "../../src/reflection/saved-organizer-publication";
 import { ReflectionSemanticWorker } from "../../src/reflection/semantic-sleep-worker";
 import { createRecordProductPostgresConnection } from "../../src/stenographer/native-record-publication";
 import {
@@ -1895,7 +1895,7 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       expect(lines.join("\n")).toMatch(/Index Cond:.*expires_at\s*<=/);
     });
   });
-  test("a restarted narrowed answer keeps its saved inputs, rechecks the owner at publication, and fences takeover", async () => {
+  test("a newly saved or restarted narrowed answer rechecks its checkpoint, owner and lease at publication", async () => {
     if (!connectionString) throw new Error("missing integration database URL");
     process.env["DB_DIRECT_CONNECTION"] = connectionString;
     const rollback = new Error("rollback narrowed checkpoint fixture");
@@ -1936,9 +1936,31 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
         VALUES ($1,1,'created','organization','claimed',1,1,$2,now()+interval '10 minutes',now(),now())`, [id, claim.leaseToken]);
       store.narrowedOrganizerQuestions.prepare(claim, receipt);
       await store.bindAcceptedModelOperation([claim], async () => binding);
-      await store.saveOrganizerProposalCheckpoints([{claim, binding, sealed}]);
-
+      const fresh = new SavedOrganizerPublications(db, store, commitments);
       let disabled = true;
+      const publish = (saved: SavedOrganizerPublications, current: DurableSleepClaim, outputId = effect) => saved.publish({
+        claim: current,
+        publishOrdinary: () => handle.query(insertRecord, [outputId]),
+        assertEvidence: async (_tx, savedBinding) => {
+          expect(savedBinding).toEqual(binding);
+          if (disabled) throw new DurableSleepSourceOwnerDisabledError();
+        },
+        publishSaved: async (held, assertCurrent) => { await assertCurrent(); return held.query(insertRecord, [outputId]); },
+      });
+      // The original claim has the prepared receipt but no narrowedOrganizerQuestion property.
+      // Its in-process model admission cannot authorize a write without the durable answer.
+      expect(await publish(fresh, claim).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+      await fresh.save(claim, binding, sealed);
+      expect(await publish(fresh, claim).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepSourceOwnerDisabledError);
+      disabled = false;
+      await handle.query("UPDATE reflection_record_semantic_work SET organizer_proposal_checkpoint = NULL WHERE record_id = $1", [id]);
+      expect(await publish(fresh, claim).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+      await fresh.save(claim, binding, sealed);
+      // A successful same-process application uses the retained lease and owner fence as well.
+      await publish(fresh, claim, effect + ":fresh");
+      expect(await handle.query("SELECT record_id FROM reflection_records WHERE record_id=$1", [effect + ":fresh"])).toHaveLength(1);
+
+      disabled = true;
       let modelCalls = 0;
       let owner: NonNullable<DurableSleepSemanticPort["organizerCheckpoints"]> | undefined;
       await createProductionReflectionMemoryRuntime({
@@ -1957,27 +1979,25 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       expect(await owner.read(resumed).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepSourceOwnerDisabledError);
       disabled = false;
       expect(await owner.read(resumed)).toEqual(checkpoint);
-      const publish = (current: DurableSleepClaim, bytes = sealed) => withSavedOrganizerPublication({
-        db, claim: current, sealed: bytes, commitments,
-        assertEvidence: async (_tx, savedBinding) => {
-          expect(savedBinding).toEqual(binding);
-          if (disabled) throw new DurableSleepSourceOwnerDisabledError();
-        },
-        publish: async (held, assertCurrent) => { await assertCurrent(); await held.query(insertRecord, [effect]); },
-      });
+      const reopened = new SavedOrganizerPublications(db, store, commitments);
+      reopened.remember(resumed, sealed);
       disabled = true;
-      expect(await publish(resumed).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepSourceOwnerDisabledError);
+      expect(await publish(reopened, resumed).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepSourceOwnerDisabledError);
       disabled = false;
-      expect(await publish(resumed, Uint8Array.of(1)).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+      reopened.remember(resumed, Uint8Array.of(1));
+      expect(await publish(reopened, resumed).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+      reopened.remember(resumed, sealed);
       const next = {...resumed, leaseToken: randomUUID()};
       await handle.transaction(async tx => {
         await tx.query("SELECT set_config('nautilo.reflection_narrowed_questions','v1',true)");
         await tx.query("UPDATE reflection_record_semantic_work SET lease_token=$2 WHERE record_id=$1", [id, next.leaseToken]);
       }, {isolationLevel: "read committed"});
-      expect(await publish(resumed).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+      expect(await publish(fresh, claim).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+      expect(await publish(reopened, resumed).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepOrganizationUnavailableError);
       expect(await handle.query("SELECT record_id FROM reflection_records WHERE record_id=$1", [effect])).toHaveLength(0);
       expect(await owner.read(next)).toEqual(checkpoint);
-      await publish(next);
+      reopened.remember(next, sealed);
+      await publish(reopened, next);
       expect(await handle.query("SELECT record_id FROM reflection_records WHERE record_id=$1", [effect])).toHaveLength(1);
       expect(modelCalls).toBe(0);
       throw rollback;
