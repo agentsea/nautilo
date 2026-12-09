@@ -366,11 +366,13 @@ function OperatorMemoryRecoveryCard({ operatorId }: { operatorId: string | null 
       setSummaries(previous => ({ ...previous, reflection: {
         ...summarizeReflection(value),
         counts: [
-          ...(value.current.disabledOwnerHolds
-            ? [`${(value.current.due + value.current.checkpointed - value.current.disabledOwnerHolds).toLocaleString()} queued or checkpointed`,
-              `${value.current.disabledOwnerHolds.toLocaleString()} waiting for disabled accounts`]
-            : [`${value.current.due.toLocaleString()} queued`, `${value.current.checkpointed.toLocaleString()} at a saved checkpoint`]),
+          value.current.disabledOwnerHolds
+            ? `${(value.current.due + value.current.checkpointed - value.current.disabledOwnerHolds).toLocaleString()} queued or checkpointed`
+            : `${value.current.due.toLocaleString()} queued`,
           `${value.current.claimed.toLocaleString()} processing`,
+          value.current.disabledOwnerHolds
+            ? `${value.current.disabledOwnerHolds.toLocaleString()} waiting for disabled accounts`
+            : `${value.current.checkpointed.toLocaleString()} at a saved checkpoint`,
           `${value.current.deferred.toLocaleString()} deferred`,
           `${value.current.quarantined.toLocaleString()} quarantined`,
           `${value.last24h.completedWork.toLocaleString()} completed in 24h`,

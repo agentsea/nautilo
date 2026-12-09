@@ -847,6 +847,16 @@ describe("MemoryRecoveryCard", () => {
     )).toBeTruthy());
   });
 
+  test("counts disabled-owner holds once across the due and checkpointed queues", async () => {
+    const status = reflectionFixture();
+    getReflection.mockImplementation(async () => ({
+      ...status,
+      current: { ...status.current, due: 2, claimed: 1, checkpointed: 7, disabledOwnerHolds: 3 },
+    }));
+    const view = show();
+    await waitFor(() => expect(view.getByText(/6 queued or checkpointed · 1 processing · 3 waiting for disabled accounts/)).toBeTruthy());
+  });
+
   test("retains the canonical Reflection hold count when its detailed evidence is unavailable", async () => {
     getReflection.mockImplementation(async () => ({ ...reflectionFixture(), unresolvedProviderOutcomes: 3 }));
     const view = show();
