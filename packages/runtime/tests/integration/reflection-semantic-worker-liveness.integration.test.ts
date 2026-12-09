@@ -1894,6 +1894,70 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       expect(lines.join("\n")).toMatch(/Index Cond:.*expires_at\s*<=/);
     });
   });
+  test("a narrowed question survives restart and an older worker without crossing generations", async () => {
+    if (connectionString === undefined) throw new Error("missing integration database URL");
+    process.env["DB_DIRECT_CONNECTION"] = connectionString;
+    await withIsolatedRecordProductTransaction(async ({ handle, executor }) => {
+      const now = new Date("1901-01-01T00:00:00Z");
+      const id = `narrowed-question:${randomUUID()}`;
+      const commitments = createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(41));
+      const store = () => new PostgresSemanticWorkStore({handle, commitments, clock: () => now});
+      await executor.query(`INSERT INTO reflection_records
+        (record_id,lifecycle,structural_height,producer_policy_version,processing_generation,payload_version,disposition)
+        VALUES ($1,'current',0,'fixture',1,1,'available')`, [id]);
+      await executor.query(`INSERT INTO reflection_record_semantic_work
+        (record_id,generation,change_reason,stage,state,next_attempt_at,due_since,updated_at)
+        VALUES ($1,1,'created','organization','checkpointed',$2,$2,$2)`, [id, now]);
+      const first = await store().claimNext();
+      if (first.status !== "claimed") throw new Error("missing fixture claim");
+      expect(first.claim.recordRef).toBe(id);
+      const issuingStore = store();
+      const proof = issuingStore.narrowedOrganizerQuestions;
+      const receipt = { generation: 1, omitted: proof.commit(first.claim, "omitted", "optional"),
+        question: proof.commit(first.claim, "question", "selected inputs") };
+      const binding = {version: 1 as const, kind: "service" as const, role: "memoryReflection" as const,
+        inputCommitment: "hmac-sha256:" + "z".repeat(43), modelId: "fixture"};
+      const expired = {...first.claim, leaseToken: randomUUID()};
+      proof.prepare(expired, receipt);
+      expect(await issuingStore.bindAcceptedModelOperation([expired], async () => binding).catch((error: unknown) => error)).toBeInstanceOf(Error);
+      proof.prepare(first.claim, receipt);
+      expect(await issuingStore.bindAcceptedModelOperation([first.claim], async () => { throw new Error("interrupted funding"); })
+        .catch((error: unknown) => error)).toBeInstanceOf(Error);
+      const [unspent] = await executor.query("SELECT narrowed_organizer_question, accepted_model_binding FROM reflection_record_semantic_work WHERE record_id=$1", [id]);
+      expect(unspent).toEqual({narrowed_organizer_question: null, accepted_model_binding: null});
+      expect(await issuingStore.bindAcceptedModelOperation([first.claim], async () => binding)).toEqual(binding);
+      expect(await store().pause({claim: first.claim})).toMatchObject({status: "accepted"});
+      await executor.query("SELECT set_config('nautilo.reflection_narrowed_questions','',true)");
+      const legacy = await executor.query(`UPDATE reflection_record_semantic_work SET state='claimed',
+        claim_generation=generation,lease_token=$2,lease_expires_at=$3,next_attempt_at=NULL,
+        attempt_count=attempt_count+1 WHERE record_id=$1 RETURNING record_id`,
+        [id, randomUUID(), new Date(+now+60_000)]);
+      expect(legacy).toHaveLength(0);
+      const [parked] = await executor.query(`SELECT state,attempt_count,lease_token,
+        next_attempt_at > '9990-01-01'::timestamptz AS parked FROM reflection_record_semantic_work WHERE record_id=$1`, [id]);
+      expect(parked).toMatchObject({state: "checkpointed", attempt_count: 0, lease_token: null, parked: true});
+      const resumed = await store().claimNext();
+      expect(resumed).toMatchObject({status: "claimed", claim: {recordRef: id, narrowedOrganizerQuestion: receipt}});
+      if (resumed.status !== "claimed") throw new Error("missing resumed claim");
+      const nextStore = store();
+      expect(await nextStore.bindAcceptedModelOperation([resumed.claim], async () => binding).catch((error: unknown) => error))
+        .toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+      nextStore.narrowedOrganizerQuestions.prepare(resumed.claim, {
+        ...receipt, question: proof.commit(resumed.claim, "question", "broader inputs"),
+      });
+      expect(await nextStore.bindAcceptedModelOperation([resumed.claim], async () => binding).catch((error: unknown) => error))
+        .toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+      nextStore.narrowedOrganizerQuestions.prepare(resumed.claim, receipt);
+      expect(await nextStore.bindAcceptedModelOperation([resumed.claim], async () => { throw new Error("unexpected rebind"); })).toEqual(binding);
+      await store().enqueue({logicalObjectRef: id, generation: 2, recordRef: id, changeReason: "revised"});
+      const next = await store().claimNext();
+      expect(next).toMatchObject({status: "claimed", claim: {generation: 2, modelBatchFamilyKey: "fresh"}});
+      if (next.status !== "claimed") throw new Error("missing new generation");
+      expect(next.claim.narrowedOrganizerQuestion).toBeUndefined();
+      expect(await issuingStore.bindAcceptedModelOperation([first.claim], async () => binding).catch((error: unknown) => error)).toBeInstanceOf(Error);
+    });
+  });
+
   test("a disabled source owner releases the lease, preserves retries, and reopens on schedule", async () => {
     if (connectionString === undefined) throw new Error("missing integration database URL");
     process.env["DB_DIRECT_CONNECTION"] = connectionString;

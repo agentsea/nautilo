@@ -2976,6 +2976,13 @@
       "when": 1796807661889,
       "tag": "0424_journal_isolation_access",
       "breakpoints": true
+    },
+    {
+      "idx": 425,
+      "version": "7",
+      "when": 1796824514145,
+      "tag": "0425_narrowed_organizer_question",
+      "breakpoints": true
     }
   ]
 }

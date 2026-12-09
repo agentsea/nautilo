@@ -89,6 +89,9 @@ const PARKED_FRESH_ASSESSMENT = `(work.manual_recovery_id IS NOT NULL
   AND EXISTS (SELECT 1 FROM reflection_record_fresh_assessments assessment
     WHERE assessment.recovery_id=work.manual_recovery_id AND assessment.record_id=work.record_id
       AND assessment.fresh_generation=work.generation))`;
+const PARKED_NARROWED_QUESTION = `(work.narrowed_organizer_question IS NOT NULL AND
+  (work.next_attempt_at='${REFLECTION_FRESH_ASSESSMENT_PARKED_AT}'::timestamptz
+    OR work.recover_after='${REFLECTION_FRESH_ASSESSMENT_PARKED_AT}'::timestamptz))`;
 const encoder = new TextEncoder();
 const freeAssessmentWork = sql<boolean>`CASE WHEN ${reflectionRecordSemanticWork.manualRecoveryId} IS NULL THEN FALSE ELSE EXISTS (
   SELECT 1 FROM reflection_record_fresh_assessments a WHERE a.record_id = ${reflectionRecordSemanticWork.recordId}
@@ -216,6 +219,15 @@ export const PARENT_CONFLICT_REPAIR_POLICY_V1 = Object.freeze({
   maximumParents: 32,
   maximumSupportRecords: 256,
 } as const);
+
+function parseNarrowedOrganizerQuestion(value: unknown, generation: number): NonNullable<DurableSleepClaim["narrowedOrganizerQuestion"]> {
+  if (!value || typeof value !== "object" || !("generation" in value) || value.generation !== generation
+    || !("omitted" in value) || typeof value.omitted !== "string" || !/^[a-f0-9]{64}$/u.test(value.omitted)
+    || !("question" in value) || typeof value.question !== "string" || !/^[a-f0-9]{64}$/u.test(value.question)) {
+    throw new TypeError("Invalid narrowed Organizer question");
+  }
+  return {generation, omitted: value.omitted, question: value.question};
+}
 
 function assertOpaque(value: string, label: string): void {
   if (value.length === 0) throw new TypeError(`${label} must be non-empty`);
@@ -987,6 +999,16 @@ export class PostgresSemanticWorkStore
       throw new RangeError("semantic work retry must be a positive integer of milliseconds");
     }
   }
+
+  readonly #preparedQuestions = new WeakMap<DurableSleepClaim, NonNullable<DurableSleepClaim["narrowedOrganizerQuestion"]>>();
+  readonly narrowedOrganizerQuestions: NonNullable<DurableSleepWorkPort["narrowedOrganizerQuestions"]> = {
+    commit: (claim, kind, value) => Buffer.from(this.options.commitments.recordChange({
+      recordRef: claim.recordRef, changeRef: JSON.stringify(["narrowed-organizer-question-v1", claim.generation, kind, value]),
+    })).toString("hex"),
+    prepare: (claim, receipt) => {
+      this.#preparedQuestions.set(claim, parseNarrowedOrganizerQuestion(receipt, claim.generation));
+    },
+  };
 
   /**
    * Admit one fresh, operator-authorized generation for each currently held
@@ -2159,7 +2181,7 @@ export class PostgresSemanticWorkStore
                   work.failure_code = 'authority_unavailable'
                     AND record.structural_height > 0
                     AND work.change_reason <> 'parent_conflict'
-                    AND NOT work.projection_refresh_only
+                    AND NOT work.projection_refresh_only AND work.narrowed_organizer_question IS NULL
                     AS reclassified_dependency_loss,
                   CASE
                     WHEN $6::text IS NULL THEN NULL
@@ -2223,11 +2245,11 @@ export class PostgresSemanticWorkStore
               AND (
                 (work.attempt_count < $2
                   AND work.state IN ('due', 'checkpointed', 'deferred')
-                  AND (work.next_attempt_at <= $1 OR ${PARKED_FRESH_ASSESSMENT}))
+                  AND (work.next_attempt_at <= $1 OR ${PARKED_FRESH_ASSESSMENT} OR ${PARKED_NARROWED_QUESTION}))
                 OR (work.attempt_count < $2
                   AND work.state = 'claimed' AND work.lease_expires_at <= $1)
                 OR (work.state = 'quarantined' AND (
-                  work.recover_after <= $1 OR ${PARKED_FRESH_ASSESSMENT}
+                  work.recover_after <= $1 OR ${PARKED_FRESH_ASSESSMENT} OR ${PARKED_NARROWED_QUESTION}
                   OR ${SETTLE_RETIRED_QUARANTINE}
                   OR work.recovery_policy_version < ${DURABLE_SLEEP_QUARANTINE_RECOVERY_POLICY_VERSION}
                 ))
@@ -2315,6 +2337,7 @@ export class PostgresSemanticWorkStore
                 updated_at = greatest(work.updated_at, $1)
            FROM candidate
           WHERE work.record_id = candidate.record_id
+            AND (work.narrowed_organizer_question IS NULL OR set_config('nautilo.reflection_narrowed_questions', 'v1', true) = 'v1')
             AND (work.manual_recovery_id IS NULL OR set_config('nautilo.reflection_assessment_claims', 'v1', true) = 'v1')
         RETURNING work.record_id, work.generation, work.change_reason,
                   work.stage, work.lease_token, work.due_since, work.started_at,
@@ -2324,6 +2347,7 @@ export class PostgresSemanticWorkStore
                   work.projection_refresh_only,
                   work.accepted_model_binding,
                   work.accepted_model_binding_generation,
+                  work.narrowed_organizer_question,
                   work.manual_recovery_id,
                   CASE WHEN work.manual_recovery_id IS NOT NULL THEN (
                     SELECT a.recovery_id FROM reflection_record_fresh_assessments a
@@ -2405,6 +2429,9 @@ export class PostgresSemanticWorkStore
           stage: stage as DurableSleepClaim["stage"],
           leaseToken: rowString(row, "lease_token"),
           modelBatchFamilyKey,
+          ...(row["narrowed_organizer_question"] == null ? {} : {
+            narrowedOrganizerQuestion: parseNarrowedOrganizerQuestion(row["narrowed_organizer_question"], rowInteger(row, "generation")),
+          }),
           ...(row["single_summary_recovery"] === true && typeof manualRecoveryId === "string" ? { singleSummaryRecovery: manualRecoveryId } : {}),
           ...(typeof freshAssessmentId === "string" ? { freshAssessmentId } : {}),
           ...(manualRecoveryId == null || freshAssessmentId != null ? {} : { operatorAuthorizedAttempt: true as const }),
@@ -2577,6 +2604,7 @@ export class PostgresSemanticWorkStore
           state: reflectionRecordSemanticWork.state,
           stage: reflectionRecordSemanticWork.stage,
           change_reason: reflectionRecordSemanticWork.changeReason,
+          narrowed_organizer_question: reflectionRecordSemanticWork.narrowedOrganizerQuestion,
           accepted_model_binding: reflectionRecordSemanticWork.acceptedModelBinding,
           accepted_model_binding_generation:
             reflectionRecordSemanticWork.acceptedModelBindingGeneration,
@@ -2624,6 +2652,16 @@ export class PostgresSemanticWorkStore
           || expiresAt === null
           || expiresAt.getTime() <= now.getTime()
         ) throw new Error("Reflection model lease changed");
+        const prepared = this.#preparedQuestions.get(claim);
+        const retained = row.narrowed_organizer_question;
+        if (prepared || retained) {
+          if (sorted.length !== 1 || !prepared || row.manual_recovery_id != null || claim.stage !== "organization"
+            || (retained && (retained.generation !== prepared.generation || retained.question !== prepared.question
+              || retained.omitted !== prepared.omitted))
+            || (!retained && row.accepted_model_binding != null)) {
+            throw new DurableSleepOrganizationUnavailableError();
+          }
+        }
         const raw = row["accepted_model_binding"];
         const bindingGeneration = row["accepted_model_binding_generation"];
         if ((raw === null) !== (bindingGeneration === null)) {
@@ -2684,6 +2722,7 @@ export class PostgresSemanticWorkStore
         const updated = await executeTypedRecordProductQuery(tx,
           recordProductTypedDb.update(reflectionRecordSemanticWork)
             .set({
+              ...(this.#preparedQuestions.has(claim) && { narrowedOrganizerQuestion: this.#preparedQuestions.get(claim)! }),
               acceptedModelBinding: accepted,
               acceptedModelBindingGeneration: claim.generation,
               updatedAt: sql`greatest(${reflectionRecordSemanticWork.updatedAt}, ${now})`,

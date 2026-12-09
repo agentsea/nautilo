@@ -253,6 +253,7 @@ export function bindReflectionSemanticDataOperationPort(input: Readonly<{
       settleCurrentState: (operation: Parameters<NonNullable<DurableSleepWorkPort["settleCurrentState"]>>[0]) =>
         useSelection(selectionFor(operation.claim), undefined, () => input.work.settleCurrentState!(operation)),
     }),
+    ...(input.work.narrowedOrganizerQuestions && { narrowedOrganizerQuestions: input.work.narrowedOrganizerQuestions }),
     checkpoint: input.work.checkpoint.bind(input.work),
     pause: input.work.pause.bind(input.work),
     complete: (operation: Parameters<DurableSleepWorkPort["complete"]>[0]) => {

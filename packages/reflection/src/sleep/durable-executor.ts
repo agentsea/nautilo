@@ -109,6 +109,8 @@ export interface DurableSleepClaim {
   readonly leaseToken: string;
   /** Ephemeral opaque affinity for provider admission batching. */
   readonly modelBatchFamilyKey?: string;
+  /** Authenticated question pinned before a narrowed singleton may bind a payer. */
+  readonly narrowedOrganizerQuestion?: Readonly<{ generation: number; omitted: string; question: string }>;
   /** The operator authorized one fresh provider attempt for this held work. */
   readonly operatorAuthorizedAttempt?: true;
   /** Recovery of one unfinished summary sharing an earlier paid result. */
@@ -279,6 +281,12 @@ export type DurableSleepSettlementResult =
 export type DurableSleepWaitingReason = "authority" | "search_projection" | "provider" | "capacity" | "source_owner_disabled";
 
 export interface DurableSleepWorkPort {
+  readonly narrowedOrganizerQuestions?: {
+    /** Only keyed commitments leave the process. */
+    commit(claim: DurableSleepClaim, kind: "omitted" | "question", value: string): string;
+    /** The funding store persists this receipt atomically when it accepts the payer. */
+    prepare(claim: DurableSleepClaim, receipt: NonNullable<DurableSleepClaim["narrowedOrganizerQuestion"]>): void;
+  };
   /** Atomically settles proven obsolete/satisfied work using canonical metadata and the exact lease. */
   settleCurrentState?(input: { readonly claim: DurableSleepClaim }): Promise<DurableSleepSettlementResult>;
   /** Claims at most one due generation and owns all lease/attempt policy. */
@@ -2163,6 +2171,7 @@ export async function runDurableHierarchySleep(input: {
       const preparationStartedAt = now();
       let loaded: DurableSleepOrganizerViewResult;
       let preparedFamilyKey: string | undefined;
+      let newlyOmitted: DisabledOwnerRecordInput | undefined;
       try {
         attempt = await input.semantic.openOrganizationAttempt?.(claim, input.signal);
         await attempt?.assertCurrent();
@@ -2255,9 +2264,41 @@ export async function runDurableHierarchySleep(input: {
           itemAccumulator.sameRoomCandidateElapsedMs = elapsed;
         }
       }
+      const receipts = input.work.narrowedOrganizerQuestions;
+      const pinned = claim.narrowedOrganizerQuestion;
+      const questionCommitment = (view: DurableSleepOrganizerView) => {
+        if (!receipts || !view.applicationPlanToken || !view.modelExposureDependencies?.length) {
+          throw new DurableSleepOrganizationUnavailableError();
+        }
+        return receipts.commit(claim, "question", JSON.stringify([
+          organizerInput(claim, view), view.modelExposureDependencies, [...view.batchCoordinates ?? []],
+        ]));
+      };
+      if (pinned) {
+        if (!receipts || pinned.generation !== claim.generation || loaded.status === "no_change") {
+          throw new DurableSleepOrganizationUnavailableError();
+        }
+        if (loaded.status === "ready") {
+          const omitted = loaded.view.modelExposureDependencies?.find(
+            (dependency): dependency is DisabledOwnerRecordInput => dependency.kind === "record"
+              && receipts.commit(claim, "omitted", JSON.stringify(dependency)) === pinned.omitted,
+          );
+          if (omitted) {
+            if (omitted.recordRef === claim.recordRef
+              || loaded.view.existingParents.some(p => p.dependency?.kind === "record" && p.dependency.recordRef === omitted.recordRef)
+              || !loaded.view.candidates.some(c => c.dependency?.kind === "record" && c.dependency.recordRef === omitted.recordRef)) {
+              throw new DurableSleepOrganizationUnavailableError();
+            }
+            loaded = await input.semantic.loadOrganizerView(claim, input.signal, omitted);
+          }
+          if (loaded.status === "no_change" || (loaded.status === "ready" && questionCommitment(loaded.view) !== pinned.question)) {
+            throw new DurableSleepOrganizationUnavailableError();
+          }
+        }
+      }
       // A fresh question has no accepted payer/input binding and no saved
       // answer. Its optional candidate set may be planned again, once.
-      if (claim.modelBatchFamilyKey === "fresh" && !claim.freshAssessmentId && !claim.operatorAuthorizedAttempt
+      if (!pinned && claim.modelBatchFamilyKey === "fresh" && !claim.freshAssessmentId && !claim.operatorAuthorizedAttempt
         && loaded.status === "ready" && loaded.view.applicationPlanToken && input.semantic.resolveOrganizerBatchFamily
         && loaded.view.candidates.some(candidate => candidate.dependency?.kind === "record")
         && organizerOperationFeasibility(loaded.view) === "model_required") {
@@ -2270,10 +2311,11 @@ export async function runDurableHierarchySleep(input: {
           const root = loaded.view.modelExposureDependencies?.find(
             (dependency): dependency is DisabledOwnerRecordInput => dependency.kind === "record" && dependency.recordRef === claim.recordRef,
           );
-          if (!denied || !root || !loaded.view.applicationPlanToken || denied.recordRef === claim.recordRef
+          if (!receipts || !denied || !root || !loaded.view.applicationPlanToken || denied.recordRef === claim.recordRef
             || loaded.view.existingParents.some(p => p.dependency?.kind === "record" && p.dependency.recordRef === denied.recordRef)
             || !loaded.view.candidates.some(c => c.dependency?.kind === "record" && c.dependency.recordRef === denied.recordRef)) throw error;
           loaded = await input.semantic.loadOrganizerView(claim, input.signal, denied);
+          newlyOmitted = denied;
           // A changed path without an authenticated exposure plan cannot
           // substitute an incomplete or default service-payer proof.
           if (loaded.status === "ready" && (!loaded.view.applicationPlanToken
@@ -2386,12 +2428,25 @@ export async function runDurableHierarchySleep(input: {
         await deferClaim(claim, "publication_unavailable", "assessment_requires_organizer");
         continue;
       }
-      const batchFamilyKey = preparedFamilyKey ?? (input.semantic.resolveOrganizerBatchFamily === undefined
+      const resolvedFamilyKey = preparedFamilyKey ?? (input.semantic.resolveOrganizerBatchFamily === undefined
         ? claim.modelBatchFamilyKey ?? "fresh"
         : await input.semantic.resolveOrganizerBatchFamily({
             claim,
             modelExposureDependencies: loaded.view.modelExposureDependencies,
           }));
+      if (newlyOmitted && receipts) {
+        receipts.prepare(claim, {
+          generation: claim.generation,
+          omitted: receipts.commit(claim, "omitted", JSON.stringify(newlyOmitted)),
+          question: questionCommitment(loaded.view),
+        });
+      } else if (pinned && receipts) {
+        receipts.prepare(claim, pinned);
+      }
+      // Keep the accepted input commitment reproducible on every retry,
+      // independently of which other work happens to be ready at the time.
+      const batchFamilyKey = newlyOmitted || pinned
+        ? JSON.stringify(["narrowed", claim.recordRef, claim.generation, resolvedFamilyKey]) : resolvedFamilyKey;
       while (
         pendingOrganizer.length > 0
         && pendingOrganizer[0]!.batchFamilyKey !== batchFamilyKey

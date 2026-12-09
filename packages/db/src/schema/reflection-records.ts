@@ -1061,6 +1061,9 @@ export const reflectionRecordSemanticWork = pgTable(
     acceptedModelBindingGeneration: integer(
       "accepted_model_binding_generation",
     ),
+    /** Generation-scoped keyed commitments to the omitted coordinate and the exact retained question. */
+    narrowedOrganizerQuestion: jsonb("narrowed_organizer_question")
+      .$type<{ generation: number; omitted: string; question: string }>(),
     /** Latest operator-authorized fresh computation after an ambiguous wire
      * outcome. The canonical claim-time admission still derives and verifies
      * the new server-keyed input commitment before any provider dispatch. */

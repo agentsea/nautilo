@@ -2321,7 +2321,8 @@ export async function createApp(options?: CreateAppOptions) {
         admitMemoryModel: async (request) => {
           const protectedEvidence = getCurrentProtectedMemoryEvidence();
           const operation = await withReflectionFundingEvidence(() => openMemoryOperation({
-            role: "memoryReflection", bindingScope: "claim_family",
+            role: "memoryReflection",
+            bindingScope: request.claims.some(claim => claim.narrowedOrganizerQuestion) ? "exact_operation" : "claim_family",
             requireCurrentServicePayer: request.claims.some(claim => claim.singleSummaryRecovery),
             operationKey: `reflection:${[...request.claims].sort((left, right) => left.recordRef.localeCompare(right.recordRef)).map(claim => `${claim.recordRef}:${claim.generation}`).join(":")}`,
             dependencies: () => Promise.resolve(request.dependencies),

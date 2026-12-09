@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import type { RecordSnapshot } from "../../src/contracts/hierarchy";
 import {
@@ -85,6 +86,10 @@ function mixedView(): DurableSleepOrganizerView {
 function workHarness(claims: DurableSleepClaim[], events: string[]) {
   const enqueued: unknown[] = [];
   const port: DurableSleepWorkPort = {
+    narrowedOrganizerQuestions: {
+      commit: (item, kind, value) => createHash("sha256").update(JSON.stringify([item.recordRef, item.generation, kind, value])).digest("hex"),
+      prepare: () => {},
+    },
     claimNext: () => {
       const next = claims.shift();
       if (!next) return Promise.resolve({ status: "empty" });
@@ -983,6 +988,62 @@ describe("durable hierarchy Sleep state machine", () => {
       }
     }
   });
+
+  test.each(["disabled", "enabled", "changed input"] as const)(
+    "a narrowed question retains its exact dispatch after interruption (%s)", async mode => {
+      const root = { kind: "record", recordRef: "root", observedProcessingGeneration: 1, terminalAuthorityLeafHandles: ["room"] } as const;
+      const denied = { ...root, recordRef: "excluded" };
+      const keep = { ...root, recordRef: "kept" };
+      const first = { ...claim(root.recordRef, "organization"), modelBatchFamilyKey: "fresh" };
+      const queue: DurableSleepClaim[] = [first];
+      const { port } = workHarness(queue, []);
+      let receipt: DurableSleepClaim["narrowedOrganizerQuestion"];
+      port.narrowedOrganizerQuestions!.prepare = (_item, value) => { receipt = value; };
+      let retry = false;
+      const dispatched: string[][] = [];
+      const proofs: string[][] = [];
+      const semantic = semanticHarness([]);
+      semantic.loadOrganizerView = async (_, _signal, omit) => {
+        const candidate = (d: typeof root | typeof denied | typeof keep) => ({
+          handle: d === root ? "R1" : d === keep ? "C1" : "C2",
+          snapshot: snapshot(d.recordRef),
+          dependency: {kind: "record" as const, recordRef: d.recordRef},
+        });
+        const selected = retry && mode === "changed input" ? { ...keep, observedProcessingGeneration: 2 } : keep;
+        return { status: "ready", view: {
+          changed: candidate(root), candidates: [candidate(keep), ...(omit ? [] : [candidate(denied)])], existingParents: [],
+          maxSelectedChildren: 2, applicationPlanToken: retry ? "newly-sealed-plan" : "plan",
+          modelExposureDependencies: [root, selected, ...(omit ? [] : [denied])],
+        } };
+      };
+      semantic.resolveOrganizerBatchFamily = async ({ modelExposureDependencies }) => {
+        const ids = modelExposureDependencies!.map(d => d.kind === "record" ? d.recordRef : d.logicalSourceRef);
+        proofs.push(ids);
+        if (ids.includes(denied.recordRef) && (!retry || mode === "disabled")) throw new DurableSleepSourceOwnerDisabledError(denied);
+        return "payer";
+      };
+      semantic.invokeOrganizer = async (_, _prompt, _signal, dependencies) => {
+        expect(receipt).toBeDefined();
+        dispatched.push(dependencies!.map(d => d.kind === "record" ? d.recordRef : d.logicalSourceRef));
+        if (!retry) throw new DurableSleepModelLaneUnavailableError(100, "exact_binding");
+        return '{"operation":"no_change"}';
+      };
+      const run = () => runDurableHierarchySleep({work: port, semantic, budget: { hierarchy: hierarchyBudget, maxWorkItems: 1 }});
+      const firstRun = await run();
+      expect(firstRun.paused).toBe(1);
+      retry = true;
+      queue.push({...first, leaseToken: "next", modelBatchFamilyKey: "binding:accepted", narrowedOrganizerQuestion: receipt!});
+      const secondRun = await run();
+      if (mode === "changed input") {
+        expect(secondRun.deferred).toBe(1);
+        expect(dispatched).toEqual([["kept", "root"]]);
+      } else {
+        expect(secondRun.completed).toBe(1);
+        expect(proofs.at(-1)).toEqual(["root","kept"]);
+        expect(dispatched).toEqual([["kept", "root"], ["kept", "root"]]);
+      }
+    },
+  );
 
   test("revocation discovered on combined inputs rechecks siblings independently", async () => {
     const events: string[] = [];

@@ -433,7 +433,7 @@ implements DurableSleepSemanticPort {
   }
 
   async loadOrganizerView(
-    claim: Pick<DurableSleepClaim, "recordRef" | "logicalObjectRef" | "generation" | "changeReason" | "modelBatchFamilyKey" | "freshAssessmentId" | "operatorAuthorizedAttempt">,
+    claim: Pick<DurableSleepClaim, "recordRef" | "logicalObjectRef" | "generation" | "changeReason" | "modelBatchFamilyKey" | "freshAssessmentId" | "operatorAuthorizedAttempt" | "narrowedOrganizerQuestion">,
     signal?: AbortSignal,
     denied?: Extract<DurableModelExposureDependency, { kind: "record" }>,
   ): Promise<DurableSleepOrganizerViewResult> {
@@ -466,7 +466,7 @@ implements DurableSleepSemanticPort {
       return { status: "unavailable", failureCode: "candidate_unavailable" };
     }
 
-    const omitCandidate = claim.modelBatchFamilyKey === "fresh" && !claim.operatorAuthorizedAttempt
+    const omitCandidate = (claim.modelBatchFamilyKey === "fresh" || claim.narrowedOrganizerQuestion !== undefined) && !claim.operatorAuthorizedAttempt
       && !claim.freshAssessmentId && denied?.recordRef !== claim.recordRef ? denied : undefined;
     const promotion = claim.changeReason === "scheduled_review";
     const discovered = await this.ports.organizerNeighbors.discover({
