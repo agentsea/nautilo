@@ -89,7 +89,7 @@
       "project": ["packaging/docker/**/*.ts"]
     },
     "packages/db": {
-      "entry": ["tests/**/*.test.ts"],
+      "entry": ["scripts/migrate-restore.ts", "tests/**/*.test.ts"],
       "project": ["src/**/*.ts", "tests/**/*.ts"]
     },
     "packages/config": {

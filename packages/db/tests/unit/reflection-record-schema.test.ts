@@ -244,6 +244,7 @@ describe("Reflection durable Record schema", () => {
       "claim_generation",
       "accepted_model_binding",
       "accepted_model_binding_generation",
+      "narrowed_organizer_question",
       "manual_recovery_id",
       "manual_recovery_source_generation",
       "manual_recovery_authorized_by",
