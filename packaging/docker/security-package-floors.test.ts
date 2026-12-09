@@ -22,16 +22,22 @@ test "$2" = "$4"
 `, { mode: 0o700 });
   writeFileSync(join(root, "dpkg-query"), `#!/bin/sh
 test "$3" != "$FIXTURE_MISSING" || exit 1
+if [ "$3" = "$FIXTURE_OLD_GLIBC_PACKAGE" ]; then echo '2.41-12+deb13u5'; exit 0; fi
 awk -v p="$3" '$1 == p {print $2; exit}' "$FIXTURE_FLOORS"
 `, { mode: 0o700 });
-  const execute = (architecture: string, missing = "") => spawnSync("sh", [
+  const execute = (architecture: string, missing = "", oldGlibcPackage = "") => spawnSync("sh", [
     join(import.meta.dir, "check-security-package-floors.sh"), floors,
   ], { encoding: "utf8", env: { ...process.env, PATH: root + ":" + process.env.PATH,
-    FIXTURE_ARCH: architecture, FIXTURE_MISSING: missing, FIXTURE_FLOORS: floors } });
+    FIXTURE_ARCH: architecture, FIXTURE_MISSING: missing, FIXTURE_OLD_GLIBC_PACKAGE: oldGlibcPackage, FIXTURE_FLOORS: floors } });
   try {
     for (const architecture of ["amd64", "arm64"]) {
       expect(execute(architecture).status).toBe(0);
       for (const name of packages) expect(execute(architecture, name).status).toBe(1);
+      for (const name of ["libc6", "libc-bin"]) {
+        const stale = execute(architecture, "", name);
+        expect(stale.status).toBe(1);
+        expect(stale.stderr).toContain(`${name}: installed 2.41-12+deb13u5 is below security floor 2.41-12+deb13u6`);
+      }
     }
     expect(execute("unsupported").status).toBe(1);
   } finally {

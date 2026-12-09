@@ -10,7 +10,7 @@ FROM oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f1456
 RUN apt-get update \
  && mkdir -p /tmp/glibc /out/glibc/var/lib/dpkg/status.d \
  && cd /tmp/glibc \
- && apt-get download libc6=2.41-12+deb13u5 \
+ && apt-get download libc6=2.41-12+deb13u6 \
  && dpkg-deb --extract libc6_*.deb /out/glibc \
  && dpkg-deb --control libc6_*.deb /tmp/glibc/control \
  && cp /tmp/glibc/control/control /out/glibc/var/lib/dpkg/status.d/libc6 \
