@@ -1,3 +1,4 @@
+import { reconcileJournalIsolations } from "./postgres-journal-isolation";
 import type { RoomEventKind } from "@nautilo/reflection";
 import type { DurableModelExposureDependency } from "@nautilo/reflection/durable";
 import { stenographerOrdinaryOutputFingerprint } from "@nautilo/lattice-bridge";
@@ -37,6 +38,10 @@ import {
 import { encodeDurableRecordEnvelope } from "./record-mapping";
 import { PostgresRecordProductStore } from "./postgres-record-product-store";
 import type { RecordSemanticPublicationPort } from "./postgres-semantic-work-store";
+import {
+  readOrdinaryStenographerExtractionHistory,
+  type OrdinaryStenographerExtractionHistory,
+} from "./postgres-ordinary-stenographer-journal";
 import {
   buildStenographerRecordPublication,
   type StenographerMessageBinding,
@@ -87,6 +92,11 @@ export interface OrdinaryStenographerExtractionPublicationV2 {
   /** Complete exact prompt exposure; absent only for legacy/incomplete work. */
   readonly modelExposureDependencies?: readonly DurableModelExposureDependency[];
 }
+
+export type OrdinaryStenographerExtractionPlanningRequest =
+  Omit<OrdinaryStenographerExtractionPublicationV2, "transition"> & {
+    readonly planTransition: (history: OrdinaryStenographerExtractionHistory) => OrdinaryStenographerTransitionPlanV2;
+  };
 
 export type OrdinaryStenographerExtractionPublicationResultV2 = Readonly<{
   published: boolean;
@@ -480,7 +490,7 @@ export class PostgresOrdinaryStenographerRecordPublisher {
   }
 
   async publishExtraction(
-    input: OrdinaryStenographerExtractionPublicationV2,
+    input: OrdinaryStenographerExtractionPublicationV2 | OrdinaryStenographerExtractionPlanningRequest,
   ): Promise<OrdinaryStenographerExtractionPublicationResultV2> {
     for (let attempt = 1; attempt <= MAX_TRANSACTION_ATTEMPTS; attempt += 1) {
       try {
@@ -624,13 +634,13 @@ export class PostgresOrdinaryStenographerRecordPublisher {
 
   async #publishExtraction(
     tx: RecordProductPostgresExecutor,
-    input: OrdinaryStenographerExtractionPublicationV2,
+    request: OrdinaryStenographerExtractionPublicationV2 | OrdinaryStenographerExtractionPlanningRequest,
   ): Promise<OrdinaryStenographerExtractionPublicationResultV2> {
     await tx.query(
       "SELECT set_config('nautilo.stenographer_writer_version', '2', true)",
     );
     await tx.query("SELECT id FROM rooms WHERE id = $1 FOR UPDATE", [
-      input.claim.roomId,
+      request.claim.roomId,
     ]);
     const states = await tx.query(
       `SELECT state.lease_token,
@@ -648,23 +658,42 @@ export class PostgresOrdinaryStenographerRecordPublisher {
          JOIN rooms room ON room.id = state.room_id
         WHERE state.room_id = $1
         FOR UPDATE OF state`,
-      [input.claim.roomId],
+      [request.claim.roomId],
     );
     const state = states[0];
     if (
       state === undefined
-      || state["lease_token"] !== input.claim.leaseToken
+      || state["lease_token"] !== request.claim.leaseToken
       || state["suspended_at"] !== null
       || state["has_agent"] !== true
       || (
-        input.claim.rebuildGeneration !== null
+        request.claim.rebuildGeneration !== null
         && rowInteger(state, "rebuild_generation")
-          !== input.claim.rebuildGeneration
+          !== request.claim.rebuildGeneration
       )
     ) return { published: false, eventsWritten: 0 };
     const namespaceId = rowString(state, "namespace_id");
-    const rebuildGeneration = input.claim.rebuildGeneration
+    const rebuildGeneration = request.claim.rebuildGeneration
       ?? rowInteger(state, "rebuild_generation");
+
+    let input: OrdinaryStenographerExtractionPublicationV2;
+    if ("planTransition" in request) {
+      const history = await readOrdinaryStenographerExtractionHistory(tx, { roomId: request.claim.roomId });
+      if (history.unavailableIds.size > 0) {
+        // A previously disclosed record belongs to the entire answer. Never
+        // narrow that exposure or assume that an incomplete legacy list was empty.
+        const dependencies = request.modelExposureDependencies;
+        if (dependencies === undefined || dependencies.some(dependency =>
+          dependency.kind === "record" ? history.unavailableIds.has(dependency.recordRef)
+            : dependency.sourceKind === "journal_event"
+              && history.unavailableIds.has(dependency.logicalSourceRef.replace(/^journal-event:/, ""))
+        )) throw new Error("Stenographer prompt evidence changed before native publication");
+      }
+      input = { ...request, transition: request.planTransition(history) };
+      await reconcileJournalIsolations(tx, request.claim.roomId, history);
+    } else {
+      input = request;
+    }
 
     if (input.modelExposureDependencies !== undefined) {
       await assertCurrentModelExposureDependencies(tx, {

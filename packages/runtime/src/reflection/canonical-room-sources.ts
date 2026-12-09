@@ -83,7 +83,7 @@ export interface OrdinaryRoomSourceQueryPort {
     messageId: number;
     roomId: string;
     namespaceId: string;
-  }>): Promise<OrdinaryMessageSourceRow | null>;
+  }>): Promise<OrdinaryMessageSourceRow | "source_owner_disabled" | null>;
 }
 
 export interface OrdinarySourceFingerprintPort {
@@ -242,7 +242,9 @@ export function createDirectDatabaseOrdinaryRoomSourceQueries(
         input.roomId,
         input.namespaceId,
       );
-      if (row === null || row.content === null || row.sourceUserDisabledAt !== null) return null;
+      if (row === null) return null;
+      if (row.sourceUserDisabledAt !== null) return "source_owner_disabled" as const;
+      if (row.content === null) return null;
       return { ...row, content: row.content };
     },
   });
@@ -542,6 +544,7 @@ CrossRoomMemoryOpenPort, DeclaredInheritedMemorySourceReadPort {
       namespaceId: binding.namespaceId,
     });
     if (row === null) return { status: "unavailable" };
+    if (row === "source_owner_disabled") return { status: "unavailable", reason: row };
     if (
       dependency.observedRevision !== String(row.editRevision)
       || dependency.observedContentFingerprint !== reflectionMessageSourceFingerprint(row)

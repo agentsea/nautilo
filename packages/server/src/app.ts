@@ -1,3 +1,4 @@
+import { DurableSleepSourceOwnerDisabledError } from "@nautilo/reflection";
 import { classifyPersonalMemoryEvidence, PersonalMemoryEvidenceChangedError } from "@nautilo/reflection-bridge/server";
 import { createProtectedTaskOpenCodeExecution } from "./routes/protected-task-opencode-execution";
 import { createProtectedTaskDeepResearchExecution } from "./routes/protected-task-deep-research-execution";
@@ -1989,12 +1990,15 @@ export async function createApp(options?: CreateAppOptions) {
           return (await ordinaryPublisherPromise).convertNextLegacyPage(input);
         };
   const memoryFingerprints = { memory: (row: Parameters<ReturnType<typeof createHmacOrdinarySourceFingerprintPort>["memory"]>[0]) => createHmacOrdinarySourceFingerprintPort(getReflectionCommitmentKey()).memory(row) };
-  const memoryEvidence = createPersonalMemoryEvidencePort({
+  const createMemoryEvidence = (onDisabledOwner?: () => void) => createPersonalMemoryEvidencePort({
+    ...(onDisabledOwner ? { onDisabledOwner } : {}),
     db: getServerDirectDb(), selected: resolveCurrentRecordRepositorySelection,
     fingerprints: memoryFingerprints,
     fingerprintProfileSoul: (profile) => createHmacProfileSoulFingerprint(getReflectionCommitmentKey())(profile),
     readRecord: async (dependency) => (await reflectionRuntime()).readMemoryEvidenceRecord(dependency),
   });
+  const memoryEvidence = createMemoryEvidence();
+  const reflectionFundingEvidence = createMemoryEvidence(() => { throw new DurableSleepSourceOwnerDisabledError(); });
   const transactionMemoryEvidence = (
     db: Parameters<typeof createPersonalMemoryEvidencePort>[0]["db"],
   ) => createPersonalMemoryEvidencePort({
@@ -2295,7 +2299,7 @@ export async function createApp(options?: CreateAppOptions) {
             role: "memoryReflection",
             origin: request.roomId,
             dependencies: request.dependencies,
-            ports: protectedEvidence ?? memoryEvidence,
+            ports: protectedEvidence ?? reflectionFundingEvidence,
             budget: REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.budget.hierarchy,
             commitmentKey: getReflectionCommitmentKey(),
             ...ordinaryHistoricalMemoryEvidenceReaders(protectedEvidence, {
@@ -2321,7 +2325,7 @@ export async function createApp(options?: CreateAppOptions) {
             requireCurrentServicePayer: request.claims.some(claim => claim.singleSummaryRecovery),
             operationKey: `reflection:${[...request.claims].sort((left, right) => left.recordRef.localeCompare(right.recordRef)).map(claim => `${claim.recordRef}:${claim.generation}`).join(":")}`,
             dependencies: () => Promise.resolve(request.dependencies),
-            ports: protectedEvidence ?? memoryEvidence,
+            ports: protectedEvidence ?? reflectionFundingEvidence,
             budget: REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.budget.hierarchy,
             commitmentKey: getReflectionCommitmentKey(), bind: request.bind,
             ...ordinaryHistoricalMemoryEvidenceReaders(protectedEvidence, {

@@ -8,7 +8,7 @@ import type { DurableSleepClaim } from "@nautilo/reflection/durable";
 
 import { InvalidColdProofCell, openColdProofCell, sealColdProofCell } from "./cold-proof-cell-codec";
 import type { AuthorityProjectionCommitmentPort } from "./authority-contracts";
-import { SHARED_PROOF_QUEUE_GRACE_SECONDS } from "./cold-authority-proof";
+import { sharedProofOwnerIsLive } from "./postgres-shared-proof-owner";
 import type { ColdCellKind, ColdProofCells, ColdProofObservation, ColdProofResult, ColdProofStore, ColdSource } from "./cold-authority-proof";
 import type { RecordRepositorySelection } from "./contracts";
 import { installInitialAuthorityClosureWithinTransaction } from "./postgres-authority-store";
@@ -136,14 +136,10 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
           if (!lock?.acquired) return "waiting";
           const [holder] = await executeTypedRecordProductQuery(tx, db.select({
             rootRecordId: table.rootRecordId, generation: table.generation,
-            live: sql<boolean>`${table.proofOwnerUntil} > clock_timestamp() or (
-              ${table.proofOwnerUntil} + ${SHARED_PROOF_QUEUE_GRACE_SECONDS} * interval '1 second' > clock_timestamp()
-              and ${work.generation} = ${table.generation} and (
-                (${work.state} = 'checkpointed' and ${work.waitingReason} = 'authority'
-                  and ${work.nextAttemptAt} <= clock_timestamp())
-                or (${work.state} = 'claimed' and ${work.leaseExpiresAt} > clock_timestamp())
-              ))`.as("live"),
-          }).from(table).innerJoin(work, eq(work.recordId, table.rootRecordId)).where(eq(table.proofTargetKey, targetKey)));
+            live: sharedProofOwnerIsLive(sql`clock_timestamp()`).as("live"),
+          }).from(table).innerJoin(work, eq(work.recordId, table.rootRecordId))
+            .innerJoin(reflectionRecords, eq(reflectionRecords.recordId, work.recordId))
+            .where(eq(table.proofTargetKey, targetKey)));
           if (holder && (holder.root_record_id !== claim.recordRef || holder.generation !== claim.generation)) {
             if (holder.live) return waitForOwner();
             // Relinquish scheduling priority only. A successor worker cannot

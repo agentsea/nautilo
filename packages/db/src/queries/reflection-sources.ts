@@ -1,4 +1,4 @@
-import { and, eq, exists, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, exists, inArray, sql } from "drizzle-orm";
 import { alias, QueryBuilder } from "drizzle-orm/pg-core";
 import type { DirectDatabase } from "../config/direct-database";
 import { profiles } from "../schema/profiles";
@@ -132,20 +132,24 @@ export async function findReflectionMessageSourceWith(
 export async function findReflectionEnabledHumanOwnersWith(
   db: ReflectionSourceReader,
   actorIds: readonly string[],
+  onDisabledOwner?: () => void,
 ): Promise<readonly string[] | null> {
   const exactActorIds = [...new Set(actorIds)].sort();
   if (exactActorIds.length === 0) return [];
   const rows = await db
-    .select({ actorId: actors.id, userId: actors.ownerId })
+    .select({ actorId: actors.id, userId: actors.ownerId, disabledAt: users.disabledAt })
     .from(actors)
     .innerJoin(users, eq(users.id, actors.ownerId))
     .where(and(
       inArray(actors.id, exactActorIds),
       eq(actors.kind, "user"),
-      isNull(users.disabledAt),
     ));
   const byActor = new Map(rows.map((row) => [row.actorId, row.userId]));
   if (byActor.size !== exactActorIds.length) return null;
+  if (rows.some(row => row.disabledAt !== null)) {
+    onDisabledOwner?.();
+    return null;
+  }
   return [...new Set(exactActorIds.map((actorId) => byActor.get(actorId)!))]
     .sort();
 }

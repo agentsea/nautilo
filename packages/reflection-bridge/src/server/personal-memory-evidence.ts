@@ -2,7 +2,7 @@ import type {
   DurableModelExposureDependency,
   DurableRecordEnvelope,
 } from "@nautilo/reflection/durable";
-import type { OrganizerEvidenceBudget } from "@nautilo/reflection";
+import { DurableSleepSourceOwnerDisabledError, type OrganizerEvidenceBudget } from "@nautilo/reflection";
 
 /** Exact producer evidence; a current audience alone cannot authenticate authorship. */
 export type MemorySourceDerivation = Readonly<{
@@ -164,7 +164,18 @@ export async function classifyPersonalMemoryEvidence(input: Readonly<{
       seen.add(key);
     } finally { visiting.delete(key); }
   };
-  for (const dependency of input.dependencies) await visit(dependency);
+  for (const dependency of input.dependencies) {
+    try {
+      await visit(dependency);
+    } catch (error) {
+      // Name the actual top-level question input whose proof failed. Nested
+      // leaves need not be optional even when this input itself is.
+      if (error instanceof DurableSleepSourceOwnerDisabledError && dependency.kind === "record") {
+        throw new DurableSleepSourceOwnerDisabledError(dependency);
+      }
+      throw error;
+    }
+  }
   return reason || !human ? { kind: "service", reason: reason ?? "incomplete" }
     : { kind: "human", humanUserId: human };
 }

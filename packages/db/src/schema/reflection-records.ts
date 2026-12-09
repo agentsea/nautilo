@@ -149,6 +149,7 @@ export const REFLECTION_RECORD_SEMANTIC_WORK_WAITING_REASONS = Object.freeze([
   "search_projection",
   "provider",
   "capacity",
+  "source_owner_disabled",
 ] as const);
 
 export const REFLECTION_RECORD_SEMANTIC_WORK_COMPLETION_OUTCOMES = Object.freeze([
@@ -1243,7 +1244,7 @@ export const reflectionRecordSemanticWork = pgTable(
       sql`${table.waitingReason} is null
         or (
           ${table.state} in ('due', 'checkpointed', 'deferred')
-          and ${table.waitingReason} in ('authority', 'search_projection', 'provider', 'capacity')
+          and ${table.waitingReason} in ('authority', 'search_projection', 'provider', 'capacity', 'source_owner_disabled')
         )`,
     ),
     check(

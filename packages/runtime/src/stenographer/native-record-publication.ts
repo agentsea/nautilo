@@ -5,9 +5,8 @@ import {
   PostgresSemanticWorkStore,
   createHmacRecordRequestCommitmentPort,
   createHmacRecordSemanticCommitmentPort,
-  readOrdinaryStenographerJournalEventsWithHandle,
   verifyRecordProductPostgresHandle,
-  type OrdinaryStenographerExtractionPublicationV2,
+  type OrdinaryStenographerExtractionPlanningRequest,
   type RecordProductPostgresConnection,
   type RecordProductPostgresExecutor,
   type RecordProductPostgresRow,
@@ -109,18 +108,17 @@ export async function createNativeStenographerExtractionPublisher(
   });
   return {
     async publishExtraction(publication) {
-      const events = await readOrdinaryStenographerJournalEventsWithHandle(handle, {
-        roomId: publication.claim.roomId,
-      });
-      const transition = planEventTransitions({
-        roomId: publication.claim.roomId,
-        events,
-        operations: publication.operations,
-      });
-      if (!transition.ok) {
-        throw new Error(`journal transition rejected: ${transition.reason}`);
-      }
-      const bridgeInput: OrdinaryStenographerExtractionPublicationV2 = {
+      const bridgeInput: OrdinaryStenographerExtractionPlanningRequest = {
+        planTransition: ({ events, maximumSequence }) => {
+          const transition = planEventTransitions({
+            roomId: publication.claim.roomId,
+            events,
+            maximumSequence,
+            operations: publication.operations,
+          });
+          if (!transition.ok) throw new Error(`journal transition rejected: ${transition.reason}`);
+          return transition.plan;
+        },
         claim: {
           batchId: publication.claim.batchId,
           roomId: publication.claim.roomId,
@@ -132,7 +130,6 @@ export async function createNativeStenographerExtractionPublisher(
             publication.claim.plan.throughMessageIdInclusive,
           rebuildGeneration: publication.claim.rebuildGeneration ?? null,
         },
-        transition: transition.plan,
         operationCount: publication.operations.length,
         modelId: publication.modelId,
         extractorVersion: "m219-v1",

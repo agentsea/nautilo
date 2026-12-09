@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { runDependencyLossRewrite } from "@nautilo/reflection";
+import { DurableSleepSourceOwnerDisabledError, runDependencyLossRewrite } from "@nautilo/reflection";
 import type { EffectiveAudienceAlternative } from "@nautilo/reflection/authority";
 
 import {
@@ -78,13 +78,14 @@ describe("exact grounded dependency loss", () => {
       observedLogicalObjectRef: input.record.recordRef,
     } };
     const invalidations: string[] = [];
-    let status: "verified" | "revoked" | "changed" = "verified";
+    let status: "verified" | "revoked" | "changed" | "disabled" = "verified";
     let checks = 0;
     const resolver = new ExactGroundedDependencyLossResolver({
       repository: {} as never, eligibility: {} as never,
       source: { async readExact() { return { status: "unavailable", reason: "outside_binding" }; } },
       nativeJournalSource: { async verifyNativeJournalMessage(request) {
         checks += 1;
+        if (status === "disabled") return { status: "unavailable", reason: "source_owner_disabled" };
         expect(request).toMatchObject({
           owningRecordRef: input.record.recordRef, originRoomId: input.binding.roomAnchorRef,
           originBindingRef: input.binding.publicationBindingRef, dependency: message,
@@ -106,6 +107,11 @@ describe("exact grounded dependency loss", () => {
     expect(checks).toBe(0);
     expect(await resolver.resolve({ ...input, record: native })).toEqual({ status: "stable" });
     expect(checks).toBe(2);
+    checks = 0;
+    status = "disabled";
+    const failure = await resolver.resolve({ ...input, record: native }).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(DurableSleepSourceOwnerDisabledError);
+    expect(invalidations).toEqual([]);
     checks = 0;
     status = "revoked";
     expect(await resolver.resolve({ ...input, record: native })).toEqual({ status: "unavailable" });

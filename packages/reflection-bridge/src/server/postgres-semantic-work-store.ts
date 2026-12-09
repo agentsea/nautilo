@@ -1,5 +1,5 @@
 import { prepareSingleSummaryRecovery, verifySingleSummarySpend, type SummaryRecoveryCheck, type SummaryRecoveryPreview } from "./single-summary-recovery";
-import { SHARED_PROOF_QUEUE_GRACE_SECONDS } from "./cold-authority-proof";
+import { liveSharedProofOwnersSql } from "./postgres-shared-proof-owner";
 import { checkFreshReflectionClaim } from "./fresh-reflection-assessment-claim";
 import { createHmac, randomUUID } from "node:crypto";
 import { closeSettledSunsetQuarantines, prepareFreshReflectionAssessments } from "./fresh-reflection-assessment";
@@ -2094,12 +2094,12 @@ export class PostgresSemanticWorkStore
     if (representationAdmission !== undefined) {
       assertRepresentationAdmission(representationAdmission);
     }
-    // Keep large shared proofs moving between slices while preserving normal
-    // queue order for at least two of every three claims. On the reserved
-    // turn, compare time since each owner's last opportunity in 30-second
-    // buckets, then favor the proof that can release the most waiting jobs.
+    // Rotate through independent work, normal queue order, and shared proof
+    // owners. A wave of aged followers can recheck without monopolizing the
+    // queue while their proof remains live.
     this.#proofSchedulingTurn = (this.#proofSchedulingTurn + 1) % 3;
     const preferProofOwner = this.#proofSchedulingTurn === 0;
+    const preferIndependent = this.#proofSchedulingTurn === 1;
     const mutationStartedAt = performance.now();
     const result: DurableSleepClaimResult = await this.options.handle.transaction(async (tx) => {
       const now = this.#clock();
@@ -2152,6 +2152,7 @@ export class PostgresSemanticWorkStore
         )));
       const rows = await tx.query(
         `WITH candidate AS (
+            WITH live_proof_owners AS MATERIALIZED (${liveSharedProofOwnersSql})
             SELECT work.record_id,
                   work.projection_refresh_only,
                   work.state = 'quarantined' AS recovered_from_quarantine,
@@ -2183,6 +2184,11 @@ export class PostgresSemanticWorkStore
              LEFT JOIN reflection_record_payload_representation_heads AS protected_head
                ON protected_head.record_id = work.record_id
               AND protected_head.representation = 'protected'
+             LEFT JOIN live_proof_owners AS leader
+               ON work.state = 'checkpointed' AND work.waiting_reason = 'authority'
+              AND work.waiting_proof_generation = work.generation
+              AND leader.proof_target_key = work.waiting_proof_target
+              AND leader.root_record_id <> work.record_id
             WHERE record.disposition = 'available'
               AND (
                 ($6::text IS NULL AND CASE work.stage
@@ -2226,15 +2232,9 @@ export class PostgresSemanticWorkStore
                   OR work.recovery_policy_version < ${DURABLE_SLEEP_QUARANTINE_RECOVERY_POLICY_VERSION}
                 ))
               )
-              AND NOT EXISTS (
-                SELECT 1 FROM reflection_record_cold_proof_cells leader
-                WHERE work.state = 'checkpointed' AND work.waiting_reason = 'authority'
-                  AND work.waiting_proof_generation = work.generation
-                  AND work.updated_at > $1::timestamptz - interval '2 minutes'
-                  AND leader.proof_target_key = work.waiting_proof_target
-                  AND leader.root_record_id <> work.record_id AND leader.proof_owner_until > $1
-              )
-            ORDER BY CASE WHEN $8::boolean THEN (
+              AND (leader.root_record_id IS NULL OR work.updated_at <= $1::timestamptz - interval '2 minutes')
+            ORDER BY CASE WHEN $9::boolean AND leader.root_record_id IS NOT NULL THEN 1 ELSE 0 END,
+                     CASE WHEN $8::boolean THEN (
                        SELECT ARRAY[
                          greatest(0, floor(extract(epoch FROM ($1::timestamptz - work.updated_at)) / 30)::bigint),
                          (
@@ -2243,13 +2243,8 @@ export class PostgresSemanticWorkStore
                            AND waiter.waiting_proof_generation = waiter.generation
                            AND waiter.state = 'checkpointed' AND waiter.waiting_reason = 'authority'
                        )]
-                       FROM reflection_record_cold_proof_cells proof
-                       WHERE proof.root_record_id = work.record_id AND proof.generation = work.generation
-                         AND proof.kind = 'state' AND proof.cell_key = 'manifest'
-                         AND proof.proof_target_key IS NOT NULL AND (
-                           proof.proof_owner_until > $1 OR (work.state = 'checkpointed' AND work.waiting_reason = 'authority'
-                             AND proof.proof_owner_until + interval '${SHARED_PROOF_QUEUE_GRACE_SECONDS} seconds' > $1)
-                         )
+                       FROM live_proof_owners AS proof
+                       WHERE proof.root_record_id = work.record_id
                      ) END DESC NULLS LAST,
                      CASE
                        WHEN ${PARKED_FRESH_ASSESSMENT} THEN work.due_since
@@ -2347,6 +2342,7 @@ export class PostgresSemanticWorkStore
           representationAdmission?.ordinary ?? null,
           representationAdmission?.protected ?? null,
           preferProofOwner,
+          preferIndependent,
         ],
       );
       const row = rows[0];

@@ -159,6 +159,7 @@ describe("backup restore target allowlists", () => {
     const orderedPairs = [
       ["public.memory_review_turns", "public.memory_review_owner_retirements"],
       ["public.room_journal_batches", "public.room_journal_owner_retirements"],
+      ["public.room_events", "public.room_journal_event_isolations"],
       ["public.reflection_record_semantic_work", "public.reflection_record_fresh_assessments"],
       ["public.reflection_record_semantic_work", "public.reflection_summary_recoveries"],
     ] as const;

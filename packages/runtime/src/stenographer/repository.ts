@@ -20,7 +20,6 @@ import {
   or,
   reflectionRecordPayloadRepresentationHeads,
   reflectionRecordPayloadRepresentations,
-  reflectionRecords,
   resolveFreshCompactionAttemptReplaySafety,
   resolveFreshJournalAttemptReplaySafety,
   resolveModelAttemptReplaySafety,
@@ -66,7 +65,10 @@ import {
   extractionModelExposureDependencies,
 } from "./semantic-adapter";
 import type { DurableModelExposureDependency } from "@nautilo/reflection/durable";
+import { warn } from "@nautilo/logger";
 import {
+  OrdinaryJournalRepresentationUnavailableError,
+  readOrdinaryStenographerPromptHistory,
   stenographerJournalEventObservationFingerprint,
   stenographerJournalRollupObservationFingerprint,
 } from "@nautilo/reflection-bridge/server";
@@ -305,19 +307,15 @@ class StenographerSourceAuthorityUnavailableError extends Error {
   }
 }
 
-interface EventRow {
+interface EventMetadataRow {
   id: string;
   room_id: string;
   sequence: number | string;
   kind: RoomEventKind;
-  statement: string | null;
+  statement_code_points: number | string | null;
   status: "active" | "superseded" | "resolved";
   supersedes_event_id: string | null;
   resolves_event_id: string | null;
-}
-
-interface EventMetadataRow extends Omit<EventRow, "statement"> {
-  statement_code_points: number | string | null;
 }
 
 function rowsFromExecute<T>(result: unknown): T[] {
@@ -409,15 +407,6 @@ function rollupPayloadExposureDependencies(
         terminalAuthorityLeafHandle:
           dependency.terminalAuthorityLeafHandle,
       });
-}
-
-function eventStatement(row: EventRow): string {
-  if (typeof row.statement !== "string") {
-    throw new StenographerSourceRepresentationUnavailableError(
-      "selected Journal event representation is unavailable",
-    );
-  }
-  return row.statement;
 }
 
 function timestampParam(value: Date): string {
@@ -968,7 +957,7 @@ async function loadLatestRollup(
     .limit(1);
   const rollup = rollupRows[0];
   if (rollup?.content === null) {
-    throw new Error("Room Journal ordinary rollup is unavailable");
+    throw new StenographerSourceRepresentationUnavailableError("Room Journal ordinary rollup is unavailable");
   }
   if (!rollup) return null;
   const through = rollup.throughEventSequence;
@@ -1013,115 +1002,54 @@ async function loadPromptJournal(
 }> {
   const latestRollup = await loadLatestRollup(tx, roomId, namespaceId);
   const through = latestRollup?.throughEventSequence ?? 0;
-  const eventRows = await tx.select({
-    id: roomEvents.id,
-    room_id: roomEvents.roomId,
-    sequence: roomEvents.sequence,
-    kind: roomEvents.kind,
-    projection_kind: roomEvents.projectionKind,
-    record_id: roomEvents.recordId,
-    processing_generation: reflectionRecords.processingGeneration,
-    statement: sql<string | null>`CASE
-      WHEN ${roomEvents.projectionKind} = 'legacy' THEN ${roomEvents.statement}
-      ELSE convert_from(
-        ${reflectionRecordPayloadRepresentations.plaintextPayloadBytes},
-        'UTF8'
-      )::jsonb->>'statement'
-    END`.as("statement"),
-    status: roomEvents.status,
-    supersedes_event_id: roomEvents.supersedesEventId,
-    resolves_event_id: roomEvents.resolvesEventId,
-  })
-    .from(roomEvents)
-    .leftJoin(
-      reflectionRecords,
-      and(
-        eq(roomEvents.projectionKind, "native"),
-        eq(reflectionRecords.recordId, roomEvents.recordId),
-      ),
-    )
-    .leftJoin(
-      reflectionRecordPayloadRepresentationHeads,
-      and(
-        eq(roomEvents.projectionKind, "native"),
-        eq(
-          reflectionRecordPayloadRepresentationHeads.recordId,
-          roomEvents.recordId,
-        ),
-        eq(
-          reflectionRecordPayloadRepresentationHeads.representation,
-          "ordinary",
-        ),
-      ),
-    )
-    .leftJoin(
-      reflectionRecordPayloadRepresentations,
-      and(
-        eq(
-          reflectionRecordPayloadRepresentations.recordId,
-          reflectionRecordPayloadRepresentationHeads.recordId,
-        ),
-        eq(
-          reflectionRecordPayloadRepresentations.representation,
-          reflectionRecordPayloadRepresentationHeads.representation,
-        ),
-        eq(
-          reflectionRecordPayloadRepresentations.representationGeneration,
-          reflectionRecordPayloadRepresentationHeads.currentRepresentationGeneration,
-        ),
-      ),
-    )
-    .where(and(
-      eq(roomEvents.roomId, roomId),
-      eq(roomEvents.status, "active"),
-      gt(roomEvents.sequence, through),
-    ))
-    .orderBy(asc(roomEvents.sequence));
   return {
     latestRollup,
-    visibleEvents: eventRows.map((row) => ({
-      id: row.id,
-      roomId: row.room_id,
-      sequence: asNumber(row.sequence),
-      kind: row.kind,
-      statement: eventStatement(row),
-      status: row.status,
-      supersedesEventId: row.supersedes_event_id,
-      resolvesEventId: row.resolves_event_id,
-      ...(row.projection_kind === "native"
-        && row.record_id !== null
-        && row.processing_generation !== null
-        ? {
-            modelExposureDependency: {
-              kind: "record" as const,
-              recordRef: row.record_id,
-              observedProcessingGeneration:
-                row.processing_generation,
-              terminalAuthorityLeafHandles: [namespaceId],
-            },
-          }
-        : row.projection_kind === "legacy"
-          ? {
-              modelExposureDependency: {
-                kind: "source" as const,
-                sourceKind: "journal_event",
-                logicalSourceRef: `journal-event:${row.id}`,
-                observedRevision:
-                  `sequence:${asNumber(row.sequence)}:status:${row.status}`,
-                observedContentFingerprint:
-                  stenographerJournalEventObservationFingerprint({
-                    eventId: row.id,
-                    sequence: asNumber(row.sequence),
-                    kind: row.kind,
-                    statement: eventStatement(row),
-                    status: row.status,
-                  }),
-                terminalAuthorityLeafHandle: namespaceId,
-              },
-            }
-          : {}),
-    })),
+    visibleEvents: await loadVerifiedJournalEvents(tx, roomId, namespaceId, through),
   };
+}
+
+async function loadVerifiedJournalEvents(
+  tx: JournalExecutor,
+  roomId: string,
+  namespaceId: string,
+  through: number,
+  requiredIds?: readonly string[],
+): Promise<EffectiveRoomEvent[]> {
+  let history: Awaited<ReturnType<typeof readOrdinaryStenographerPromptHistory>>;
+  try {
+    history = await readOrdinaryStenographerPromptHistory(tx, roomId, through, requiredIds);
+  } catch (error) {
+    if (!(error instanceof OrdinaryJournalRepresentationUnavailableError)) throw error;
+    throw new StenographerSourceRepresentationUnavailableError(error.message);
+  }
+  if (history.unavailableIds.size > 0) {
+    if (requiredIds?.some(id => history.unavailableIds.has(id))) {
+      throw new StenographerSourceRepresentationUnavailableError("Selected Journal compaction evidence is unreadable");
+    }
+    warn("[stenographer] isolated unreadable Journal history from extraction context", {
+      roomId, unavailableEvents: history.unavailableIds.size,
+    });
+  }
+  return history.events.map(event => ({
+      ...event,
+      modelExposureDependency: event.processingGeneration === null
+        ? {
+            kind: "source",
+            sourceKind: "journal_event",
+            logicalSourceRef: `journal-event:${event.id}`,
+            observedRevision: `sequence:${event.sequence}:status:${event.status}`,
+            observedContentFingerprint: stenographerJournalEventObservationFingerprint({
+              eventId: event.id, sequence: event.sequence, kind: event.kind,
+              statement: event.statement, status: event.status,
+            }),
+            terminalAuthorityLeafHandle: namespaceId,
+          }
+        : {
+            kind: "record", recordRef: event.id,
+            observedProcessingGeneration: event.processingGeneration,
+            terminalAuthorityLeafHandles: [namespaceId],
+          },
+    }));
 }
 
 /** Recovery-only fence for ordinary native event payload head replacement. */
@@ -2457,76 +2385,89 @@ async function loadCompactionEventMetadata(
   roomId: string,
   afterSequence: number,
 ): Promise<EffectiveRoomEvent[]> {
-  const selection = () =>
-    tx
-      .select({
-        id: roomEvents.id,
-        room_id: roomEvents.roomId,
-        sequence: roomEvents.sequence,
-        kind: roomEvents.kind,
-        statement_code_points: sql<number | null>`char_length(CASE
-      WHEN ${roomEvents.projectionKind} = 'legacy' THEN ${roomEvents.statement}
-      ELSE convert_from(
-        ${reflectionRecordPayloadRepresentations.plaintextPayloadBytes},
-        'UTF8'
-      )::jsonb->>'statement'
-    END)`,
-        status: roomEvents.status,
-        supersedes_event_id: roomEvents.supersedesEventId,
-        resolves_event_id: roomEvents.resolvesEventId,
-      })
-      .from(roomEvents)
-      .leftJoin(
-      reflectionRecordPayloadRepresentationHeads,
-      and(
-        eq(roomEvents.projectionKind, "native"),
-        eq(
-          reflectionRecordPayloadRepresentationHeads.recordId,
-          roomEvents.recordId,
-        ),
-        eq(
-          reflectionRecordPayloadRepresentationHeads.representation,
-          "ordinary",
-        ),
-      ),
-      )
-      .leftJoin(
-      reflectionRecordPayloadRepresentations,
-      and(
-        eq(
-          reflectionRecordPayloadRepresentations.recordId,
-          reflectionRecordPayloadRepresentationHeads.recordId,
-        ),
-        eq(
-          reflectionRecordPayloadRepresentations.representation,
-          reflectionRecordPayloadRepresentationHeads.representation,
-        ),
-        eq(
-          reflectionRecordPayloadRepresentations.representationGeneration,
-          reflectionRecordPayloadRepresentationHeads.currentRepresentationGeneration,
-        ),
-      ),
-      )
-      .where(
-        and(
-          eq(roomEvents.roomId, roomId),
-          eq(roomEvents.status, "active"),
-          gt(roomEvents.sequence, afterSequence),
-        ),
-      );
-  const oldest = await selection()
-    .orderBy(asc(roomEvents.sequence))
-    .limit(EVENT_COMPACTION_INPUT_MAX_CHARS + 1);
-  const newest = await selection()
-    .orderBy(desc(roomEvents.sequence))
-    .limit(EVENT_COMPACTION_PROTECTED_TAIL);
-  const byId = new Map<string, EventMetadataRow>();
-  for (const row of [...oldest, ...newest] as EventMetadataRow[]) {
-    byId.set(row.id, row);
+  try {
+    return await tx.transaction(async reader => {
+      const selection = () =>
+        reader
+          .select({
+            id: roomEvents.id,
+            room_id: roomEvents.roomId,
+            sequence: roomEvents.sequence,
+            kind: roomEvents.kind,
+            statement_code_points: sql<number | null>`char_length(CASE
+          WHEN ${roomEvents.projectionKind} = 'legacy' THEN ${roomEvents.statement}
+          ELSE convert_from(
+            ${reflectionRecordPayloadRepresentations.plaintextPayloadBytes},
+            'UTF8'
+          )::jsonb->>'statement'
+        END)`,
+            status: roomEvents.status,
+            supersedes_event_id: roomEvents.supersedesEventId,
+            resolves_event_id: roomEvents.resolvesEventId,
+          })
+          .from(roomEvents)
+          .leftJoin(
+          reflectionRecordPayloadRepresentationHeads,
+          and(
+            eq(roomEvents.projectionKind, "native"),
+            eq(
+              reflectionRecordPayloadRepresentationHeads.recordId,
+              roomEvents.recordId,
+            ),
+            eq(
+              reflectionRecordPayloadRepresentationHeads.representation,
+              "ordinary",
+            ),
+          ),
+          )
+          .leftJoin(
+          reflectionRecordPayloadRepresentations,
+          and(
+            eq(
+              reflectionRecordPayloadRepresentations.recordId,
+              reflectionRecordPayloadRepresentationHeads.recordId,
+            ),
+            eq(
+              reflectionRecordPayloadRepresentations.representation,
+              reflectionRecordPayloadRepresentationHeads.representation,
+            ),
+            eq(
+              reflectionRecordPayloadRepresentations.representationGeneration,
+              reflectionRecordPayloadRepresentationHeads.currentRepresentationGeneration,
+            ),
+          ),
+          )
+          .where(
+            and(
+              eq(roomEvents.roomId, roomId),
+              eq(roomEvents.status, "active"),
+              gt(roomEvents.sequence, afterSequence),
+            ),
+          );
+      const oldest = await selection()
+        .orderBy(asc(roomEvents.sequence))
+        .limit(EVENT_COMPACTION_INPUT_MAX_CHARS + 1);
+      const newest = await selection()
+        .orderBy(desc(roomEvents.sequence))
+        .limit(EVENT_COMPACTION_PROTECTED_TAIL);
+      const byId = new Map<string, EventMetadataRow>();
+      for (const row of [...oldest, ...newest] as EventMetadataRow[]) {
+        byId.set(row.id, row);
+      }
+      return [...byId.values()]
+        .sort((left, right) => asNumber(left.sequence) - asNumber(right.sequence))
+        .map(planningEvent);
+    });
+  } catch (error) {
+    // PostgreSQL can reject malformed UTF-8 or JSON while measuring the
+    // candidate bodies. Roll back only this read before holding the Room.
+    const cause = error instanceof Error ? error.cause ?? error : error;
+    if (cause && typeof cause === "object" && "code" in cause
+      && (cause.code === "22021" || cause.code === "22P02" || cause.code === "22P05")) {
+      throw new StenographerSourceRepresentationUnavailableError("Unreadable Journal compaction metadata");
+    }
+    throw error;
   }
-  return [...byId.values()]
-    .sort((left, right) => asNumber(left.sequence) - asNumber(right.sequence))
-    .map(planningEvent);
 }
 
 async function loadRoomEventsByIds(
@@ -2537,120 +2478,7 @@ async function loadRoomEventsByIds(
   afterSequence = 0,
 ): Promise<EffectiveRoomEvent[]> {
   if (eventIds.length === 0) return [];
-  const rows = await tx.select({
-    id: roomEvents.id,
-    room_id: roomEvents.roomId,
-    sequence: roomEvents.sequence,
-    kind: roomEvents.kind,
-    projection_kind: roomEvents.projectionKind,
-    record_id: roomEvents.recordId,
-    processing_generation: reflectionRecords.processingGeneration,
-    statement: sql<string | null>`CASE
-      WHEN ${roomEvents.projectionKind} = 'legacy' THEN ${roomEvents.statement}
-      ELSE convert_from(
-        ${reflectionRecordPayloadRepresentations.plaintextPayloadBytes},
-        'UTF8'
-      )::jsonb->>'statement'
-    END`.as("statement"),
-    status: roomEvents.status,
-    supersedes_event_id: roomEvents.supersedesEventId,
-    resolves_event_id: roomEvents.resolvesEventId,
-  })
-    .from(roomEvents)
-    .leftJoin(
-      reflectionRecords,
-      and(
-        eq(roomEvents.projectionKind, "native"),
-        eq(reflectionRecords.recordId, roomEvents.recordId),
-      ),
-    )
-    .leftJoin(
-      reflectionRecordPayloadRepresentationHeads,
-      and(
-        eq(roomEvents.projectionKind, "native"),
-        eq(
-          reflectionRecordPayloadRepresentationHeads.recordId,
-          roomEvents.recordId,
-        ),
-        eq(
-          reflectionRecordPayloadRepresentationHeads.representation,
-          "ordinary",
-        ),
-      ),
-    )
-    .leftJoin(
-      reflectionRecordPayloadRepresentations,
-      and(
-        eq(
-          reflectionRecordPayloadRepresentations.recordId,
-          reflectionRecordPayloadRepresentationHeads.recordId,
-        ),
-        eq(
-          reflectionRecordPayloadRepresentations.representation,
-          reflectionRecordPayloadRepresentationHeads.representation,
-        ),
-        eq(
-          reflectionRecordPayloadRepresentations.representationGeneration,
-          reflectionRecordPayloadRepresentationHeads.currentRepresentationGeneration,
-        ),
-      ),
-    )
-    .where(
-      and(
-        eq(roomEvents.roomId, roomId),
-        eq(roomEvents.status, "active"),
-        gt(roomEvents.sequence, afterSequence),
-        inArray(roomEvents.id, [...eventIds]),
-      ),
-    )
-    .orderBy(asc(roomEvents.sequence))
-    .limit(eventIds.length);
-  if (rows.length !== eventIds.length) {
-    throw new StenographerSourceRepresentationUnavailableError(
-      "selected Journal event representation is unavailable",
-    );
-  }
-  return rows.map((row) => ({
-    id: row.id,
-    roomId: row.room_id,
-    sequence: asNumber(row.sequence),
-    kind: row.kind,
-    statement: eventStatement(row),
-    status: row.status,
-    supersedesEventId: row.supersedes_event_id,
-    resolvesEventId: row.resolves_event_id,
-    ...(row.projection_kind === "native"
-      && row.record_id !== null
-      && row.processing_generation !== null
-      ? {
-          modelExposureDependency: {
-            kind: "record" as const,
-            recordRef: row.record_id,
-            observedProcessingGeneration: row.processing_generation,
-            terminalAuthorityLeafHandles: [namespaceId],
-          },
-        }
-      : row.projection_kind === "legacy"
-        ? {
-            modelExposureDependency: {
-              kind: "source" as const,
-              sourceKind: "journal_event",
-              logicalSourceRef: `journal-event:${row.id}`,
-              observedRevision:
-                `sequence:${asNumber(row.sequence)}:status:${row.status}`,
-              observedContentFingerprint:
-                stenographerJournalEventObservationFingerprint({
-                  eventId: row.id,
-                  sequence: asNumber(row.sequence),
-                  kind: row.kind,
-                  statement: eventStatement(row),
-                  status: row.status,
-                }),
-              terminalAuthorityLeafHandle: namespaceId,
-            },
-          }
-        : {}),
-  }));
+  return loadVerifiedJournalEvents(tx, roomId, namespaceId, afterSequence, eventIds);
 }
 
 async function planCurrentCompaction(

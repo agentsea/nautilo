@@ -66,6 +66,7 @@ type Audience = Readonly<{
 
 export interface PersonalMemoryEvidencePortOptions {
   readonly db: ReflectionSourceReader;
+  readonly onDisabledOwner?: () => void;
   readonly selected: () => RecordRepositorySelection;
   readonly fingerprints?: Pick<OrdinarySourceFingerprintPort, "memory">;
   readonly fingerprintProfileSoul: (input: ProfileSoulFingerprintInput) => string;
@@ -387,6 +388,7 @@ export function createPersonalMemoryEvidencePort(
     const humanIds = await findReflectionEnabledHumanOwnersWith(
       options.db,
       access.humanActorIds,
+      options.onDisabledOwner,
     );
     if (humanIds === null) return null;
     return Object.freeze({
@@ -416,10 +418,13 @@ export function createPersonalMemoryEvidencePort(
         audience.roomId,
         audience.namespaceId,
       );
+      if (row !== null && row.sourceUserDisabledAt !== null) {
+        options.onDisabledOwner?.();
+        return null;
+      }
       if (
         row === null
         || row.content === null
-        || row.sourceUserDisabledAt !== null
         || !exactObservedSource(
           dependency,
           String(row.editRevision),

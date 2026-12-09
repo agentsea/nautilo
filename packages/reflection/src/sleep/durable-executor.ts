@@ -276,7 +276,7 @@ export type DurableSleepSettlementResult =
   | { readonly status: "settled"; readonly reason: "record_lifecycle_obsolete" | "already_covered" | "publication_reconciled"; readonly timing?: Extract<DurableSleepLeaseResult, {status: "accepted"}>["timing"] }
   | { readonly status: "superseded" | "lease_lost" };
 
-export type DurableSleepWaitingReason = "authority" | "search_projection" | "provider" | "capacity";
+export type DurableSleepWaitingReason = "authority" | "search_projection" | "provider" | "capacity" | "source_owner_disabled";
 
 export interface DurableSleepWorkPort {
   /** Atomically settles proven obsolete/satisfied work using canonical metadata and the exact lease. */
@@ -484,6 +484,14 @@ export class DurableSleepOrganizationUnavailableError extends Error {
   constructor() { super("reflection_organization_unavailable"); }
 }
 
+/** Current product evidence positively identifies a disabled source owner. */
+export type DisabledOwnerRecordInput = Extract<DurableModelExposureDependency, { kind: "record" }>;
+
+export class DurableSleepSourceOwnerDisabledError extends DurableSleepOrganizationUnavailableError {
+  constructor(readonly inputRecord?: DisabledOwnerRecordInput) { super(); }
+}
+
+
 export type DurableOrganizerProposalCheckpoint = Readonly<
   Pick<Parameters<DurableSleepSemanticPort["applyProposal"]>[0],
     "proposal" | "applicationPlanToken" | "modelExposureDependencies" | "applicationPlanTokens">
@@ -535,6 +543,7 @@ export interface DurableSleepSemanticPort {
   loadOrganizerView(
     claim: DurableSleepClaim,
     signal?: AbortSignal,
+    omitCandidate?: DisabledOwnerRecordInput,
   ): Promise<DurableSleepOrganizerViewResult>;
   /**
    * Revalidate a dirty derived Record's exact dependencies before any ordinary
@@ -885,6 +894,7 @@ function requireClaim(claim: DurableSleepClaim): void {
   }
 }
 
+const SOURCE_OWNER_RECHECK_MILLISECONDS = 24 * 60 * 60 * 1_000;
 const MAXIMUM_DATE_EPOCH_MILLISECONDS = 8_640_000_000_000_000;
 
 function requireReadinessWaitingRetryAt(
@@ -1270,6 +1280,19 @@ export async function runDurableHierarchySleep(input: {
     else leaseLost += 1;
     return result.status === "accepted";
   };
+  // Disabled owners can regain access. Re-open the original evidence on a
+  // bounded cadence, without consuming the failure/quarantine budget.
+  const handleUnavailableAuthority = async (claim: DurableSleepClaim, error: unknown, combinedExposure = false) => {
+    if (!(error instanceof DurableSleepSourceOwnerDisabledError)) {
+      await deferClaim(claim, "authority_unavailable");
+    } else if (combinedExposure) {
+      // A denial on combined inputs cannot identify the blocked sibling.
+      // Recheck individual claims before the next batch is assembled.
+      await pauseClaim(claim, undefined, "authority", true);
+    } else {
+      await pauseClaim(claim, now() + SOURCE_OWNER_RECHECK_MILLISECONDS, "source_owner_disabled");
+    }
+  };
   const completeTerminalClaim = async (
     claim: DurableSleepClaim,
     reason: DurableSleepTerminalOutcome,
@@ -1454,9 +1477,9 @@ export async function runDurableHierarchySleep(input: {
     for (let index = batch.length - 1; index >= 0; index--) {
       const item = batch[index]!;
       try { await item.attempt?.assertCurrent(); }
-      catch {
+      catch (error) {
         batch.splice(index, 1);
-        try { await deferClaim(item.claim, "authority_unavailable"); }
+        try { await handleUnavailableAuthority(item.claim, error); }
         finally { await closeAttempt(item.attempt, input.signal?.aborted ? "cancelled" : "unavailable"); }
       }
     }
@@ -1603,7 +1626,9 @@ export async function runDurableHierarchySleep(input: {
         return;
       }
       if (error instanceof DurableSleepOrganizationUnavailableError) {
-        for (const item of batch) await deferClaim(item.claim, "authority_unavailable");
+        for (const item of batch) {
+          await handleUnavailableAuthority(item.claim, error, batch.length > 1);
+        }
         return;
       }
       if (error instanceof DurableSleepModelLaneUnavailableError) {
@@ -1700,7 +1725,7 @@ export async function runDurableHierarchySleep(input: {
         for (const item of batch) {
           item.outcome = "unavailable";
           if (input.signal?.aborted) await pauseClaim(item.claim);
-          else if (error instanceof DurableSleepOrganizationUnavailableError) await deferClaim(item.claim, "authority_unavailable");
+          else if (error instanceof DurableSleepOrganizationUnavailableError) await handleUnavailableAuthority(item.claim, error, batch.length > 1);
           else await deferClaim(item.claim, "unexpected_failure", "unexpected_publication_stage_failure");
         }
         return;
@@ -1716,7 +1741,7 @@ export async function runDurableHierarchySleep(input: {
           await pauseClaim(item.claim);
         } else if (error instanceof DurableSleepOrganizationUnavailableError) {
           item.outcome = "unavailable";
-          await deferClaim(item.claim, "authority_unavailable");
+          await handleUnavailableAuthority(item.claim, error, usesBatchPort && batch.length > 1);
         } else if (error instanceof DurableSleepModelLaneUnavailableError) {
           item.outcome = "unavailable";
           if (error.scope === "configured_default") {
@@ -1763,7 +1788,7 @@ export async function runDurableHierarchySleep(input: {
       } catch (error) {
         if (item.outcome !== "completed" && error instanceof DurableSleepOrganizationUnavailableError) {
           item.outcome = "unavailable";
-          await deferClaim(item.claim, "authority_unavailable");
+          await handleUnavailableAuthority(item.claim, error);
         } else if (input.signal?.aborted) {
           await pauseClaim(item.claim);
         } else {
@@ -2137,6 +2162,7 @@ export async function runDurableHierarchySleep(input: {
       unexpectedFailureDetail = "unexpected_candidate_stage_failure";
       const preparationStartedAt = now();
       let loaded: DurableSleepOrganizerViewResult;
+      let preparedFamilyKey: string | undefined;
       try {
         attempt = await input.semantic.openOrganizationAttempt?.(claim, input.signal);
         await attempt?.assertCurrent();
@@ -2227,6 +2253,35 @@ export async function runDurableHierarchySleep(input: {
         maximumPreparationElapsedMs = Math.max(maximumPreparationElapsedMs, elapsed);
         if (itemAccumulator !== undefined) {
           itemAccumulator.sameRoomCandidateElapsedMs = elapsed;
+        }
+      }
+      // A fresh question has no accepted payer/input binding and no saved
+      // answer. Its optional candidate set may be planned again, once.
+      if (claim.modelBatchFamilyKey === "fresh" && !claim.freshAssessmentId && !claim.operatorAuthorizedAttempt
+        && loaded.status === "ready" && loaded.view.applicationPlanToken && input.semantic.resolveOrganizerBatchFamily
+        && loaded.view.candidates.some(candidate => candidate.dependency?.kind === "record")
+        && organizerOperationFeasibility(loaded.view) === "model_required") {
+        try {
+          preparedFamilyKey = await input.semantic.resolveOrganizerBatchFamily({
+            claim, modelExposureDependencies: loaded.view.modelExposureDependencies,
+          });
+        } catch (error) {
+          const denied = error instanceof DurableSleepSourceOwnerDisabledError ? error.inputRecord : undefined;
+          const root = loaded.view.modelExposureDependencies?.find(
+            (dependency): dependency is DisabledOwnerRecordInput => dependency.kind === "record" && dependency.recordRef === claim.recordRef,
+          );
+          if (!denied || !root || !loaded.view.applicationPlanToken || denied.recordRef === claim.recordRef
+            || loaded.view.existingParents.some(p => p.dependency?.kind === "record" && p.dependency.recordRef === denied.recordRef)
+            || !loaded.view.candidates.some(c => c.dependency?.kind === "record" && c.dependency.recordRef === denied.recordRef)) throw error;
+          loaded = await input.semantic.loadOrganizerView(claim, input.signal, denied);
+          // A changed path without an authenticated exposure plan cannot
+          // substitute an incomplete or default service-payer proof.
+          if (loaded.status === "ready" && (!loaded.view.applicationPlanToken
+            || !loaded.view.modelExposureDependencies?.some(dependency =>
+              dependency.kind === "record" && dependency.recordRef === root.recordRef
+              && dependency.observedProcessingGeneration === root.observedProcessingGeneration
+              && JSON.stringify(dependency.terminalAuthorityLeafHandles) === JSON.stringify(root.terminalAuthorityLeafHandles)
+            ))) throw error;
         }
       }
       if (loaded.status === "unavailable") {
@@ -2331,12 +2386,12 @@ export async function runDurableHierarchySleep(input: {
         await deferClaim(claim, "publication_unavailable", "assessment_requires_organizer");
         continue;
       }
-      const batchFamilyKey = input.semantic.resolveOrganizerBatchFamily === undefined
+      const batchFamilyKey = preparedFamilyKey ?? (input.semantic.resolveOrganizerBatchFamily === undefined
         ? claim.modelBatchFamilyKey ?? "fresh"
         : await input.semantic.resolveOrganizerBatchFamily({
             claim,
             modelExposureDependencies: loaded.view.modelExposureDependencies,
-          });
+          }));
       while (
         pendingOrganizer.length > 0
         && pendingOrganizer[0]!.batchFamilyKey !== batchFamilyKey
@@ -2420,7 +2475,7 @@ export async function runDurableHierarchySleep(input: {
       if (input.signal?.aborted) break;
       if (error instanceof DurableSleepOrganizationUnavailableError) {
         attemptOutcome = "unavailable";
-        await deferClaim(claim, "authority_unavailable");
+        await handleUnavailableAuthority(claim, error);
         continue;
       }
       if (error instanceof DurableSleepModelLaneUnavailableError) {

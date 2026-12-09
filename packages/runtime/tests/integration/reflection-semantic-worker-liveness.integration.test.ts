@@ -3,6 +3,7 @@ import { createHmac, randomUUID } from "node:crypto";
 import type { DirectDatabase } from "@nautilo/db";
 import {
   DurableSleepOrganizationUnavailableError,
+  DurableSleepSourceOwnerDisabledError,
   runDurableHierarchySleep,
   type DurableSleepClaim,
   type DurableSleepOrganizerView,
@@ -374,6 +375,57 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
         [firstRecordRef],
       );
       expect(new Date(String(row?.["due_since"])).getTime()).toBe(preservedDueSince);
+    });
+  }, 15_000);
+
+  test("independent work finishes while followers recheck and can take over a failed owner", async () => {
+    if (connectionString === undefined) throw new Error("missing integration database URL");
+    process.env["DB_DIRECT_CONNECTION"] = connectionString;
+    await withIsolatedRecordProductTransaction(async ({handle, executor}) => {
+      const now = new Date("1900-01-01T01:00:00Z");
+      const prefix = `proof-fairness:${randomUUID()}:`;
+      const target = prefix + "target";
+      for (const [name, age] of [
+        ["old-follower", 140_000], ["young-follower", 60_000], ["first", 40_000],
+        ["second", 30_000], ["owner", 0],
+      ] as const) {
+        const id = prefix + name;
+        const stamp = new Date(+now - age);
+        await executor.query(`INSERT INTO reflection_records
+          (record_id,lifecycle,structural_height,producer_policy_version,processing_generation,payload_version,disposition)
+          VALUES ($1,'current',0,'fixture',1,1,'available')`, [id]);
+        await executor.query(`INSERT INTO reflection_record_semantic_work
+          (record_id,generation,completed_generation,change_reason,stage,state,waiting_reason,
+           waiting_proof_target,waiting_proof_generation,next_attempt_at,due_since,updated_at)
+          VALUES ($1,1,0,'dependency_lost','organization','checkpointed','authority',$2,
+           CASE WHEN $2::text IS NOT NULL THEN 1 END,$3,$3,$3)`,
+          [id, name.endsWith("follower") ? target : null, stamp]);
+      }
+      await executor.query(`INSERT INTO reflection_record_cold_proof_cells
+        (root_record_id,generation,kind,cell_key,sealed_value,expires_at,proof_target_key,proof_owner_until)
+        VALUES ($1,1,'state','manifest',decode('00','hex'),$2,$3,$4)`,
+        [prefix+"owner", new Date(+now+600_000), target, new Date(+now-10_000)]);
+
+      const store = new PostgresSemanticWorkStore({handle, clock: () => now,
+        commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(31))});
+      const claim = async (name: string) => {
+        const result = await store.claimNext();
+        expect(result).toMatchObject({status: "claimed", claim: {recordRef: prefix+name}});
+        if (result.status !== "claimed") throw new Error("expected claim");
+        return result.claim;
+      };
+      // The manifest is in its scheduling grace, not yet open for takeover.
+      // Independent work gets a turn even though both followers are older.
+      expect(await store.complete({claim: await claim("first")})).toMatchObject({status: "accepted"});
+      await claim("old-follower"); // Bounded recheck is still possible.
+      const owner = await claim("owner");
+      // A fresh manifest cannot continue reserving the target after a failed generation.
+      await executor.query(`UPDATE reflection_record_cold_proof_cells SET proof_owner_until=$1
+        WHERE proof_target_key=$2`, [new Date(+now+45_000), target]);
+      expect(await store.defer({claim: owner, failureCode: "candidate_unavailable"})).toMatchObject({status: "deferred"});
+      await claim("young-follower"); // No timing advance or foreign proof access required.
+      expect(await store.complete({claim: await claim("second")})).toMatchObject({status: "accepted"});
+      expect(await store.claimNext()).toMatchObject({status: "empty"});
     });
   }, 15_000);
 
@@ -1842,4 +1894,57 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       expect(lines.join("\n")).toMatch(/Index Cond:.*expires_at\s*<=/);
     });
   });
+  test("a disabled source owner releases the lease, preserves retries, and reopens on schedule", async () => {
+    if (connectionString === undefined) throw new Error("missing integration database URL");
+    process.env["DB_DIRECT_CONNECTION"] = connectionString;
+    await withIsolatedRecordProductTransaction(async ({ handle, executor }) => {
+      let time = Date.parse("1971-01-01T00:00:00Z");
+      const store = new PostgresSemanticWorkStore({
+        handle, clock: () => new Date(time),
+        commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(19)),
+      });
+      const prefix = `runtime-integration:disabled-owner:${randomUUID()}`;
+      const ids = [prefix + ":a", prefix + ":b", prefix + ":c"];
+      for (const id of ids) {
+        await executor.query(`INSERT INTO reflection_records
+          (record_id,lifecycle,structural_height,producer_policy_version,processing_generation,payload_version,disposition)
+          VALUES ($1,'current',0,'fixture',1,1,'available')`, [id]);
+        await executor.query(`INSERT INTO reflection_record_semantic_work
+          (record_id,generation,change_reason,stage,state,attempt_count,next_attempt_at,due_since,updated_at)
+          VALUES ($1,1,'dependency_lost','organization','checkpointed',3,$2,$2,$2)`, [id, new Date(time)]);
+      }
+      const visits: string[] = [];
+      let disabled = true;
+      const run = () => runDurableHierarchySleep({
+        work: store, now: () => time, semantic: {
+          ...SEMANTIC,
+          resolveDependencyLoss: async ({ claim }) => {
+            visits.push(claim.recordRef);
+            if (disabled && claim.recordRef === ids[1]) throw new DurableSleepSourceOwnerDisabledError();
+            return { status: "not_applicable" };
+          },
+          invokeOrganizer: async () => { throw new Error("authority checking cannot call a model"); },
+        },
+        budget: { maxWorkItems: 3, hierarchy: {
+          maxModelCalls: 3, maxVisitedRecords: 50, maxCreatedRecords: 5, maxTraversalWork: 50, maxStatementCharacters: 800,
+        } },
+      });
+      expect(await run()).toMatchObject({ completed: 2, paused: 1, deferred: 0 });
+      const [held] = await executor.query(`SELECT waiting_reason,attempt_count,next_attempt_at,
+        state,lease_token FROM reflection_record_semantic_work WHERE record_id=$1`, [ids[1]!]);
+      expect(held).toMatchObject({
+        waiting_reason: "source_owner_disabled", state: "checkpointed", attempt_count: 3, lease_token: null,
+      });
+      const recheck = new Date(String(held?.["next_attempt_at"])).getTime();
+      expect(recheck).toBeGreaterThan(time);
+      time = recheck - 1;
+      expect(await store.claimNext()).toEqual({ status: "empty" });
+      time = recheck;
+      disabled = false;
+      visits.length = 0;
+      expect(await run()).toMatchObject({ completed: 1, deferred: 0, paused: 0 });
+      expect(visits).toEqual([ids[1]!]);
+    });
+  });
+
 });

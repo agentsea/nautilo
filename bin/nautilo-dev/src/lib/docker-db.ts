@@ -352,6 +352,7 @@ export const DATA_TABLES = [
   "public.room_journal_owner_retirements",
   "public.room_journal_model_recoveries",
   "public.room_events",
+  "public.room_journal_event_isolations",
   "public.room_event_rollups",
   // content-free crypto-first journal publication receipts. Restored
   // after their Room and source-batch parents.

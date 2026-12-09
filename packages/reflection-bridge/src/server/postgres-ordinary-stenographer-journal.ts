@@ -4,14 +4,19 @@ import {
   asc,
   eq,
   gt,
+  inArray,
+  lte,
   reflectionRecordPayloadRepresentationHeads,
   reflectionRecordPayloadRepresentations,
   reflectionRecords,
   roomEvents,
   rooms,
+  type DirectDatabase,
   sql,
 } from "@nautilo/db";
 
+import type { JournalIsolationReason } from "./postgres-journal-isolation";
+import { RECORD_PAYLOAD_V1_LIMITS, RecordPayloadCodecError } from "../record-payload-v1";
 import { decodeDurableRecordEnvelope } from "./record-mapping";
 import {
   assertVerifiedRecordProductPostgresHandle,
@@ -21,7 +26,7 @@ import {
   type RecordProductPostgresHandle,
   type RecordProductPostgresRow,
 } from "./product-postgres";
-import { assertStenographerRecordPayloadBinding } from "./stenographer-record-publication";
+import { assertStenographerRecordPayloadBinding, InvalidStenographerRecordBindingError } from "./stenographer-record-publication";
 
 export interface OrdinaryStenographerJournalEventView {
   readonly id: string;
@@ -85,12 +90,40 @@ function integerArrayValue(
  * One ordinary mixed Journal reader. Legacy bodies and native Record payloads
  * are resolved here so Runtime never grows a second Record codec.
  */
-export async function readOrdinaryStenographerJournalEvents(
-  executor: RecordProductPostgresExecutor,
+// At most eight MiB of valid Record bytes per database read, independent of Room age.
+const HISTORY_PAGE_SIZE = 32;
+
+function journalHighWater(db: Pick<DirectDatabase, "select">, roomId: string) {
+  return db.select({ high_water: sql<number>`coalesce(max(${roomEvents.sequence}), 0)::integer`.as("high_water") })
+    .from(roomEvents).where(eq(roomEvents.roomId, roomId));
+}
+
+function journalRowsQuery(
+  db: Pick<DirectDatabase, "select">,
   input: OrdinaryStenographerJournalRead,
-): Promise<readonly OrdinaryStenographerJournalEventView[]> {
-  const rows = await executeTypedRecordProductQuery(executor,
-    recordProductTypedDb.select({
+  page?: Readonly<{ after: number; through: number }>,
+  requiredIds?: readonly string[],
+) {
+  // Extraction can edit an event only if its previous transitions still open.
+  // Select only the prompt tail and its ancestors when reconstructing a claim.
+  // UNION deduplicates IDs and terminates even on a damaged cyclic branch.
+  const scope = page && input.activeOnly
+    ? sql`${roomEvents.id} in (
+        with recursive lineage(id, predecessor) as (
+          select e.id, coalesce(e.supersedes_event_id, e.resolves_event_id)
+          from room_events e where e.room_id = ${input.roomId}
+            and e.status = 'active' and e.sequence > ${input.afterSequence ?? 0} and e.sequence <= ${page.through}
+            and ${requiredIds === undefined ? sql`true` : inArray(sql`e.id`, [...requiredIds])}
+          union
+          select e.id, coalesce(e.supersedes_event_id, e.resolves_event_id)
+          from lineage l join room_events e on e.id = l.predecessor
+          where e.room_id = ${input.roomId}
+        ) select id from lineage)`
+    : and(
+        input.activeOnly === true ? eq(roomEvents.status, "active") : undefined,
+        gt(roomEvents.sequence, input.afterSequence ?? 0),
+      );
+  const query = db.select({
       id: roomEvents.id,
       room_id: roomEvents.roomId,
       sequence: roomEvents.sequence,
@@ -104,12 +137,15 @@ export async function readOrdinaryStenographerJournalEvents(
       projection_kind: roomEvents.projectionKind,
       record_id: roomEvents.recordId,
       namespace_id: rooms.namespaceId,
-      record_lifecycle: sql`${reflectionRecords.lifecycle}`
+      record_lifecycle: sql<string | null>`${reflectionRecords.lifecycle}`
         .as("record_lifecycle"),
       structural_height: reflectionRecords.structuralHeight,
       processing_generation: reflectionRecords.processingGeneration,
-      plaintext_payload_bytes:
-        reflectionRecordPayloadRepresentations.plaintextPayloadBytes,
+      plaintext_payload_bytes: page
+        ? sql<Uint8Array | null>`case when octet_length(${reflectionRecordPayloadRepresentations.plaintextPayloadBytes})
+            > ${RECORD_PAYLOAD_V1_LIMITS.payloadBytes} then ''::bytea
+            else ${reflectionRecordPayloadRepresentations.plaintextPayloadBytes} end`.as("plaintext_payload_bytes")
+        : reflectionRecordPayloadRepresentations.plaintextPayloadBytes,
     })
       .from(roomEvents)
       .innerJoin(rooms, eq(rooms.id, roomEvents.roomId))
@@ -138,64 +174,160 @@ export async function readOrdinaryStenographerJournalEvents(
       ))
       .where(and(
         eq(roomEvents.roomId, input.roomId),
-        input.activeOnly === true ? eq(roomEvents.status, "active") : undefined,
-        gt(roomEvents.sequence, input.afterSequence ?? 0),
+        scope,
+        page && gt(roomEvents.sequence, page.after),
+        page && lte(roomEvents.sequence, page.through),
       ))
-      .orderBy(asc(roomEvents.sequence)));
-  return rows.map((row) => {
-    const id = stringValue(row, "id");
-    const projectionKind = stringValue(row, "projection_kind");
-    let statement: string;
-    if (projectionKind === "legacy") {
-      statement = stringValue(row, "statement");
-    } else if (projectionKind === "native") {
-      const recordId = stringValue(row, "record_id");
-      const bytes = row["plaintext_payload_bytes"];
-      if (recordId !== id || !(bytes instanceof Uint8Array)) {
-        throw new Error("Native ordinary Journal representation is unavailable");
-      }
-      const record = decodeDurableRecordEnvelope({
-        recordRef: recordId,
-        lifecycle: stringValue(row, "record_lifecycle") as
-          | "current"
-          | "stale"
-          | "superseded"
-          | "resolved"
-          | "sunset",
-        structuralHeight: integerValue(row, "structural_height"),
-        processingGeneration: integerValue(row, "processing_generation"),
-        payloadBytes: bytes,
-      });
-      if (record.recordRef !== id) {
-        throw new Error("Native ordinary Journal identity is inconsistent");
-      }
-      assertStenographerRecordPayloadBinding(record, {
-        eventId: id,
-        roomId: stringValue(row, "room_id"),
-        namespaceId: stringValue(row, "namespace_id"),
-        kind: stringValue(row, "kind") as RoomEventKind,
-        status: stringValue(row, "status") as
-          | "active"
-          | "superseded"
-          | "resolved",
-        sourceMessageIds: integerArrayValue(row, "source_message_ids"),
-        extractorVersion: stringValue(row, "extractor_version"),
-      });
-      statement = record.semantic.statement;
-    } else {
-      throw new TypeError("Invalid Journal projection kind");
+      .orderBy(asc(roomEvents.sequence));
+  return page ? query.limit(HISTORY_PAGE_SIZE) : query;
+}
+export class OrdinaryJournalRepresentationUnavailableError extends Error {}
+
+function openJournalEvent(row: RecordProductPostgresRow): OrdinaryStenographerJournalEventView {
+  const id = stringValue(row, "id");
+  const projectionKind = stringValue(row, "projection_kind");
+  let statement: string;
+  if (projectionKind === "legacy") {
+    if (row["statement"] === null) {
+      throw new OrdinaryJournalRepresentationUnavailableError("Legacy ordinary Journal representation is unavailable");
     }
-    return {
-      id,
+    statement = stringValue(row, "statement");
+  } else if (projectionKind === "native") {
+    const recordId = stringValue(row, "record_id");
+    const bytes = row["plaintext_payload_bytes"];
+    if (recordId !== id || !(bytes instanceof Uint8Array)) {
+      throw new OrdinaryJournalRepresentationUnavailableError("Native ordinary Journal representation is unavailable");
+    }
+    const record = decodeDurableRecordEnvelope({
+      recordRef: recordId,
+      lifecycle: stringValue(row, "record_lifecycle") as
+        | "current"
+        | "stale"
+        | "superseded"
+        | "resolved"
+        | "sunset",
+      structuralHeight: integerValue(row, "structural_height"),
+      processingGeneration: integerValue(row, "processing_generation"),
+      payloadBytes: bytes,
+    });
+    if (record.recordRef !== id) {
+      throw new Error("Native ordinary Journal identity is inconsistent");
+    }
+    assertStenographerRecordPayloadBinding(record, {
+      eventId: id,
       roomId: stringValue(row, "room_id"),
-      sequence: integerValue(row, "sequence"),
+      namespaceId: stringValue(row, "namespace_id"),
       kind: stringValue(row, "kind") as RoomEventKind,
-      statement,
-      status: stringValue(row, "status") as OrdinaryStenographerJournalEventView["status"],
-      supersedesEventId: nullableString(row, "supersedes_event_id"),
-      resolvesEventId: nullableString(row, "resolves_event_id"),
-    };
-  });
+      status: stringValue(row, "status") as
+        | "active"
+        | "superseded"
+        | "resolved",
+      sourceMessageIds: integerArrayValue(row, "source_message_ids"),
+      extractorVersion: stringValue(row, "extractor_version"),
+    });
+    statement = record.semantic.statement;
+  } else {
+    throw new TypeError("Invalid Journal projection kind");
+  }
+  return {
+    id,
+    roomId: stringValue(row, "room_id"),
+    sequence: integerValue(row, "sequence"),
+    kind: stringValue(row, "kind") as RoomEventKind,
+    statement,
+    status: stringValue(row, "status") as OrdinaryStenographerJournalEventView["status"],
+    supersedesEventId: nullableString(row, "supersedes_event_id"),
+    resolvesEventId: nullableString(row, "resolves_event_id"),
+  };
+}
+
+export async function readOrdinaryStenographerJournalEvents(
+  executor: RecordProductPostgresExecutor,
+  input: OrdinaryStenographerJournalRead,
+): Promise<readonly OrdinaryStenographerJournalEventView[]> {
+  const rows = await executeTypedRecordProductQuery(executor, journalRowsQuery(recordProductTypedDb, input));
+  return rows.map(openJournalEvent);
+}
+
+export interface OrdinaryStenographerExtractionHistory {
+  readonly events: readonly (OrdinaryStenographerJournalEventView & {
+    readonly processingGeneration: number | null;
+  })[];
+  readonly unavailableIds: ReadonlySet<string>;
+  readonly maximumSequence: number;
+  readonly unavailableReasons: ReadonlyMap<string, JournalIsolationReason>;
+}
+
+/** An unreadable ordinary body cannot contribute a statement, duplicate, or transition target. */
+export async function readOrdinaryStenographerExtractionHistory(
+  executor: RecordProductPostgresExecutor,
+  input: OrdinaryStenographerJournalRead,
+): Promise<OrdinaryStenographerExtractionHistory> {
+  const [bound] = await executeTypedRecordProductQuery(executor, journalHighWater(recordProductTypedDb, input.roomId));
+  if (!bound) throw new Error("Journal sequence boundary is unavailable");
+  return openExtractionHistory(integerValue(bound, "high_water"), input, undefined, page =>
+    executeTypedRecordProductQuery(executor, journalRowsQuery(recordProductTypedDb, input, page)));
+}
+
+/** Both the claim transaction and read-only recovery assessment use their own live Drizzle handle. */
+export async function readOrdinaryStenographerPromptHistory(
+  db: Pick<DirectDatabase, "select">, roomId: string, afterSequence: number,
+  requiredIds?: readonly string[],
+): Promise<OrdinaryStenographerExtractionHistory> {
+  const input = { roomId, afterSequence, activeOnly: true };
+  const [bound] = await journalHighWater(db, roomId);
+  if (!bound) throw new Error("Journal sequence boundary is unavailable");
+  return openExtractionHistory(bound.high_water, input, requiredIds, async page =>
+    await journalRowsQuery(db, input, page, requiredIds));
+}
+
+async function openExtractionHistory(
+  maximumSequence: number,
+  input: OrdinaryStenographerJournalRead,
+  requiredIds: readonly string[] | undefined,
+  readPage: (page: { after: number; through: number }) => Promise<readonly RecordProductPostgresRow[]>,
+): Promise<OrdinaryStenographerExtractionHistory> {
+  const openedIds = new Set<string>();
+  const unavailableIds = new Set<string>();
+  const unavailableReasons = new Map<string, JournalIsolationReason>();
+  const wanted = requiredIds && new Set(requiredIds);
+  const events: Array<OrdinaryStenographerExtractionHistory["events"][number]> = [];
+  let cursor = 0;
+  while (cursor < maximumSequence) {
+    const rows = await readPage({ after: cursor, through: maximumSequence });
+    for (const row of rows) {
+      const id = stringValue(row, "id");
+      const sequence = integerValue(row, "sequence");
+      if (sequence <= cursor || sequence > maximumSequence) throw new Error("Invalid Journal history page");
+      cursor = sequence;
+      let event: OrdinaryStenographerJournalEventView;
+      try {
+        event = openJournalEvent(row);
+      } catch (error) {
+        if (!(error instanceof InvalidStenographerRecordBindingError || error instanceof RecordPayloadCodecError)) throw error;
+        unavailableReasons.set(id, "invalid_record");
+        unavailableIds.add(id);
+        continue;
+      }
+      // New transitions always point to an earlier event in this Room. A missing,
+      // cyclic or unreadable predecessor invalidates only its own descendants.
+      const predecessor = nullableString(row, "supersedes_event_id") ?? nullableString(row, "resolves_event_id");
+      if (predecessor !== null && !openedIds.has(predecessor)) {
+        unavailableReasons.set(id, "unverified_predecessor");
+        unavailableIds.add(id);
+        continue;
+      }
+      openedIds.add(id);
+      if (event.status === "active" && sequence > (input.afterSequence ?? 0) && (!wanted || wanted.has(id))) {
+        events.push({
+          ...event,
+          processingGeneration: row["projection_kind"] === "native" ? integerValue(row, "processing_generation") : null,
+        });
+      }
+    }
+    if (rows.length < HISTORY_PAGE_SIZE) break;
+  }
+  return { events, maximumSequence, unavailableIds, unavailableReasons };
 }
 
 export async function readOrdinaryStenographerJournalEventsWithHandle(

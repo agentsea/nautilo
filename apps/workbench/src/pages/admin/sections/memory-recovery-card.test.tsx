@@ -300,6 +300,18 @@ describe("MemoryRecoveryCard", () => {
     expect(summary.detail).not.toContain("one fresh model attempt");
   });
 
+  test("shows disabled-owner holds as waiting while independent Reflection work can catch up", () => {
+    const base = reflectionFixture();
+    const held = {
+      ...base,
+      current: { ...base.current, totalRecords: 2, backlog: 2, checkpointed: 2, disabledOwnerHolds: 2 },
+      projections: { ...base.projections, availableRecords: 2, pending: 1, pendingDisabledOwner: 1 },
+    };
+    expect(summarizeReflection(held)).toMatchObject({ state: "waiting", detail: expect.stringContaining("disabled accounts") });
+    expect(summarizeReflection({ ...held, current: { ...held.current, due: 1 } }).state).toBe("catching_up");
+    expect(summarizeReflection({ ...held, projections: { ...held.projections, pending: 2 } }).state).toBe("catching_up");
+  });
+
   test("a poll cooldown preserves healthy status only for fully indexed, settled Reflection records", () => {
     const empty = reflectionFixture();
     const settled = { ...empty, current: { ...empty.current, totalRecords: 15, complete: 15 },

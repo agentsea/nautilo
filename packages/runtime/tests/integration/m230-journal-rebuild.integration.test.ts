@@ -31,6 +31,7 @@ import {
   reflectionRecords,
   roomEvents,
   roomJournalBatches,
+  roomJournalEventIsolations,
   roomJournalRecordRebuildRetirements,
   roomJournalState,
   roomMembers,
@@ -62,6 +63,7 @@ import {
   renewStenographerProviderLease,
   tryClaimRoom,
 } from "../../src/stenographer/repository";
+import { extractionModelExposureDependencies } from "../../src/stenographer/semantic-adapter";
 import {
   createNativeStenographerExtractionPublisher,
   createRecordProductPostgresConnection,
@@ -923,6 +925,108 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
         await db.update(reflectionRecords)
           .set({ disposition: "purged" })
           .where(inArray(reflectionRecords.recordId, cleanupRecordRefs));
+      }
+      await cleanupFixture(fixture);
+    }
+  });
+
+  test("isolates a broken Journal event from prompts and publications while fencing dependent operations", async () => {
+    const fixture = await makeFixture("isolated-event");
+    try {
+      await initializeFixtureJournal(fixture);
+      const first = await tryClaimRoom(db, fixture.roomId, FIRST_EXTRACTION_TIME);
+      if (!first) throw new Error("missing initial claim");
+      await publisher.publishExtraction({
+        claim: first, modelId: null, now: FIRST_EXTRACTION_TIME,
+        operations: ["first observation", "broken observation", "third observation"].map(statement => ({
+          op: "append" as const, kind: "fact" as const, statement, sourceMessageIds: [fixture.messageId],
+        })),
+      });
+      const [firstEvent, broken, third] = await db.select().from(roomEvents)
+        .where(eq(roomEvents.roomId, fixture.roomId)).orderBy(roomEvents.sequence);
+      if (!firstEvent || !broken?.recordId || !third) throw new Error("missing seeded events");
+      const [msg] = await db.insert(sessionMessages).values({
+        sessionId: fixture.sessionId, role: "assistant", content: "Another observation",
+        fingerprint: `fp:v1:assistant:${randomUUID()}`, createdAt: SECOND_MESSAGE_TIME,
+      }).returning({ id: sessionMessages.id });
+      if (!msg) throw new Error("missing second message");
+      await db.transaction(async tx => {
+        await tx.execute(sql`select set_config('nautilo.stenographer_writer_version','2',true)`);
+        await tx.update(roomEvents).set({ sourceMessageIds: [msg.id] }).where(eq(roomEvents.id, broken.id));
+      });
+      const readIsolation = () => db.select({
+        id: roomJournalEventIsolations.eventId, reason: roomJournalEventIsolations.reason,
+      }).from(roomJournalEventIsolations).where(eq(roomJournalEventIsolations.roomId, fixture.roomId));
+      const claim = await tryClaimRoom(db, fixture.roomId, SECOND_EXTRACTION_TIME);
+      if (!claim) throw new Error("broken context blocked the room");
+      expect(claim.visibleEvents.map(event => event.id)).toEqual([firstEvent.id, third.id]);
+      // Prompt reading and claim creation cannot mutate the repair observations.
+      expect(await readIsolation()).toEqual([]);
+      const dependencies = extractionModelExposureDependencies(claim);
+      if (!dependencies) throw new Error("missing exact prompt exposure");
+
+      const append = { op: "append" as const, kind: "fact" as const, statement: "independent result", sourceMessageIds: [msg.id] };
+      const publication = { claim, modelId: null, now: SECOND_EXTRACTION_TIME, modelExposureDependencies: dependencies };
+      expect(await publisher.publishExtraction({
+        ...publication, operations: [append, { op: "resolve", eventSequence: broken.sequence,
+          statement: "unsafe reference", sourceMessageIds: [msg.id] }],
+      }).catch((error: unknown) => error)).toMatchObject({ message: "journal transition rejected: target_not_found" });
+      expect(await publisher.publishExtraction({
+        ...publication, operations: [append], modelExposureDependencies: [...dependencies, {
+          kind: "record", recordRef: broken.recordId, observedProcessingGeneration: 1,
+          terminalAuthorityLeafHandles: [fixture.namespaceId],
+        }],
+      }).catch((error: unknown) => error)).toMatchObject({ message: "Stenographer prompt evidence changed before native publication" });
+      expect(await readIsolation()).toEqual([]); // A failed publication rolls back all changes.
+      expect(await db.select({ id: roomEvents.id }).from(roomEvents)
+        .where(eq(roomEvents.roomId, fixture.roomId))).toHaveLength(3);
+      expect(await publisher.publishExtraction({
+        ...publication, operations: [append, { op: "resolve", eventSequence: third.sequence,
+          statement: "verified transition", sourceMessageIds: [msg.id] }],
+      })).toEqual({ published: true, eventsWritten: 2 });
+      const events = await db.select().from(roomEvents).where(eq(roomEvents.roomId, fixture.roomId)).orderBy(roomEvents.sequence);
+      expect(events.map(event => event.sequence)).toEqual([1, 2, 3, 4, 5]);
+      expect(events[1]?.status).toBe("active");
+      expect(events[2]?.status).toBe("resolved");
+      expect(events[4]?.resolvesEventId).toBe(third.id);
+      expect(await publisher.publishExtraction({ ...publication, operations: [append] }))
+        .toEqual({ published: false, eventsWritten: 0 });
+
+      expect(await readIsolation()).toEqual([{ id: broken.id, reason: "invalid_record" }]);
+
+      // Reopening the original record makes only its previously fenced target
+      // available. The already published batch remains fenced by its lease.
+      await db.transaction(async tx => {
+        await tx.execute(sql`select set_config('nautilo.stenographer_writer_version','2',true)`);
+        await tx.update(roomEvents).set({ sourceMessageIds: [fixture.messageId] })
+          .where(eq(roomEvents.id, broken.id));
+      });
+      const [repairMessage] = await db.insert(sessionMessages).values({
+        sessionId: fixture.sessionId, role: "assistant", content: "Resolve the recovered observation.",
+        fingerprint: `fp:v1:assistant:${randomUUID()}`, createdAt: SECOND_EXTRACTION_TIME,
+      }).returning({ id: sessionMessages.id });
+      const repair = await tryClaimRoom(db, fixture.roomId, REBUILD_TIME);
+      if (!repair || !repairMessage) throw new Error("missing post-repair claim");
+      expect(repair.visibleEvents.map(event => event.id)).toContain(broken.id);
+      const repairExposure = extractionModelExposureDependencies(repair);
+      if (!repairExposure) throw new Error("missing post-repair exposure");
+      expect(await publisher.publishExtraction({
+        claim: repair, now: REBUILD_TIME, modelId: null,
+        modelExposureDependencies: repairExposure,
+        operations: [{ op: "resolve", eventSequence: broken.sequence,
+          statement: "recovered observation resolved", sourceMessageIds: [repairMessage.id] }],
+      })).toEqual({ published: true, eventsWritten: 1 });
+      expect((await db.select({ resolves: roomEvents.resolvesEventId, sequence: roomEvents.sequence })
+        .from(roomEvents).where(eq(roomEvents.roomId, fixture.roomId)).orderBy(roomEvents.sequence)).at(-1))
+        .toEqual({ sequence: 6, resolves: broken.id });
+      expect(await readIsolation()).toEqual([]);
+    } finally {
+      const rows = await db.select({ recordId: roomEvents.recordId }).from(roomEvents)
+        .where(eq(roomEvents.roomId, fixture.roomId));
+      const recordIds = rows.flatMap(row => row.recordId ? [row.recordId] : []);
+      if (recordIds.length > 0) {
+        await db.delete(reflectionRecordSemanticWork).where(inArray(reflectionRecordSemanticWork.recordId, recordIds));
+        await db.update(reflectionRecords).set({ disposition: "purged" }).where(inArray(reflectionRecords.recordId, recordIds));
       }
       await cleanupFixture(fixture);
     }

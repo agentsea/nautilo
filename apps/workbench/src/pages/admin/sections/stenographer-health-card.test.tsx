@@ -187,6 +187,12 @@ describe("StenographerHealthCard", () => {
     expect(view.getByText("Historical complete")).toBeTruthy();
   });
 
+  test("shows isolated Journal events separately from processing failures", async () => {
+    statusLoader = async () => ({...statusFixture(), isolatedHistoryEvents: 3});
+    const view = renderCard();
+    expect(await view.findByText("Journal events awaiting repair")).toBeTruthy();
+  });
+
   test("renders a generic request-error state", async () => {
     statusLoader = async () => {
       throw new Error("private provider exception");

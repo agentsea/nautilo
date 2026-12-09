@@ -341,6 +341,8 @@ describe("selected Room-local Memory and Message source adapter", () => {
       ...request, dependency: { ...request.dependency, observedContentFingerprint: "different" },
     })).toEqual({ status: "changed" });
     expect(reads).toBe(3);
+    expect(await adapter({ ordinary: { ...ordinary, readMessage: async () => "source_owner_disabled" } })
+      .verifyNativeJournalMessage(request)).toEqual({ status: "unavailable", reason: "source_owner_disabled" });
     expect(await adapter({ ordinary: { ...ordinary, readMessage: async () => null } })
       .verifyNativeJournalMessage(request)).toEqual({ status: "unavailable" });
   });

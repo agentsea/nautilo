@@ -150,6 +150,13 @@ describe.skipIf(process.env["NAUTILO_TEST_BOLTER_MIGRATIONS"] !== "1")("packaged
     expect(sql("SELECT hash, created_at FROM drizzle.__drizzle_migrations ORDER BY hash, created_at"))
       .toBe(expectedLedger);
     expect(sql("SELECT rolsuper, rolcreaterole FROM pg_roles WHERE rolname = 'nautilo'")).toBe("f|f");
+    expect(sql("SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = 'public.room_journal_event_isolations'::regclass")).toBe("t|t");
+    for (const privilege of ["SELECT", "INSERT", "UPDATE", "DELETE"]) {
+      expect(sql(`SELECT has_table_privilege('nautilo', 'public.room_journal_event_isolations', '${privilege}'),
+        has_table_privilege('nautilo_agent', 'public.room_journal_event_isolations', '${privilege}'),
+        has_table_privilege('nautilo_crypto', 'public.room_journal_event_isolations', '${privilege}'),
+        has_table_privilege('nautilo_feed_reader', 'public.room_journal_event_isolations', '${privilege}')`)).toBe("t|f|f|f");
+    }
     for (const table of ["bolter_connections", "bolter_room_bindings", "bolter_inbox_receipts", "bolter_outbox", "bolter_explicit_shares"]) {
       expect(sql(`SELECT has_table_privilege('nautilo', 'public.${table}', 'TRIGGER'), has_table_privilege('nautilo_agent', 'public.${table}', 'TRIGGER'), has_table_privilege('nautilo_crypto', 'public.${table}', 'TRIGGER')`)).toBe("f|f|f");
       expect(sql(`SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = 'public.${table}'::regclass`)).toBe("t|t");

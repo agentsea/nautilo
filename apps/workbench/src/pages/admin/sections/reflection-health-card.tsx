@@ -226,6 +226,7 @@ function StatusBody({
         <Fact label="Records" value={count(status.current.totalRecords)} />
         <Fact label="Backlog" value={count(status.current.backlog)} />
         <Fact label="Processing" value={count(status.current.claimed)} />
+        {!!status.current.disabledOwnerHolds && <Fact label="Waiting for disabled accounts" value={count(status.current.disabledOwnerHolds)} />}
         <Fact label="Deferred" value={count(status.current.deferred)} />
         <Fact label="Quarantined" value={count(status.current.quarantined)} />
         <Fact label="Recovery eligible" value={count(status.current.recoveryEligible)} />

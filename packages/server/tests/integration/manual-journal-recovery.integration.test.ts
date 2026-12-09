@@ -59,6 +59,7 @@ import {
   failExtraction,
   historicalCandidateRoomIds,
   REFLECTION_SEMANTIC_RUNTIME_POLICY_V1,
+  reflectionMessageSourceFingerprint,
   resolveCurrentOrdinaryExtractionCoordinates,
   resolveCurrentOrdinaryCompactionCoordinates,
   tryClaimCompactionRoom,
@@ -356,7 +357,7 @@ function funding(
           childRecordRefs: [],
           producer: {
             producerRef: "stenographer",
-            policyVersion: "manual-journal-recovery-fixture-v1",
+            policyVersion: TEST_EXTRACTOR_VERSION,
           },
           terminalAuthorityLeafHandles: dependency.terminalAuthorityLeafHandles,
           modelExposureDependencies: [],
@@ -476,7 +477,7 @@ async function addNativeCompactionEvents(
       recordId,
       lifecycle: "current" as const,
       structuralHeight: 0,
-      producerPolicyVersion: "manual-journal-recovery-fixture-v1",
+      producerPolicyVersion: TEST_EXTRACTOR_VERSION,
       processingGeneration: 1,
       payloadVersion: 1,
       disposition: "available" as const,
@@ -560,12 +561,21 @@ function nativeJournalRecord(
       observedContentFingerprint: `fixture:${recordId}`,
       statement,
       sourceOwnedKind: "journal_event:fact",
-      sourceDependencies: [],
+      observedLogicalObjectRef: recordId,
+      observedRevision: "1",
+      sourceDependencies: [{
+        sourceKind: "message", logicalSourceRef: `message:${f.messageId}`,
+        observedRevision: "0",
+        observedContentFingerprint: reflectionMessageSourceFingerprint({
+          id: f.messageId, editRevision: 0, content: "Synthetic Journal evidence",
+        }),
+        terminalAuthorityLeafHandle: f.namespaceId, authorityBearing: true,
+      }],
       anchors: [{ kind: "room", role: "origin", anchorRef: f.roomId }],
       childRecordRefs: [],
       producer: {
         producerRef: "stenographer",
-        policyVersion: "manual-journal-recovery-fixture-v1",
+        policyVersion: TEST_EXTRACTOR_VERSION,
       },
       terminalAuthorityLeafHandles: [f.namespaceId],
       modelExposureDependencies,
@@ -3549,6 +3559,20 @@ describe("manual Journal recovery on PostgreSQL", () => {
       .not.toBe(recovered?.manualModelRecoveryId);
   }, 30_000);
 
+  test("a missing ordinary rollup parks its room before a provider claim", async () => {
+    const affected = await fixture("missing-ordinary-rollup");
+    const healthy = await fixture("unrelated-rollup");
+    await db.insert(roomEventRollups).values({
+      roomId: affected.roomId, throughEventSequence: 1, content: null,
+      sourceEventCount: 1, compactorVersion: "fixture", modelId: MODEL,
+    });
+    const now = new Date();
+    expect(await tryClaimRoom(db, affected.roomId, now)).toBeNull();
+    expect((await tryClaimRoom(db, healthy.roomId, now))?.roomId).toBe(healthy.roomId);
+    expect(await db.select({ id: roomJournalBatches.id }).from(roomJournalBatches)
+      .where(eq(roomJournalBatches.roomId, affected.roomId))).toEqual([]);
+  });
+
   test("parks changed compaction inputs until a fresh service-authorized click", async () => {
     const f = await fixture("drifted-legacy-compaction");
     const other = await fixture("compaction-fairness");
@@ -3578,6 +3602,14 @@ describe("manual Journal recovery on PostgreSQL", () => {
     const coordinates = await db.transaction(tx =>
       resolveCurrentOrdinaryCompactionCoordinates(tx, f.roomId));
     if (!coordinates) throw new Error("expected legacy compaction coordinates");
+    const classifyPayer = () => db.transaction(tx => classifyTransactionalJournalInputs(
+      tx, coordinates.dependencies ?? [], f.roomId, REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.budget.hierarchy,
+    ));
+    // A journal of one enabled human's messages is personally funded. Give
+    // the service-recovery fixture a real, independently verifiable external source.
+    expect(await classifyPayer()).toMatchObject({ kind: "human", humanUserId: f.userId });
+    await db.update(sessionMessages).set({ externalAuthorship: true }).where(eq(sessionMessages.id, f.messageId));
+    expect(await classifyPayer()).toMatchObject({ kind: "service" });
     await recordUnknownAttempt({
       roomId: f.roomId,
       callType: "room_event_compaction",

@@ -92,8 +92,10 @@ function reflectionActiveWork(status: ReflectionAdminStatus): number {
     || status.scheduler.nextEligiblePollAt !== null
     ? status.current.deferred
     : 0;
-  return status.current.due + status.current.claimed + status.current.checkpointed
-    + status.current.recoveryEligible + status.projections.pending + scheduledDeferred;
+  return status.current.due + status.current.claimed
+    + Math.max(0, status.current.checkpointed - (status.current.disabledOwnerHolds ?? 0))
+    + Math.max(0, status.projections.pending - (status.projections.pendingDisabledOwner ?? 0))
+    + status.current.recoveryEligible + scheduledDeferred;
 }
 
 function memoryActiveWork(status: MemoryAdminStatus): number {
@@ -214,6 +216,9 @@ function reflectionHealth(status: ReflectionAdminStatus): RecoverySummary {
   if (active > 0) return { state: "catching_up", detail: "Reflection or projection work is waiting, recovering, or processing automatically.", ...(recovery === undefined ? {} : { recovery }) };
   if (status.projections.incompatible > 0) {
     return { state: "needs_attention", detail: "Some Reflection search projections use an outdated record or embedding format.", ...(recovery === undefined ? {} : { recovery }) };
+  }
+  if ((status.current.disabledOwnerHolds ?? 0) > 0) {
+    return { state: "waiting", detail: "Reflection will recheck access for work held by disabled accounts.", ...(recovery === undefined ? {} : { recovery }) };
   }
   if (status.current.totalRecords === 0 || (status.scheduler.state === "cooldown"
     && (status.current.backlog > 0 || status.projections.availableRecords !== status.projections.current))) {
@@ -363,7 +368,8 @@ function OperatorMemoryRecoveryCard({ operatorId }: { operatorId: string | null 
         counts: [
           `${value.current.due.toLocaleString()} queued`,
           `${value.current.claimed.toLocaleString()} processing`,
-          `${value.current.checkpointed.toLocaleString()} at a saved checkpoint`,
+          `${(value.current.checkpointed - (value.current.disabledOwnerHolds ?? 0)).toLocaleString()} at a saved checkpoint`,
+          ...(value.current.disabledOwnerHolds ? [`${value.current.disabledOwnerHolds.toLocaleString()} waiting for disabled accounts`] : []),
           `${value.current.deferred.toLocaleString()} deferred`,
           `${value.current.quarantined.toLocaleString()} quarantined`,
           `${value.last24h.completedWork.toLocaleString()} completed in 24h`,

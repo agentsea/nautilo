@@ -110,6 +110,7 @@ function selection(
 
 function port(input: Readonly<{
   db: DirectDatabase;
+  onDisabledOwner?: () => void;
   selected?: () => RecordRepositorySelection;
   rooms?: ReturnType<typeof roomQueries>;
   openProtectedSource?: (
@@ -119,6 +120,7 @@ function port(input: Readonly<{
 }>) {
   return createPersonalMemoryEvidencePort({
     db: input.db,
+    ...(input.onDisabledOwner ? { onDisabledOwner: input.onDisabledOwner } : {}),
     selected: input.selected ?? (() => selection()),
     fingerprintProfileSoul: (value) => [
       "soul",
@@ -139,7 +141,7 @@ function port(input: Readonly<{
   });
 }
 
-const ACTOR_ROW = { actorId: "actor-1", userId: HUMAN_ID } as const;
+const ACTOR_ROW = { actorId: "actor-1", userId: HUMAN_ID, disabledAt: null } as const;
 
 describe("personal Memory evidence source port", () => {
   test("authenticates an exact current Human message and rejects changed content or disabled Humans", async () => {
@@ -178,11 +180,24 @@ describe("personal Memory evidence source port", () => {
     }).readSource(dependency)).toBeNull();
   });
 
+  test("reports a disabled audience only for an exact actor mapping and rechecks current access", async () => {
+    let denials = 0;
+    const evidence = port({
+      db: database([{ ...ACTOR_ROW, disabledAt: new Date(0) }], [], [ACTOR_ROW]),
+      onDisabledOwner: () => { denials++; },
+    });
+    expect(await evidence.readAudience(NAMESPACE_ID)).toBeNull();
+    expect(denials).toBe(1);
+    expect(await evidence.readAudience(NAMESPACE_ID)).toBeNull();
+    expect(denials).toBe(1);
+    expect(await evidence.readAudience(NAMESPACE_ID)).toMatchObject({ humanIds: [HUMAN_ID] });
+  });
+
   test("projects mixed and public current audiences without treating them as private", async () => {
     const value = port({
       db: database([
         ACTOR_ROW,
-        { actorId: "actor-2", userId: OTHER_HUMAN_ID },
+        { actorId: "actor-2", userId: OTHER_HUMAN_ID, disabledAt: null },
       ]),
       rooms: roomQueries({
         actorIds: ["actor-1", "actor-2"],
@@ -482,7 +497,7 @@ describe("personal Memory evidence source port", () => {
             selectedNamespacePresent: true,
           },
         ],
-        [{ actorId: "actor-2", userId: OTHER_HUMAN_ID }],
+        [{ actorId: "actor-2", userId: OTHER_HUMAN_ID, disabledAt: null }],
       ),
       fingerprints,
       rooms: {

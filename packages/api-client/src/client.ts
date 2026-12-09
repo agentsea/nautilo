@@ -4734,12 +4734,12 @@ export class NautiloApiClient {
       }),
     },
     stenographerStatus: {
-      get: async (options?: { includeRecovery?: boolean; includeRecoverySources?: boolean; includeAuthorityHolds?: boolean; includeOwnerRetirement?: boolean; signal?: AbortSignal }): Promise<StenographerAdminStatus> => {
+      get: async (options?: { includeRecovery?: boolean; includeRecoverySources?: boolean; includeAuthorityHolds?: boolean; includeOwnerRetirement?: boolean; includeIsolatedEvents?: boolean; signal?: AbortSignal }): Promise<StenographerAdminStatus> => {
         const includeRecoverySources = options?.includeRecovery === true
           && options.includeRecoverySources === true;
         return this.request<StenographerAdminStatus>({
           path: `/api/admin/stenographer-status${options?.includeRecovery
-            ? `?recovery=1${includeRecoverySources ? "&sources=1" : ""}${options.includeAuthorityHolds ? "&holds=1" : ""}${options.includeAuthorityHolds && options.includeOwnerRetirement ? "&retirements=1" : ""}`
+            ? `?recovery=1${includeRecoverySources ? "&sources=1" : ""}${options.includeAuthorityHolds ? "&holds=1" : ""}${options.includeAuthorityHolds && options.includeOwnerRetirement ? "&retirements=1" : ""}${options.includeIsolatedEvents ? "&isolatedEvents=1" : ""}`
             : ""}`,
           schema: stenographerAdminStatusSchema,
           ...(options?.signal === undefined ? {} : { signal: options.signal }),
@@ -4759,7 +4759,7 @@ export class NautiloApiClient {
     reflectionStatus: {
       get: async (options?: { includeRecovery?: boolean; signal?: AbortSignal }): Promise<ReflectionAdminStatus> => {
         return this.request<ReflectionAdminStatus>({
-          path: `/api/admin/reflection-status${options?.includeRecovery ? "?recovery=1&retired=1&assessment=1&embeddings=1" : ""}`,
+          path: `/api/admin/reflection-status${options?.includeRecovery ? "?recovery=1&retired=1&assessment=1&embeddings=1&ownerHolds=1" : ""}`,
           schema: reflectionAdminStatusSchema,
           ...(options?.signal === undefined ? {} : { signal: options.signal }),
           defaultErrorPrefix: "GET /api/admin/reflection-status",

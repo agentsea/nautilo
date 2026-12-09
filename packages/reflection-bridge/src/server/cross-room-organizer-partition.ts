@@ -305,10 +305,17 @@ implements CrossRoomOrganizerPartitionPort {
     // Record and selected same-Room inputs may themselves carry several
     // terminal authority leaves. Keep them on the exact-plan path so derived
     // parents never fall back to the legacy single-leaf publisher.
+    // Exclude only the exact optional coordinate. Current parents remain
+    // part of the publication topology even when their owner is disabled.
+    const omitted = input.omitCandidate;
+    const selected = discovered.candidates.filter(candidate => !omitted || candidate.kind !== "record"
+      || candidate.recordRef !== omitted.recordRef
+      || candidate.recordProcessingGeneration !== omitted.observedProcessingGeneration
+      || (candidate.structuralHeight > 0 && input.claim.changeReason !== "scheduled_review"));
     const fenced = await this.ports.store.fence({
       selection: this.ports.selection,
       changed: discovered.changed,
-      candidates: discovered.candidates,
+      candidates: selected,
     });
     if (fenced.status !== "current") {
       return {
@@ -324,7 +331,7 @@ implements CrossRoomOrganizerPartitionPort {
 
     const candidates: OrganizerRecordInput[] = [];
     const existingParents: OrganizerRecordInput[] = [];
-    for (const candidate of discovered.candidates) {
+    for (const candidate of selected) {
       if (input.signal?.aborted) {
         return { status: "unavailable", failureCode: "candidate_unavailable" };
       }
@@ -381,7 +388,7 @@ implements CrossRoomOrganizerPartitionPort {
     const inputs = [
       changedCoordinate(discovered.changed),
       ...input.sameRoomPlanInputs,
-      ...discovered.candidates.map(inputCoordinate),
+      ...selected.map(inputCoordinate),
     ].filter((coordinate, index, all) => all.findIndex((candidate) =>
       candidate.kind === coordinate.kind
       && (candidate.kind === "record"
@@ -407,7 +414,7 @@ implements CrossRoomOrganizerPartitionPort {
       commitments: {
         authority: createHash("sha256")
           .update("nautilo-reflection-cross-room-authority-plan-v1\0", "utf8")
-          .update(discovered.candidates
+          .update(selected
             .map((candidate) => `${candidateIdentity(candidate)}:${candidate.audience.humanRefs.length}:${candidate.audience.includesPublicBoundary}`)
             .sort(compareStrings)
             .join("\0"), "utf8")
