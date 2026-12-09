@@ -1,0 +1,27 @@
+{
+  "sourceSha": "4c97da2d03398ecc71786d9200577cb4cdfaccfb",
+  "images": {
+    "server": {
+      "digests": {
+        "linux/amd64": "sha256:b7357f48b71beb70d46a7137af4b3cf5a0677998d93721463b6a9be6793709e0",
+        "linux/arm64": "sha256:25a20c70173bf2fc92a5d3899a6309c6fc1119a49fc62a6a1b06f88a02af994f"
+      },
+      "findings": [
+        {"scanner": "grype", "advisoryId": "CVE-2026-146837", "packageName": "libc-bin", "installedVersion": "2.41-12+deb13u6", "severity": "high", "fixable": false},
+        {"scanner": "grype", "advisoryId": "CVE-2026-146837", "packageName": "libc6", "installedVersion": "2.41-12+deb13u6", "severity": "high", "fixable": false},
+        {"scanner": "grype", "advisoryId": "CVE-2026-146838", "packageName": "libc-bin", "installedVersion": "2.41-12+deb13u6", "severity": "high", "fixable": false},
+        {"scanner": "grype", "advisoryId": "CVE-2026-146838", "packageName": "libc6", "installedVersion": "2.41-12+deb13u6", "severity": "high", "fixable": false}
+      ]
+    },
+    "bootstrap": {
+      "digests": {
+        "linux/amd64": "sha256:94dc268687ea0464f8737bc6a889695789eedb289e806d9d720d85afe41c3890",
+        "linux/arm64": "sha256:36e335646dd8cbe10aef78f927b77e9f6a64d3179536060c0c1244f93062dc40"
+      },
+      "findings": [
+        {"scanner": "grype", "advisoryId": "CVE-2026-146837", "packageName": "libc6", "installedVersion": "2.41-12+deb13u6", "severity": "high", "fixable": false},
+        {"scanner": "grype", "advisoryId": "CVE-2026-146838", "packageName": "libc6", "installedVersion": "2.41-12+deb13u6", "severity": "high", "fixable": false}
+      ]
+    }
+  }
+}
