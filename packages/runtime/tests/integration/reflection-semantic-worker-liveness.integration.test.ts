@@ -1958,7 +1958,7 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
     });
   });
 
-  test("a disabled source owner releases the lease, preserves retries, and reopens on schedule", async () => {
+  test.each(["authority_projection", "organization"] as const)("a disabled source owner at %s releases the lease, preserves retries, and reopens on schedule", async stage => {
     if (connectionString === undefined) throw new Error("missing integration database URL");
     process.env["DB_DIRECT_CONNECTION"] = connectionString;
     await withIsolatedRecordProductTransaction(async ({ handle, executor }) => {
@@ -1970,18 +1970,25 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       const prefix = `runtime-integration:disabled-owner:${randomUUID()}`;
       const ids = [prefix + ":a", prefix + ":b", prefix + ":c"];
       for (const id of ids) {
+        const startingStage = id === ids[1] ? stage : "organization";
         await executor.query(`INSERT INTO reflection_records
           (record_id,lifecycle,structural_height,producer_policy_version,processing_generation,payload_version,disposition)
           VALUES ($1,'current',0,'fixture',1,1,'available')`, [id]);
         await executor.query(`INSERT INTO reflection_record_semantic_work
           (record_id,generation,change_reason,stage,state,attempt_count,next_attempt_at,due_since,updated_at)
-          VALUES ($1,1,'dependency_lost','organization','checkpointed',3,$2,$2,$2)`, [id, new Date(time)]);
+          VALUES ($1,1,$3,$4,$5,3,$2,$2,$2)`, [id, new Date(time), startingStage === "organization" ? "dependency_lost" : "created",
+              startingStage, startingStage === "organization" ? "checkpointed" : "due"]);
       }
       const visits: string[] = [];
       let disabled = true;
-      const run = () => runDurableHierarchySleep({
+      const run = (maxWorkItems = 3) => runDurableHierarchySleep({
         work: store, now: () => time, semantic: {
           ...SEMANTIC,
+          ensureAuthority: async claim => {
+            if (claim.stage === "authority_projection") visits.push(claim.recordRef);
+            if (stage === "authority_projection" && disabled && claim.recordRef === ids[1]) throw new DurableSleepSourceOwnerDisabledError();
+            return { status: "ready" };
+          },
           resolveDependencyLoss: async ({ claim }) => {
             visits.push(claim.recordRef);
             if (disabled && claim.recordRef === ids[1]) throw new DurableSleepSourceOwnerDisabledError();
@@ -1989,7 +1996,7 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
           },
           invokeOrganizer: async () => { throw new Error("authority checking cannot call a model"); },
         },
-        budget: { maxWorkItems: 3, hierarchy: {
+        budget: { maxWorkItems, hierarchy: {
           maxModelCalls: 3, maxVisitedRecords: 50, maxCreatedRecords: 5, maxTraversalWork: 50, maxStatementCharacters: 800,
         } },
       });
@@ -1997,7 +2004,7 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       const [held] = await executor.query(`SELECT waiting_reason,attempt_count,next_attempt_at,
         state,lease_token FROM reflection_record_semantic_work WHERE record_id=$1`, [ids[1]!]);
       expect(held).toMatchObject({
-        waiting_reason: "source_owner_disabled", state: "checkpointed", attempt_count: 3, lease_token: null,
+        waiting_reason: "source_owner_disabled", state: stage === "authority_projection" ? "due" : "checkpointed", attempt_count: 3, lease_token: null,
       });
       const recheck = new Date(String(held?.["next_attempt_at"])).getTime();
       expect(recheck).toBeGreaterThan(time);
@@ -2006,7 +2013,9 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       time = recheck;
       disabled = false;
       visits.length = 0;
-      expect(await run()).toMatchObject({ completed: 1, deferred: 0, paused: 0 });
+      expect(await run(1)).toMatchObject({
+        ...(stage === "authority_projection" ? { checkpointed: 1 } : { completed: 1 }), deferred: 0, paused: 0,
+      });
       expect(visits).toEqual([ids[1]!]);
     });
   });

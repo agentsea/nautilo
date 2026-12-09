@@ -298,7 +298,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
             const saved = await cells.get<ColdProofObservation>("observation", receipt.recordRef);
             if (!saved || saved.recordRef !== receipt.recordRef || saved.stamp !== receipt.stamp
               || saved.lifecycle !== "current" || saved.immutableStamp !== current.immutableStamp
-              || !roomStampsMatch(receipt.rooms, await readColdProofRooms(tx, receipt.rooms.map(room => room.handle)))) return false;
+              || !roomStampsMatch(receipt.rooms, await readColdProofRooms(tx, receipt.rooms.map(room => room.handle), { reportDisabledOwner: true }))) return false;
             const fresh = await evidence.observe(receipt.recordRef);
             if (!fresh || fresh.stamp !== current.stamp) return false;
             const {stamp: oldStamp, rooms: oldRooms, ...oldFacts} = saved;
@@ -345,7 +345,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
             return Promise.resolve();
           },
           async accessVisible(access) {
-            return (await readColdProofRooms(tx, [access.accessNamespaceId])).get(access.accessNamespaceId)?.id === access.accessRoomId;
+            return (await readColdProofRooms(tx, [access.accessNamespaceId], { reportDisabledOwner: true })).get(access.accessNamespaceId)?.id === access.accessRoomId;
           },
           async observe(ref) {
             const observed = await evidence.observe(ref);
@@ -363,12 +363,12 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
           async source(source) {
             // Recheck the source-owned namespace on this snapshot before
             // opening its body, even if a prior slice sealed the same leaf.
-            const access = (await readColdProofRooms(tx, [source.terminalAuthorityLeafHandle])).get(source.terminalAuthorityLeafHandle);
+            const access = (await readColdProofRooms(tx, [source.terminalAuthorityLeafHandle], { reportDisabledOwner: true })).get(source.terminalAuthorityLeafHandle);
             if (!access || access.external || !access.audience.humanRefs.length) return null;
-            return (await readColdProofSources(tx, [source], sourceFingerprints))[0] ?? null;
+            return (await readColdProofSources(tx, [source], sourceFingerprints, { reportDisabledOwner: true }))[0] ?? null;
           },
           async leaf(handle) {
-            const current = (await readColdProofRooms(tx, [handle])).get(handle);
+            const current = (await readColdProofRooms(tx, [handle], { reportDisabledOwner: true })).get(handle);
             return current && !current.external ? { handle, stamp: current.stamp, audience: current.audience } : null;
           },
           async install(input) {
@@ -400,19 +400,19 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
                   rooms.push(...observed.flatMap(o => o.rooms));
                 } else if (kind === "source") {
                   const observed = (await Promise.all(page.map(row => decode(kind, row.cell_key, row.sealed_value)))) as { source: ColdSource; stamp: string }[];
-                  const stamps = await readColdProofSources(tx, observed.map(o => o.source));
+                  const stamps = await readColdProofSources(tx, observed.map(o => o.source), undefined, { reportDisabledOwner: true });
                   if (observed.some((o, i) => stamps[i] !== o.stamp)) return "changed";
                 } else {
                   rooms.push(...(await Promise.all(page.map(row => decode(kind, row.cell_key, row.sealed_value)))) as { handle: string; stamp: string }[]);
                 }
-                if (!roomStampsMatch(rooms, await readColdProofRooms(tx, rooms.map(r => r.handle)))) return "changed";
+                if (!roomStampsMatch(rooms, await readColdProofRooms(tx, rooms.map(r => r.handle), { reportDisabledOwner: true }))) return "changed";
                 count += page.length;
                 after = page.at(-1)!.cell_key;
                 if (page.length < PAGE) break;
               }
               if (count !== (kind === "readset" ? input.observations : kind === "source" ? input.sources : input.leaves)) return "changed";
             }
-            const access = (await readColdProofRooms(tx, [input.access.accessNamespaceId])).get(input.access.accessNamespaceId);
+            const access = (await readColdProofRooms(tx, [input.access.accessNamespaceId], { reportDisabledOwner: true })).get(input.access.accessNamespaceId);
             if (!access || access.id !== input.access.accessRoomId || access.kind !== "access" || access.external
               || JSON.stringify(access.humans) !== JSON.stringify(input.audience.humanRefs)) return "changed";
             // Install and materialize as one transaction. A partial closure

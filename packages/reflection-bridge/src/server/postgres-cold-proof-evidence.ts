@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { actors, and, asc, eq, inArray, moderationEffectiveHumanActorIdsSql, reflectionRecordSuccessors, rooms, sql, users } from "@nautilo/db";
+import { DurableSleepSourceOwnerDisabledError } from "@nautilo/reflection";
 import type { DurableRecordEnvelope, SuccessorEdge } from "@nautilo/reflection/durable";
 
 import type { ColdProofObservation } from "./cold-authority-proof";
@@ -17,7 +18,7 @@ const absent = "absent" as const;
 export async function readColdProofRooms(
   tx: RecordProductPostgresExecutor,
   namespaces: readonly string[],
-  options?: Readonly<{ lockAudience: true }>,
+  options?: Readonly<{ lockAudience?: true; reportDisabledOwner?: true }>,
 ) {
   const ids = [...new Set(namespaces.filter(namespace => namespacePattern.test(namespace)))];
   const result = new Map<string, {
@@ -60,6 +61,9 @@ export async function readColdProofRooms(
     const room = siblings.find(r => r.kind !== "subthread") ?? siblings[0]!;
     const humans = [...new Set(room.human_actor_ids ?? [])].sort();
     const audience = { humanRefs: [...new Set(room.effective)].sort(), includesPublicBoundary: siblings.some(r => r.kind === "open") };
+    if (options?.reportDisabledOwner && siblings.some(sibling => sibling.disabled)) {
+      throw new DurableSleepSourceOwnerDisabledError();
+    }
     const external = siblings.some(r => r.external_context || r.blocked || r.disabled
       || JSON.stringify([...new Set(r.effective)].sort()) !== JSON.stringify(audience.humanRefs));
     const stamp = createHash("sha256").update(JSON.stringify([siblings.map(r => [r.id, r.kind, r.namespace_access_revision]), external, humans, audience])).digest("hex");
@@ -132,7 +136,7 @@ export class ColdProofEvidence {
     const namespace = namespaceOf(currentBinding);
     if (!origin || !namespace || !/^journal:namespace:[\da-f-]+:ordinary:v[1-9]\d*$/iu.test(currentBinding)
       || !namespacePattern.test(namespace)) return null;
-    const scopeRooms = await readColdProofRooms(this.tx, [namespace, origin]);
+    const scopeRooms = await readColdProofRooms(this.tx, [namespace, origin], { reportDisabledOwner: true });
     const access = scopeRooms.get(namespace);
     if (!access || access.external || !access.audience.humanRefs.length || scopeRooms.get(origin)?.external) return null;
     const selected = await this.product.readVisible({ recordId: ref, representation: "ordinary" });
@@ -149,7 +153,7 @@ export class ColdProofEvidence {
     const projection = record.lifecycle === "current" ? null : await this.authority.readCurrent(ref);
     const alternativeIds = projection?.alternatives.map(a => a.accessNamespaceId) ?? [];
     const extra = alternativeIds.filter(n => !scopeRooms.has(n));
-    const roomMap = new Map([...scopeRooms, ...await readColdProofRooms(this.tx, extra)]);
+    const roomMap = new Map([...scopeRooms, ...await readColdProofRooms(this.tx, extra, { reportDisabledOwner: true })]);
     const namespaces = [...new Set([namespace, origin, ...alternativeIds])];
     const alternatives = [];
     for (const alternative of projection?.alternatives ?? []) {

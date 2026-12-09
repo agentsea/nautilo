@@ -14,6 +14,7 @@ import {
   users,
 } from "@nautilo/db";
 import { bootstrapTestDbInstance } from "@nautilo/db/testing";
+import { DurableSleepSourceOwnerDisabledError } from "@nautilo/reflection";
 import type {
   DurableRecordEnvelope,
   DurableSleepClaim,
@@ -581,12 +582,18 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
       revoked = true;
       beforeInstall = undefined;
     };
-    for (let poll = 0; poll < 24; poll++) {
-      const result = await prove();
-      expect(result.status).not.toBe("ready");
-      if (result.status === "unavailable") break;
-      if (poll === 23) throw new Error("revoked proof failed to settle");
-    }
+    const waitForDisabledOwner = async (advance = prove) => {
+      for (let poll = 0; poll < 32; poll++) {
+        try {
+          expect((await advance()).status).toBe("waiting");
+        } catch (error) {
+          if (!(error instanceof DurableSleepSourceOwnerDisabledError)) throw error;
+          return;
+        }
+      }
+      throw new Error("revoked proof did not report the disabled owner");
+    };
+    await waitForDisabledOwner();
     expect(revoked).toBe(true);
     expect(await projections.readCurrent(sharedTarget.recordRef)).toBeNull();
     expect(providerCalls).toBe(1);
@@ -600,9 +607,7 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
       revokedAtHandoff = true;
       await db.update(users).set({disabledAt: new Date()}).where(eq(users.id, identity.ownerId));
     };
-    for (let poll = 0; poll < 32 && !revokedAtHandoff; poll++) {
-      expect((await prove()).status).not.toBe("ready");
-    }
+    await waitForDisabledOwner();
     expect(revokedAtHandoff).toBe(true);
     expect(await projections.readCurrent(sharedTarget.recordRef)).toBeNull();
     expect(installationLevels).toEqual([]);
@@ -689,9 +694,7 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
       disabledDuringReplay = true;
       await db.update(users).set({ disabledAt: new Date() }).where(eq(users.id, identity.ownerId));
     };
-    for (let n = 0; n < 8 && !disabledDuringReplay; n++) {
-      expect((await readiness.ensureAuthority(revocable!)).status).not.toBe("ready");
-    }
+    await waitForDisabledOwner(() => readiness.ensureAuthority(revocable!));
     expect(disabledDuringReplay).toBe(true);
     expect(await projections.readCurrent(revocable!.recordRef)).toBeNull();
     await db.update(users).set({ disabledAt: null }).where(eq(users.id, identity.ownerId));

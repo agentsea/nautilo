@@ -92,8 +92,8 @@ function reflectionActiveWork(status: ReflectionAdminStatus): number {
     || status.scheduler.nextEligiblePollAt !== null
     ? status.current.deferred
     : 0;
-  return status.current.due + status.current.claimed
-    + Math.max(0, status.current.checkpointed - (status.current.disabledOwnerHolds ?? 0))
+  return status.current.claimed
+    + Math.max(0, status.current.due + status.current.checkpointed - (status.current.disabledOwnerHolds ?? 0))
     + Math.max(0, status.projections.pending - (status.projections.pendingDisabledOwner ?? 0))
     + status.current.recoveryEligible + scheduledDeferred;
 }
@@ -366,10 +366,11 @@ function OperatorMemoryRecoveryCard({ operatorId }: { operatorId: string | null 
       setSummaries(previous => ({ ...previous, reflection: {
         ...summarizeReflection(value),
         counts: [
-          `${value.current.due.toLocaleString()} queued`,
+          ...(value.current.disabledOwnerHolds
+            ? [`${(value.current.due + value.current.checkpointed - value.current.disabledOwnerHolds).toLocaleString()} queued or checkpointed`,
+              `${value.current.disabledOwnerHolds.toLocaleString()} waiting for disabled accounts`]
+            : [`${value.current.due.toLocaleString()} queued`, `${value.current.checkpointed.toLocaleString()} at a saved checkpoint`]),
           `${value.current.claimed.toLocaleString()} processing`,
-          `${(value.current.checkpointed - (value.current.disabledOwnerHolds ?? 0)).toLocaleString()} at a saved checkpoint`,
-          ...(value.current.disabledOwnerHolds ? [`${value.current.disabledOwnerHolds.toLocaleString()} waiting for disabled accounts`] : []),
           `${value.current.deferred.toLocaleString()} deferred`,
           `${value.current.quarantined.toLocaleString()} quarantined`,
           `${value.last24h.completedWork.toLocaleString()} completed in 24h`,

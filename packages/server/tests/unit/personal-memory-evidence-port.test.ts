@@ -304,6 +304,14 @@ describe("personal Memory evidence source port", () => {
       kind: "human",
       authorHumanId: HUMAN_ID,
     });
+    let held = 0;
+    const source = port({
+      db: database([ACTOR_ROW], [{ ...profile, userId: OTHER_HUMAN_ID, disabledAt: new Date(0) }], [ACTOR_ROW], [profile]),
+      onDisabledOwner: () => { held++; },
+    });
+    expect(await source.readSource(dependency)).toBeNull();
+    expect(held).toBe(1);
+    expect(await source.readSource(dependency)).toMatchObject({ authorHumanId: HUMAN_ID });
     expect(await port({
       db: database([ACTOR_ROW], [{ ...profile, soulRevision: 8 }]),
     }).readSource(dependency)).toBeNull();

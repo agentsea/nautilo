@@ -308,6 +308,7 @@ describe("MemoryRecoveryCard", () => {
       projections: { ...base.projections, availableRecords: 2, pending: 1, pendingDisabledOwner: 1 },
     };
     expect(summarizeReflection(held)).toMatchObject({ state: "waiting", detail: expect.stringContaining("disabled accounts") });
+    expect(summarizeReflection({ ...held, current: { ...held.current, due: 1, checkpointed: 1 } }).state).toBe("waiting");
     expect(summarizeReflection({ ...held, current: { ...held.current, due: 1 } }).state).toBe("catching_up");
     expect(summarizeReflection({ ...held, projections: { ...held.projections, pending: 2 } }).state).toBe("catching_up");
   });

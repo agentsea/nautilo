@@ -163,7 +163,7 @@ export async function queryReflectionAdminStatus(
   const until = input.until.toISOString();
   const summaryRows = rows<SummaryRow>(await db.execute(sql`
     WITH work AS (
-      SELECT *, (state = 'checkpointed' AND waiting_reason = 'source_owner_disabled') IS TRUE AS owner_hold,
+      SELECT *, (state IN ('due', 'checkpointed') AND waiting_reason = 'source_owner_disabled') IS TRUE AS owner_hold,
         ${retiredReflectionProviderOutcomeSql()} AS retired_provider_outcome,
         (manual_recovery_id IS NOT NULL AND
           (next_attempt_at = ${REFLECTION_FRESH_ASSESSMENT_PARKED_AT}::timestamptz

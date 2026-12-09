@@ -475,9 +475,12 @@ export function createPersonalMemoryEvidencePort(
         options.db,
         match[1]!,
       );
+      if (row && row.disabledAt !== null) {
+        options.onDisabledOwner?.();
+        return null;
+      }
       if (
         row === null
-        || row.disabledAt !== null
         || row.soulFile === null
         || !exactObservedSource(
           dependency,

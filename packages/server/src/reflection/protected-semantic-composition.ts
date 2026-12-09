@@ -9,7 +9,7 @@ import {
   type ProtectedReflectionSemanticQuestionValue, type PreparedReflectionSemanticQuestion,
 } from "@nautilo/lattice-bridge/server";
 import {decodeMemoryPayloadV1, decodeMessagePayloadV2} from "@nautilo/lattice-bridge";
-import {CANDIDATE_POLICY_V1, runDependencyLossRewrite} from "@nautilo/reflection";
+import {CANDIDATE_POLICY_V1, DurableSleepSourceOwnerDisabledError, runDependencyLossRewrite} from "@nautilo/reflection";
 import {
   DURABLE_RECORD_PAGE_LIMIT_MAX, durableEnvelopeToRecordSnapshot, type DurableSourceDependency,
   type DurableRecordLifecycleMutation, type DurableRecordLifecycleMutationResult,
@@ -825,7 +825,9 @@ export function createProductionProtectedReflectionSemantics(input: ProductionPr
             const resolved = await sourceAuthority.resolve(leaf);
             if (resolved.status !== "available" || resolved.leaf.alternatives.length !== 1) return null;
             const alternative = resolved.leaf.alternatives[0]!;
-            const humans = await findReflectionEnabledHumanOwnersWith(input.db, alternative.humanRefs);
+            const humans = await findReflectionEnabledHumanOwnersWith(input.db, alternative.humanRefs, () => {
+              throw new DurableSleepSourceOwnerDisabledError();
+            });
             await assertCrossRoomCurrent();
             return humans === null ? null : {humanIds: humans, includesPublicBoundary: alternative.includesPublicBoundary};
           };
@@ -885,7 +887,8 @@ export function createProductionProtectedReflectionSemantics(input: ProductionPr
                 metadataValue.roomId, metadataValue.namespaceId);
               await assertCrossRoomCurrent();
               if (structural === null || structural.editRevision !== metadataValue.editRevision
-                || structural.role !== body.role || structural.sourceUserDisabledAt !== null) return null;
+                || structural.role !== body.role) return null;
+              if (structural.sourceUserDisabledAt !== null) throw new DurableSleepSourceOwnerDisabledError();
               if (body.role === "user" && structural.externalAuthorship === false) return {status: "current",
                 audienceHumanIds: audience.humanIds, includesPublicBoundary: audience.includesPublicBoundary,
                 kind: "human", authorHumanId: structural.sourceUserId};
