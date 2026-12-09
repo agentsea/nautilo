@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  DurableSleepSourceOwnerDisabledError,
   runDurableHierarchySleep,
   type DurableSleepClaim,
   type DurableSleepClaimOptions,
@@ -112,6 +113,10 @@ function semanticPort(input: Readonly<{
     ...(input.includeCheckpoints === true
       ? {
           organizerCheckpoints: {
+            ownsNarrowedQuestion: async () => {
+              call("checkpoint-owner");
+              return true;
+            },
             read: async () => {
               call("checkpoint-read");
               return null;
@@ -342,6 +347,151 @@ async function runWrappedOrganizerScenario(input: Readonly<{
   return { outboundCalls, ordinaryCheckpointWrites, completed: result.completed };
 }
 
+const narrowedDependency = (recordRef: string) => ({
+  kind: "record" as const,
+  recordRef,
+  observedProcessingGeneration: 1,
+  terminalAuthorityLeafHandles: [`leaf:${recordRef}`],
+});
+
+function checkpointOwnedView(current: DurableSleepClaim, omitted?: {recordRef: string}) {
+  const root = narrowedDependency(current.recordRef);
+  const denied = narrowedDependency(`denied:${current.recordRef}`);
+  const eligible = narrowedDependency(`eligible:${current.recordRef}`);
+  const candidates = [denied, eligible].filter(dependency => dependency.recordRef !== omitted?.recordRef);
+  const snapshot = (recordRef: string) => ({
+    recordRef,
+    observedContentFingerprint: `fingerprint:${recordRef}`,
+    posture: "derived" as const,
+    anchors: ["room:checkpoint-owner"],
+    statement: `Evidence ${recordRef}`,
+    sourceRefs: [],
+    childRecordRefs: [],
+    structuralHeight: 0,
+    lifecycle: "current" as const,
+  });
+  return {
+    status: "ready" as const,
+    view: {
+      changed: {handle: "R1", snapshot: snapshot(root.recordRef), dependency: root},
+      candidates: candidates.map((dependency, index) => ({
+        handle: `R${index + 2}`,
+        snapshot: snapshot(dependency.recordRef),
+        dependency,
+      })),
+      existingParents: [],
+      maxSelectedChildren: 3,
+      applicationPlanToken: `plan:${current.recordRef}:${omitted?.recordRef ?? "complete"}`,
+      modelExposureDependencies: [root, ...candidates],
+    },
+  };
+}
+
+async function runCheckpointOwnerBoundary(input: Readonly<{
+  policy: LiveShadowEncryptionTransitionPolicy;
+  representation: "ordinary" | "protected";
+  fallback: boolean;
+  disabled: boolean;
+  pinned?: boolean;
+}>) {
+  const base = Object.freeze({
+    ...claim(`checkpoint-owner:${input.policy.mode}:${input.representation}`, "organization"),
+    modelBatchFamilyKey: "fresh",
+  });
+  const selected: DurableSleepClaim = input.pinned ? Object.freeze({
+    ...base,
+    narrowedOrganizerQuestion: {generation: 1, omitted: "old-omitted", question: "old-question"},
+  }) : base;
+  const queue = [selected];
+  const calls: string[] = [];
+  const pauses: Parameters<DurableSleepWorkPort["pause"]>[0][] = [];
+  const baseWork = workPort({
+    next: async (_signal, options) => {
+      const current = queue.shift();
+      return current === undefined ? {status: "empty"} : {
+        status: "claimed",
+        claim: current,
+        executionRepresentation: input.representation,
+        maximumStage: options?.maximumStage ?? "organization",
+      };
+    },
+  });
+  const durable: DurableSleepWorkPort = {
+    ...baseWork,
+    pause: async operation => {
+      pauses.push(operation);
+      return {status: "accepted"};
+    },
+    narrowedOrganizerQuestions: {
+      commit: (_claim, kind, value) => JSON.stringify([kind, value]),
+      prepare: () => {},
+    },
+  };
+  const ordinary = semanticPort({
+    calls, label: "ordinary", includeAttempt: true, includeCheckpoints: true,
+    checkpointSave: async items => {
+      calls.push("ordinary:checkpoint-save");
+      return items.map(item => item.claim);
+    },
+  });
+  const protectedSemantic = semanticPort({calls, label: "protected", includeAttempt: true});
+  ordinary.loadOrganizerView = async (current, _signal, omitted) => checkpointOwnedView(current, omitted);
+  protectedSemantic.loadOrganizerView = input.fallback
+    ? async () => ({status: "waiting", retryAt: 1_000})
+    : async (current, _signal, omitted) => checkpointOwnedView(current, omitted);
+  const resolveFamily: NonNullable<DurableSleepSemanticPort["resolveOrganizerBatchFamily"]> = async request => {
+    const denied = narrowedDependency(`denied:${request.claim.recordRef}`);
+    if (input.disabled && request.modelExposureDependencies?.some(dependency =>
+      dependency.kind === "record" && dependency.recordRef === denied.recordRef)) {
+      throw new DurableSleepSourceOwnerDisabledError(denied);
+    }
+    return "eligible-family";
+  };
+  ordinary.resolveOrganizerBatchFamily = resolveFamily;
+  protectedSemantic.resolveOrganizerBatchFamily = resolveFamily;
+  const applied = async () => ({
+    status: "applied" as const,
+    operation: "no_change" as const,
+    replayed: false,
+    usage: {modelCalls: 0, visitedRecords: 0, createdRecords: 0, traversalWork: 0},
+  });
+  ordinary.applyProposal = applied;
+  protectedSemantic.applyProposal = applied;
+  let modelCalls = 0;
+  const paid: NonNullable<DurableSleepSemanticPort["invokeOrganizerBatch"]> = async batch => {
+    modelCalls += 1;
+    return JSON.stringify({answers: batch.map((_, index) => ({
+      question: `Q${index + 1}`,
+      proposal: {operation: "no_change"},
+    }))});
+  };
+  ordinary.invokeOrganizerBatch = paid;
+  protectedSemantic.invokeOrganizerBatch = paid;
+  const ports = bindReflectionSemanticDataOperationPort({
+    policy: policyBinding({policy: input.policy, calls}),
+    work: durable,
+    ordinary,
+    protected: {
+      ensureAuthority: protectedSemantic.ensureAuthority.bind(protectedSemantic),
+      semantic: protectedSemantic,
+      releaseWaitingSemantic: async () => true,
+    },
+    invokePreparedOrganizerBatch: paid,
+  });
+  const result = await runDurableHierarchySleep({
+    work: ports.work,
+    semantic: ports.semantic,
+    budget: {maxWorkItems: 1, hierarchy: {
+      maxModelCalls: 8,
+      maxVisitedRecords: 32,
+      maxCreatedRecords: 8,
+      maxTraversalWork: 32,
+      maxStatementCharacters: 4_096,
+    }},
+  });
+  return {calls, modelCalls, pauses, result};
+}
+
 describe("Reflection semantic data operation port", () => {
   test("Plain routes Organizer checkpoint reads and saves through policy revalidation", async () => {
     const selected = claim("plain-checkpoint", "organization");
@@ -508,6 +658,56 @@ describe("Reflection semantic data operation port", () => {
       { claim: current, checkpoint: { proposal: { operation: "no_change" } } },
     ])).toEqual([current]);
     expect(saved).toEqual([current.recordRef]);
+  });
+
+  test.each([
+    ["plain", POLICIES.plain, "ordinary", false, 1, 1],
+    ["protected", POLICIES.strict, "protected", false, 0, 0],
+    ["ordinary fallback", POLICIES.fallback, "protected", true, 0, 0],
+  ] as const)("%s scopes disabled-owner narrowing to a durable ordinary checkpoint", async (
+    _name, policy, representation, fallback, expectedCalls, expectedCompletions,
+  ) => {
+    const outcome = await runCheckpointOwnerBoundary({
+      policy, representation, fallback, disabled: true,
+    });
+    expect(outcome.modelCalls).toBe(expectedCalls);
+    expect(outcome.result.completed).toBe(expectedCompletions);
+    if (expectedCalls === 0) {
+      expect(outcome.pauses).toHaveLength(1);
+      expect(outcome.pauses[0]).toMatchObject({waitingReason: "source_owner_disabled"});
+      expect(outcome.calls).not.toContain("ordinary:checkpoint-save");
+    } else {
+      expect(outcome.calls).toContain("ordinary:checkpoint-owner");
+      expect(outcome.calls).toContain("ordinary:checkpoint-save");
+    }
+  });
+
+  test("ordinary fallback with complete eligible inputs remains live and uncheckpointed", async () => {
+    const outcome = await runCheckpointOwnerBoundary({
+      policy: POLICIES.fallback,
+      representation: "protected",
+      fallback: true,
+      disabled: false,
+    });
+    expect(outcome.modelCalls).toBe(1);
+    expect(outcome.result.completed).toBe(1);
+    expect(outcome.calls).not.toContain("ordinary:checkpoint-owner");
+    expect(outcome.calls).not.toContain("ordinary:checkpoint-save");
+  });
+
+  test("an older narrowed receipt cannot cross into an ordinary fallback model call", async () => {
+    const outcome = await runCheckpointOwnerBoundary({
+      policy: POLICIES.fallback,
+      representation: "ordinary",
+      fallback: false,
+      disabled: false,
+      pinned: true,
+    });
+    expect(outcome.modelCalls).toBe(0);
+    expect(outcome.result.completed).toBe(0);
+    expect(outcome.calls).not.toContain("ordinary:view");
+    expect(outcome.calls).not.toContain("ordinary:organizer");
+    expect(outcome.calls).not.toContain("ordinary:checkpoint-owner");
   });
 
   test("wrapped ordinary runtime preserves compatible batches and splits mixed payers", async () => {

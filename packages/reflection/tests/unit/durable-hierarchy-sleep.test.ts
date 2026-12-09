@@ -477,6 +477,7 @@ describe("durable hierarchy Sleep state machine", () => {
       };
     };
     semantic.organizerCheckpoints = {
+      ownsNarrowedQuestion: async () => true,
       read: async (current) => {
         events.push(`read:${current.leaseToken}`);
         return checkpoints.get(keyFor(current)) ?? null;
@@ -608,6 +609,7 @@ describe("durable hierarchy Sleep state machine", () => {
     };
     const semantic = semanticHarness(events);
     semantic.organizerCheckpoints = {
+      ownsNarrowedQuestion: async () => true,
       read: async () => checkpoint,
       save: async () => {
         throw new Error("a resumed proposal must not be saved again");
@@ -658,6 +660,7 @@ describe("durable hierarchy Sleep state machine", () => {
     const resumedClaim = claim("record:stale-billable", "organization", 4);
     const semantic = semanticHarness(events);
     semantic.organizerCheckpoints = {
+      ownsNarrowedQuestion: async () => true,
       read: async () => ({
         proposal: {
           operation: "create_parent",
@@ -731,6 +734,7 @@ describe("durable hierarchy Sleep state machine", () => {
       failureDetail: "publication_budget_exhausted",
     }));
     semantic.organizerCheckpoints = {
+      ownsNarrowedQuestion: async () => true,
       read: async () => null,
       save: async () => undefined,
     };
@@ -763,6 +767,7 @@ describe("durable hierarchy Sleep state machine", () => {
     const semantic = semanticHarness(events);
     const saved = new Map<string, DurableOrganizerProposalCheckpoint>();
     semantic.organizerCheckpoints = {
+      ownsNarrowedQuestion: async () => true,
       read: async () => null,
       save: async (items) => {
         events.push(`save:${items.length}`);
@@ -853,6 +858,7 @@ describe("durable hierarchy Sleep state machine", () => {
     const validClaim = claims[1]!;
     const semantic = semanticHarness(events);
     semantic.organizerCheckpoints = {
+      ownsNarrowedQuestion: async () => true,
       read: async () => null,
       save: async () => [validClaim],
     };
@@ -950,6 +956,11 @@ describe("durable hierarchy Sleep state machine", () => {
         prompts.push(prompt);
         return '{"operation":"no_change"}';
       });
+      semantic.organizerCheckpoints = {
+        ownsNarrowedQuestion: async () => true,
+        read: async () => null,
+        save: async () => undefined,
+      };
       semantic.loadOrganizerView = async (_, _signal, omit) => {
         loads.push(omit?.recordRef ?? "full");
         const base = mixedView();
@@ -1003,6 +1014,11 @@ describe("durable hierarchy Sleep state machine", () => {
       const dispatched: string[][] = [];
       const proofs: string[][] = [];
       const semantic = semanticHarness([]);
+      semantic.organizerCheckpoints = {
+        ownsNarrowedQuestion: async () => true,
+        read: async () => null,
+        save: async () => undefined,
+      };
       semantic.loadOrganizerView = async (_, _signal, omit) => {
         const candidate = (d: typeof root | typeof denied | typeof keep) => ({
           handle: d === root ? "R1" : d === keep ? "C1" : "C2",

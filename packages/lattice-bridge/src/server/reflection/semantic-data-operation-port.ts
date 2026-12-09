@@ -304,6 +304,12 @@ export function bindReflectionSemanticDataOperationPort(input: Readonly<{
   const semantic: DurableSleepSemanticPort = {
     ...(input.ordinary.organizerCheckpoints === undefined ? {} : {
       organizerCheckpoints: {
+        ownsNarrowedQuestion: (claim: DurableSleepClaim, signal?: AbortSignal) =>
+          useClaim(claim, "organization", signal, async selection => {
+            if (selection.snapshot.policy.mode !== "plaintext_only"
+              || selection.executionRepresentation !== "ordinary") return false;
+            return await input.ordinary.organizerCheckpoints!.ownsNarrowedQuestion?.(claim, signal) ?? false;
+          }),
         read: (claim: DurableSleepClaim, signal?: AbortSignal) =>
           useClaim(claim, "organization", signal, selection =>
             selection.snapshot.policy.mode === "plaintext_only" && selection.executionRepresentation === "ordinary"

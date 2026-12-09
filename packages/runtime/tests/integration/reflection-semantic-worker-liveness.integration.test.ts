@@ -1291,6 +1291,7 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       const liveSemantic: DurableSleepSemanticPort = {
         ...SEMANTIC,
         organizerCheckpoints: {
+          ownsNarrowedQuestion: async () => true,
           read: async () => null,
           save: async (items) => {
             await liveStore.pause({
@@ -1450,6 +1451,7 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       const restartedSemantic: DurableSleepSemanticPort = {
         ...SEMANTIC,
         organizerCheckpoints: {
+          ownsNarrowedQuestion: async () => true,
           read: async (claim, signal) => {
             checkpointReads += 1;
             const checkpoint = await checkpointOwner.read(claim, signal);

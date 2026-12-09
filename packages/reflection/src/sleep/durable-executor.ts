@@ -508,6 +508,9 @@ export type DurableOrganizerProposalCheckpoint = Readonly<
 export interface DurableSleepSemanticPort {
   /** Optional recovery for a validated, already-produced Organizer result. */
   organizerCheckpoints?: Readonly<{
+    /** True only when this claim's selected representation may durably own a
+     * narrowed question and its answer before any provider dispatch. */
+    ownsNarrowedQuestion?(claim: DurableSleepClaim, signal?: AbortSignal): Promise<boolean>;
     read(claim: DurableSleepClaim, signal?: AbortSignal): Promise<DurableOrganizerProposalCheckpoint | null>;
     save(
       items: readonly Readonly<{ claim: DurableSleepClaim; checkpoint: DurableOrganizerProposalCheckpoint }>[],
@@ -2172,6 +2175,10 @@ export async function runDurableHierarchySleep(input: {
       let loaded: DurableSleepOrganizerViewResult;
       let preparedFamilyKey: string | undefined;
       let newlyOmitted: DisabledOwnerRecordInput | undefined;
+      const checkpoints = input.semantic.organizerCheckpoints;
+      const ownsNarrowedQuestion = () => checkpoints?.ownsNarrowedQuestion === undefined
+        ? Promise.resolve(false)
+        : checkpoints.ownsNarrowedQuestion(claim, input.signal);
       try {
         attempt = await input.semantic.openOrganizationAttempt?.(claim, input.signal);
         await attempt?.assertCurrent();
@@ -2181,7 +2188,13 @@ export async function runDurableHierarchySleep(input: {
           pausedForBudget = true;
           break;
         }
-        const saved = await input.semantic.organizerCheckpoints?.read(claim, input.signal);
+        // Check ownership before even settling a saved answer. A legacy adapter
+        // with only read/save support may continue ordinary work, but it cannot
+        // acquire or replay the stronger narrowed-question authority.
+        if (claim.narrowedOrganizerQuestion && !await ownsNarrowedQuestion()) {
+          throw new DurableSleepOrganizationUnavailableError();
+        }
+        const saved = await checkpoints?.read(claim, input.signal);
         if (saved != null) {
           if (claim.freshAssessmentId) {
             attemptOutcome = "unavailable";
@@ -2308,10 +2321,11 @@ export async function runDurableHierarchySleep(input: {
           });
         } catch (error) {
           const denied = error instanceof DurableSleepSourceOwnerDisabledError ? error.inputRecord : undefined;
+          const checkpointOwned = denied === undefined ? false : await ownsNarrowedQuestion();
           const root = loaded.view.modelExposureDependencies?.find(
             (dependency): dependency is DisabledOwnerRecordInput => dependency.kind === "record" && dependency.recordRef === claim.recordRef,
           );
-          if (!receipts || !denied || !root || !loaded.view.applicationPlanToken || denied.recordRef === claim.recordRef
+          if (!checkpointOwned || !receipts || !denied || !root || !loaded.view.applicationPlanToken || denied.recordRef === claim.recordRef
             || loaded.view.existingParents.some(p => p.dependency?.kind === "record" && p.dependency.recordRef === denied.recordRef)
             || !loaded.view.candidates.some(c => c.dependency?.kind === "record" && c.dependency.recordRef === denied.recordRef)) throw error;
           loaded = await input.semantic.loadOrganizerView(claim, input.signal, denied);

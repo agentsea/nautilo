@@ -707,6 +707,10 @@ export async function createProductionReflectionMemoryRuntime(
   };
   const savedProposals = new SavedOrganizerPublications(input.db, semanticWork, semanticCommitments);
   const organizerCheckpoints: NonNullable<DurableSleepSemanticPort["organizerCheckpoints"]> = {
+    ownsNarrowedQuestion(_claim, signal) {
+      signal?.throwIfAborted();
+      return Promise.resolve(true);
+    },
     async read(claim, signal) {
       signal?.throwIfAborted();
       const saved = await semanticWork.readOrganizerProposalCheckpoint(claim);
