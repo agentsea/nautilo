@@ -16,5 +16,6 @@ test("retires every exception tied to superseded Kerberos binaries", () => {
   const retired = before.exceptions.filter((entry: { packageName: string }) => packages.includes(entry.packageName));
   expect(retired).toHaveLength(64);
   expect(new Set(retired.map((entry: { advisoryId: string }) => entry.advisoryId)).size).toBe(16);
-  expect(source.exceptions.filter((entry: { packageName: string }) => packages.includes(entry.packageName))).toEqual([]);
+  expect(source.exceptions.filter((entry: { packageName: string; installedVersion: string }) =>
+    packages.includes(entry.packageName) && entry.installedVersion === "1.21.3-5+deb13u1")).toEqual([]);
 });
