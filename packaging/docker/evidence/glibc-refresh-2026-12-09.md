@@ -12,3 +12,9 @@ Debian fixed CVE-2026-136270 and CVE-2026-84243 in `2.41-12+deb13u6`. The bootst
 Debian still lists trixie-security as vulnerable to CVE-2026-146837 (message catalog handling) and CVE-2026-146838 (character conversion). Both have a Debian trixie disposition of `no-dsa`. The affected conversion modules appear in all four package inventories. A Debian 13 fix or vendor-confirmed backport requires a new review of any active disposition. For CVE-2026-146838, upstream identifies the fix as `622b721b2376ca512bcc4e671c26f1de9555d9a8`. [Debian CVE-2026-146837](https://security-tracker.debian.org/tracker/CVE-2026-146837) · [Debian CVE-2026-146838](https://security-tracker.debian.org/tracker/CVE-2026-146838)
 
 Replaying the original scanner output reproduces the original gates. The old bootstrap receipts describe u5. Qualifying the repaired bootstrap requires fresh native receipts for the u6 image.
+
+## Disposition after the fresh u6 scans
+
+Fresh qualification of `4c97da2d` verified the patched packages and passed the native probes for both images on amd64 and arm64. The only remaining blockers were CVE-2026-146837 and CVE-2026-146838. Grype reported each for libc6 and libc-bin on the server, and for libc6 on bootstrap.
+
+On December 9 the maintainer accepted these high findings for exactly `2.41-12+deb13u6` through December 30, 2026 at 00:00 UTC. A supported Debian 13 fix or confirmed backport requires earlier removal. The server uses the existing scanner-neutral matching contract with Grype provenance. Bootstrap matches Grype only. Fixable findings continue to block release.
