@@ -26,6 +26,7 @@ import {
   reflectionRecordAuthorityBlocks,
   reflectionRecordAuthorityDependencies,
   reflectionRecordPayloadRepresentations,
+  reflectionRecordPayloadRepresentationHeads,
   reflectionRecordSemanticWork,
   reflectionRecordSuccessors,
   reflectionRecords,
@@ -930,7 +931,7 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
     }
   });
 
-  test("isolates a broken Journal event from prompts and publications while fencing dependent operations", async () => {
+  test.each(["source binding", "malformed bytes"] as const)("isolates a broken Journal event (%s) from prompts and publications while fencing dependent operations", async damage => {
     const fixture = await makeFixture("isolated-event");
     try {
       await initializeFixtureJournal(fixture);
@@ -950,10 +951,31 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
         fingerprint: `fp:v1:assistant:${randomUUID()}`, createdAt: SECOND_MESSAGE_TIME,
       }).returning({ id: sessionMessages.id });
       if (!msg) throw new Error("missing second message");
-      await db.transaction(async tx => {
-        await tx.execute(sql`select set_config('nautilo.stenographer_writer_version','2',true)`);
-        await tx.update(roomEvents).set({ sourceMessageIds: [msg.id] }).where(eq(roomEvents.id, broken.id));
+      const recordId = broken.recordId;
+      const [original] = await db.select({ bytes: reflectionRecordPayloadRepresentations.plaintextPayloadBytes })
+        .from(reflectionRecordPayloadRepresentations)
+        .where(and(eq(reflectionRecordPayloadRepresentations.recordId, recordId),
+          eq(reflectionRecordPayloadRepresentations.representation, "ordinary"),
+          eq(reflectionRecordPayloadRepresentations.representationGeneration, 1)));
+      if (!original?.bytes) throw new Error("missing original Journal body");
+      const setDamage = (repair: boolean) => db.transaction(async tx => {
+        if (damage === "source binding") {
+          await tx.execute(sql`select set_config('nautilo.stenographer_writer_version','2',true)`);
+          await tx.update(roomEvents).set({ sourceMessageIds: [repair ? fixture.messageId : msg.id] })
+            .where(eq(roomEvents.id, broken.id));
+        } else {
+          const generation = repair ? 3 : 2;
+          await tx.insert(reflectionRecordPayloadRepresentations).values({
+            recordId, representation: "ordinary", representationGeneration: generation, payloadVersion: 1,
+            plaintextPayloadBytes: repair ? original.bytes : new Uint8Array([255]),
+          });
+          await tx.update(reflectionRecordPayloadRepresentationHeads)
+            .set({ currentRepresentationGeneration: generation })
+            .where(and(eq(reflectionRecordPayloadRepresentationHeads.recordId, recordId),
+              eq(reflectionRecordPayloadRepresentationHeads.representation, "ordinary")));
+        }
       });
+      await setDamage(false);
       const readIsolation = () => db.select({
         id: roomJournalEventIsolations.eventId, reason: roomJournalEventIsolations.reason,
       }).from(roomJournalEventIsolations).where(eq(roomJournalEventIsolations.roomId, fixture.roomId));
@@ -996,11 +1018,7 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
 
       // Reopening the original record makes only its previously fenced target
       // available. The already published batch remains fenced by its lease.
-      await db.transaction(async tx => {
-        await tx.execute(sql`select set_config('nautilo.stenographer_writer_version','2',true)`);
-        await tx.update(roomEvents).set({ sourceMessageIds: [fixture.messageId] })
-          .where(eq(roomEvents.id, broken.id));
-      });
+      await setDamage(true);
       const [repairMessage] = await db.insert(sessionMessages).values({
         sessionId: fixture.sessionId, role: "assistant", content: "Resolve the recovered observation.",
         fingerprint: `fp:v1:assistant:${randomUUID()}`, createdAt: SECOND_EXTRACTION_TIME,

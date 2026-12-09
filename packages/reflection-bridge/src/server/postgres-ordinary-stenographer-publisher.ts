@@ -1181,12 +1181,15 @@ export class PostgresOrdinaryStenographerRecordPublisher {
          SELECT COUNT(*)::integer AS event_count,
                 COALESCE(SUM(char_length(
                   CASE
+                    WHEN isolation.event_id IS NOT NULL THEN NULL
                     WHEN event.projection_kind = 'legacy' THEN event.statement
                     ELSE convert_from(payload.plaintext_payload_bytes, 'UTF8')::jsonb->>'statement'
                   END
                 )), 0)::integer AS statement_chars
            FROM room_events event
            CROSS JOIN latest_rollup rollup
+           LEFT JOIN room_journal_event_isolations isolation
+             ON isolation.room_id = event.room_id AND isolation.event_id = event.id
            LEFT JOIN reflection_record_payload_representation_heads head
              ON head.record_id = event.record_id
             AND head.representation = 'ordinary'
