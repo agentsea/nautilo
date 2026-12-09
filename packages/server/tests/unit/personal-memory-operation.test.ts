@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
+  assertSavedOrganizerExposure,
+  personalMemoryOperationInputCommitment,
   memoryOperationBatchCompatibilityKey,
   withReflectionFundingEvidence,
   openMemoryOperation,
@@ -427,4 +429,40 @@ test.each(["shared", "mixed"] as const)("narrowed Reflection requires complete e
   disabledLast = false;
   await dispatch(accepted);
   expect(dispatches).toBe(1);
+});
+
+
+test("a saved narrowed answer rechecks nested owners and its original inputs without model admission", async () => {
+  const f = fixture();
+  const root = rootRecord("record:inner");
+  const inner: DurableRecordEnvelope = {
+    ...historicalOrganizerRecord(), recordRef: "record:inner", processingGeneration: 1, lifecycle: "current",
+  };
+  const dependencies = [{kind: "record" as const, recordRef: root.recordRef,
+    observedProcessingGeneration: 1, terminalAuthorityLeafHandles: ["private"]}];
+  let disabled = true;
+  let sourceChecks = 0;
+  const input = {
+    ...f.options, dependencies, operationKey: "reflection:record:root:1",
+    ports: {...f.options.ports,
+      readRecord: async (d: {recordRef: string}) => d.recordRef === root.recordRef ? root : inner,
+      readSource: async () => {
+        sourceChecks++;
+        if (disabled) throw new DurableSleepSourceOwnerDisabledError();
+        return {status: "current" as const, kind: "human" as const, authorHumanId: "human",
+          audienceHumanIds: ["human"], includesPublicBoundary: false};
+      },
+    },
+  };
+  const binding = {kind: "service" as const, version: 1 as const, role: "memoryReflection" as const,
+    modelId: "retained", inputCommitment: personalMemoryOperationInputCommitment({...input, role: "memoryReflection"})};
+  const verify = () => withReflectionFundingEvidence(() => assertSavedOrganizerExposure({...input, binding}));
+  expect(await verify().catch((error: unknown) => error)).toBeInstanceOf(DurableSleepSourceOwnerDisabledError);
+  disabled = false;
+  await verify();
+  expect(sourceChecks).toBe(2);
+  expect(await withReflectionFundingEvidence(() => assertSavedOrganizerExposure({...input, binding, dependencies: []}))
+    .catch((error: unknown) => error)).toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+  expect(sourceChecks).toBe(2);
+  expect(f.counters()).toEqual({selections: 0, opens: 0});
 });

@@ -2526,7 +2526,7 @@ export class PostgresSemanticWorkStore
   }
 
   /** A successful model call may outlive the lease that produced its proposal. */
-  async readOrganizerProposalCheckpoint(claim: DurableSleepClaim): Promise<Readonly<{
+  async readOrganizerProposalCheckpoint(claim: DurableSleepClaim, lockForPublication = false): Promise<Readonly<{
     sealed: Uint8Array;
     binding: MemoryOperationBinding;
   }> | null> {
@@ -2534,13 +2534,14 @@ export class PostgresSemanticWorkStore
       throw new DurableSleepOrganizationUnavailableError();
     }
     const work = reflectionRecordSemanticWork;
+    const query = recordProductTypedDb.select({
+      organizer_proposal_checkpoint: work.organizerProposalCheckpoint,
+      accepted_model_binding: work.acceptedModelBinding,
+    }).from(work)
+      .innerJoin(reflectionRecords, eq(reflectionRecords.recordId, work.recordId))
+      .where(this.#currentClaimPredicate(claim));
     const [row] = await executeTypedRecordProductQuery(this.options.handle,
-      recordProductTypedDb.select({
-        organizer_proposal_checkpoint: work.organizerProposalCheckpoint,
-        accepted_model_binding: work.acceptedModelBinding,
-      }).from(work)
-        .innerJoin(reflectionRecords, eq(reflectionRecords.recordId, work.recordId))
-        .where(this.#currentClaimPredicate(claim)));
+      lockForPublication ? query.for("update", {of: work}) : query);
     if (row === undefined) throw new DurableSleepOrganizationUnavailableError();
     if (row.organizer_proposal_checkpoint === null) return null;
     return {

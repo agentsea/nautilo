@@ -139,6 +139,23 @@ export async function memoryOperationBatchCompatibilityKey(input: Readonly<{
   ])).digest("base64url")}`;
 }
 
+/** Reauthorize a saved singleton answer without selecting a model or opening a funding session. */
+export async function assertSavedOrganizerExposure(input: Pick<OpenMemoryOperationInput,
+  "commitmentKey" | "operationKey" | "budget" | "ports" | keyof HistoricalMemoryEvidenceReaders
+> & Readonly<{
+  binding: MemoryOperationBinding;
+  dependencies: readonly DurableModelExposureDependency[];
+}>): Promise<void> {
+  if (input.binding.role !== "memoryReflection" || input.binding.inputCommitment !==
+    personalMemoryOperationInputCommitment({...input, role: "memoryReflection"})) {
+    throw new MemoryOperationInputCommitmentChangedError();
+  }
+  const current = await classifyPersonalMemoryEvidence({...input, requireCompleteEvidence: true});
+  if (input.binding.kind === "human") {
+    assertSamePersonalMemoryEvidence({kind: "human", humanUserId: input.binding.humanUserId}, current);
+  }
+}
+
 /** Personal eligibility is proved from actual inputs, never a Room owner. */
 export async function openMemoryOperation(input: OpenMemoryOperationInput): Promise<AdmittedMemoryOperation> {
   if (input.commitmentKey.byteLength < 32) throw new TypeError("Memory commitment key is unavailable");

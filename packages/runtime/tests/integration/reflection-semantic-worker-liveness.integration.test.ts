@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHmac, randomUUID } from "node:crypto";
-import type { DirectDatabase } from "@nautilo/db";
+import { createPostgresJsCanonicalBridgeExecutor, type DirectDatabase } from "@nautilo/db";
 import {
   DurableSleepOrganizationUnavailableError,
   DurableSleepSourceOwnerDisabledError,
@@ -25,6 +25,7 @@ import {
 
 import { createReflectionOrganizationAttemptOpener } from "../../src/reflection/organization-attempt";
 import { createProductionReflectionMemoryRuntime } from "../../src/reflection/production-reflection-memory";
+import { withSavedOrganizerPublication } from "../../src/reflection/saved-organizer-publication";
 import { ReflectionSemanticWorker } from "../../src/reflection/semantic-sleep-worker";
 import { createRecordProductPostgresConnection } from "../../src/stenographer/native-record-publication";
 import {
@@ -1894,6 +1895,96 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       expect(lines.join("\n")).toMatch(/Index Cond:.*expires_at\s*<=/);
     });
   });
+  test("a restarted narrowed answer keeps its saved inputs, rechecks the owner at publication, and fences takeover", async () => {
+    if (!connectionString) throw new Error("missing integration database URL");
+    process.env["DB_DIRECT_CONNECTION"] = connectionString;
+    const rollback = new Error("rollback narrowed checkpoint fixture");
+    const outer = getDirectDb();
+    const outcome: unknown = await outer.transaction(async tx => {
+      const executor = createPostgresJsCanonicalBridgeExecutor(tx);
+      const handle = await verifyRecordProductPostgresHandle({query: executor.query, transaction: use => use(executor)});
+      // Route the checkpoint reader and the publication savepoint to this fixture's connection.
+      const db = new Proxy(outer, {get(target, property, receiver) {
+        if (property === "$client") return {unsafe: executor.query};
+        if (property === "transaction") return tx.transaction.bind(tx);
+        const value: unknown = Reflect.get(target, property, receiver);
+        return value;
+      }});
+      const key = new Uint8Array(32).fill(16);
+      const commitments = createHmacRecordSemanticCommitmentPort(key);
+      const store = new PostgresSemanticWorkStore({handle, commitments});
+      const id = "saved-narrowed:" + randomUUID();
+      const effect = id + ":published";
+      const claim: DurableSleepClaim = {logicalObjectRef: id, recordRef: id, generation: 1,
+        stage: "organization", changeReason: "created", leaseToken: randomUUID()};
+      const receipt = {generation: 1, omitted: store.narrowedOrganizerQuestions.commit(claim, "omitted", "optional"),
+        question: store.narrowedOrganizerQuestions.commit(claim, "question", "question")};
+      const binding = {version: 1 as const, kind: "service" as const, role: "memoryReflection" as const,
+        modelId: "unused", inputCommitment: "hmac-sha256:" + "D".repeat(43)};
+      const checkpoint: DurableOrganizerProposalCheckpoint = {proposal: {operation: "no_change"},
+        applicationPlanToken: "saved-plan", modelExposureDependencies: [{kind: "record", recordRef: id,
+          observedProcessingGeneration: 1, terminalAuthorityLeafHandles: ["leaf"]}]};
+      const seal = createHmacAuthorityProjectionCheckpointPort(createHmac("sha256", key)
+        .update("nautilo-reflection-organizer-proposal-v1").digest());
+      const sealed = seal.sealCheckpoint(JSON.stringify([["organizer-proposal/v1", id, 1, "created",
+        binding.modelId, binding.inputCommitment], checkpoint]));
+      const insertRecord = `INSERT INTO reflection_records (record_id,lifecycle,structural_height,
+        producer_policy_version,processing_generation,payload_version,disposition) VALUES ($1,'current',0,'fixture',1,1,'available')`;
+      await handle.query(insertRecord, [id]);
+      await handle.query(`INSERT INTO reflection_record_semantic_work (record_id,generation,change_reason,stage,
+        state,claim_generation,attempt_count,lease_token,lease_expires_at,due_since,started_at)
+        VALUES ($1,1,'created','organization','claimed',1,1,$2,now()+interval '10 minutes',now(),now())`, [id, claim.leaseToken]);
+      store.narrowedOrganizerQuestions.prepare(claim, receipt);
+      await store.bindAcceptedModelOperation([claim], async () => binding);
+      await store.saveOrganizerProposalCheckpoints([{claim, binding, sealed}]);
+
+      let disabled = true;
+      let modelCalls = 0;
+      let owner: NonNullable<DurableSleepSemanticPort["organizerCheckpoints"]> | undefined;
+      await createProductionReflectionMemoryRuntime({
+        db, selection: {selectedRepresentation: "ordinary", migrationGeneration: 1}, commitmentKey: key,
+        maintenanceGate: {isAcceptingWork: async () => false},
+        resolveModelId: () => { modelCalls++; throw new Error("unexpected model selection"); },
+        assertSavedOrganizerEvidence: async request => {
+          expect(request.dependencies).toEqual(checkpoint.modelExposureDependencies!);
+          expect(request.binding).toEqual(binding);
+          if (disabled) throw new DurableSleepSourceOwnerDisabledError();
+        },
+        bindSemanticDataOperations({ordinary, work}) { owner = ordinary.organizerCheckpoints; return {semantic: ordinary, work}; },
+      });
+      if (!owner) throw new Error("missing production checkpoint owner");
+      const resumed = {...claim, narrowedOrganizerQuestion: receipt};
+      expect(await owner.read(resumed).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepSourceOwnerDisabledError);
+      disabled = false;
+      expect(await owner.read(resumed)).toEqual(checkpoint);
+      const publish = (current: DurableSleepClaim, bytes = sealed) => withSavedOrganizerPublication({
+        db, claim: current, sealed: bytes, commitments,
+        assertEvidence: async (_tx, savedBinding) => {
+          expect(savedBinding).toEqual(binding);
+          if (disabled) throw new DurableSleepSourceOwnerDisabledError();
+        },
+        publish: async (held, assertCurrent) => { await assertCurrent(); await held.query(insertRecord, [effect]); },
+      });
+      disabled = true;
+      expect(await publish(resumed).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepSourceOwnerDisabledError);
+      disabled = false;
+      expect(await publish(resumed, Uint8Array.of(1)).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+      const next = {...resumed, leaseToken: randomUUID()};
+      await handle.transaction(async tx => {
+        await tx.query("SELECT set_config('nautilo.reflection_narrowed_questions','v1',true)");
+        await tx.query("UPDATE reflection_record_semantic_work SET lease_token=$2 WHERE record_id=$1", [id, next.leaseToken]);
+      }, {isolationLevel: "read committed"});
+      expect(await publish(resumed).catch((e: unknown) => e)).toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+      expect(await handle.query("SELECT record_id FROM reflection_records WHERE record_id=$1", [effect])).toHaveLength(0);
+      expect(await owner.read(next)).toEqual(checkpoint);
+      await publish(next);
+      expect(await handle.query("SELECT record_id FROM reflection_records WHERE record_id=$1", [effect])).toHaveLength(1);
+      expect(modelCalls).toBe(0);
+      throw rollback;
+    }).catch((error: unknown) => error);
+    expect(outcome).toBe(rollback);
+  });
+
   test("a narrowed question survives restart and an older worker without crossing generations", async () => {
     if (connectionString === undefined) throw new Error("missing integration database URL");
     process.env["DB_DIRECT_CONNECTION"] = connectionString;
