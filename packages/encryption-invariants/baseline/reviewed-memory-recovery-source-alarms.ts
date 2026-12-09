@@ -3,6 +3,27 @@ import type { SourceAlarmReview } from "../src/node/source-alarm-review";
 export const REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS:
   readonly SourceAlarmReview[] = [
   {
+    locator: "packages/db/scripts/finalize-journal-isolation-access.ts#filesystem_write:ff2763bae2791e66:1",
+    owner: "packages/db",
+    closure: "reviewed_exclusion",
+    exclusionId: "exclusion.memory-recovery.journal-isolation-migration",
+    reason: "The offline finalizer writes a fixed SQL grant and RLS policy change to the matching generated migration file. It receives no database rows, user input or runtime secrets.",
+  },
+  {
+    locator: "packages/db/scripts/finalize-narrowed-organizer-question.ts#filesystem_write:81e26de15ec35440:1",
+    owner: "packages/db",
+    closure: "reviewed_exclusion",
+    exclusionId: "exclusion.memory-recovery.narrowed-organizer-question-migration",
+    reason: "The offline finalizer appends a fixed SQL trigger to the exact generated column migration. It reads no stored questions, commitments, generation data or runtime secrets.",
+  },
+  {
+    locator: "packages/runtime/src/stenographer/repository.ts#log_emitter:dd9ce09822966263:1",
+    owner: "packages/runtime",
+    closure: "reviewed_exclusion",
+    exclusionId: "exclusion.memory-recovery.journal-isolation-warning",
+    reason: "The extraction diagnostic logs the Room UUID and count of unavailable events. It receives no event identifiers, event content, account information or provider data.",
+  },
+  {
     locator: "packages/server/src/app.ts#log_emitter:792992874340ea2f:1",
     owner: "packages/server",
     closure: "reviewed_exclusion",
