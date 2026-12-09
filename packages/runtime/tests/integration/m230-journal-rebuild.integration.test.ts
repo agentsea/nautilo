@@ -918,7 +918,7 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
     }
   });
 
-  test.each(["source binding", "malformed bytes"] as const)("isolates a broken Journal event (%s) from prompts and publications while fencing dependent operations", async damage => {
+  test.each(["source binding", "null source", "nested source", "malformed bytes"] as const)("isolates a broken Journal event (%s) from prompts and publications while fencing dependent operations", async damage => {
     const fixture = await makeFixture("isolated-event");
     try {
       await initializeFixtureJournal(fixture);
@@ -946,9 +946,13 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
           eq(reflectionRecordPayloadRepresentations.representationGeneration, 1)));
       if (!original?.bytes) throw new Error("missing original Journal body");
       const setDamage = (repair: boolean) => db.transaction(async tx => {
-        if (damage === "source binding") {
+        if (damage !== "malformed bytes") {
           await tx.execute(sql`select set_config('nautilo.stenographer_writer_version','2',true)`);
-          await tx.update(roomEvents).set({ sourceMessageIds: [repair ? fixture.messageId : msg.id] })
+          const sourceMessageIds = repair ? [fixture.messageId]
+            : damage === "null source" ? sql`array[null]::integer[]`
+            : damage === "nested source" ? sql`array[[${fixture.messageId}::integer]]`
+            : [msg.id];
+          await tx.update(roomEvents).set({ sourceMessageIds })
             .where(eq(roomEvents.id, broken.id));
         } else {
           const generation = repair ? 3 : 2;

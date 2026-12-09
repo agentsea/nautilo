@@ -1,11 +1,14 @@
 import { countCodePoints, type RoomEventKind } from "@nautilo/reflection";
 import {
+  alias,
   and,
   asc,
   eq,
+  exists,
   gt,
   inArray,
   lte,
+  or,
   reflectionRecordPayloadRepresentationHeads,
   reflectionRecordPayloadRepresentations,
   reflectionRecords,
@@ -93,7 +96,7 @@ function integerArrayValue(
   return (raw as unknown[]).map((value) => {
     const normalized = typeof value === "bigint" ? Number(value) : value;
     if (typeof normalized !== "number" || !Number.isSafeInteger(normalized)) {
-      throw new TypeError("Invalid Journal event source");
+      throw new InvalidStenographerRecordBindingError("Invalid Journal event source");
     }
     return normalized;
   });
@@ -165,6 +168,26 @@ export async function readOrdinaryCompactionStatementSizes(
   return sizes;
 }
 
+/** A legacy edge needs a single possible successor. Count only claims that agree
+ * with the predecessor's Room, order, and terminal status. A native predecessor's
+ * immutable successor takes precedence over any competing legacy projection. */
+function disputedLegacyPredecessors(db: Pick<DirectDatabase, "select">, roomId: string, through: number) {
+  const child = alias(roomEvents, "legacy_child");
+  const parent = alias(roomEvents, "legacy_parent");
+  return db.select({ id: parent.id }).from(child)
+    .innerJoin(parent, and(
+      eq(parent.id, sql`coalesce(${child.supersedesEventId}, ${child.resolvesEventId})`),
+      eq(parent.roomId, child.roomId),
+      gt(child.sequence, parent.sequence),
+      or(and(eq(parent.status, "superseded"), sql`${child.supersedesEventId} is not null`),
+        and(eq(parent.status, "resolved"), sql`${child.resolvesEventId} is not null`)),
+    ))
+    .where(and(eq(child.roomId, roomId), eq(child.projectionKind, "legacy"), lte(child.sequence, through)))
+    .groupBy(parent.id, parent.recordId)
+    .having(or(sql`count(*) > 1`, exists(db.select({ id: reflectionRecordSuccessors.successorRecordId })
+      .from(reflectionRecordSuccessors).where(eq(reflectionRecordSuccessors.predecessorRecordId, parent.recordId)))));
+}
+
 function journalRowsQuery(
   db: Pick<DirectDatabase, "select">,
   input: OrdinaryStenographerJournalRead,
@@ -199,6 +222,11 @@ function journalRowsQuery(
       status: roomEvents.status,
       supersedes_event_id: roomEvents.supersedesEventId,
       resolves_event_id: roomEvents.resolvesEventId,
+      disputed_legacy_predecessor: page
+        ? sql<boolean>`${roomEvents.projectionKind} = 'legacy' and
+            coalesce(${roomEvents.supersedesEventId}, ${roomEvents.resolvesEventId}) in
+            (${disputedLegacyPredecessors(db, input.roomId, page.through)})`.as("disputed_legacy_predecessor")
+        : sql<boolean>`false`.as("disputed_legacy_predecessor"),
       predecessor_record_id: reflectionRecordSuccessors.predecessorRecordId,
       relation: reflectionRecordSuccessors.relation,
       source_message_ids: roomEvents.sourceMessageIds,
@@ -390,7 +418,8 @@ async function openExtractionHistory(
           || nullableString(row, "relation") !== relation);
       // The Journal writer closes the target in the same transaction as its successor.
       const expectedStatus = event.supersedesEventId !== null ? "superseded" : "resolved";
-      if (edgeMismatch || (predecessor !== null && openedStatuses.get(predecessor) !== expectedStatus)) {
+      if (edgeMismatch || row["disputed_legacy_predecessor"] === true
+        || (predecessor !== null && openedStatuses.get(predecessor) !== expectedStatus)) {
         unavailableReasons.set(id, "unverified_predecessor");
         unavailableIds.add(id);
         continue;

@@ -41,6 +41,8 @@ import type {
 } from "@nautilo/reflection/durable";
 import {
   encodeDurableRecordEnvelope,
+  readOrdinaryStenographerExtractionHistory,
+  readOrdinaryStenographerPromptHistory,
   type PersonalMemoryEvidence,
 } from "@nautilo/reflection-bridge/server";
 import {
@@ -55,6 +57,7 @@ import {
   compactionModelExposureDependencies,
   createOrdinaryStenographerIntentAdapter,
   createNativeStenographerExtractionPublisher,
+  createRecordProductPostgresConnection,
   extractionModelExposureDependencies,
   failCompaction,
   failExtraction,
@@ -838,6 +841,50 @@ async function authorizeCompactionRecovery(
 }
 
 describe("manual Journal recovery on PostgreSQL", () => {
+  test("isolates competing legacy successors even when only one disputed branch is selected", async () => {
+    const f = await fixture("legacy-successor-fork");
+    const [batch] = await db.insert(roomJournalBatches).values({
+      roomId: f.roomId, lane: "historical", fromMessageIdExclusive: 0, throughMessageIdInclusive: f.messageId,
+      extractorVersion: TEST_EXTRACTOR_VERSION, observationPublicationVersion: 2, status: "completed", completedAt: BASE,
+    }).returning({ id: roomJournalBatches.id });
+    await addNativeCompactionEvents(f, batch!.id, 1, 8);
+    const [root, first, second, descendant, independent, nativeParent, nativeChild, challenger] =
+      f.recordIds as [string, string, string, string, string, string, string, string];
+    await db.transaction(async tx => {
+      await tx.execute(sql`select set_config('nautilo.stenographer_writer_version','2',true)`);
+      // Reconstruct historical legacy projections in this fixture even on a database
+      // where a previous test has already activated the forward-only writer fence.
+      await tx.update(roomEvents).set({
+        projectionKind: "legacy", recordId: null, nativeAttachedAt: null, statement: "Legacy observation",
+      }).where(inArray(roomEvents.id, [root, first, second, descendant, challenger]));
+      await tx.update(roomEvents).set({ status: "superseded" }).where(eq(roomEvents.id, root));
+      await tx.update(roomEvents).set({ supersedesEventId: root }).where(inArray(roomEvents.id, [first, second]));
+      await tx.update(roomEvents).set({ status: "resolved" }).where(eq(roomEvents.id, first));
+      await tx.update(roomEvents).set({ resolvesEventId: first }).where(eq(roomEvents.id, descendant));
+      await tx.update(roomEvents).set({ status: "resolved" }).where(eq(roomEvents.id, nativeParent));
+      await tx.update(roomEvents).set({ resolvesEventId: nativeParent }).where(inArray(roomEvents.id, [nativeChild, challenger]));
+      await tx.update(reflectionRecords).set({ lifecycle: "resolved", processingGeneration: 2 })
+        .where(eq(reflectionRecords.recordId, nativeParent));
+      await tx.insert(reflectionRecordSuccessors).values({
+        predecessorRecordId: nativeParent, successorRecordId: nativeChild, relation: "resolves",
+      });
+    });
+    const history = await readOrdinaryStenographerExtractionHistory(createRecordProductPostgresConnection(db), {
+      roomId: f.roomId,
+    });
+    expect(history.events.map(event => event.id)).toEqual([independent, nativeChild]);
+    expect([...history.unavailableReasons]).toEqual([first, second, descendant, challenger].map(
+      id => [id, "unverified_predecessor"],
+    ));
+    for (const id of [descendant, second, challenger]) {
+      const narrowed = await readOrdinaryStenographerPromptHistory(db, f.roomId, 0, [id]);
+      expect(narrowed.events).toHaveLength(0);
+      expect(narrowed.unavailableReasons.get(id)).toBe("unverified_predecessor");
+    }
+    const native = await readOrdinaryStenographerPromptHistory(db, f.roomId, 0, [nativeChild]);
+    expect(native.events.map(event => event.id)).toEqual([nativeChild]);
+  });
+
   test.each(["unchanged", "changed"] as const)(
     "checks %s native Journal statements at publication after model dispatch",
     async scenario => {
