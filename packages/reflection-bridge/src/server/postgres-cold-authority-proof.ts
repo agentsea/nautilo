@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import {
   and, asc, encryptionTransitionPolicy, eq, gt, inArray, ne, or, reflectionRecordColdProofCells as table,
+  reflectionRecordAuthorityBlocks as blocks, reflectionRecordPayloadRepresentationHeads as heads,
   reflectionRecordSemanticWork as work, reflectionRecordAuthorityProjections as projections, reflectionRecords, REFLECTION_RECORD_BYTE_LIMITS, sql,
 } from "@nautilo/db";
 import { selectLiveEncryptionRepresentationPolicy } from "@nautilo/lattice-bridge";
@@ -96,7 +97,21 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
       eq(work.state, "claimed"), eq(work.leaseToken, claim.leaseToken), gt(work.leaseExpiresAt, sql`clock_timestamp()`));
     try {
       return await handle.transaction(async tx => {
-        const query = db.select({ id: work.recordId, grant: sql<string>`encode(sha256(convert_to(jsonb_build_array(
+        // Ordinary self proofs only follow an existing, committed exact owner. An
+        // empty ownership index short-circuits the per-record probes on small servers.
+        const selfGeneration = delegated ? sql<null>`null::integer` : sql<number | null>`CASE WHEN EXISTS (
+          SELECT 1 FROM ${table} WHERE ${table.proofTargetKey} IS NOT NULL
+        ) THEN (
+          SELECT ${reflectionRecords.processingGeneration} FROM ${reflectionRecords}
+          WHERE ${reflectionRecords.recordId} = ${claim.recordRef} AND ${reflectionRecords.lifecycle} = 'current'
+            AND ${reflectionRecords.disposition} = 'available'
+            AND NOT EXISTS (SELECT 1 FROM ${blocks} WHERE ${blocks.recordId} = ${claim.recordRef})
+            AND NOT EXISTS (SELECT 1 FROM ${heads} WHERE ${heads.recordId} = ${claim.recordRef} AND ${heads.representation} = 'protected')
+            AND NOT EXISTS (
+              SELECT 1 FROM ${projections} WHERE ${projections.recordId} = ${claim.recordRef} AND ${projections.current}
+            )
+        ) END`;
+        const query = db.select({ id: work.recordId, self_generation: selfGeneration.as("self_generation"), grant: sql<string>`encode(sha256(convert_to(jsonb_build_array(
           ${work.acceptedModelBinding},${work.acceptedModelBindingGeneration},
           ${work.manualRecoveryId},${work.manualRecoverySourceGeneration},${work.manualRecoveryAuthorizedBy},
           ${work.manualRecoveryAuthorizedAt},${work.manualRecoveryObservedThrough},${work.manualRecoveryServiceModelId},
@@ -114,43 +129,50 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
         const manifest = and(scope, eq(table.kind, "state"), eq(table.cellKey, "manifest"));
         // Coordinate scheduling only. Each parent keeps its own authenticated
         // evidence. Completion still requires fresh admission by the caller.
-        const targetKey = delegated && claim.recordRef !== target.recordRef
-          ? createHmac("sha256", key).update(JSON.stringify([
-            "ordinary-exact-proof-owner-v1", target.recordRef, target.processingGeneration,
-          ])).digest("hex")
-          : null;
-        if (targetKey !== null) {
+        const exactKey = (generation: number) => createHmac("sha256", key).update(JSON.stringify([
+          "ordinary-exact-proof-owner-v1", target.recordRef, generation,
+        ])).digest("hex");
+        const targetKey = delegated && claim.recordRef !== target.recordRef ? exactKey(target.processingGeneration) : null;
+        // The semantic work generation scopes checkpoints, but need not be the
+        // record's processing generation. Self proofs never reserve this key.
+        const waitingKey = targetKey ?? (owner.self_generation == null ? null : exactKey(owner.self_generation));
+        if (waitingKey !== null) {
           const waitForOwner = async () => {
             // A different prerequisite can become the first missing input.
             // Release this parent's old scheduling priority in the same commit.
             await executeTypedRecordProductQuery(tx, db.update(table)
-              .set({ proofTargetKey: null, proofOwnerUntil: null }).where(and(manifest, ne(table.proofTargetKey, targetKey))));
-            await executeTypedRecordProductQuery(tx, db.update(work)
-              .set({waitingProofTarget: targetKey, waitingProofGeneration: claim.generation}).where(live));
+              .set({ proofTargetKey: null, proofOwnerUntil: null }).where(and(manifest, ne(table.proofTargetKey, waitingKey))));
+            const parked = await executeTypedRecordProductQuery(tx, db.update(work)
+              .set({waitingProofTarget: waitingKey, waitingProofGeneration: claim.generation}).where(live).returning({ id: work.recordId }));
+            if (parked.length !== 1) throw new LostClaim();
             return "waiting" as const;
           };
-          const [lock] = await tx.query<{acquired: boolean}>(
-            "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 1)) AS acquired", [targetKey]);
-          // A concurrent first slice may not have committed a manifest yet.
-          // Leave its serializable election free to commit before recording a waiter.
-          if (!lock?.acquired) return "waiting";
+          if (targetKey !== null) {
+            const [lock] = await tx.query<{acquired: boolean}>(
+              "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 1)) AS acquired", [targetKey]);
+            // A concurrent first slice may not have committed a manifest yet.
+            // Leave its serializable election free to commit before recording a waiter.
+            if (!lock?.acquired) return "waiting";
+          }
           const [holder] = await executeTypedRecordProductQuery(tx, db.select({
             rootRecordId: table.rootRecordId, generation: table.generation,
             live: sharedProofOwnerIsLive(sql`clock_timestamp()`).as("live"),
           }).from(table).innerJoin(work, eq(work.recordId, table.rootRecordId))
             .innerJoin(reflectionRecords, eq(reflectionRecords.recordId, work.recordId))
-            .where(eq(table.proofTargetKey, targetKey)));
+            .where(eq(table.proofTargetKey, waitingKey)));
           if (holder && (holder.root_record_id !== claim.recordRef || holder.generation !== claim.generation)) {
             if (holder.live) return waitForOwner();
             // Relinquish scheduling priority only. A successor worker cannot
             // open another parent's cells or publish from its partial proof.
-            await executeTypedRecordProductQuery(tx, db.update(table)
+            if (targetKey !== null) await executeTypedRecordProductQuery(tx, db.update(table)
               .set({ proofTargetKey: null, proofOwnerUntil: null }).where(eq(table.proofTargetKey, targetKey)));
           }
-          const installed = await executeTypedRecordProductQuery(tx, db.select({ id: projections.recordId })
-            .from(projections).where(and(eq(projections.recordId, target.recordRef),
-              eq(projections.current, true), eq(projections.processingState, "current"))));
-          if (installed.length) return "changed";
+          if (targetKey !== null) {
+            const installed = await executeTypedRecordProductQuery(tx, db.select({ id: projections.recordId })
+              .from(projections).where(and(eq(projections.recordId, target.recordRef),
+                eq(projections.current, true), eq(projections.processingState, "current"))));
+            if (installed.length) return "changed";
+          }
         }
         const [prior] = await executeTypedRecordProductQuery(tx, db.select({
           value: table.sealedValue, expires: sql<number>`extract(epoch from ${table.expiresAt}) * 1000`.as("expires"),

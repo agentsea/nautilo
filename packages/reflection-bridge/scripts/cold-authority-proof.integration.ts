@@ -8,6 +8,7 @@ import {
   type RecordRepositoryPort, verifyRecordProductPostgresHandle, type RecordProductPostgresExecutor,
   type RecordProductPostgresRow, type RecordProductPostgresScalar,
 } from "../src/server";
+import { assertSelfProofScheduling } from "./self-proof-scheduling.integration";
 import { assertSharedProofContinuity } from "./shared-proof-continuity.integration";
 import { assertSharedProofScheduling } from "./shared-proof-scheduling.integration";
 
@@ -78,9 +79,9 @@ export async function assertColdAuthorityProof(input: {
     repository: input.repository, historicalRepairRetryAt: () => Date.now() + 1,
     searchProjections: {} as never, commitments: {} as never, embedding: {} as never, eligibility: {} as never, bindings: {} as never,
   });
-  const publish = async (id: string, exposures: string[], direct = exposures.length === 0, predecessor?: string) => {
+  const publish = async (id: string, exposures: string[], direct = exposures.length === 0, predecessor?: string, processingGeneration = 1) => {
     const ref = `integration:cold:${run}:${id}`;
-    const record: DurableRecordEnvelope = { recordRef: ref, lifecycle: "current", structuralHeight: 0, processingGeneration: 1,
+    const record: DurableRecordEnvelope = { recordRef: ref, lifecycle: "current", structuralHeight: 0, processingGeneration,
       semantic: { posture: "derived", statement: `Synthetic cold authority input ${id}`, observedContentFingerprint: `fixture:${ref}`,
         anchors: [], producer: { policyVersion: "integration-cold-proof", producerRef: "integration" }, childRecordRefs: [],
         sourceDependencies: !direct ? [] : [{ sourceKind: "message", logicalSourceRef: `message:${messageId}`, observedRevision: "0",
@@ -92,18 +93,25 @@ export async function assertColdAuthorityProof(input: {
     assert.equal(published.status, "published");
     return ref;
   };
-  const lease = async (ref: string): Promise<DurableSleepClaim> => {
+  const lease = async (ref: string, generation = 1, createdAt = new Date()): Promise<DurableSleepClaim> => {
     const token = randomUUID();
     await handle.query(`INSERT INTO reflection_record_semantic_work(record_id,generation,completed_generation,change_reason,stage,state,
-      claim_generation,attempt_count,lease_token,lease_expires_at) VALUES ($1,1,0,'created','authority_projection','claimed',1,1,$2,now()+interval '10 minutes')`,
-      [ref, token]);
-    return { recordRef: ref, logicalObjectRef: ref, stage: "authority_projection", generation: 1, changeReason: "created", leaseToken: token };
+      claim_generation,attempt_count,lease_token,lease_expires_at,created_at,updated_at,due_since)
+      VALUES ($1,$3,0,'created','authority_projection','claimed',$3,1,$2,now()+interval '10 minutes',$4,$4,$4)`,
+      [ref, token, generation, createdAt]);
+    return { recordRef: ref, logicalObjectRef: ref, stage: "authority_projection", generation, changeReason: "created", leaseToken: token };
   };
   await assertSharedProofScheduling(handle, name => publish(name, []));
   await assertSharedProofContinuity({
     handle, publish, proof: new PostgresColdAuthorityProof({
       handle, selection, commitments, key, sourceFingerprints: { memory: () => assert.fail(), profileSoul: () => assert.fail() },
     }),
+  });
+  await assertSelfProofScheduling({
+    handle, sourceOwnerId, lease,
+    proof: new PostgresColdAuthorityProof({ handle, selection, commitments, key, sourceFingerprints: { memory: () => assert.fail(), profileSoul: () => assert.fail() } }),
+    publish: (id, generation) => publish(id, [], true, undefined, generation),
+    ensureAuthority: claim => readiness().ensureAuthority(claim),
   });
   const authorClaim = await lease(await publish("disabled-message-owner", []));
   await handle.query("UPDATE users SET disabled_at=now() WHERE id=$1", [sourceOwnerId]);
