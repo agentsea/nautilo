@@ -9,6 +9,8 @@ import {
   isEmbeddingRouteRefusal,
   INVOKE_FAILURE_COOLDOWN_MS,
   markModelInvokeFailure,
+  ModelUnavailableError,
+  NoRunnableModelForRoleError,
   modelInvokeCooldownRemainingMs,
   type AuthoredMemorySemanticChange,
   type RecallRecordsPort,
@@ -1176,7 +1178,17 @@ export async function createProductionReflectionMemoryRuntime(
     memories: sources,
     model: {
       readiness: () => {
-        const remaining = modelInvokeCooldownRemainingMs(input.resolveModelId());
+        let modelId: string;
+        try {
+          modelId = input.resolveModelId();
+        } catch (error) {
+          if (!(error instanceof ModelUnavailableError || error instanceof NoRunnableModelForRoleError)) throw error;
+          // A service-model configuration problem can be retried at the next
+          // ordinary poll while independent projection work remains eligible.
+          return Promise.resolve({ status: "cooldown" as const,
+            retryAfterMilliseconds: REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.scanIntervalMilliseconds });
+        }
+        const remaining = modelInvokeCooldownRemainingMs(modelId);
         return Promise.resolve(remaining > 0
           ? { status: "cooldown" as const, retryAfterMilliseconds: remaining }
           : { status: "ready" as const });

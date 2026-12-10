@@ -1956,7 +1956,7 @@ export async function createApp(options?: CreateAppOptions) {
     const cachedModelConfig = getCachedServerModelConfigRow();
     return resolveReflectionModelId({
       serverConfiguredModelId: cachedModelConfig?.reflectionModel,
-      resolvedStenographerModelId: resolveStenographerModel(),
+      resolvedStenographerModelId: resolveStenographerModel,
     });
   };
   const automaticMemoryRecovery = createAutomaticMemoryRecovery({

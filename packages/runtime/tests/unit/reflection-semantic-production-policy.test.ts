@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { rejects } from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import type { DirectDatabase } from "@nautilo/db";
 
@@ -22,7 +23,7 @@ import {
   resolveOrganizerPublicationLegacyLeaf,
   resolveOrganizerPublicationLegacyLeafOutcome,
 } from "../../src/reflection/production-reflection-memory";
-import { MemoryProviderOutcomeUnknownError } from "@nautilo/agent";
+import { MemoryProviderOutcomeUnknownError, ModelUnavailableError, NoRunnableModelForRoleError } from "@nautilo/agent";
 import { DurableSleepProviderOutcomeUnknownError } from "@nautilo/reflection";
 
 interface TestProductClient {
@@ -153,7 +154,7 @@ describe("production Reflection semantic policy", () => {
       "test:configured-haiku",
     )).toBeInstanceOf(DurableSleepModelLaneUnavailableError);
   });
-  test("binds one supplied data-operation pair into the existing worker", async () => {
+  test.each(["authority_projection", "organization"] as const)("binds one supplied data-operation pair and processes a deterministic claim under %s admission", async (maximumStage) => {
     const claim: DurableSleepClaim = {
       logicalObjectRef: "logical:record:bound",
       generation: 1,
@@ -163,6 +164,7 @@ describe("production Reflection semantic policy", () => {
       leaseToken: "lease:record:bound:1",
     };
     let bindCalls = 0;
+    let modelAdmissions = 0;
     let claimCalls = 0;
     let authorityCalls = 0;
     let checkpointCalls = 0;
@@ -177,17 +179,20 @@ describe("production Reflection semantic policy", () => {
       },
       commitmentKey: new Uint8Array(32).fill(7),
       maintenanceGate: { isAcceptingWork: async () => true },
-      resolveStageAdmission: async () => ({
-        maximumStage: "authority_projection",
-      }),
-      resolveModelId: () => "test:no-model",
+      resolveStageAdmission: async () => ({ maximumStage }),
+      resolveModelId: () => { throw new ModelUnavailableError("test:model", "missing-key", "Missing test credential"); },
+      admitMemoryModel: async () => {
+        modelAdmissions += 1;
+        throw new Error("deterministic authority work attempted model admission");
+      },
       bindSemanticDataOperations({ work, ordinary, invokePreparedOrganizerBatch }) {
         bindCalls += 1;
         capturedOrdinary = ordinary;
         capturedPreparedInvoke = invokePreparedOrganizerBatch;
         const boundWork = new Proxy(work, {
           get(target, property, receiver) {
-            if (property === "claimNext") return async () => {
+            if (property === "claimNext") return async (_signal: AbortSignal | undefined, options?: { maximumStage?: string }) => {
+              expect(options?.maximumStage).toBe(maximumStage === "organization" ? "search_projection" : "authority_projection");
               claimCalls += 1;
               return claimCalls === 1
                 ? { status: "claimed" as const, claim }
@@ -232,10 +237,28 @@ describe("production Reflection semantic policy", () => {
       await waitFor(() => checkpointCalls === 1);
       expect(claimCalls).toBe(2);
       expect(authorityCalls).toBe(1);
+      expect(modelAdmissions).toBe(0);
       expect(maintenanceLimits).toEqual([DURABLE_SLEEP_MAX_WORK_ITEMS_PER_RUN]);
     } finally {
       await runtime.worker.stop();
     }
+  });
+
+  test("model readiness rechecks unavailable configuration and propagates unexpected failures", async () => {
+    let problem: Error | undefined = new NoRunnableModelForRoleError("stenographer");
+    let semantic: DurableSleepSemanticPort | undefined;
+    await createProductionReflectionMemoryRuntime({
+      db: productDb(), selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
+      commitmentKey: new Uint8Array(32).fill(8), maintenanceGate: { isAcceptingWork: async () => true },
+      resolveModelId: () => { if (problem) throw problem; return "test:restored-service-model"; },
+      bindSemanticDataOperations({ work, ordinary }) { semantic = ordinary; return { work, semantic: ordinary }; },
+    });
+    const readiness = async () => semantic!.modelLaneReadiness!();
+    expect(await readiness()).toEqual({status: "cooldown", retryAfterMilliseconds: REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.scanIntervalMilliseconds});
+    problem = undefined;
+    expect(await readiness()).toEqual({status: "ready"});
+    problem = new Error("unexpected resolver failure");
+    await rejects(readiness, error => error === problem);
   });
 
   test("keeps the ordinary factory path when no data-operation binder is supplied", async () => {
