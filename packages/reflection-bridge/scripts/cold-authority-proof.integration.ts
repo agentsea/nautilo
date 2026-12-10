@@ -8,6 +8,8 @@ import {
   type RecordRepositoryPort, verifyRecordProductPostgresHandle, type RecordProductPostgresExecutor,
   type RecordProductPostgresRow, type RecordProductPostgresScalar,
 } from "../src/server";
+import { assertSharedProofContinuity } from "./shared-proof-continuity.integration";
+import { assertSharedProofScheduling } from "./shared-proof-scheduling.integration";
 
 export async function assertColdAuthorityProof(input: {
   handle: RecordProductPostgresHandle; repository: RecordRepositoryPort;
@@ -97,6 +99,12 @@ export async function assertColdAuthorityProof(input: {
       [ref, token]);
     return { recordRef: ref, logicalObjectRef: ref, stage: "authority_projection", generation: 1, changeReason: "created", leaseToken: token };
   };
+  await assertSharedProofScheduling(handle, name => publish(name, []));
+  await assertSharedProofContinuity({
+    handle, publish, proof: new PostgresColdAuthorityProof({
+      handle, selection, commitments, key, sourceFingerprints: { memory: () => assert.fail(), profileSoul: () => assert.fail() },
+    }),
+  });
   const authorClaim = await lease(await publish("disabled-message-owner", []));
   await handle.query("UPDATE users SET disabled_at=now() WHERE id=$1", [sourceOwnerId]);
   await assert.rejects(() => readiness().ensureAuthority(authorClaim), DurableSleepSourceOwnerDisabledError);

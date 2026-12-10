@@ -2179,7 +2179,8 @@ export class PostgresSemanticWorkStore
       const rows = await tx.query(
         `WITH candidate AS (
             WITH live_proof_owners AS MATERIALIZED (${liveSharedProofOwnersSql})
-            SELECT work.record_id,
+            SELECT work.record_id, work.generation,
+                  retained.proof_target_key AS retained_target, retained.parked_at,
                   work.projection_refresh_only,
                   work.state = 'quarantined' AS recovered_from_quarantine,
                   work.failure_code = 'authority_unavailable'
@@ -2210,6 +2211,11 @@ export class PostgresSemanticWorkStore
              LEFT JOIN reflection_record_payload_representation_heads AS protected_head
                ON protected_head.record_id = work.record_id
               AND protected_head.representation = 'protected'
+             LEFT JOIN live_proof_owners AS retained
+               -- FOR UPDATE can see a concurrently replaced version of the work row.
+               -- Only reserve from the exact park observed in this statement.
+               ON retained.root_record_id = work.record_id AND retained.work_version = work.xmin
+              AND retained.parked_at IS NOT NULL
              LEFT JOIN live_proof_owners AS leader
                ON work.state = 'checkpointed' AND work.waiting_reason = 'authority'
               AND work.waiting_proof_generation = work.generation
@@ -2261,14 +2267,15 @@ export class PostgresSemanticWorkStore
               AND (leader.root_record_id IS NULL OR work.updated_at <= $1::timestamptz - interval '2 minutes')
             ORDER BY CASE WHEN $9::boolean AND leader.root_record_id IS NOT NULL THEN 1 ELSE 0 END,
                      CASE WHEN $8::boolean THEN (
-                       SELECT ARRAY[
-                         greatest(0, floor(extract(epoch FROM ($1::timestamptz - work.updated_at)) / 30)::bigint),
-                         (
-                         SELECT count(*) FROM reflection_record_semantic_work waiter
+                       -- Accumulate priority for time spent waiting by the
+                       -- owner and its dependents. Servicing the owner resets
+                       -- its age. Independent and ordinary turns are unchanged.
+                       SELECT greatest(0, extract(epoch FROM ($1::timestamptz - work.updated_at))) * (
+                         SELECT 1 + count(*) FROM reflection_record_semantic_work waiter
                          WHERE waiter.waiting_proof_target = proof.proof_target_key
                            AND waiter.waiting_proof_generation = waiter.generation
                            AND waiter.state = 'checkpointed' AND waiter.waiting_reason = 'authority'
-                       )]
+                       )
                        FROM live_proof_owners AS proof
                        WHERE proof.root_record_id = work.record_id
                      ) END DESC NULLS LAST,
@@ -2305,6 +2312,19 @@ export class PostgresSemanticWorkStore
                      work.record_id
             FOR UPDATE OF work SKIP LOCKED
             LIMIT 1
+         ), reserve_dispatch AS (
+           -- The claim and its one scheduling grace commit together. Only the
+           -- retained manifest can be extended; its sealed evidence is untouched.
+           UPDATE reflection_record_cold_proof_cells AS proof
+              SET proof_owner_until = $1::timestamptz
+             FROM candidate
+            WHERE proof.root_record_id = candidate.record_id
+              AND proof.generation = candidate.generation
+              AND proof.kind = 'state' AND proof.cell_key = 'manifest'
+              AND proof.proof_target_key = candidate.retained_target
+              AND proof.expires_at > $1
+              AND candidate.parked_at < proof.proof_owner_until
+              AND proof.proof_owner_until < $1
          )
          UPDATE reflection_record_semantic_work AS work
             SET state = 'claimed',

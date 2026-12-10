@@ -10,22 +10,38 @@ import {
 import { SHARED_PROOF_QUEUE_GRACE_SECONDS } from "./cold-authority-proof";
 import { recordProductTypedDb } from "./product-postgres";
 
+// Progress parks the same generation for immediate retry before its proof deadline.
+// Dispatch consumes this reservation: a later pause at or after the rebased deadline
+// cannot reserve another grace period without an intervening productive proof slice.
+const retainedProductivePark = sql<boolean>`
+  ${record.lifecycle} = 'current' AND ${work.state} IN ('checkpointed','due')
+  AND ${work.waitingReason} = 'authority' AND ${work.waitingProofTarget} IS NULL
+  AND ${work.nextAttemptAt} = ${work.updatedAt} AND ${work.updatedAt} < ${proof.proofOwnerUntil}`;
+
 /** A manifest can reserve scheduling time only for its own runnable generation. */
 export function sharedProofOwnerIsLive(now: SQL): SQL<boolean> {
+  const grace = sql`${sql.raw(String(SHARED_PROOF_QUEUE_GRACE_SECONDS))} * interval '1 second'`;
+  const withinGrace = sql`${proof.proofOwnerUntil} + ${grace} > ${now}`;
   return sql<boolean>`
     ${proof.generation} = ${work.generation} AND ${record.disposition} = 'available'
-    AND ${proof.proofOwnerUntil} + ${sql.raw(String(SHARED_PROOF_QUEUE_GRACE_SECONDS))} * interval '1 second' > ${now}
+    AND ${proof.expiresAt} > ${now}
     AND (
       (${work.state} = 'claimed' AND ${work.claimGeneration} = ${work.generation}
-        AND ${work.leaseExpiresAt} > ${now})
+        AND ${work.leaseExpiresAt} > ${now} AND ${withinGrace})
       OR (${work.state} IN ('checkpointed','due') AND ${work.waitingReason} = 'authority'
-        AND ${work.nextAttemptAt} <= greatest(${now}, ${proof.proofOwnerUntil}))
+        AND ${work.nextAttemptAt} <= greatest(${now}, ${proof.proofOwnerUntil}) AND ${withinGrace})
+      OR (${retainedProductivePark})
     )`;
 }
 
 /** Embed the same eligibility decision in claimNext's parameterized candidate query. */
 export const liveSharedProofOwnersSql = recordProductTypedDb
-  .select({ root_record_id: proof.rootRecordId, proof_target_key: proof.proofTargetKey })
+  .select({
+    root_record_id: proof.rootRecordId,
+    proof_target_key: proof.proofTargetKey,
+    parked_at: sql`CASE WHEN ${retainedProductivePark} THEN ${work.updatedAt} END`.as("parked_at"),
+    work_version: sql`${work}.xmin`.as("work_version"),
+  })
   .from(proof)
   .innerJoin(work, eq(work.recordId, proof.rootRecordId))
   .innerJoin(record, eq(record.recordId, work.recordId))
