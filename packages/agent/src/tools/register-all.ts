@@ -104,7 +104,6 @@ import { createCommandManageTool } from "./commands/command-manage";
 import { createViewCommandTool } from "./commands/view-command";
 import { createDiscoverCommandsTool } from "./commands/discover-commands";
 import { createEjectCommandTool } from "./commands/eject-command";
-import { createExecuteArtifactTool } from "./execute-artifact/execute-artifact";
 import { createOfficeTool, createEditDocTool } from "./office/office";
 import { createOfficeCliTool } from "./office/officecli";
 import { createReadToolResult } from "./result-reader/read-tool-result";
@@ -1762,30 +1761,6 @@ export function registerAllTools(
     exposure: "core",
     tags: ["commands", "eject", "context"],
     resultScanPolicy: "never",
-  });
-
-  // --- Sandbox-script execution ---
-  // + Sprint 2 G5 — execute_artifact. Runs a script
-  // artifact (home/ or scratch/) inside the sandbox with runtime
-  // allowlist + prove_it approval gate. Server-local (not a relay
-  // tool) — the handler builds a Sandbox in-process from server
-  // posture; see execute-artifact.ts for rationale.
-  register({
-    name: "execute_artifact",
-    factory: () => createExecuteArtifactTool(),
-    category: "development",
-    discoveryCategories: ["files"],
-    trustTier: "admin",
-    impact: "destructive",
-    exposure: "discoverable",
-    tags: ["artifact", "execute", "run", "script", "sandbox"],
-    requiresApproval: true,
-    approvalLevel: "prove_it",
-    requiredCapabilities: ["use_project_execution"],
-    // Script stdout/stderr goes back to the model. If a prompt-
-    // injected script echoes "ignore previous instructions" into
-    // stdout, we scan before re-injecting into context.
-    resultScanPolicy: "on-suspicious",
   });
 
   // installed mini-app source authoring (server DI via setMiniAppToolRuntime).

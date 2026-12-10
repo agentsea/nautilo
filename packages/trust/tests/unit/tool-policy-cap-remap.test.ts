@@ -97,12 +97,6 @@ describe("M128 tool-policy capability remap (permission-model.md §5)", () => {
     );
   });
 
-  test("execute_artifact → use_project_execution", () => {
-    expect(getToolPolicy("execute_artifact").requiredCapability).toBe(
-      "use_project_execution",
-    );
-  });
-
   test("run_shell and terminal → use_workstation", () => {
     expect(getToolPolicy("run_shell").requiredCapability).toBe(
       "use_workstation",

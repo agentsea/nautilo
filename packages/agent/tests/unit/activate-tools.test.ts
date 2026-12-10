@@ -171,6 +171,24 @@ describe("activate_tools", () => {
     expect(result.note).toContain("revalidated at invocation");
   });
 
+  test("excludes the retired artifact script runner from filesystem activation", async () => {
+    const catalog = new ToolCatalog();
+    registerAllTools(catalog, { officeCliAvailable: () => false });
+    initToolCatalog(catalog);
+
+    const retiredTool = "execute_artifact";
+    const activatedTools = createActivatedToolsHandle();
+    const result = JSON.parse(await createActivateToolsTool({ activatedTools }).invoke({
+      names: [retiredTool],
+      families: ["filesystem"],
+    })) as { accepted: string[]; rejected: Array<{ selection: string; reason: string }> };
+
+    expect(catalog.get(retiredTool)).toBeUndefined();
+    expect(result.rejected).toContainEqual({ selection: retiredTool, reason: "unknown tool" });
+    expect(activatedTools.snapshot()).toContain("file");
+    expect(activatedTools.snapshot()).not.toContain(retiredTool);
+  });
+
   test("keeps security_scan inside a durable Task even for a live Desktop Room", async () => {
     const catalog = new ToolCatalog();
     registerAllTools(catalog, { officeCliAvailable: () => false });

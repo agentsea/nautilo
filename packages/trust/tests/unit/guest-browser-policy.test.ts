@@ -29,7 +29,6 @@ describe("D504 guest embedded-browser policy", () => {
       "update_config",
       "share_memory",
       "transcribe_audio",
-      "execute_artifact",
     ]) {
       expect(guestPolicy[name]).toBe("forbidden");
     }
