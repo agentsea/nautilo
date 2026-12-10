@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import {
-  createHmacRecordSemanticCommitmentPort, PostgresSemanticWorkStore, type RecordProductPostgresHandle,
+  createHmacRecordSemanticCommitmentPort, PostgresSemanticWorkStore, verifyRecordProductPostgresHandle, type RecordProductPostgresHandle,
 } from "../src/server";
 
 /** Exercise claimNext's three turns with two shared inputs and unrelated work. */
@@ -10,19 +10,20 @@ export async function assertSharedProofScheduling(
   publish: (name: string) => Promise<string>,
 ) {
   const now = new Date("1999-01-01T00:00:00Z");
-  const store = new PostgresSemanticWorkStore({
-    handle, clock: () => now, commitments: createHmacRecordSemanticCommitmentPort(randomBytes(32)),
+  const newStore = (connection = handle) => new PostgresSemanticWorkStore({
+    handle: connection, clock: () => now, commitments: createHmacRecordSemanticCommitmentPort(randomBytes(32)),
   });
+  const store = newStore();
   const fixtureRows: string[] = [];
-  const work = async (name: string, ageSeconds: number, target?: string) => {
+  const work = async (name: string, ageSeconds: number, target?: string, reason: "created" | "dependency_lost" = "created") => {
     const id = await publish(name);
     const due = new Date(now.getTime() - ageSeconds * 1_000);
     await handle.query(`INSERT INTO reflection_record_semantic_work
       (record_id, generation, completed_generation, change_reason, stage, state, waiting_reason,
        waiting_proof_target, waiting_proof_generation, due_since, next_attempt_at, updated_at)
-      VALUES ($1, 1, 0, 'created', 'organization', 'checkpointed', 'authority',
+      VALUES ($1, 1, 0, $4, 'organization', 'checkpointed', 'authority',
               $2, CASE WHEN $2::text IS NULL THEN NULL ELSE 1 END, $3, $3, $3)`,
-      [id, target ?? null, due]);
+      [id, target ?? null, due, reason]);
     fixtureRows.push(id);
     return id;
   };
@@ -60,4 +61,116 @@ export async function assertSharedProofScheduling(
   await handle.query("DELETE FROM reflection_record_cold_proof_cells WHERE root_record_id IN ($1, $2)",
     [busy.id, quiet.id]);
   await handle.query("DELETE FROM reflection_record_semantic_work WHERE record_id = ANY($1::text[])", [fixtureRows]);
+  fixtureRows.length = 0;
+
+  // Simulate the indexed authority metadata used by routing. Eligibility and
+  // the winning row's lease transition still run through the real claimNext.
+  const edge = (consumer: string, dependency: string) => handle.query(
+    `INSERT INTO reflection_record_authority_dependencies(record_id, dependency_record_id) VALUES ($1, $2)`,
+    [consumer, dependency],
+  );
+  const sharedInput = (name: string, age: number) => work(name, age, undefined, "dependency_lost");
+  const noProjection = await publish("current-projection-missing");
+  const projected = await publish("current-projection-present");
+  await handle.query(`INSERT INTO reflection_record_authority_projections
+    (record_id,projection_generation,source_change_generation,processing_state,current)
+    VALUES ($1,1,1,'current',true)`, [projected]);
+  const unready = await sharedInput("older-unready-prerequisite", 1_000);
+  const ordinary = await work("unrelated-older-than-ready", 900);
+  const unrelated = await work("another-unrelated", 800);
+  const ready = await sharedInput("ready-shared-prerequisite", 100);
+  const laterReady = await sharedInput("another-ready-prerequisite", 50);
+  const held = await sharedInput("ready-but-held", 500);
+  const leased = await sharedInput("ready-with-live-lease", 550);
+  const leaseToken = randomUUID();
+  await handle.query(`UPDATE reflection_record_semantic_work SET waiting_reason='source_owner_disabled',
+    next_attempt_at=$2::timestamptz+interval '1 day' WHERE record_id=$1`, [held, now]);
+  await handle.query(`UPDATE reflection_record_semantic_work SET state='claimed',claim_generation=generation,
+    waiting_reason=NULL,next_attempt_at=NULL,lease_token=$2,lease_expires_at=$3::timestamptz+interval '1 hour'
+    WHERE record_id=$1`, [leased, leaseToken, now]);
+  await edge(held, projected);
+  await edge(leased, projected);
+  await edge(ready, projected);
+  await edge(laterReady, projected);
+  await edge(unready, noProjection);
+  const proofOwner = await owner("proof-with-demand", 40);
+  for (let i = 0; i < 4; i++) {
+    const consumer = await work(`waiting-for-ready-prerequisites-${i}`, 10, proofOwner.key);
+    await edge(consumer, held);
+    await edge(consumer, leased);
+    await edge(consumer, ready);
+    await edge(consumer, laterReady);
+    await edge(consumer, unready);
+  }
+  assert.equal((await claim()).recordRef, ready, "the causal turn finds the ready shared input before older unready work");
+  assert.equal((await claim()).recordRef, unready, "ordinary FIFO still dispatches older work");
+  assert.equal((await claim()).recordRef, proofOwner.id, "owner demand still receives its own turn");
+  assert.equal((await claim()).recordRef, ordinary, "the other independent turn remains unrelated FIFO");
+  assert.equal((await claim()).recordRef, unrelated);
+  assert.equal((await claim()).recordRef, laterReady);
+  const blocked = await sharedInput("ready-with-record-block", 80);
+  await edge(blocked, projected);
+  await edge(await work("waiting-on-blocked-record", 5), blocked);
+  await handle.query(`INSERT INTO reflection_record_authority_blocks(block_id,record_id,disposition)
+    VALUES ($1,$2,'blocked')`, [randomUUID(), blocked]);
+  const reconciling = await sharedInput("owned-by-reconciliation", 70);
+  await edge(reconciling, projected);
+  await edge(await work("waiting-on-reconciliation", 5), reconciling);
+  await handle.query(`INSERT INTO reflection_record_authority_projections
+    (record_id,projection_generation,source_change_generation,processing_state,current,dirty_since)
+    VALUES ($1,1,1,'reconciling',true,now())`, [reconciling]);
+  const fallback = await sharedInput("oldest-without-a-ready-hint", 90);
+  await edge(fallback, noProjection);
+  assert.equal((await claim()).recordRef, fallback, "without a ready demanded input the independent turn uses queue age");
+  const guards = await handle.query(`SELECT record_id,state,waiting_reason,lease_token FROM reflection_record_semantic_work
+    WHERE record_id=ANY($1::text[])`, [[held, leased, blocked]]);
+  assert.equal(guards.find(row => row["record_id"] === held)?.["waiting_reason"], "source_owner_disabled");
+  assert.equal(guards.find(row => row["record_id"] === leased)?.["lease_token"], leaseToken);
+  assert.equal(guards.find(row => row["record_id"] === blocked)?.["state"], "checkpointed");
+  await handle.query("DELETE FROM reflection_record_cold_proof_cells WHERE root_record_id=$1", [proofOwner.id]);
+  await handle.query("DELETE FROM reflection_record_semantic_work WHERE record_id = ANY($1::text[])", [fixtureRows]);
+  fixtureRows.length = 0;
+
+  // Publication-sized hubs can be much larger on a different server. Passing
+  // either edge budget skips the hint, even if every inspected input is healthy.
+  const bounded = await sharedInput("both-directions-at-limit", 75);
+  const tooManyInputs = await sharedInput("outbound-overflow", 90);
+  const tooManyConsumers = await sharedInput("inbound-overflow", 85);
+  const queuedFirst = await work("oldest-other-work", 100);
+  const demand = await work("live-demand-for-boundary", 10);
+  const rollback = new Error("finished disposable boundary fixture");
+  await assert.rejects(handle.transaction(async tx => {
+    const connection = await verifyRecordProductPostgresHandle({ query: tx.query.bind(tx), transaction: callback => callback(tx) });
+    const inputs = Array.from({ length: 513 }, () => `integration:hint:${randomUUID()}`);
+    const consumers = Array.from({ length: 512 }, () => `integration:hint:${randomUUID()}`);
+    const vertices = [...inputs, ...consumers];
+    await tx.query(`INSERT INTO reflection_records
+      (record_id,lifecycle,structural_height,producer_policy_version,processing_generation)
+      SELECT id,'current',0,'integration',1 FROM unnest($1::text[]) AS refs(id)`, [vertices]);
+    await tx.query(`INSERT INTO reflection_record_authority_projections
+      (record_id,projection_generation,source_change_generation,processing_state,current)
+      SELECT id,1,1,'current',true FROM unnest($1::text[]) AS refs(id)`, [inputs]);
+    const exposeInputs = (id: string, refs: string[]) => tx.query(
+      `INSERT INTO reflection_record_authority_dependencies(record_id,dependency_record_id)
+       SELECT $1,ref FROM unnest($2::text[]) AS deps(ref)`, [id, refs],
+    );
+    const exposeToConsumers = (id: string, refs: string[]) => tx.query(
+      `INSERT INTO reflection_record_authority_dependencies(record_id,dependency_record_id)
+       SELECT ref,$1 FROM unnest($2::text[]) AS deps(ref)`, [id, refs],
+    );
+    await exposeInputs(bounded, inputs.slice(0, 512));
+    await exposeInputs(tooManyInputs, inputs);
+    await exposeInputs(tooManyConsumers, [projected]);
+    await exposeToConsumers(bounded, [demand, ...consumers.slice(0, 511)]);
+    await exposeToConsumers(tooManyConsumers, [demand, ...consumers]);
+    await exposeInputs(demand, [tooManyInputs]);
+    const atLimit = await newStore(connection).claimNext();
+    assert.equal(atLimit.status, "claimed");
+    assert.equal(atLimit.claim.recordRef, bounded, "exact edge limit earns the hint before older oversized jobs");
+    const overLimit = await newStore(connection).claimNext();
+    assert.equal(overLimit.status, "claimed");
+    assert.equal(overLimit.claim.recordRef, queuedFirst, "both overflow cases fall back to ordinary scheduling");
+    throw rollback;
+  }, { isolationLevel: "read committed" }), error => error === rollback);
+  await handle.query("DELETE FROM reflection_record_semantic_work WHERE record_id=ANY($1::text[])", [fixtureRows]);
 }
