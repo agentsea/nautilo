@@ -11,7 +11,7 @@ export async function assertSelfProofScheduling(input: {
   sourceOwnerId: string;
   proof: PostgresColdAuthorityProof;
   publish: (id: string, processingGeneration: number) => Promise<string>;
-  lease: (id: string, workGeneration?: number, createdAt?: Date) => Promise<DurableSleepClaim>;
+  lease: (id: string, workGeneration?: number, createdAt?: Date, stage?: DurableSleepClaim["stage"]) => Promise<DurableSleepClaim>;
   ensureAuthority: (claim: DurableSleepClaim) => Promise<{ status: string }>;
 }) {
   const { handle, proof, lease, publish, ensureAuthority } = input;
@@ -109,6 +109,40 @@ export async function assertSelfProofScheduling(input: {
   }), "progress");
   assert.equal(historicalVisited, true, "same-record historical repair must not follow the delegated owner");
 
+  // A missing model may stop organization dispatch for hours while authority
+  // work is still admitted. Simulate a productive immediate park across stages.
+  const stageFixtures: string[] = [];
+  for (const ownerStage of ["authority_projection", "organization"] as const) {
+    queueTime = new Date(Date.now() - 15 * 60_000);
+    const lower = await lease(await publish(`lower-waiter-${ownerStage}`, 1));
+    const retained = await lease(await publish(`parked-owner-${ownerStage}`, 1), 1, queueTime, ownerStage);
+    stageFixtures.push(lower.recordRef, retained.recordRef);
+    assert.equal(await proof.runExactReplacement(retained, { recordRef: lower.recordRef, processingGeneration: 1 }, cells =>
+      advanceColdAuthorityProof(lower.recordRef, cells, { materialize: () => assert.fail() }, 1)), "progress");
+    assert.equal((await store.pause({ claim: retained, waitingReason: "authority" })).status, "accepted");
+    await handle.query(`UPDATE reflection_record_cold_proof_cells SET proof_owner_until=now()-interval '30 seconds'
+      WHERE root_record_id=$1 AND proof_target_key IS NOT NULL`, [retained.recordRef]);
+    assert.equal(await proof.run(lower, shouldWait), "waiting", "ordinary handoff grace protects either stage after the proof deadline");
+    // The owner remains retained: its next attempt and last update coincide
+    // before its old proof deadline, and its signed manifest is still unexpired.
+    await handle.query(`UPDATE reflection_record_cold_proof_cells SET proof_owner_until=now()-interval '10 minutes'
+      WHERE root_record_id=$1 AND proof_target_key IS NOT NULL`, [retained.recordRef]);
+    if (ownerStage === "authority_projection") {
+      assert.equal(await proof.run(lower, shouldWait), "waiting", "a retained same-stage owner is still dispatchable");
+      continue;
+    }
+    await handle.query("UPDATE users SET disabled_at=now() WHERE id=$1", [input.sourceOwnerId]);
+    try {
+      await assert.rejects(() => ensureAuthority(lower), DurableSleepSourceOwnerDisabledError,
+        "after grace lower-stage work must recheck source access despite the parked organization owner");
+    } finally {
+      await handle.query("UPDATE users SET disabled_at=NULL WHERE id=$1", [input.sourceOwnerId]);
+    }
+    let result = await ensureAuthority(lower);
+    for (let retry = 0; result.status === "waiting" && retry < 4; retry++) result = await ensureAuthority(lower);
+    assert.equal(result.status, "ready", "lower-stage work must finish while organization stays parked");
+  }
+
   await handle.query("DELETE FROM reflection_record_cold_proof_cells WHERE root_record_id=ANY($1::text[])",
-    [[self.recordRef, parent.recordRef, other.recordRef, historical.recordRef, nextParent.recordRef]]);
+    [[self.recordRef, parent.recordRef, other.recordRef, historical.recordRef, nextParent.recordRef, ...stageFixtures]]);
 }

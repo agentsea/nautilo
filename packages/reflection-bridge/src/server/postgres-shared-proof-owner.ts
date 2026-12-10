@@ -18,10 +18,13 @@ const retainedProductivePark = sql<boolean>`
   AND ${work.waitingReason} = 'authority' AND ${work.waitingProofTarget} IS NULL
   AND ${work.nextAttemptAt} = ${work.updatedAt} AND ${work.updatedAt} < ${proof.proofOwnerUntil}`;
 
+export function sharedProofOwnerWithinGrace(now: SQL): SQL<boolean> {
+  return sql`${proof.proofOwnerUntil} + ${sql.raw(String(SHARED_PROOF_QUEUE_GRACE_SECONDS))} * interval '1 second' > ${now}`;
+}
+
 /** A manifest can reserve scheduling time only for its own runnable generation. */
 export function sharedProofOwnerIsLive(now: SQL): SQL<boolean> {
-  const grace = sql`${sql.raw(String(SHARED_PROOF_QUEUE_GRACE_SECONDS))} * interval '1 second'`;
-  const withinGrace = sql`${proof.proofOwnerUntil} + ${grace} > ${now}`;
+  const withinGrace = sharedProofOwnerWithinGrace(now);
   return sql<boolean>`
     ${proof.generation} = ${work.generation} AND ${record.disposition} = 'available'
     AND ${proof.expiresAt} > ${now}
@@ -39,6 +42,8 @@ export const liveSharedProofOwnersSql = recordProductTypedDb
   .select({
     root_record_id: proof.rootRecordId,
     proof_target_key: proof.proofTargetKey,
+    owner_stage: sql`${work.stage}`.as("owner_stage"),
+    within_grace: sharedProofOwnerWithinGrace(sql.raw("$1::timestamptz")).as("within_grace"),
     parked_at: sql`CASE WHEN ${retainedProductivePark} THEN ${work.updatedAt} END`.as("parked_at"),
     work_version: sql`${work}.xmin`.as("work_version"),
   })

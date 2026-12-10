@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import {
   and, asc, encryptionTransitionPolicy, eq, gt, inArray, ne, or, reflectionRecordColdProofCells as table,
-  reflectionRecordAuthorityBlocks as blocks, reflectionRecordPayloadRepresentationHeads as heads,
+  reflectionRecordAuthorityBlocks as blocks, reflectionRecordPayloadRepresentationHeads as heads, REFLECTION_RECORD_SEMANTIC_WORK_STAGES,
   reflectionRecordSemanticWork as work, reflectionRecordAuthorityProjections as projections, reflectionRecords, REFLECTION_RECORD_BYTE_LIMITS, sql,
 } from "@nautilo/db";
 import { selectLiveEncryptionRepresentationPolicy } from "@nautilo/lattice-bridge";
@@ -9,7 +9,7 @@ import type { DurableSleepClaim } from "@nautilo/reflection/durable";
 
 import { InvalidColdProofCell, openColdProofCell, sealColdProofCell } from "./cold-proof-cell-codec";
 import type { AuthorityProjectionCommitmentPort } from "./authority-contracts";
-import { sharedProofOwnerIsLive } from "./postgres-shared-proof-owner";
+import { sharedProofOwnerIsLive, sharedProofOwnerWithinGrace } from "./postgres-shared-proof-owner";
 import type { ColdCellKind, ColdProofCells, ColdProofObservation, ColdProofResult, ColdProofStore, ColdSource } from "./cold-authority-proof";
 import type { RecordRepositorySelection } from "./contracts";
 import { installInitialAuthorityClosureWithinTransaction } from "./postgres-authority-store";
@@ -154,12 +154,20 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
             // Leave its serializable election free to commit before recording a waiter.
             if (!lock?.acquired) return "waiting";
           }
+          // A lower-stage self claim proves its own stage is admitted. An
+          // organization owner may be parked while the model is unavailable.
+          // Without the executor's current ceiling, follow higher-stage owners
+          // only through the normal progress grace, even if their scratch lives on.
+          const selfWaitLimit = !delegated && claim.stage !== "organization" ? or(
+            inArray(work.stage, REFLECTION_RECORD_SEMANTIC_WORK_STAGES.slice(0, REFLECTION_RECORD_SEMANTIC_WORK_STAGES.indexOf(claim.stage) + 1)),
+            sharedProofOwnerWithinGrace(sql`clock_timestamp()`),
+          ) : undefined;
           const [holder] = await executeTypedRecordProductQuery(tx, db.select({
             rootRecordId: table.rootRecordId, generation: table.generation,
             live: sharedProofOwnerIsLive(sql`clock_timestamp()`).as("live"),
           }).from(table).innerJoin(work, eq(work.recordId, table.rootRecordId))
             .innerJoin(reflectionRecords, eq(reflectionRecords.recordId, work.recordId))
-            .where(eq(table.proofTargetKey, waitingKey)));
+            .where(and(eq(table.proofTargetKey, waitingKey), selfWaitLimit)));
           if (holder && (holder.root_record_id !== claim.recordRef || holder.generation !== claim.generation)) {
             if (holder.live) return waitForOwner();
             // Relinquish scheduling priority only. A successor worker cannot

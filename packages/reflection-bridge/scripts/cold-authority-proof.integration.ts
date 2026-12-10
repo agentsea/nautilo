@@ -93,13 +93,13 @@ export async function assertColdAuthorityProof(input: {
     assert.equal(published.status, "published");
     return ref;
   };
-  const lease = async (ref: string, generation = 1, createdAt = new Date()): Promise<DurableSleepClaim> => {
+  const lease = async (ref: string, generation = 1, createdAt = new Date(), stage: DurableSleepClaim["stage"] = "authority_projection"): Promise<DurableSleepClaim> => {
     const token = randomUUID();
     await handle.query(`INSERT INTO reflection_record_semantic_work(record_id,generation,completed_generation,change_reason,stage,state,
       claim_generation,attempt_count,lease_token,lease_expires_at,created_at,updated_at,due_since)
-      VALUES ($1,$3,0,'created','authority_projection','claimed',$3,1,$2,now()+interval '10 minutes',$4,$4,$4)`,
-      [ref, token, generation, createdAt]);
-    return { recordRef: ref, logicalObjectRef: ref, stage: "authority_projection", generation, changeReason: "created", leaseToken: token };
+      VALUES ($1,$3,0,'created',$5,'claimed',$3,1,$2,now()+interval '10 minutes',$4,$4,$4)`,
+      [ref, token, generation, createdAt, stage]);
+    return { recordRef: ref, logicalObjectRef: ref, stage, generation, changeReason: "created", leaseToken: token };
   };
   await assertSharedProofScheduling(handle, name => publish(name, []));
   await assertSharedProofContinuity({

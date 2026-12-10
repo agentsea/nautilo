@@ -2220,7 +2220,7 @@ export class PostgresSemanticWorkStore
                   JOIN reflection_records consumer ON consumer.record_id = waiter.record_id
                   WHERE NOT EXISTS (SELECT 1 FROM consumers OFFSET ${PREREQUISITE_HINT_EDGE_LIMIT})
                     AND consumer.lifecycle = 'current' AND consumer.disposition = 'available'
-                    AND waiter.state = 'checkpointed' AND waiter.waiting_reason = 'authority'
+                    AND waiter.state IN ('due','checkpointed') AND waiter.waiting_reason = 'authority'
                     AND waiter.generation > coalesce(waiter.completed_generation, 0)
                     AND (waiter.waiting_proof_generation IS NULL OR waiter.waiting_proof_generation = waiter.generation)
                 )
@@ -2279,10 +2279,15 @@ export class PostgresSemanticWorkStore
                ON retained.root_record_id = work.record_id AND retained.work_version = work.xmin
               AND retained.parked_at IS NOT NULL
              LEFT JOIN live_proof_owners AS leader
-               ON work.state = 'checkpointed' AND work.waiting_reason = 'authority'
+               ON work.state IN ('due','checkpointed') AND work.waiting_reason = 'authority'
               AND work.waiting_proof_generation = work.generation
               AND leader.proof_target_key = work.waiting_proof_target
               AND leader.root_record_id <> work.record_id
+              -- Once ordinary grace expires, a stage excluded by this poll
+              -- cannot keep an admitted follower out of the runnable queue.
+              AND (leader.within_grace OR CASE leader.owner_stage
+                WHEN 'authority_projection' THEN 0 WHEN 'search_projection' THEN 1
+                WHEN 'organization' THEN 2 ELSE 3 END <= $5::integer)
             WHERE record.disposition = 'available'
               AND (
                 ($6::text IS NULL AND CASE work.stage
@@ -2339,7 +2344,7 @@ export class PostgresSemanticWorkStore
                          SELECT 1 + count(*) FROM reflection_record_semantic_work waiter
                          WHERE waiter.waiting_proof_target = proof.proof_target_key
                            AND waiter.waiting_proof_generation = waiter.generation
-                           AND waiter.state = 'checkpointed' AND waiter.waiting_reason = 'authority'
+                           AND waiter.state IN ('due','checkpointed') AND waiter.waiting_reason = 'authority'
                        )
                        FROM live_proof_owners AS proof
                        WHERE proof.root_record_id = work.record_id

@@ -15,15 +15,16 @@ export async function assertSharedProofScheduling(
   });
   const store = newStore();
   const fixtureRows: string[] = [];
-  const work = async (name: string, ageSeconds: number, target?: string, reason: "created" | "dependency_lost" = "created") => {
+  const work = async (name: string, ageSeconds: number, target?: string, reason: "created" | "dependency_lost" = "created",
+    stage: "authority_projection" | "organization" = "organization") => {
     const id = await publish(name);
     const due = new Date(now.getTime() - ageSeconds * 1_000);
     await handle.query(`INSERT INTO reflection_record_semantic_work
       (record_id, generation, completed_generation, change_reason, stage, state, waiting_reason,
        waiting_proof_target, waiting_proof_generation, due_since, next_attempt_at, updated_at)
-      VALUES ($1, 1, 0, $4, 'organization', 'checkpointed', 'authority',
+      VALUES ($1, 1, 0, $4, $5, CASE WHEN $5 = 'authority_projection' THEN 'due' ELSE 'checkpointed' END, 'authority',
               $2, CASE WHEN $2::text IS NULL THEN NULL ELSE 1 END, $3, $3, $3)`,
-      [id, target ?? null, due, reason]);
+      [id, target ?? null, due, reason, stage]);
     fixtureRows.push(id);
     return id;
   };
@@ -44,7 +45,9 @@ export async function assertSharedProofScheduling(
   const busy = await owner("busy-proof", 40);
   const quiet = await owner("quiet-proof", 100);
   const oldestFollower = await work("oldest-follower", 900, busy.key);
-  for (let i = 0; i < 8; i++) await work(`follower-${i}`, 20, busy.key);
+  for (let i = 0; i < 8; i++) {
+    await work(`follower-${i}`, 20, busy.key, "created", "authority_projection");
+  }
   await work("quiet-follower", 15, quiet.key);
   const independent = await work("independent", 800);
   const nextIndependent = await work("next-independent", 700);
@@ -60,6 +63,27 @@ export async function assertSharedProofScheduling(
   assert.equal((await claim()).recordRef, quiet.id, "the older small group must also get a turn");
   await handle.query("DELETE FROM reflection_record_cold_proof_cells WHERE root_record_id IN ($1, $2)",
     [busy.id, quiet.id]);
+  await handle.query("DELETE FROM reflection_record_semantic_work WHERE record_id = ANY($1::text[])", [fixtureRows]);
+  fixtureRows.length = 0;
+
+  // A parked authority-stage self job is due. It contributes demand but
+  // lets an organization-stage owner run while its last progress is fresh.
+  const organizationOwner = await owner("organization-owner-with-due-self-waiter", 600);
+  const selfWaiter = await work("due-self-waiter", 30, organizationOwner.key, "created", "authority_projection");
+  const available = await work("unrelated-authority-job", 10, undefined, "created", "authority_projection");
+  const capped = newStore();
+  const claimAuthority = () => capped.claimNext(undefined, { maximumStage: "authority_projection" });
+  const initial = await claimAuthority();
+  assert.equal(initial.status, "claimed");
+  assert.equal(initial.claim.recordRef, available, "a fresh owner suppresses a premature self retry");
+  // The owner is still available for unrestricted polls through its productive
+  // park. A poll that cannot dispatch organization must now claim the self job.
+  await handle.query(`UPDATE reflection_record_cold_proof_cells SET proof_owner_until=$2::timestamptz - interval '4 minutes'
+    WHERE root_record_id=$1 AND kind='state' AND cell_key='manifest'`, [organizationOwner.id, now]);
+  const resumed = await claimAuthority();
+  assert.equal(resumed.status, "claimed");
+  assert.equal(resumed.claim.recordRef, selfWaiter);
+  await handle.query("DELETE FROM reflection_record_cold_proof_cells WHERE root_record_id=$1", [organizationOwner.id]);
   await handle.query("DELETE FROM reflection_record_semantic_work WHERE record_id = ANY($1::text[])", [fixtureRows]);
   fixtureRows.length = 0;
 
