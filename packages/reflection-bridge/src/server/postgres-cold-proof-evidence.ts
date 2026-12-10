@@ -15,6 +15,42 @@ const namespacePattern = /^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3
 const namespaceOf = (binding: string) => binding.split(":")[2]?.toLowerCase();
 const absent = "absent" as const;
 
+type PayloadCoordinates = Pick<ColdProofObservation, "lifecycle" | "generation" | "children" | "declared" | "exposures" | "direct" | "sources">;
+
+/** Reuse decoded payload coordinates without caching bindings, audiences or proof results. */
+export class ColdProofPayloadCache {
+  private readonly entries = new Map<string, { stamp: string; value: string; bytes: number }>();
+  private bytes = 0;
+
+  constructor(private readonly byteLimit: number) {}
+
+  read(ref: string, stamp: string): PayloadCoordinates | null {
+    const entry = this.entries.get(ref);
+    if (!entry || entry.stamp !== stamp) return null;
+    this.entries.delete(ref);
+    this.entries.set(ref, entry);
+    return JSON.parse(entry.value) as PayloadCoordinates;
+  }
+
+  write(ref: string, stamp: string, coordinates: PayloadCoordinates): void {
+    const value = JSON.stringify(coordinates);
+    const bytes = Buffer.byteLength(value);
+    if (bytes > this.byteLimit) return;
+    const old = this.entries.get(ref);
+    if (old) {
+      this.bytes -= old.bytes;
+      this.entries.delete(ref);
+    }
+    for (const [key, entry] of this.entries) {
+      if (this.bytes + bytes <= this.byteLimit) break;
+      this.bytes -= entry.bytes;
+      this.entries.delete(key);
+    }
+    this.entries.set(ref, { stamp, value, bytes });
+    this.bytes += bytes;
+  }
+}
+
 export async function readColdProofRooms(
   tx: RecordProductPostgresExecutor,
   namespaces: readonly string[],
@@ -120,7 +156,8 @@ export class ColdProofEvidence {
   private readonly publications: PostgresCurrentRecordPublicationBinding;
   readonly authority: PostgresAuthorityProjectionStore;
 
-  constructor(private readonly tx: RecordProductPostgresHandle, selection: RecordRepositorySelection, private readonly requiresAbsentProtectedHead: boolean) {
+  constructor(private readonly tx: RecordProductPostgresHandle, selection: RecordRepositorySelection,
+    private readonly requiresAbsentProtectedHead: boolean, private readonly payloads?: ColdProofPayloadCache) {
     this.product = new PostgresRecordProductStore(tx);
     this.publications = new PostgresCurrentRecordPublicationBinding(tx, selection);
     this.authority = new PostgresAuthorityProjectionStore(tx, selection);
@@ -139,18 +176,10 @@ export class ColdProofEvidence {
     const scopeRooms = await readColdProofRooms(this.tx, [namespace, origin], { reportDisabledOwner: true });
     const access = scopeRooms.get(namespace);
     if (!access || access.external || !access.audience.humanRefs.length || scopeRooms.get(origin)?.external) return null;
-    const selected = await this.product.readVisible({ recordId: ref, representation: "ordinary" });
-    if (selected.status !== "available" || !selected.row.payloadBytes) return null;
-    const row = selected.row;
-    let record: DurableRecordEnvelope;
-    try {
-      record = decodeDurableRecordEnvelope({ recordRef: ref, lifecycle: row.lifecycle,
-        structuralHeight: row.structuralHeight, processingGeneration: row.processingGeneration, payloadBytes: selected.row.payloadBytes });
-    } catch {
-      return null;
-    }
-    if (record.semantic.producer.policyVersion !== row.producerPolicyVersion) return null;
-    const projection = record.lifecycle === "current" ? null : await this.authority.readCurrent(ref);
+    const coordinates = this.payloads?.read(ref, identity.immutableStamp)
+      ?? await this.readPayloadCoordinates(ref, identity.immutableStamp);
+    if (!coordinates) return null;
+    const projection = coordinates.lifecycle === "current" ? null : await this.authority.readCurrent(ref);
     const alternativeIds = projection?.alternatives.map(a => a.accessNamespaceId) ?? [];
     const extra = alternativeIds.filter(n => !scopeRooms.has(n));
     const roomMap = new Map([...scopeRooms, ...await readColdProofRooms(this.tx, extra, { reportDisabledOwner: true })]);
@@ -162,7 +191,7 @@ export class ColdProofEvidence {
       alternatives.push({ humanRefs: room.humans, includesPublicBoundary: alternative.includesPublicBoundary });
     }
     let successor: SuccessorEdge | null = null;
-    if (record.lifecycle !== "current") {
+    if (coordinates.lifecycle !== "current") {
       const edges = await executeTypedRecordProductQuery(this.tx, recordProductTypedDb.select({
         predecessor: reflectionRecordSuccessors.predecessorRecordId, successor: reflectionRecordSuccessors.successorRecordId,
         relation: reflectionRecordSuccessors.relation,
@@ -171,10 +200,30 @@ export class ColdProofEvidence {
       const edge = edges[0];
       if (edge) successor = { predecessorRecordRef: edge.predecessor_record_id, successorRecordRef: edge.successor_record_id, relation: edge.relation };
     }
-    const exposures = record.semantic.modelExposureDependencies ?? [];
     const { initialStamp, projectionCurrent, ...observedIdentity } = identity;
     return {
-      ...observedIdentity, recordRef: ref, lifecycle: record.lifecycle, generation: record.processingGeneration,
+      ...observedIdentity, recordRef: ref, ...coordinates,
+      successor, invocation: access.audience,
+      historical: projection && { state: projection.processingState, handles: projection.terminalAuthorityLeafHandles, alternatives },
+      rooms: namespaces.map(handle => ({ handle, stamp: roomMap.get(handle)?.stamp ?? absent })),
+    };
+  }
+
+  private async readPayloadCoordinates(ref: string, stamp: string): Promise<PayloadCoordinates | null> {
+    const selected = await this.product.readVisible({ recordId: ref, representation: "ordinary" });
+    if (selected.status !== "available" || !selected.row.payloadBytes) return null;
+    const row = selected.row;
+    let record: DurableRecordEnvelope;
+    try {
+      record = decodeDurableRecordEnvelope({ recordRef: ref, lifecycle: row.lifecycle,
+        structuralHeight: row.structuralHeight, processingGeneration: row.processingGeneration, payloadBytes: selected.row.payloadBytes });
+    } catch {
+      return null;
+    }
+    if (record.semantic.producer.policyVersion !== row.producerPolicyVersion) return null;
+    const exposures = record.semantic.modelExposureDependencies ?? [];
+    const coordinates: PayloadCoordinates = {
+      lifecycle: record.lifecycle, generation: record.processingGeneration,
       children: record.semantic.childRecordRefs, declared: record.semantic.terminalAuthorityLeafHandles,
       exposures: exposures.filter(dep => dep.kind === "record"),
       direct: [...record.semantic.sourceDependencies.filter(d => d.authorityBearing).map(d => d.terminalAuthorityLeafHandle),
@@ -185,10 +234,9 @@ export class ColdProofEvidence {
           ...(d.observedRevision === undefined ? {} : { observedRevision: d.observedRevision }),
           ...(d.observedContentFingerprint === undefined ? {} : { observedContentFingerprint: d.observedContentFingerprint }),
         })),
-      successor, invocation: access.audience,
-      historical: projection && { state: projection.processingState, handles: projection.terminalAuthorityLeafHandles, alternatives },
-      rooms: namespaces.map(handle => ({ handle, stamp: roomMap.get(handle)?.stamp ?? absent })),
     };
+    this.payloads?.write(ref, stamp, coordinates);
+    return coordinates;
   }
 }
 

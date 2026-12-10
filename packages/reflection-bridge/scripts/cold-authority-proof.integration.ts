@@ -123,6 +123,41 @@ export async function assertColdAuthorityProof(input: {
     resumed = await readiness().ensureAuthority(authorClaim);
   }
   assert.equal(resumed.status, "ready");
+  // Two independently fenced proofs share read-only payload coordinates, but
+  // a warm cache must still check source content and live owners.
+  const reused = readiness();
+  const shared = await publish("shared-cached-observation", []);
+  const firstRoot = await lease(await publish("cached-observation-first-root", [shared]));
+  const secondRoot = await lease(await publish("cached-observation-second-root", [shared]));
+  const finish = async (claim: DurableSleepClaim) => {
+    let result = await reused.ensureAuthority(claim);
+    for (let i = 0; result.status === "waiting" && i < 8; i++) result = await reused.ensureAuthority(claim);
+    return result;
+  };
+  let before = bodyReads;
+  assert.equal((await finish(firstRoot)).status, "ready");
+  assert.equal(bodyReads - before, 2);
+  assert.equal((await finish(await lease(shared))).status, "ready");
+  assert.equal(bodyReads - before, 2, "a decoded payload can be reused after its access projection changes");
+  before = bodyReads;
+  assert.equal((await finish(secondRoot)).status, "ready");
+  assert.equal(bodyReads - before, 1, "a distinct proof can reuse upstream payload coordinates");
+  const disabledRoot = await lease(await publish("cached-observation-disabled-owner", [shared]));
+  await handle.query("UPDATE users SET disabled_at = now() WHERE id = $1", [sourceOwnerId]);
+  try {
+    await assert.rejects(() => finish(disabledRoot), DurableSleepSourceOwnerDisabledError);
+    assert.equal(await projections.readCurrent(disabledRoot.recordRef), null);
+  } finally {
+    await handle.query("UPDATE users SET disabled_at = NULL WHERE id = $1", [sourceOwnerId]);
+  }
+  const revokedRoot = await lease(await publish("cached-observation-revoked-room", [shared]));
+  await handle.query("UPDATE server_admission SET admitted=false WHERE user_id=(SELECT owner_id FROM actors WHERE id=$1)", [humanActorId]);
+  try {
+    assert.equal((await finish(revokedRoot)).status, "unavailable");
+    assert.equal(await projections.readCurrent(revokedRoot.recordRef), null);
+  } finally {
+    await handle.query("UPDATE server_admission SET admitted=true WHERE user_id=(SELECT owner_id FROM actors WHERE id=$1)", [humanActorId]);
+  }
   const refs: string[] = [];
   for (let i=0; i<299; i++) refs.push(await publish(String(i), i === 0 ? [] : [refs[i-1]!]));
   for (const size of [255, 256, 257, 300]) {
@@ -337,6 +372,9 @@ export async function assertColdAuthorityProof(input: {
   }
   assert.equal(result?.status, "unavailable");
   assert.equal(await projections.readCurrent(sourceRace), null);
+  const changedRoot = await lease(await publish("cached-observation-changed-source", [shared]));
+  assert.equal((await finish(changedRoot)).status, "unavailable");
+  assert.equal(await projections.readCurrent(changedRoot.recordRef), null);
   const staleHistory = await publish("previously-current-history", [retired]);
   const staleClaim = await lease(staleHistory);
   assert.equal((await readiness().ensureAuthority(staleClaim)).status,"unavailable");

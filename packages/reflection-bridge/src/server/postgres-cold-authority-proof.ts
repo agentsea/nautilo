@@ -14,7 +14,7 @@ import type { ColdCellKind, ColdProofCells, ColdProofObservation, ColdProofResul
 import type { RecordRepositorySelection } from "./contracts";
 import { installInitialAuthorityClosureWithinTransaction } from "./postgres-authority-store";
 import { readColdProofSources, type ColdSourceFingerprints } from "./postgres-cold-proof-sources";
-import { ColdProofEvidence, readColdProofRecordStamps, readColdProofRooms, roomStampsMatch } from "./postgres-cold-proof-evidence";
+import { ColdProofEvidence, ColdProofPayloadCache, readColdProofRecordStamps, readColdProofRooms, roomStampsMatch } from "./postgres-cold-proof-evidence";
 import { executeTypedRecordProductQuery, recordProductTypedDb as db, verifyRecordProductPostgresHandle, type RecordProductPostgresHandle } from "./product-postgres";
 
 const PAGE = 256;
@@ -32,6 +32,9 @@ function transactionConflict(error: unknown): boolean {
 class NeedsSerializableInstallation extends Error {}
 
 export class PostgresColdAuthorityProof implements ColdProofStore {
+  // Bound the process-local cache by the existing resume read-set page budget.
+  private readonly payloads = new ColdProofPayloadCache(RESUME_READSET_SAMPLE * REFLECTION_RECORD_BYTE_LIMITS.sealedCheckpoint);
+
   constructor(private readonly options: Readonly<{
     handle: RecordProductPostgresHandle;
     key: Uint8Array;
@@ -288,7 +291,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
             }
           },
         });
-        const evidence = new ColdProofEvidence(snapshot, selection, admission.read !== "ordinary_only");
+        const evidence = new ColdProofEvidence(snapshot, selection, admission.read !== "ordinary_only", this.payloads);
         // This transaction owns one bounded traversal slice. Repeated visits to
         // a hot parent frame need one database write at the end of that slice.
         const cache = new Map<string, unknown>();
