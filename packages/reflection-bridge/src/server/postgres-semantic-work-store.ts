@@ -2187,12 +2187,17 @@ export class PostgresSemanticWorkStore
             -- existing edge indexes support both directions without opening
             -- records or traversing any ancestor's dependencies recursively.
             prerequisite_shortlist AS MATERIALIZED (
-              SELECT w.record_id, w.generation, w.xmin AS work_version, w.attempt_count, w.due_since
+              SELECT w.record_id, w.generation, w.xmin AS work_version, w.attempt_count,
+                     GREATEST(w.due_since, w.updated_at) AS queue_age
               FROM reflection_record_semantic_work w
               JOIN reflection_records r ON r.record_id = w.record_id
               WHERE $10::boolean AND r.lifecycle = 'current' AND r.disposition = 'available'
-                AND w.state = 'checkpointed' AND w.waiting_reason = 'authority'
-                AND w.change_reason = 'dependency_lost' AND w.generation > coalesce(w.completed_generation, 0)
+                AND (
+                  (w.stage = 'authority_projection' AND w.state IN ('due', 'checkpointed')
+                    AND (w.waiting_reason IS NULL OR w.waiting_reason = 'authority'))
+                  OR (w.state = 'checkpointed' AND w.waiting_reason = 'authority' AND w.change_reason = 'dependency_lost')
+                )
+                AND w.generation > coalesce(w.completed_generation, 0)
                 AND w.next_attempt_at <= $1 AND w.attempt_count < $2
                 AND (w.waiting_proof_generation IS NULL OR w.waiting_proof_generation = w.generation)
                 AND ($6::text IS NULL OR $6 IN ('any', 'without_protected_head'))
@@ -2202,7 +2207,9 @@ export class PostgresSemanticWorkStore
                                 WHERE h.record_id = w.record_id AND h.representation = 'protected')
                 AND NOT EXISTS (SELECT 1 FROM live_proof_owners o
                                 WHERE o.root_record_id = w.record_id OR o.proof_target_key = w.waiting_proof_target)
-              ORDER BY w.attempt_count, w.due_since, w.record_id
+              -- Serviced rows rotate behind untouched work even when a pause
+              -- restores attempt_count without changing the original due date.
+              ORDER BY w.attempt_count, GREATEST(w.due_since, w.updated_at), w.record_id
               LIMIT 16
             ), ready_prerequisite AS MATERIALIZED (
               SELECT s.record_id, s.generation, s.work_version FROM prerequisite_shortlist s
@@ -2237,7 +2244,7 @@ export class PostgresSemanticWorkStore
                     WHERE p.record_id = inputs.dependency_record_id AND p.current LIMIT 1
                   ) IS DISTINCT FROM 'current')
                 )
-              ORDER BY s.attempt_count, s.due_since, s.record_id LIMIT 1
+              ORDER BY s.attempt_count, s.queue_age, s.record_id LIMIT 1
             )
             SELECT work.record_id, work.generation,
                   retained.proof_target_key AS retained_target, retained.parked_at,

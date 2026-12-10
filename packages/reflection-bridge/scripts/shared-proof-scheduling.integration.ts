@@ -155,6 +155,27 @@ export async function assertSharedProofScheduling(
   await handle.query("DELETE FROM reflection_record_semantic_work WHERE record_id = ANY($1::text[])", [fixtureRows]);
   fixtureRows.length = 0;
 
+  // Independent prerequisites may still be due in the initial authority
+  // stage. Previously the shortcut ignored them, and previously serviced
+  // rows could fill every slot based on their unchanged due dates.
+  const needed = await work("newly-due-prerequisite", 50, undefined, "created", "authority_projection");
+  await handle.query("UPDATE reflection_record_semantic_work SET waiting_reason=NULL WHERE record_id=$1", [needed]);
+  const olderOrdinary = await work("older-unrelated", 500);
+  const parkedConsumer = await work("parked-on-different-input", 10, randomBytes(32).toString("hex"));
+  await edge(needed, projected);
+  await edge(parkedConsumer, needed);
+  for (let i = 0; i < 16; i++) {
+    const serviced = await sharedInput(`already-serviced-${i}`, 600 + i);
+    await edge(serviced, noProjection);
+    await handle.query("UPDATE reflection_record_semantic_work SET updated_at=$2 WHERE record_id=$1", [serviced, now]);
+  }
+  const advance = await newStore().claimNext();
+  assert.equal(advance.status, "claimed");
+  assert.equal(advance.claim.recordRef, needed, "a parked consumer must not hold up its other ready inputs");
+  assert.notEqual(advance.claim.recordRef, olderOrdinary);
+  await handle.query("DELETE FROM reflection_record_semantic_work WHERE record_id = ANY($1::text[])", [fixtureRows]);
+  fixtureRows.length = 0;
+
   // Publication-sized hubs can be much larger on a different server. Passing
   // either edge budget skips the hint, even if every inspected input is healthy.
   const bounded = await sharedInput("both-directions-at-limit", 75);
