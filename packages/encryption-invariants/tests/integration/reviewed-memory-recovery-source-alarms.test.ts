@@ -19,7 +19,9 @@ describe("reviewed Memory recovery source alarms", () => {
       "packages/db/scripts/finalize-journal-isolation-access.ts#filesystem_write:ff2763bae2791e66:1",
       "packages/db/scripts/finalize-narrowed-organizer-question.ts#filesystem_write:81e26de15ec35440:1",
       "packages/db/scripts/finalize-reflection-attachment-check.ts#filesystem_write:78b4caa4f1e18b16:1",
+      "packages/db/scripts/finalize-reflection-attachment-wake.ts#filesystem_write:746a6dc0e35c8696:1",
       "packages/db/scripts/finalize-reflection-authority-cutoffs.ts#filesystem_write:78b4caa4f1e18b16:1",
+      "packages/db/scripts/finalize-reflection-cutoff-protocol.ts#filesystem_write:78b4caa4f1e18b16:1",
       "packages/db/scripts/finalize-reflection-source-checks.ts#filesystem_write:78b4caa4f1e18b16:1",
       "packages/runtime/src/stenographer/repository.ts#log_emitter:dd9ce09822966263:1",
       "packages/server/src/app.ts#log_emitter:792992874340ea2f:1",
@@ -31,7 +33,7 @@ describe("reviewed Memory recovery source alarms", () => {
       "packages/server/src/routes/reflection-status.ts#log_emitter:a90c23f4818770fe:3",
       "packages/server/src/routes/reflection-status.ts#log_emitter:a90c23f4818770fe:4",
     ]);
-    expect(new Set(locators).size).toBe(14);
+    expect(new Set(locators).size).toBe(16);
 
     const scan = await scanSourceAlarms({
       repoRoot,
@@ -41,6 +43,8 @@ describe("reviewed Memory recovery source alarms", () => {
     const owned = scan.alarms.filter((alarm) => locators.includes(alarm.locator));
     expect(owned.map((alarm) => alarm.locator)).toEqual(locators);
     expect(owned.map((alarm) => alarm.evidence)).toEqual([
+      "writeFileSync(",
+      "writeFileSync(",
       "writeFileSync(",
       "writeFileSync(",
       "writeFileSync(",
@@ -61,7 +65,7 @@ describe("reviewed Memory recovery source alarms", () => {
       REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS,
     )).toMatchObject({
       errors: [],
-      counts: { declaration: 0, baselineDebt: 0, reviewedExclusion: 14, unmapped: 0 },
+      counts: { declaration: 0, baselineDebt: 0, reviewedExclusion: 16, unmapped: 0 },
     });
 
     for (const review of REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS) {
@@ -87,6 +91,16 @@ describe("reviewed Memory recovery source alarms", () => {
       expect(script).toContain('const path = resolve(root, tag + ".sql")');
       expect(script).toContain(`const finalized = ${finalize}(source)`);
       expect(script).toContain("if (source !== finalized) writeFileSync(path, finalized)");
+      expect(script).not.toMatch(/process[.]env|Bun[.]env|[.]query[(]|[.]execute[(]/u);
+    }
+    const wake = await Bun.file(resolve(repoRoot, "packages/db/scripts/finalize-reflection-attachment-wake.ts")).text();
+    expect(wake).toContain('resolve(import.meta.dir, "../src/migrations/0430_reflection_attachment_wake.sql")');
+    expect(wake).toContain('writeFileSync(file, finalizeReflectionAttachmentWake(readFileSync(file, "utf8")))');
+    const protocol = await Bun.file(resolve(repoRoot, "packages/db/scripts/finalize-reflection-cutoff-protocol.ts")).text();
+    expect(protocol).toContain('const path = resolve(directory, tag + ".sql")');
+    expect(protocol).toContain("const finalized = finalizeReflectionCutoffProtocol(source)");
+    expect(protocol).toContain("if (source !== finalized) writeFileSync(path, finalized)");
+    for (const script of [wake, protocol]) {
       expect(script).not.toMatch(/process[.]env|Bun[.]env|[.]query[(]|[.]execute[(]/u);
     }
     const reflectionStatus = await Bun.file(resolve(repoRoot, "packages/server/src/routes/reflection-status.ts")).text();

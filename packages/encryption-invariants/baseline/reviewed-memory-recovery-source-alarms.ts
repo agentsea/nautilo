@@ -24,18 +24,18 @@ export const REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS:
     reason: "The offline finalizer writes the generated attachment flag migration and fixed trigger SQL selected by the migration journal. It reads no attachment rows, stored content or runtime secrets.",
   },
   {
-    locator: "packages/db/scripts/finalize-reflection-authority-cutoffs.ts#filesystem_write:78b4caa4f1e18b16:1",
-    owner: "packages/db",
-    closure: "reviewed_exclusion",
-    exclusionId: "exclusion.memory-recovery.reflection-cutoffs-migration",
-    reason: "The offline finalizer writes the generated cutoff migration and schema-derived SQL definitions selected by the migration journal. It reads no authority rows, Record payloads or runtime secrets.",
-  },
-  {
     locator: "packages/db/scripts/finalize-reflection-attachment-wake.ts#filesystem_write:746a6dc0e35c8696:1",
     owner: "packages/db",
     closure: "reviewed_exclusion",
     exclusionId: "exclusion.memory-recovery.reflection-attachment-wake-migration",
     reason: "The offline finalizer adds the fixed reattachment trigger to a generated migration. It writes only migration SQL and reads no runtime records or credentials.",
+  },
+  {
+    locator: "packages/db/scripts/finalize-reflection-authority-cutoffs.ts#filesystem_write:78b4caa4f1e18b16:1",
+    owner: "packages/db",
+    closure: "reviewed_exclusion",
+    exclusionId: "exclusion.memory-recovery.reflection-cutoffs-migration",
+    reason: "The offline finalizer writes the generated cutoff migration and schema-derived SQL definitions selected by the migration journal. It reads no authority rows, Record payloads or runtime secrets.",
   },
   {
     locator: "packages/db/scripts/finalize-reflection-cutoff-protocol.ts#filesystem_write:78b4caa4f1e18b16:1",
