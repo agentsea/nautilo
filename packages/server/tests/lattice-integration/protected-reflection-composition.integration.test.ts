@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 
-import { DurableSleepSourceOwnerDisabledError } from "@nautilo/reflection";
+import { DurableSleepOrganizationUnavailableError } from "@nautilo/reflection";
 import { getCurrentProtectedMemoryEvidence } from "../../src/lib/protected-memory-model-evidence";
 import { afterAll, describe, expect, test } from "bun:test";
 import {
+  findReflectionEnabledHumanOwnersWith,
   type DirectDatabase,
   type PostgresJsBridgeConnection,
   type PostgresJsBridgeExecutor,
@@ -1150,14 +1151,14 @@ async function persistNativeProtectedRecord(
     observedLogicalObjectRef: fixture.recordId,
     observedRevision: "1",
     statement: options.statement ?? "Protected Reflection protected Reflection foreground proof",
-    sourceDependencies: fixture.topology === "shared-domain" ? [{
+    sourceDependencies: [{
       sourceKind: "message",
       logicalObjectRef: `message:${journalSequence}`,
       observedRevision: "1",
       observedContentFingerprint: `protected-reflection-message-${journalSequence}-${fixture.runId}`,
-      terminalAuthorityLeafHandle: fixture.sourceNamespaceId,
+      terminalAuthorityLeafHandle: options.terminalAuthorityNamespaceId ?? fixture.authorityNamespaceId,
       authorityBearing: true,
-    }] : [],
+    }],
     anchors: [{ kind: "room", anchorRef: fixture.sourceRoomId, role: "origin" }],
     childRecordIds: [],
     producer: { producerRef: "stenographer", policyVersion: "protected-reflection-composition-v1" },
@@ -1799,13 +1800,21 @@ afterAll(async () => {
 });
 
 describe.serial("Protected Reflection protected Reflection production composition", () => {
-  for (const topology of [
+  for (const scenario of [
+    "shared-domain-revocation",
     "shared-domain",
     "distinct-domain",
     "cross-room",
+    "cross-room-revocation",
     "cross-room-memory",
   ] as const) {
-  test(`${topology} publishes and foreground-opens a protected parent with exact input authority`, async () => {
+  const topology = scenario === "shared-domain-revocation" ? "shared-domain"
+    : scenario === "cross-room-revocation" ? "cross-room" : scenario;
+  const title = scenario === "shared-domain-revocation"
+    ? "shared-domain fences the original funding plan across owner disable and re-enable"
+    : scenario === "cross-room-revocation" ? "cross-room revocation fences an already published protected parent"
+    : `${topology} publishes and foreground-opens a protected parent with exact input authority`;
+  test(title, async () => {
     const crypto = new LatticeCrypto();
     const fixture = await establishFixture(crypto, topology);
     if (isCrossRoomTopology(topology)) {
@@ -2064,7 +2073,10 @@ describe.serial("Protected Reflection protected Reflection production compositio
           initializeRoomState: false,
           journalSequence,
           terminalAuthorityNamespaceId,
-          statement: "Protected Reflection protected Reflection sibling proof",
+          statement: (topology === "cross-room" && additionalFixture === candidateFixture)
+            || (topology === "cross-room-memory" && additionalFixture === supportFixture)
+            ? "Protected Reflection withdrawn sibling evidence"
+            : "Protected Reflection protected Reflection sibling proof",
         });
         if (fixture.topology !== "shared-domain") {
           expect(await new PostgresAuthorityProjectionStore(recordProductHandle).installInitialClosure({
@@ -2454,7 +2466,7 @@ describe.serial("Protected Reflection protected Reflection production compositio
       );
       expect(searchCoordinates).toEqual({processing_generation: 1, record_processing_generation: 1});
 
-      let probeDisabledAudience = topology === "shared-domain";
+      let probeDisabledAudience = scenario === "shared-domain-revocation";
       let modelCalls = 0;
       const modelPrompts: string[] = [];
       const protectedSemantics = createProductionProtectedReflectionSemantics({
@@ -2472,6 +2484,11 @@ describe.serial("Protected Reflection protected Reflection production compositio
               if (!evidence) throw new Error("Missing protected funding evidence");
               await product.unsafe("UPDATE users SET disabled_at=now() WHERE id=$1", [fixture.userId]);
               try {
+                let disabled = false;
+                expect(await findReflectionEnabledHumanOwnersWith(db, [fixture.humanActorId], () => {
+                  disabled = true;
+                })).toBeNull();
+                expect(disabled).toBe(true);
                 await evidence.readAudience(fixture.sourceNamespaceId);
               } finally {
                 await product.unsafe("UPDATE users SET disabled_at=NULL WHERE id=$1", [fixture.userId]);
@@ -2602,8 +2619,16 @@ describe.serial("Protected Reflection protected Reflection production compositio
       if (probeDisabledAudience) {
         const denied = await protectedSemantics.invokeOrganizer(organizationClaim, "Verify current funding", undefined,
           modelExposureDependencies).catch((error: unknown) => error);
-        expect(denied).toBeInstanceOf(DurableSleepSourceOwnerDisabledError);
+        expect(denied).toBeInstanceOf(Error);
+        expect(denied).toHaveProperty("message", "Protected Reflection exact question is unavailable");
+        expect(probeDisabledAudience).toBeFalse();
+        // Re-enabling the owner must not revive the previously authorized question.
+        const stale = await protectedSemantics.invokeOrganizer(organizationClaim, "Verify current funding", undefined,
+          modelExposureDependencies).catch((error: unknown) => error);
+        expect(stale).toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+        await organizationAttempt.close("unavailable");
         expect(modelCalls).toBe(0);
+        return;
       }
       const modelResponse = await protectedSemantics.invokeOrganizer(
         organizationClaim,
@@ -2748,11 +2773,8 @@ describe.serial("Protected Reflection protected Reflection production compositio
         );
       }
       if (isCrossRoomTopology(topology)) {
-        expect(await originReader.read(parentRecordRef)).toMatchObject({
-          currentAccessBindingRefs: [
-            `journal:namespace:${fixture.accessNamespaceId}:protected:v1`,
-          ],
-        });
+        // Publication provenance is available before the initial authority grant.
+        expect(await originReader.read(parentRecordRef)).toBeNull();
         const [accessAudience] = await product.unsafe<{
           human_actor_ids: string[];
         }[]>(
@@ -2852,6 +2874,11 @@ describe.serial("Protected Reflection protected Reflection production compositio
         completedStage: "authority_projection",
       })).toMatchObject({status: "accepted"});
       if (isCrossRoomTopology(topology)) {
+        expect(await originReader.read(parentRecordRef)).toMatchObject({
+          currentAccessBindingRefs: [
+            `journal:namespace:${fixture.accessNamespaceId}:protected:v1`,
+          ],
+        });
         const parentSearchClaim = await claimStage(
           "search_projection",
           parentRecordRef,
@@ -3074,6 +3101,44 @@ describe.serial("Protected Reflection protected Reflection production compositio
         ordinaryRestoredCount: 0,
       });
       if (isCrossRoomTopology(topology)) {
+        if (scenario === "cross-room-revocation") {
+          // Revoke Alice from the AC source audience, then let the existing
+          // authority owner dirty and rebuild every dependent projection.
+          await product.unsafe("UPDATE rooms SET human_actor_ids = $2 WHERE id = $1", [
+            fixture.authorityRoomId, [fixture.authorityExtraHumanActorId!],
+          ]);
+          const authorityStore = new PostgresAuthorityProjectionStore(recordProductHandle);
+          expect(await authorityStore.admitSourceChange({
+            changeRef: `protected-reflection-revoke:${fixture.runId}`,
+            terminalAuthorityLeafHandle: fixture.authorityNamespaceId,
+            sourceChangeGeneration: 2,
+          })).toMatchObject({replayed: false});
+          expect((await authorityStore.readCurrent(parentRecordRef))?.processingState).toBe("dirty");
+          expect(await originReader.read(parentRecordRef)).toBeNull();
+          await maintenance.ensureAuthority({...parentAuthorityClaim, generation: 2});
+          const searchAfterRevocation = () => runtime.recallRecordsPortForState({
+            roomId: fixture.accessRoomId,
+          } as never)!.searchStructural!({
+            query: "local deterministic vector",
+            limit: 4,
+          });
+          let afterRevocation: Awaited<ReturnType<typeof searchAfterRevocation>>;
+          try {
+            afterRevocation = await searchAfterRevocation();
+          } catch (error) {
+            throw new Error("Protected Reflection cross-Room revoked structural read threw", {cause: error});
+          }
+          expect(afterRevocation).toMatchObject({status: "ok"});
+          if (afterRevocation.status !== "ok") {
+            throw new Error("Protected Reflection revoked cross-Room projection search was unavailable");
+          }
+          // Structural search is content-free; the foreground owner must refuse
+          // the stale body even if a candidate pointer was already returned.
+          expect(await foreground.protect({records: [{
+            representation: "structural", recordRef: parentRecordRef, structuralHeight: 1,
+          }]})).toEqual({status: "waiting_for_authority", reason: "record_product_changed"});
+          return;
+        }
         if (authoredMemory === undefined) {
           const productStore = new PostgresRecordProductStore(
             recordProductHandle,
@@ -3085,9 +3150,9 @@ describe.serial("Protected Reflection protected Reflection production compositio
               recordRef: candidateFixture.recordId,
               replayed: false,
             });
-          // The populated clone can contain older repair pages; drain through the
-          // canonical owner, then assert this fixture's durable admission below.
-          while ((await semanticWork.repairRecordDependentsPage({limit: 16})).consumed > 0) {
+          // The queue is shared across runs. Its timestamps must never move
+          // backwards with the fixture's deliberately backdated retry clock.
+          while ((await runtime.semanticWork.repairRecordDependentsPage({limit: 16})).consumed > 0) {
             // Drain canonical repair pages, including earlier fixture notifications.
           }
         } else {
@@ -3196,10 +3261,10 @@ describe.serial("Protected Reflection protected Reflection production compositio
           dependencyRequestCursor += 1;
           clock += 3;
         }
-        if (topology === "cross-room") {
-          expect(dependencyResult).toMatchObject({status: "unavailable"});
-          expect(modelCalls).toBe(modelCallsBeforeRepair);
-        } else {
+        {
+          if (!supportFixture) throw new Error("Missing cross-room support");
+          const survivor = authoredMemory ? candidateFixture : supportFixture;
+          const withdrawn = authoredMemory ? supportFixture : candidateFixture;
           const dependencyRequest = requestedRecords.at(dependencyRequestOffset);
           const dependencyDescriptor = dependencyRequest?.descriptorBytes === null
             || dependencyRequest?.descriptorBytes === undefined
@@ -3214,20 +3279,21 @@ describe.serial("Protected Reflection protected Reflection production compositio
             authorizationRequests: dependencyRequestCursor - dependencyRequestOffset,
             grantedInputs: {
               originalChild: dependencyInputIds.has(objectId(`${workId(fixture.recordId)}:record`)),
-              obsoleteSupport: dependencyInputIds.has(objectId(`${workId(supportFixture!.recordId)}:record`)),
-              survivor: dependencyInputIds.has(objectId(`${workId(candidateFixture.recordId)}:record`)),
-              lostMemory: dependencyInputIds.has(objectId(authoredMemory!.objectId)),
+              withdrawn: dependencyInputIds.has(objectId(`${workId(withdrawn.recordId)}:record`)),
+              survivor: dependencyInputIds.has(objectId(`${workId(survivor.recordId)}:record`)),
+              lostMemory: authoredMemory !== undefined && dependencyInputIds.has(objectId(authoredMemory.objectId)),
             },
           }).toMatchObject({
             result: {status: "applied", outcome: "partial_replacement"},
             modelCallDelta: 1,
             authorizationRequests: 1,
-            grantedInputs: {originalChild: true, obsoleteSupport: false, survivor: true, lostMemory: false},
+            grantedInputs: {originalChild: true, withdrawn: false, survivor: true, lostMemory: false},
           });
           expect(modelCalls).toBe(modelCallsBeforeRepair + 1);
           const rewritePrompt = modelPrompts.at(-1);
           expect(rewritePrompt).toContain("Protected Reflection protected Reflection sibling proof");
           expect(rewritePrompt).toContain("Protected Reflection protected Reflection foreground proof");
+          expect(rewritePrompt).not.toContain("Protected Reflection withdrawn sibling evidence");
           expect(rewritePrompt).not.toContain("Protected Reflection protected sibling synthesis");
           expect(rewritePrompt).not.toContain("Protected Reflection protected authored Memory candidate");
           if (dependencyResult?.status !== "applied" || dependencyResult.changedRecord === undefined) {
@@ -3242,7 +3308,7 @@ describe.serial("Protected Reflection protected Reflection production compositio
             [repairedParentRecordRef],
           );
           expect([...repairedChildren]).toEqual(
-            [fixture.recordId, candidateFixture.recordId]
+            [fixture.recordId, survivor.recordId]
               .sort()
               .map(child_record_id => ({child_record_id})),
           );
@@ -3254,7 +3320,7 @@ describe.serial("Protected Reflection protected Reflection production compositio
             [repairedParentRecordRef],
           );
           expect([...repairedExposures]).toEqual(
-            [fixture.recordId, candidateFixture.recordId]
+            [fixture.recordId, survivor.recordId]
               .sort()
               .map(dependency_record_id => ({dependency_record_id})),
           );
@@ -3271,42 +3337,6 @@ describe.serial("Protected Reflection protected Reflection production compositio
           expect(restarted).not.toMatchObject({status: "applied"});
           expect(modelCalls).toBe(callsBeforeRestart);
           expect([...(await successorCount())]).toEqual([{count: "1"}]);
-        }
-        if (topology === "cross-room") {
-        // Revoke Alice from the AC source audience, then let the existing
-        // authority owner dirty and rebuild every dependent projection.
-        await product.unsafe("UPDATE rooms SET human_actor_ids = $2 WHERE id = $1", [
-          fixture.authorityRoomId, [fixture.authorityExtraHumanActorId!],
-        ]);
-        const authorityStore = new PostgresAuthorityProjectionStore(recordProductHandle);
-        expect(await authorityStore.admitSourceChange({
-          changeRef: `protected-reflection-revoke:${fixture.runId}`,
-          terminalAuthorityLeafHandle: fixture.authorityNamespaceId,
-          sourceChangeGeneration: 2,
-        })).toMatchObject({replayed: false});
-        expect((await authorityStore.readCurrent(parentRecordRef))?.processingState).toBe("dirty");
-        await maintenance.ensureAuthority({...parentAuthorityClaim, generation: 2});
-        const searchAfterRevocation = () => runtime.recallRecordsPortForState({
-          roomId: fixture.accessRoomId,
-        } as never)!.searchStructural!({
-          query: "local deterministic vector",
-          limit: 4,
-        });
-        let afterRevocation: Awaited<ReturnType<typeof searchAfterRevocation>>;
-        try {
-          afterRevocation = await searchAfterRevocation();
-        } catch (error) {
-          throw new Error("Protected Reflection cross-Room revoked structural read threw", {cause: error});
-        }
-        expect(afterRevocation).toMatchObject({status: "ok"});
-        if (afterRevocation.status !== "ok") {
-          throw new Error("Protected Reflection revoked cross-Room projection search was unavailable");
-        }
-        // Structural search is content-free; the foreground owner must refuse
-        // the stale body even if a candidate pointer was already returned.
-        expect(await foreground.protect({records: [{
-          representation: "structural", recordRef: parentRecordRef, structuralHeight: 1,
-        }]})).toEqual({status: "waiting_for_authority", reason: "record_authority_converging"});
         }
       }
     } finally {
