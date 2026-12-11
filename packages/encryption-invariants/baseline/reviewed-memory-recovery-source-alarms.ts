@@ -45,6 +45,13 @@ export const REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS:
     reason: "The offline finalizer recreates three reviewed SQL functions from migration sources for the column rename. It writes only migration SQL and reads no runtime records or credentials.",
   },
   {
+    locator: "packages/db/scripts/finalize-reflection-journal-audiences.ts#filesystem_write:78b4caa4f1e18b16:1",
+    owner: "packages/db",
+    closure: "reviewed_exclusion",
+    exclusionId: "exclusion.memory-recovery.reflection-journal-audiences-migration",
+    reason: "This offline finalizer writes the Journal audience migration from the prior SQL seed and checked-in migration journal. It has no runtime inputs, credentials or database connection.",
+  },
+  {
     locator: "packages/db/scripts/finalize-reflection-source-checks.ts#filesystem_write:78b4caa4f1e18b16:1",
     owner: "packages/db",
     closure: "reviewed_exclusion",

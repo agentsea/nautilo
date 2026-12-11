@@ -35,7 +35,20 @@ export const REVIEWED_PROOF_FIXTURE_WRITERS = new Map([
     ["assertColdAuthorityProof:raw_sql:insert:public.reflection_record_authority_blocks:1", ["block_id", "record_id", "disposition"]],
     ["compact:raw_sql:insert:public.room_event_rollups:1", "public"],
   ]),
+  ...fixture("journal-message-guards.integration", [
+    ["assertJournalMessageGuards:raw_sql:delete:public.session_messages:1", remove],
+    ["assertJournalMessageGuards:raw_sql:insert:public.session_messages:1", "public"],
+    ["assertJournalMessageGuards:raw_sql:update:public.session_messages:1", "public"],
+    ["assertJournalMessageGuards:raw_sql:update:public.session_messages:2", "public"],
+    // The test wrapper delegates only the fixed, read-only message digest query.
+    ["query:raw_sql:unresolved:unresolved.dynamic_sql:1", "public"],
+  ]),
   ...fixture("journal-proof.integration", [
+    ["assertJournalProof:raw_sql:delete:public.reflection_record_semantic_work:1", remove],
+    ["assertJournalProof:raw_sql:insert:public.reflection_record_successors:1", ["predecessor_record_id", "successor_record_id", "relation"]],
+    ["assertJournalProof:raw_sql:insert:public.room_events:1", "public"],
+    ["assertJournalProof:raw_sql:update:public.reflection_records:1", ["lifecycle", "processing_generation"]],
+    ["assertJournalProof:raw_sql:update:public.room_events:1", "public"],
     ["assertJournalProof:raw_sql:update:public.reflection_record_authority_projections:1", ["cutoff_processing_state", "dirty_since"]],
     ["assertJournalProof:raw_sql:update:public.reflection_record_authority_projections:2", ["cutoff_processing_state", "dirty_since"]],
     ["assertJournalProof:raw_sql:insert:public.reflection_record_authority_blocks:1", ["block_id", "record_id", "disposition"]],
@@ -99,6 +112,15 @@ export const REVIEWED_PROOF_FIXTURE_WRITERS = new Map([
     ["park:raw_sql:update:public.reflection_record_semantic_work:1", [...claim, "due_since", "updated_at"]],
   ]),
   ...fixture("shared-proof-scheduling.integration", [
+    ["assertSharedProofScheduling:raw_sql:insert:public.reflection_record_authority_dependencies:1", edge],
+    ["assertSharedProofScheduling:raw_sql:insert:public.reflection_record_semantic_work:1", [
+      "record_id", "generation", "completed_generation", "change_reason", "stage", "state",
+      "waiting_reason", "due_since", "next_attempt_at", "updated_at",
+    ]],
+    ["assertSharedProofScheduling:raw_sql:insert:public.reflection_records:2", [
+      "record_id", "lifecycle", "structural_height", "producer_policy_version", "processing_generation",
+    ]],
+    ["assertSharedProofScheduling:raw_sql:update:public.reflection_record_semantic_work:5", ["generation", "stage", "state", "waiting_reason"]],
     ["assertSharedProofScheduling:raw_sql:delete:public.reflection_record_cold_proof_cells:1", remove],
     ["assertSharedProofScheduling:raw_sql:delete:public.reflection_record_cold_proof_cells:2", remove],
     ["assertSharedProofScheduling:raw_sql:delete:public.reflection_record_cold_proof_cells:3", remove],
