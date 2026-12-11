@@ -581,6 +581,7 @@ describe("migration inventory", () => {
       { path: "0426_reflection_authority_cutoffs.sql", sha256: "f70b6cd046bc9f6146a7cceb3f31642839416a18e87ca05838a11257f2fae911" },
       { path: "0427_reflection_attachment_check.sql", sha256: "2b2e85a1be74834b48c3535220bddee8eae9eabf42879a618efc71d4970ebf3e" },
       { path: "0428_reflection_recovery_progress.sql", sha256: "8faf623f474003f77f1a96185833182cb676d77a4e4b0529c9ecfab31209e97f" },
+      { path: "0429_reflection_source_checks.sql", sha256: "c48703ab1d68470a0025b5fb90f3a3ecc350b13b70a4dcc2be3f908605c95f57" },
     ]);
 
     const comparison = compareSchemaAndMigrationInventory(
