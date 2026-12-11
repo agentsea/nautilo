@@ -69,6 +69,7 @@ export const SENSITIVE_TABLES = [
   "reflection_record_authority_projections",
   "reflection_record_authority_alternatives",
   "reflection_record_authority_changes",
+  "reflection_authority_cutoffs",
   "reflection_record_authority_reconciliations",
   "reflection_record_authority_blocks",
   // semantic-search projections are product-owned rebuildable state.

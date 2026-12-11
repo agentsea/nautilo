@@ -143,6 +143,47 @@ export function dropAndCreateDb(): void {
   });
 }
 
+const cutoffTable = "public.reflection_authority_cutoffs";
+
+/**
+ * Room and closure COPY already created rows under live triggers. Merge
+ * restrictions without replacing a newer cause, delaying a time boundary
+ * or advancing either pending cursor. Transaction IDs are instance-local.
+ */
+export function buildReflectionCutoffRestoreSql(block: string): string {
+  const header = /^COPY public\.reflection_authority_cutoffs \(([a-z_, ]+)\) FROM stdin;\n/u;
+  const match = header.exec(block);
+  const names = match?.[1]?.split(",").map(name => name.trim()).sort();
+  const fields = ["change_transaction", "expanded_through", "next_boundary_at",
+    "pending_since", "requested_generation", "terminal_leaf_handle"];
+  const legacy = names?.join(",") === fields.join(",");
+  const current = names?.join(",") === [...fields, "requires_attachment_check"].sort().join(",");
+  if (!match || (!legacy && !current)
+      || !block.endsWith("\\.\n") || block.indexOf("\n\\.\n") !== block.length - 4) {
+    throw new Error("Malformed Reflection cutoff backup");
+  }
+  const staged = block.replace(header, "COPY pg_temp.saved_cutoffs ($1) FROM stdin;\n");
+  return `BEGIN;
+CREATE TEMP TABLE saved_cutoffs (LIKE public.reflection_authority_cutoffs INCLUDING ALL) ON COMMIT DROP;
+${staged}INSERT INTO public.reflection_authority_cutoffs AS live
+  (terminal_leaf_handle, pending_since, expanded_through, requested_generation, next_boundary_at, requires_attachment_check)
+SELECT terminal_leaf_handle, pending_since, expanded_through, requested_generation, next_boundary_at,
+  ${legacy ? "true" : "requires_attachment_check"}
+  FROM pg_temp.saved_cutoffs
+ON CONFLICT (terminal_leaf_handle) DO UPDATE SET
+  pending_since = least(live.pending_since, excluded.pending_since),
+  expanded_through = CASE
+    WHEN live.pending_since IS NULL THEN excluded.expanded_through
+    WHEN excluded.pending_since IS NULL THEN live.expanded_through
+    WHEN live.expanded_through IS NOT NULL AND excluded.expanded_through IS NOT NULL
+      THEN least(live.expanded_through, excluded.expanded_through) END,
+  requested_generation = greatest(live.requested_generation, excluded.requested_generation),
+  next_boundary_at = least(live.next_boundary_at, excluded.next_boundary_at),
+  requires_attachment_check = live.requires_attachment_check OR excluded.requires_attachment_check,
+  change_transaction = NULL;
+COMMIT;\n`;
+}
+
 /**
  * Data-only tables to restore from a snapshot. Each entry names a
  * schema-qualified table that `restoreFromGzip` will attempt to COPY.
@@ -381,6 +422,7 @@ export const DATA_TABLES = [
   "public.reflection_record_authority_projections",
   "public.reflection_record_authority_alternatives",
   "public.reflection_record_authority_changes",
+  "public.reflection_authority_cutoffs",
   "public.reflection_record_authority_reconciliations",
   "public.reflection_record_authority_blocks",
   // rebuildable plaintext semantic-search projection. It references
@@ -754,9 +796,11 @@ export async function restoreFromGzip(
       // triggers/FKs here: the restore table order must be dependency-safe,
       // and seeded tables must be skipped coherently. A FK failure is a
       // restore bug, not something to bypass.
-      const restoreInput = table === "public.memory_review_owner_retirements"
-        ? `SET nautilo.restore_memory_owner_retirements = 'v1';\n${copyBlock}`
-        : copyBlock;
+      const restoreInput = table === cutoffTable
+        ? buildReflectionCutoffRestoreSql(copyBlock)
+        : table === "public.memory_review_owner_retirements"
+          ? `SET nautilo.restore_memory_owner_retirements = 'v1';\n${copyBlock}`
+          : copyBlock;
       const out = execSync(
         `docker exec -i ${pgContainer} psql -U ${DB_USER} -v ON_ERROR_STOP=1 ${DB_NAME}`,
         {
@@ -784,6 +828,7 @@ export async function restoreFromGzip(
       // ON_ERROR_STOP makes psql exit non-zero on a real failure, which
       // throws here. Surface psql's stderr (the actual SQL error) and
       // abort restore — never a silently-empty table again.
+      if (table === cutoffTable) throw new Error("Failed to restore Reflection authority cutoffs");
       const e = err as { stderr?: Buffer | string; message?: string };
       const stderr = e.stderr ? e.stderr.toString() : "";
       const msg = (stderr || e.message || String(err)).replace(/\s+/g, " ").trim();
@@ -812,6 +857,9 @@ export async function restoreFromGzip(
     }
   }
 
+  // Older data-only dumps predate the cursor. Recheck their legacy
+  // audiences after all identity, membership and moderation rows exist.
+  psqlExec("SELECT public.seed_reflection_authority_cutoffs();");
   psqlExec(CHATGPT_RESTORE_FENCE_SQL);
 
   // Reset serial sequences so INSERT doesn't collide with existing row IDs.
@@ -1072,6 +1120,9 @@ export async function extractCopyBlocksStreaming(
   for await (const line of rl) {
     if (current === null) {
       const m = headerRe.exec(line);
+      if (m?.[1] === cutoffTable && blocks.has(cutoffTable)) {
+        throw new Error("Duplicate Reflection authority cutoff backup");
+      }
       if (m && tables.has(m[1]!) && !blocks.has(m[1]!)) {
         current = m[1]!;
         buf = [line];
@@ -1089,6 +1140,7 @@ export async function extractCopyBlocksStreaming(
     }
   }
 
+  if (current === cutoffTable) throw new Error("Truncated Reflection authority cutoff backup");
   if (current !== null) {
     // Truncated dump — a COPY block never terminated. Surface it rather
     // than importing a partial table.

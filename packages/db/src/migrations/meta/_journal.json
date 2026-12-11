@@ -2983,6 +2983,27 @@
       "when": 1796824514145,
       "tag": "0425_narrowed_organizer_question",
       "breakpoints": true
+    },
+    {
+      "idx": 426,
+      "version": "7",
+      "when": 1796976597333,
+      "tag": "0426_reflection_authority_cutoffs",
+      "breakpoints": true
+    },
+    {
+      "idx": 427,
+      "version": "7",
+      "when": 1796977239665,
+      "tag": "0427_reflection_attachment_check",
+      "breakpoints": true
+    },
+    {
+      "idx": 428,
+      "version": "7",
+      "when": 1796977518781,
+      "tag": "0428_reflection_recovery_progress",
+      "breakpoints": true
     }
   ]
 }

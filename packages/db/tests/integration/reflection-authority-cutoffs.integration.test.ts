@@ -1,0 +1,115 @@
+import { randomUUID } from "node:crypto";
+import { expect, test } from "bun:test";
+import {
+  actors, createDirectDb, ensureDatabase, eq, inArray, memories, memoryNamespaces, namespaces,
+  moderationActions, moderationRestrictions, moderationSubjects,
+  reflectionAuthorityCutoffs, reflectionRecordAuthorityClosure as closure,
+  reflectionRecordAuthorityProjections as projections, reflectionRecordAuthorityReconciliations as receipts,
+  reflectionRecords, roomMembers, rooms, sql, users,
+} from "@nautilo/db";
+import { bootstrapTestDbInstance } from "../../src/testing/instance-guard";
+
+// All fixture writes, including immutable Reflection rows, roll back together.
+test("membership cutoff, overlapping causes, bounded fan-out and rollback without a worker", async () => {
+  bootstrapTestDbInstance();
+  await ensureDatabase();
+  const db = createDirectDb(1);
+  const rollback = new Error("rollback fixture");
+  const leaf = randomUUID();
+  const other = randomUUID();
+  const ids = [0, 1, 2, 3].map(i => `authority-${i}-${randomUUID()}`);
+  try {
+    await Promise.resolve(expect(db.transaction(async tx => {
+      const user = randomUUID();
+      const human = randomUUID();
+      const room = randomUUID();
+      await tx.insert(users).values({ id: user, name: "Authority test" });
+      await tx.insert(actors).values({ id: human, ownerId: user, displayName: "Human", kind: "user" });
+      await tx.insert(namespaces).values({ id: leaf, scope: "room", label: "Test" });
+      await tx.insert(rooms).values({
+        id: room, ownerId: user, namespaceId: leaf, type: "private", kind: "private",
+        label: "Authority", graphThreadId: room, humanActorIds: [human],
+      });
+      await tx.insert(roomMembers).values({ roomId: room, actorId: human });
+      await tx.insert(reflectionRecords).values(ids.map(recordId => ({
+        recordId, processingGeneration: 1, lifecycle: "current" as const, structuralHeight: 0, producerPolicyVersion: "v1",
+      })));
+      await tx.insert(projections).values(ids.map(recordId => ({
+        recordId, projectionGeneration: 2, sourceChangeGeneration: 1, processingState: "current" as const, current: true,
+      })));
+      await tx.insert(closure).values([
+        ...ids.slice(0, 3).map(recordId => ({ recordId, closureGeneration: 2, terminalLeafHandle: leaf })),
+        { recordId: ids[0]!, closureGeneration: 2, terminalLeafHandle: other },
+        { recordId: ids[3]!, closureGeneration: 2, terminalLeafHandle: randomUUID() },
+      ]);
+      const states = () => tx.select({
+        state: projections.processingState,
+        fresh: sql<boolean>`public.reflection_authority_is_fresh(${projections.recordId}, ${projections.projectionGeneration})`,
+      }).from(projections).where(inArray(projections.recordId, ids)).orderBy(projections.recordId);
+      const available = { state: "current", fresh: true } as const;
+      const withheld = { state: "dirty", fresh: true } as const;
+      await Promise.resolve(expect(tx.transaction(async savepoint => {
+        await savepoint.delete(roomMembers).where(eq(roomMembers.roomId, room));
+        expect(await states()).toEqual([withheld, withheld, withheld, available]);
+        throw rollback;
+      })).rejects.toBe(rollback));
+      expect(await states()).toEqual(ids.map(() => available));
+      expect(await tx.select().from(receipts).where(inArray(receipts.recordId, ids))).toHaveLength(0);
+
+      await Promise.resolve(expect(tx.transaction(async savepoint => {
+        const subjectId = randomUUID();
+        const operationId = randomUUID();
+        const restrictionId = randomUUID();
+        const expiresAt = new Date("2099-01-01T00:00:00Z");
+        await savepoint.insert(moderationSubjects).values({ id: subjectId, userId: user });
+        await savepoint.insert(moderationActions).values({
+          operationId, subjectId, roomId: room, action: "ban", restrictionId, requestDigest: "a".repeat(64), expiresAt,
+        });
+        await savepoint.insert(moderationRestrictions).values({
+          id: restrictionId, subjectId, roomId: room, kind: "access", createOperationId: operationId, expiresAt,
+        });
+        expect(await states()).toEqual([withheld, withheld, withheld, available]);
+        const boundary = await savepoint.select({ due: reflectionAuthorityCutoffs.nextBoundaryAt })
+          .from(reflectionAuthorityCutoffs).where(eq(reflectionAuthorityCutoffs.terminalLeafHandle, leaf));
+        expect(boundary).toEqual([{ due: expiresAt }]);
+        throw rollback;
+      })).rejects.toBe(rollback));
+      expect(await states()).toEqual(ids.map(() => available));
+
+      await Promise.resolve(expect(tx.transaction(async savepoint => {
+        const memoryId = randomUUID();
+        await savepoint.insert(memories).values({ id: memoryId, content: "Attachment fixture" });
+        await savepoint.insert(memoryNamespaces).values({ memoryId, namespaceId: leaf });
+        expect(await states()).toEqual(ids.map(() => available));
+        await savepoint.delete(memoryNamespaces).where(eq(memoryNamespaces.memoryId, memoryId));
+        expect(await states()).toEqual([withheld, withheld, withheld, available]);
+        const checks = await savepoint.select({ required: reflectionAuthorityCutoffs.requiresAttachmentCheck })
+          .from(reflectionAuthorityCutoffs).where(eq(reflectionAuthorityCutoffs.terminalLeafHandle, leaf));
+        expect(checks).toEqual([{ required: true }]);
+        throw rollback;
+      })).rejects.toBe(rollback));
+      expect(await states()).toEqual(ids.map(() => available));
+
+      await tx.execute(sql`SELECT public.invalidate_reflection_authority(${leaf}, 1, 2)`);
+      expect(await states()).toEqual([withheld, { state: "current", fresh: false }, { state: "current", fresh: false }, available]);
+      await tx.update(receipts).set({
+        state: "leased", leaseToken: randomUUID(), leaseExpiresAt: new Date(Date.now() + 60_000), attemptCount: 1,
+      }).where(eq(receipts.recordId, ids[0]!));
+      await tx.execute(sql`SELECT public.invalidate_reflection_authority(${other}, 1, 2)`);
+      const changes = await tx.select({ cause: receipts.sourceChangeGeneration, state: receipts.state, lease: receipts.leaseToken })
+        .from(receipts).where(eq(receipts.recordId, ids[0]!)).orderBy(receipts.sourceChangeGeneration);
+      expect(changes).toEqual([{ cause: 2, state: "quarantined", lease: null }, { cause: 3, state: "pending", lease: null }]);
+      await tx.execute(sql`SELECT public.expand_reflection_authority_page(${leaf}, 2)`);
+      expect(await states()).toEqual([withheld, withheld, withheld, available]);
+      await tx.update(reflectionAuthorityCutoffs).set({ nextBoundaryAt: new Date(0) })
+        .where(eq(reflectionAuthorityCutoffs.terminalLeafHandle, leaf));
+      expect((await states()).map(row => row.fresh)).toEqual([false, false, false, true]);
+      throw rollback;
+    })).rejects.toBe(rollback));
+    expect(await db.select().from(receipts).where(inArray(receipts.recordId, ids))).toHaveLength(0);
+    expect(await db.select().from(reflectionAuthorityCutoffs)
+      .where(eq(reflectionAuthorityCutoffs.terminalLeafHandle, leaf))).toHaveLength(0);
+  } finally {
+    await db.end();
+  }
+});
