@@ -21,7 +21,7 @@ const payload: RecordPayloadV1 = {
 function fixture(options: {
   unmarked?: boolean; attached?: boolean; dependency?: "waiting" | "current" | "unavailable";
   rollups?: readonly RecordProductPostgresRow[];
-  disabledOwner?: boolean; native?: boolean; messageAllowed?: boolean; ordinary?: RecordPayloadV1;
+  disabledOwner?: boolean; messageAllowed?: boolean; ordinary?: RecordPayloadV1;
 } = {}) {
   const bytes = encodeRecordPayloadV1(options.ordinary ?? payload);
   const queries: string[] = [];
@@ -31,9 +31,8 @@ function fixture(options: {
       let rows: RecordProductPostgresRow[];
       if (sql.includes("reflection_authority_cutoffs")) {
         expect(sql).toContain("reflection_has_disabled_session_owner");
-        expect(sql).toContain("reflection_is_native_journal");
         rows = [{terminal_leaf_handle: leaf, requires_attachment_check: !options.unmarked,
-          disabled_owner: !!options.disabledOwner, native_journal: !!options.native}];
+          disabled_owner: !!options.disabledOwner}];
       } else if (sql.includes("plaintext_payload_bytes")) rows = [{plaintext_payload_bytes: bytes}];
       else if (sql.includes("FROM room_event_rollups")) {
         expect(sql).toContain("e.crypto_object_id IS NULL");
@@ -65,10 +64,13 @@ function fixture(options: {
 }
 
 describe("authority repair after Memory attachment changes", () => {
-  test("leaves verified native Journals closed even on a shared Memory leaf", async () => {
-    const {tx, queries} = fixture({native: true});
+  test("checks inherited inputs without a session owner lookup in an unaffected Room", async () => {
+    const ordinary = {...payload, childRecordIds: ["child"], modelExposureDependencies: [],
+      sourceDependencies: [{...memory, sourceKind: "message", logicalObjectRef: "message:42", authorityBearing: true}]};
+    const {tx, queries} = fixture({ordinary, dependency: "current"});
     await assertAuthorityAttachments(tx, "record", 1, "ordinary");
-    expect(queries).toHaveLength(1);
+    expect(queries.some(q => q.includes("JOIN session_messages"))).toBe(false);
+    expect(queries.some(q => q.includes("FROM reflection_records r"))).toBe(true);
   });
 
   test("a missing pre-upgrade edge cannot pass a first projection on an unmarked leaf", async () => {
@@ -82,7 +84,7 @@ describe("authority repair after Memory attachment changes", () => {
       {...payload, modelExposureDependencies: [], sourceDependencies: [{...message, authorityBearing: true}]},
       {...payload, modelExposureDependencies: [{...message, kind: "source" as const}]},
     ]) {
-      const options = {disabledOwner: true, native: true, unmarked: true, ordinary};
+      const options = {disabledOwner: true, unmarked: true, ordinary};
       const {tx, bytes} = fixture(options);
       await rejects(assertAuthorityAttachments(tx, "record", 1, "ordinary"), AttachmentAuthorityUnavailable);
       expect(bytes.every(byte => byte === 0)).toBe(true);
@@ -141,7 +143,7 @@ describe("authority repair after Memory attachment changes", () => {
   });
 });
 
-test("reconciliation checks the exact nested rollup inputs before regranting a former owner's sources", async () => {
+test("reconciliation checks nested rollup inputs regardless of disabled session owners", async () => {
   const room = "00000000-0000-4000-8000-000000000004";
   const rollups: RecordProductPostgresRow[] = [];
   const compact = (id: string, deps: Parameters<typeof stenographerJournalRollupObservationFingerprint>[0]["modelExposureDependencies"]) => {
@@ -161,9 +163,11 @@ test("reconciliation checks the exact nested rollup inputs before regranting a f
   const {logicalSourceRef, ...observation} = latest;
   const ordinary: RecordPayloadV1 = {...payload, anchors: [{kind: "room", role: "origin", anchorRef: room}],
     modelExposureDependencies: [{...observation, logicalObjectRef: logicalSourceRef}]};
-  const options = {native: true, disabledOwner: true, ordinary, rollups, messageAllowed: true, dependency: "current" as const};
-  const run = (overrides: Partial<typeof options> | {dependency: "unavailable" | "waiting"}) =>
+  const options = {disabledOwner: true, ordinary, rollups, messageAllowed: true, dependency: "current" as const};
+  const run = (overrides: Partial<Parameters<typeof fixture>[0]>) =>
     assertAuthorityAttachments(fixture({...options, ...overrides}).tx, "record", 2, "ordinary");
+  await run({disabledOwner: false, messageAllowed: false});
+  await rejects(run({disabledOwner: false, dependency: "unavailable"}), AttachmentAuthorityUnavailable);
   await rejects(run({messageAllowed: false}), AttachmentAuthorityUnavailable);
   await rejects(run({dependency: "unavailable"}), AttachmentAuthorityUnavailable);
   await rejects(run({dependency: "waiting"}), (error: unknown) =>

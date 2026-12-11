@@ -28,7 +28,6 @@ type Observation = Omit<Source, "kind">;
 async function expandJournalSources(tx: RecordProductPostgresExecutor, payload: AttachmentEvidence,
   ordinary: boolean, sources: Observation[], inherited: Map<string, Extract<RecordPayloadModelExposureDependencyV1, {kind: "record"}>>) {
   const fail = (): never => { throw new AttachmentAuthorityUnavailable(false); };
-  if (sources.some(source => source.sourceKind === "journal_event")) fail();
   const pending = new Map<string, Observation>();
   const queue = (source: Observation) => {
     const previous = pending.get(source.logicalObjectRef);
@@ -93,13 +92,11 @@ export async function assertAuthorityAttachments(
   const closure = await executeTypedRecordProductQuery(tx, db.select({
     terminalLeafHandle: closureRows.terminalLeafHandle,
     disabled_owner: sql<boolean>`public.reflection_has_disabled_session_owner(${closureRows.terminalLeafHandle})`.as("disabled_owner"),
-    native_journal: sql<boolean>`public.reflection_is_native_journal(${closureRows.recordId}, ${closureRows.closureGeneration})`.as("native_journal"),
   }).from(closureRows)
     .innerJoin(cutoffs, eq(cutoffs.terminalLeafHandle, closureRows.terminalLeafHandle))
     .where(and(eq(closureRows.recordId, recordRef), eq(closureRows.closureGeneration, generation))));
   if (!closure.length) throw new AttachmentAuthorityUnavailable(false);
   const checkOwners = closure.some(row => row.disabled_owner);
-  if (!checkOwners && closure.length === 1 && closure[0]?.native_journal === true) return;
   let payload: AttachmentEvidence;
   if (evidence === "ordinary") {
     const [row] = await executeTypedRecordProductQuery(tx, db.select({
@@ -121,8 +118,11 @@ export async function assertAuthorityAttachments(
   const inherited = new Map(exposures.filter(e => e.kind === "record").map(e => [e.recordId, e]));
   const sources: Observation[] = [...payload.sourceDependencies.filter(source => source.authorityBearing),
     ...exposures.filter(source => source.kind === "source")];
+  // An individual Record block is independent of session ownership. Native
+  // Journal payloads can carry these inputs solely through a rollup.
+  await expandJournalSources(tx, payload, evidence === "ordinary", sources, inherited);
   if (checkOwners) {
-    await expandJournalSources(tx, payload, evidence === "ordinary", sources, inherited);
+    if (sources.some(source => source.sourceKind === "journal_event")) throw new AttachmentAuthorityUnavailable(false);
     const messages = sources.filter(source => source.sourceKind === "message");
     if (messages.length) {
       const rows = await tx.query(

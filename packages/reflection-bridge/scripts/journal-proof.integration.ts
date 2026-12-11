@@ -87,6 +87,11 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
       alternatives: [{ accessNamespaceId: accessLeaf, includesPublicBoundary: false,
         alternativeCommitment: commitments.commitAlternative(invocation) }] }), "applied");
   };
+  const attachments = async (subject: DurableRecordEnvelope) => {
+    const projection = await authority.readCurrent(subject.recordRef);
+    return handle.transaction(tx => assertAuthorityAttachments(tx, subject.recordRef, projection!.projectionGeneration, "ordinary"),
+      {isolationLevel: "serializable"});
+  };
   const a = await publish([], true);
   await project(a);
   const compact = async (through: number, deps: DurableModelExposureDependency[]) => {
@@ -129,8 +134,10 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
       assert.equal(await worker.verifyJournal(mixedClaim, mixedInput), "rollups_verified");
       assert.equal(worker.journalDiagnostics().installAttempts, 0);
     }
+    await attachments(nested);
     await handle.query("INSERT INTO reflection_record_authority_blocks(block_id,record_id,disposition) VALUES($1,$2,'blocked')",
       [randomUUID(), a.recordRef]);
+    await assert.rejects(attachments(nested), AttachmentAuthorityUnavailable);
     for (const worker of [running, proofs()]) {
       assert.equal(await worker.verifyJournal(current, input), "invalid");
       assert.equal(await worker.verifyJournal(nestedClaim, nestedInput), "invalid");
@@ -250,6 +257,8 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
   await handle.query("INSERT INTO reflection_record_authority_blocks(block_id,record_id,disposition) VALUES($1,$2,'blocked')",
     [randomUUID(), isolated.recordRef]);
   await assertInvalidAncestry(parent, parentClaim, [child]);
+  await attachments(summarized);
+  await assert.rejects(attachments(child), AttachmentAuthorityUnavailable);
   // A disabled former session owner activates the owner check. No direct
   // message on either parent belongs to them. Only the hidden blocked input
   // distinguishes the two paths through permission-only reconciliation.
@@ -259,11 +268,6 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
     [former + "@integration.test", "test_" + former.replaceAll("-", "").slice(0, 20)]);
   await handle.query("INSERT INTO sessions(id,thread_id,owner_id,room_id,message_count) VALUES($1,$2,$3,$4,0)",
     [former, "proof-" + former, disabled!.id, origin]);
-  const attachments = async (subject: DurableRecordEnvelope) => {
-    const projection = await authority.readCurrent(subject.recordRef);
-    return handle.transaction(tx => assertAuthorityAttachments(tx, subject.recordRef, projection!.projectionGeneration, "ordinary"),
-      {isolationLevel: "serializable"});
-  };
   await attachments(summarized);
   await assert.rejects(attachments(child), AttachmentAuthorityUnavailable);
   await warm();
