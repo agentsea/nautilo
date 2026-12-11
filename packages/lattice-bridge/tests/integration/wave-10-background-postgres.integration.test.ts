@@ -2525,7 +2525,7 @@ describe("Wave 10 disposable PostgreSQL evidence", () => {
         producerRef: fixture.agentId,
         policyVersion: "m311-integration",
       },
-      terminalAuthorityLeafHandles: [],
+      terminalAuthorityLeafHandles: [fixture.namespaceId],
     });
     const recordPayload = encodeRecordPayloadV1({
       formatVersion: 1,
@@ -2546,7 +2546,7 @@ describe("Wave 10 disposable PostgreSQL evidence", () => {
         producerRef: fixture.agentId,
         policyVersion: "m311-integration",
       },
-      terminalAuthorityLeafHandles: [],
+      terminalAuthorityLeafHandles: [fixture.namespaceId],
     });
     try {
       for (const objectIdValue of [
@@ -2652,6 +2652,14 @@ describe("Wave 10 disposable PostgreSQL evidence", () => {
             recordId,
             new Uint8Array(32).fill(0xa1),
           ],
+        );
+        // A current audience also needs the exact terminal inputs used to
+        // derive it. Inserting these rows registers the normal cutoff fence.
+        await transaction.unsafe(
+          `INSERT INTO reflection_record_authority_closure (
+             record_id, terminal_leaf_handle, closure_generation
+           ) VALUES ($1, $2, 1), ($3, $2, 1)`,
+          [eventId, fixture.namespaceId, recordId],
         );
         await transaction.unsafe(
           `INSERT INTO reflection_record_authority_alternatives (
