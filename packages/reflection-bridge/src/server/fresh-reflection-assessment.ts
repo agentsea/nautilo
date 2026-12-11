@@ -37,7 +37,7 @@ export async function readFreshReflectionAssessmentFence(
         AND cardinality(e.source_message_ids) BETWEEN 1 AND 256 AND e.crypto_object_id IS NULL
         AND p.plaintext_payload_bytes IS NOT NULL AND p.crypto_object_id IS NULL AND p.created_at <= $2
         AND room.archived_at IS NULL AND room.updated_at <= $2 AND r.updated_at <= $2 AND h.updated_at <= $2
-        AND a.processing_state='current'
+        AND a.cutoff_processing_state='current'
         AND public.reflection_authority_is_fresh(a.record_id, a.projection_generation) AND a.unavailable_reason IS NULL AND a.updated_at <= $2
         AND NOT EXISTS (SELECT 1 FROM reflection_record_payload_representation_heads other
           WHERE other.record_id=r.record_id AND other.representation<>'ordinary')

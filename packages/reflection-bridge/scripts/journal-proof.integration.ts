@@ -268,11 +268,11 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
   await attachments(child);
   // A retired grandparent still has authority, but a dirty generation must
   // pause repair without converting the child to source_unavailable.
-  await handle.query(`UPDATE reflection_record_authority_projections SET processing_state='dirty',dirty_since=now()
+  await handle.query(`UPDATE reflection_record_authority_projections SET cutoff_processing_state='dirty',dirty_since=now()
     WHERE current AND record_id=$1`, [b.recordRef]);
   await assert.rejects(attachments(child), (error: unknown) =>
     error instanceof AttachmentAuthorityUnavailable && error.waitingForDependency);
-  await handle.query(`UPDATE reflection_record_authority_projections SET processing_state='current',dirty_since=NULL
+  await handle.query(`UPDATE reflection_record_authority_projections SET cutoff_processing_state='current',dirty_since=NULL
     WHERE current AND record_id=$1`, [b.recordRef]);
   await attachments(child);
   assert.equal(await authority.readCurrent(isolated.recordRef), null);

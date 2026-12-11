@@ -188,10 +188,10 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
             (select max(receipt.source_change_generation) from ${reflectionRecordAuthorityReconciliations} receipt
               where receipt.record_id = ${reflectionRecordAuthorityProjections.recordId}))
           else ${reflectionRecordAuthorityProjections.sourceChangeGeneration} end`.as("source_change_generation"),
-        processing_state: sql<string>`case when ${reflectionRecordAuthorityProjections.processingState} <> 'current'
+        cutoff_processing_state: sql<string>`case when ${reflectionRecordAuthorityProjections.processingState} <> 'current'
           or public.reflection_authority_is_fresh(${reflectionRecordAuthorityProjections.recordId},
             ${reflectionRecordAuthorityProjections.projectionGeneration})
-          then ${reflectionRecordAuthorityProjections.processingState} else 'dirty' end`.as("processing_state"),
+          then ${reflectionRecordAuthorityProjections.processingState} else 'dirty' end`.as("cutoff_processing_state"),
         audience_set_commitment: reflectionRecordAuthorityProjections.audienceSetCommitment,
         unavailable_reason:
           reflectionRecordAuthorityProjections.unavailableReason,
@@ -284,7 +284,7 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
       includesPublicBoundary: entry["includes_public_boundary"] === true,
       alternativeCommitment: rowBytes(entry, "alternative_commitment"),
     }));
-    const state = processingState(rowString(row, "processing_state"));
+    const state = processingState(rowString(row, "cutoff_processing_state"));
     const unavailableReason = typeof row["unavailable_reason"] === "string"
       ? row["unavailable_reason"] as CurrentAuthorityProjection["unavailableReason"]
       : undefined;
@@ -363,7 +363,7 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
     )).for("update"));
     const row = rows[0];
     return row === undefined ? null : {projectionGeneration: row.projection_generation, sourceChangeGeneration: row.source_change_generation,
-      processingState: row.processing_state, audienceSetCommitment: row.audience_set_commitment};
+      processingState: row.cutoff_processing_state, audienceSetCommitment: row.audience_set_commitment};
   }
 
   async #newerSource(tx: RecordProductPostgresExecutor, input: Readonly<{recordRef: string; sourceChangeGeneration: number}>) {
@@ -758,7 +758,7 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
               AND projection.current = true
               AND projection.projection_generation = receipt.expected_projection_generation
             WHERE receipt.state IN ('pending', 'leased')
-              AND projection.processing_state IN ('dirty', 'reconciling')
+              AND projection.cutoff_processing_state IN ('dirty', 'reconciling')
               AND public.reflection_authority_is_fresh(projection.record_id, projection.projection_generation)
               AND NOT EXISTS (
                 SELECT 1 FROM reflection_record_authority_reconciliations newer
@@ -809,9 +809,9 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
       if (rows.length > 0) {
         await tx.query(
           `UPDATE reflection_record_authority_projections
-              SET processing_state = 'reconciling', updated_at = now()
+              SET cutoff_processing_state = 'reconciling', updated_at = now()
             WHERE current = true
-              AND processing_state = 'dirty'
+              AND cutoff_processing_state = 'dirty'
               AND record_id = ANY($1::text[])`,
           [[...new Set(rows.map((row) => rowString(row, "record_id")))]],
         );

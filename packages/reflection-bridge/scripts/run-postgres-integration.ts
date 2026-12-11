@@ -2492,7 +2492,7 @@ try {
     if (input.state === "dirty" || input.state === "reconciling") {
       await handle.query(
         `UPDATE reflection_record_authority_projections
-            SET processing_state = $2, dirty_since = now(), updated_at = now()
+            SET cutoff_processing_state = $2, dirty_since = now(), updated_at = now()
           WHERE record_id = $1 AND current = true`,
         [fixtureRecordId, input.state],
       );

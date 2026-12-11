@@ -61,7 +61,7 @@ export async function readPostgresReflectionAuthoritySourcePlan(input: Readonly<
       sql`public.reflection_authority_is_fresh(${reflectionRecordAuthorityProjections.recordId}, ${reflectionRecordAuthorityProjections.projectionGeneration})`)).limit(2));
   const projection = projections[0];
   if (projections.length !== 1 || projection === undefined || projection.disposition !== "available"
-    || projection.source_change_generation !== c.sourceChangeGeneration || !["current", "dirty", "reconciling"].includes(projection.processing_state)
+    || projection.source_change_generation !== c.sourceChangeGeneration || !["current", "dirty", "reconciling"].includes(projection.cutoff_processing_state)
     || (projection.projection_generation !== c.expectedProjectionGeneration && projection.projection_generation !== c.expectedProjectionGeneration + 1)) return null;
   const closure = await executeTypedCryptoQuery(input.product, cryptoTypedDb.select({namespace: reflectionRecordAuthorityClosure.terminalLeafHandle})
     .from(reflectionRecordAuthorityClosure).where(and(eq(reflectionRecordAuthorityClosure.recordId, c.recordRef),

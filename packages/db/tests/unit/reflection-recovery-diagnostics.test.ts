@@ -35,7 +35,7 @@ describe("Reflection recovery diagnostics", () => {
       "winning_check.state = 'complete'", "current_check.state = 'complete'",
       "current_check.source_change_generation = current_audience.source_change_generation",
       "current_check.expected_projection_generation + 1 = current_audience.projection_generation",
-      "current_audience.processing_state = 'current'", "public.reflection_authority_is_fresh",
+      "current_audience.cutoff_processing_state = 'current'", "public.reflection_authority_is_fresh",
       "representation = 'ordinary'", "representation = 'protected'",
     ]) expect(where).toContain(fence);
   });

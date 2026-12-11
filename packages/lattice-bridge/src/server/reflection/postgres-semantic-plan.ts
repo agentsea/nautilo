@@ -104,7 +104,7 @@ export async function readPostgresReflectionSemanticSourcePlan(input: Readonly<{
       if (records.length !== 1 || record === undefined || record.disposition !== "available"
         || (record.lifecycle !== "current" && !(record.lifecycle === "stale" && record.record_id === c.recordRef
           && c.workKind === "reflection.dependency_rewrite" && claim.change_reason === "dependency_lost"))
-        || record.processing_state !== "current") return null;
+        || record.cutoff_processing_state !== "current") return null;
       if (record.record_id === c.recordRef) anchorPresent = true;
       const leaves = await executeTypedCryptoQuery(input.product, cryptoTypedDb.select({
         leaf: reflectionRecordAuthorityClosure.terminalLeafHandle,

@@ -103,7 +103,7 @@ export async function assertSharedProofScheduling(
   const noProjection = await publish("current-projection-missing");
   const projected = await publish("current-projection-present");
   await handle.query(`INSERT INTO reflection_record_authority_projections
-    (record_id,projection_generation,source_change_generation,processing_state,current)
+    (record_id,projection_generation,source_change_generation,cutoff_processing_state,current)
     VALUES ($1,1,1,'current',true)`, [projected]);
   await handle.query(`INSERT INTO reflection_record_authority_closure
     (record_id,terminal_leaf_handle,closure_generation) VALUES ($1,$2,1)`, [projected, leaf]);
@@ -149,7 +149,7 @@ export async function assertSharedProofScheduling(
   await edge(reconciling, projected);
   await edge(await work("waiting-on-reconciliation", 5), reconciling);
   await handle.query(`INSERT INTO reflection_record_authority_projections
-    (record_id,projection_generation,source_change_generation,processing_state,current,dirty_since)
+    (record_id,projection_generation,source_change_generation,cutoff_processing_state,current,dirty_since)
     VALUES ($1,1,1,'reconciling',true,now())`, [reconciling]);
   const fallback = await sharedInput("oldest-without-a-ready-hint", 90);
   await edge(fallback, noProjection);
@@ -200,7 +200,7 @@ export async function assertSharedProofScheduling(
       (record_id,lifecycle,structural_height,producer_policy_version,processing_generation)
       SELECT id,'current',0,'integration',1 FROM unnest($1::text[]) AS refs(id)`, [vertices]);
     await tx.query(`INSERT INTO reflection_record_authority_projections
-      (record_id,projection_generation,source_change_generation,processing_state,current)
+      (record_id,projection_generation,source_change_generation,cutoff_processing_state,current)
       SELECT id,1,1,'current',true FROM unnest($1::text[]) AS refs(id)`, [inputs]);
     await tx.query(`INSERT INTO reflection_record_authority_closure
       (record_id,terminal_leaf_handle,closure_generation)

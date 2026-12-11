@@ -188,9 +188,9 @@ export async function assertAuthorityAttachments(
                 OR r.lifecycle = 'resolved' AND s.relation = 'resolves') AS retired,
               ARRAY(SELECT c.terminal_leaf_handle FROM reflection_record_authority_closure c
                      WHERE c.record_id = r.record_id AND c.closure_generation = p.projection_generation) AS handles,
-              p.processing_state = 'current'
+              p.cutoff_processing_state = 'current'
                 AND public.reflection_authority_is_fresh(r.record_id, p.projection_generation) AS ready,
-              p.processing_state IN ('dirty', 'reconciling', 'current') AS pending
+              p.cutoff_processing_state IN ('dirty', 'reconciling', 'current') AS pending
          FROM reflection_records r
          JOIN reflection_record_authority_projections p ON p.record_id = r.record_id AND p.current
          LEFT JOIN reflection_record_successors s ON s.predecessor_record_id = r.record_id

@@ -34,7 +34,7 @@ export async function coordinates(tx: RecordProductPostgresExecutor, refs: strin
     SELECT r.record_id AS id, e.kind, e.status, e.source_message_ids AS sources, e.extractor_version AS extractor,
            r.processing_generation AS generation, r.lifecycle,
            r.producer_policy_version AS producer, a.access_namespace_id AS access,
-           $5::boolean AND p.record_id IS NOT NULL AND (p.processing_state IN ('dirty','reconciling')
+           $5::boolean AND p.record_id IS NOT NULL AND (p.cutoff_processing_state IN ('dirty','reconciling')
              OR NOT public.reflection_authority_is_fresh(p.record_id,p.projection_generation)) AS pending,
            CASE WHEN $4::boolean THEN b.plaintext_payload_bytes END AS body,
            jsonb_build_array(r.xmin::text,h.xmin::text,b.xmin::text,h.current_representation_generation,
@@ -63,9 +63,9 @@ export async function coordinates(tx: RecordProductPostgresExecutor, refs: strin
        AND NOT EXISTS (SELECT 1 FROM reflection_record_payload_representation_heads ph
          WHERE ph.record_id=r.record_id AND ph.representation='protected')
        AND NOT EXISTS (SELECT 1 FROM reflection_record_authority_blocks ban WHERE ban.record_id=r.record_id)
-       AND (p.record_id IS NULL OR ($5::boolean AND (p.processing_state IN ('dirty','reconciling')
-         OR (p.processing_state='current' AND NOT public.reflection_authority_is_fresh(p.record_id,p.projection_generation))))
-         OR (p.processing_state='current'
+       AND (p.record_id IS NULL OR ($5::boolean AND (p.cutoff_processing_state IN ('dirty','reconciling')
+         OR (p.cutoff_processing_state='current' AND NOT public.reflection_authority_is_fresh(p.record_id,p.projection_generation))))
+         OR (p.cutoff_processing_state='current'
          AND public.reflection_authority_is_fresh(p.record_id,p.projection_generation)
          AND NOT a.includes_public_boundary
          AND NOT EXISTS (SELECT 1 FROM reflection_record_authority_alternatives extra

@@ -159,7 +159,7 @@ async function recordAcceptsProjection(
         AND r.processing_generation = $2
         AND r.disposition = 'available'
         AND r.lifecycle <> 'sunset'
-        AND p.processing_state = 'current'
+        AND p.cutoff_processing_state = 'current'
         AND public.reflection_authority_is_fresh(p.record_id, p.projection_generation)
         AND NOT EXISTS (
           SELECT 1 FROM reflection_record_authority_blocks b
@@ -275,7 +275,7 @@ export class PostgresRecordSearchProjectionStore {
             select 1 from reflection_record_authority_projections p
             join reflection_records r on r.record_id = p.record_id
             where p.record_id = ${reflectionRecordSearchProjections.recordId} and p.current
-              and p.processing_state = 'current' and r.disposition = 'available' and r.lifecycle <> 'sunset'
+              and p.cutoff_processing_state = 'current' and r.disposition = 'available' and r.lifecycle <> 'sunset'
               and public.reflection_authority_is_fresh(p.record_id, p.projection_generation)
               and not exists (
                 select 1 from reflection_record_authority_blocks b

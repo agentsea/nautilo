@@ -19,7 +19,7 @@ async function fixture(options: {dirty?: boolean; ordinary?: boolean; complete?:
       let rows: readonly RecordProductPostgresRow[] = [];
       if (statement.startsWith("select")) {
         if (statement.includes('from "reflection_record_authority_reconciliations"') && !statement.includes('from "reflection_record_authority_projections"')) rows = statement.includes('1 as "found"') ? options.newer ? [{found: 1}] : [] : [receipt];
-        else if (statement.includes('from "reflection_record_authority_projections"')) rows = [{record_id: "record", lifecycle: "current", disposition: "available", selected_representation_generation: options.selectedGeneration ?? 4, current_representation_generation: options.protectedGeneration ?? options.selectedGeneration ?? 4, crypto_object_id: options.complete ? "new-object" : "old-object", projection_generation: 2, source_change_generation: 2, processing_state: options.dirty ? "dirty" : "current", audience_set_commitment: options.dirty ? null : commitment}];
+        else if (statement.includes('from "reflection_record_authority_projections"')) rows = [{record_id: "record", lifecycle: "current", disposition: "available", selected_representation_generation: options.selectedGeneration ?? 4, current_representation_generation: options.protectedGeneration ?? options.selectedGeneration ?? 4, crypto_object_id: options.complete ? "new-object" : "old-object", projection_generation: 2, source_change_generation: 2, cutoff_processing_state: options.dirty ? "dirty" : "current", audience_set_commitment: options.dirty ? null : commitment}];
         else if (statement.includes('from "reflection_record_payload_representation_heads"')) rows = statement.includes('1 as "found"')
           ? options.currentTarget ? [{found: 1}] : []
           : [{current_representation_generation: options.complete ? 5 : 4, crypto_object_id: options.mismatchedObject ? "foreign-object" : options.complete ? "new-object" : "old-object"}];
@@ -128,7 +128,7 @@ describe("Postgres protected authority receipt attachment", () => {
     const admissionQuery = queries.find(({ statement }) =>
       statement.startsWith('insert into "reflection_record_authority_reconciliations"'))!;
     expect(admissionQuery.statement).toContain(
-      '"reflection_record_authority_projections"."processing_state"',
+      '"reflection_record_authority_projections"."cutoff_processing_state"',
     );
     expect(admissionQuery.parameters).toContain("record");
     expect(admissionQuery.parameters).toContain("dirty");

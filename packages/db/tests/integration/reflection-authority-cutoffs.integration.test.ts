@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { expect, test } from "bun:test";
 import {
   actors, createDirectDb, ensureDatabase, eq, inArray, memories, memoryNamespaces, namespaces,
@@ -129,6 +130,22 @@ test("membership cutoff, overlapping causes, bounded fan-out and rollback withou
 
       await tx.execute(sql`SELECT public.invalidate_reflection_authority(${leaf}, 1, 2)`);
       expect(await states()).toEqual([withheld, { state: "current", fresh: false }, { state: "current", fresh: false }, available]);
+      // The unexpanded suffix still has physically current projections. An
+      // old process reopening after migration must fail on reads and grants,
+      // including with a direct product role that can bypass row security.
+      for (const statement of [
+        sql`SELECT record_id FROM reflection_record_authority_projections
+            WHERE current AND processing_state='current' AND record_id=${ids[1]}`,
+        sql`UPDATE reflection_record_authority_projections SET processing_state='current'
+            WHERE current AND record_id=${ids[1]}`,
+        sql`INSERT INTO reflection_record_authority_projections
+            (record_id,projection_generation,source_change_generation,processing_state,current)
+            VALUES (${ids[1]},3,2,'current',false)`,
+      ]) {
+        await Promise.resolve(expect(tx.transaction(savepoint => savepoint.execute(statement)))
+          .rejects.toMatchObject({cause: {code: "42703"}}));
+      }
+      expect(await states()).toEqual([withheld, { state: "current", fresh: false }, { state: "current", fresh: false }, available]);
       await tx.update(receipts).set({
         state: "leased", leaseToken: randomUUID(), leaseExpiresAt: new Date(Date.now() + 60_000), attemptCount: 1,
       }).where(eq(receipts.recordId, ids[0]!));
@@ -148,5 +165,25 @@ test("membership cutoff, overlapping causes, bounded fan-out and rollback withou
       .where(eq(reflectionAuthorityCutoffs.terminalLeafHandle, leaf))).toHaveLength(0);
   } finally {
     await db.end();
+  }
+});
+
+test("cutover refuses a connected server without disconnecting its pool", async () => {
+  bootstrapTestDbInstance();
+  await ensureDatabase();
+  const server = createDirectDb(1);
+  const migration = createDirectDb(1);
+  const [drain] = readFileSync(new URL("../../src/migrations/0431_reflection_cutoff_protocol.sql", import.meta.url), "utf8")
+    .split("--> statement-breakpoint");
+  try {
+    await server.transaction(async tx => {
+      await tx.execute(sql`SELECT set_config('application_name', 'nautilo.direct', true)`);
+      await Promise.resolve(expect(Promise.resolve(migration.execute(sql.raw(drain!))))
+        .rejects.toMatchObject({cause: {code: "55000"}}));
+      const [active] = await tx.execute(sql`SELECT current_setting('application_name') AS name`);
+      expect(active?.["name"]).toBe("nautilo.direct");
+    });
+  } finally {
+    await Promise.all([server.end(), migration.end()]);
   }
 });

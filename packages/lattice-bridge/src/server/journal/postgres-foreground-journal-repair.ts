@@ -394,13 +394,13 @@ async function loadRecordAuthoritySnapshot(input: Readonly<{
   }
   const projection = projections[0]!;
   if (
-    projection.processing_state === "dirty"
-    || projection.processing_state === "reconciling"
+    projection.cutoff_processing_state === "dirty"
+    || projection.cutoff_processing_state === "reconciling"
   ) throw new ForegroundAuthorityConvergingError(
     "Reflection Record authority is converging",
   );
   if (
-    projection.processing_state !== "current"
+    projection.cutoff_processing_state !== "current"
     || projection.disposition !== "available"
   ) throw new ForegroundProductChangedError(
     "Reflection Record authority is unavailable",

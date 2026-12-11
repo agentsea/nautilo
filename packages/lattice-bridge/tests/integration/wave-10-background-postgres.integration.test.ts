@@ -2642,7 +2642,7 @@ describe("Wave 10 disposable PostgreSQL evidence", () => {
         await transaction.unsafe(
           `INSERT INTO reflection_record_authority_projections (
              record_id, projection_generation, source_change_generation,
-             processing_state, audience_set_commitment, current
+             cutoff_processing_state, audience_set_commitment, current
            ) VALUES
              ($1, 1, 1, 'current', $2, true),
              ($3, 1, 1, 'current', $4, true)`,

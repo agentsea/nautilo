@@ -1470,7 +1470,9 @@ export const reflectionRecordAuthorityProjections = pgTable(
       .references(() => reflectionRecords.recordId, { onDelete: "cascade" }),
     projectionGeneration: integer("projection_generation").notNull(),
     sourceChangeGeneration: integer("source_change_generation").notNull(),
-    processingState: text("processing_state", {
+    // Required on every authority read and grant. Legacy servers must fail
+    // before treating an unexpanded current projection as permission.
+    processingState: text("cutoff_processing_state", {
       enum: ["current", "dirty", "reconciling", "unavailable", "purged"],
     }).notNull(),
     unavailableReason: text("unavailable_reason", {

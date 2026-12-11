@@ -2009,11 +2009,11 @@ describe.serial("Protected Reflection protected Reflection production compositio
       const targetObjectId = `${workId(fixture.recordId)}:record`;
       const [projection] = await admin.unsafe<{
         projection_generation: number;
-        processing_state: string;
+        cutoff_processing_state: string;
         current_representation_generation: number;
         crypto_object_id: string;
       }[]>(
-        `SELECT projection.projection_generation, projection.processing_state,
+        `SELECT projection.projection_generation, projection.cutoff_processing_state,
                 head.current_representation_generation, representation.crypto_object_id
            FROM reflection_record_authority_projections projection
            JOIN reflection_record_payload_representation_heads head
@@ -2027,7 +2027,7 @@ describe.serial("Protected Reflection protected Reflection production compositio
       );
       expect(projection).toEqual({
         projection_generation: 2,
-        processing_state: "current",
+        cutoff_processing_state: "current",
         current_representation_generation: 2,
         crypto_object_id: targetObjectId,
       });

@@ -1086,7 +1086,7 @@ describe("signed Reflection saved-output recovery", () => {
       const product = {query<Row extends PostgresJsBridgeRow>(statement: string): Promise<readonly Row[]> {
         const normalized = statement.replaceAll('"', "").toLowerCase(); order.push(normalized);
         const rows = normalized.includes("from reflection_record_authority_projections")
-          ? [{projection_generation: 5, source_change_generation: 4, processing_state: "dirty", disposition: "available"}]
+          ? [{projection_generation: 5, source_change_generation: 4, cutoff_processing_state: "dirty", disposition: "available"}]
           : normalized.includes("from reflection_record_authority_closure") ? [{terminal_leaf_handle: "namespace-1"}]
           : normalized.includes("from reflection_record_authority_blocks") ? blocked ? [{block_id: "blocked"}] : []
           : normalized.includes("from reflection_record_payload_representations") ? [{crypto_object_id: "old-object", current_representation_generation: 1}]

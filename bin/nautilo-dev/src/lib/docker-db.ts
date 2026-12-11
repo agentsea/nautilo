@@ -144,6 +144,20 @@ export function dropAndCreateDb(): void {
 }
 
 const cutoffTable = "public.reflection_authority_cutoffs";
+const authorityProjectionTable = "public.reflection_record_authority_projections";
+
+// The cutoff protocol renamed one column in place. Change only the header,
+// preserving the exact COPY data, including the original projection state.
+export function restoreAuthorityProjectionHeader(block: string): string {
+  const end = block.indexOf("\n");
+  const header = block.slice(0, end);
+  if (end < 0 || !header.startsWith(`COPY ${authorityProjectionTable} (`)
+    || !header.endsWith(") FROM stdin;")
+    || header.match(/\b(?:cutoff_)?processing_state\b/gu)?.length !== 1) {
+    throw new Error("Malformed Reflection projection backup");
+  }
+  return header.replace(/\bprocessing_state\b/u, "cutoff_processing_state") + block.slice(end);
+}
 
 /**
  * Room and closure COPY already created rows under live triggers. Merge
@@ -775,6 +789,8 @@ export async function restoreFromGzip(
         // Dump simply has no data for this table — not an error.
         continue;
       }
+
+      if (table === authorityProjectionTable) copyBlock = restoreAuthorityProjectionHeader(copyBlock);
 
       // Apply a registered header rewrite (e.g. strip a dropped column)
       // so the COPY matches today's schema. Value-preserving — only the

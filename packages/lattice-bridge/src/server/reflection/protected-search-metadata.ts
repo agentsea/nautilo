@@ -114,7 +114,7 @@ export class PostgresProtectedReflectionSearchMetadata {
       || row.record_id !== claim.recordRef
       || row.lifecycle !== "current"
       || row.disposition !== "available"
-      || row.processing_state !== "current"
+      || row.cutoff_processing_state !== "current"
       || typeof row.producer_policy_version !== "string"
       || row.producer_policy_version.length === 0
       || typeof row.crypto_object_id !== "string"

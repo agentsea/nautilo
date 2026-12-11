@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import { buildReflectionCutoffRestoreSql, DATA_TABLES, extractCopyBlocksStreaming } from "../../src/lib/docker-db";
+import { buildReflectionCutoffRestoreSql, DATA_TABLES, extractCopyBlocksStreaming, restoreAuthorityProjectionHeader } from "../../src/lib/docker-db";
 
 const table = "public.reflection_authority_cutoffs";
 const header = `COPY ${table} (terminal_leaf_handle, pending_since, expanded_through, requested_generation, next_boundary_at, change_transaction) FROM stdin;\n`;
@@ -11,6 +11,18 @@ const row = "terminal\t2026-01-01 00:00:00+00\trecord-1\t3\t\\N\t91827\n";
 const block = header + row + "\\.\n";
 
 describe("Reflection authority backup continuity", () => {
+  test("adapts only the state column in legacy projection COPY headers", () => {
+    const table = "public.reflection_record_authority_projections";
+    const body = "\nprocessing_state\tcurrent\t1\t\\N\n\\.\n";
+    const dump = (state: string) => `COPY ${table} (record_id, ${state}, projection_generation, dirty_since) FROM stdin;${body}`;
+    const current = dump("cutoff_processing_state");
+    expect(restoreAuthorityProjectionHeader(dump("processing_state"))).toBe(current);
+    expect(restoreAuthorityProjectionHeader(dump('"processing_state"'))).toBe(dump('"cutoff_processing_state"'));
+    expect(restoreAuthorityProjectionHeader(current)).toBe(current);
+    expect(() => restoreAuthorityProjectionHeader(dump("processing_state, cutoff_processing_state"))).toThrow("Malformed Reflection");
+    expect(() => restoreAuthorityProjectionHeader(dump("wrong"))).toThrow("Malformed Reflection");
+  });
+
   test("stages the entire source and merges the earliest outstanding denial without importing a transaction ID", () => {
     expect(DATA_TABLES.indexOf(table)).toBeGreaterThan(DATA_TABLES.indexOf("public.reflection_record_authority_alternatives"));
     const script = buildReflectionCutoffRestoreSql(block);

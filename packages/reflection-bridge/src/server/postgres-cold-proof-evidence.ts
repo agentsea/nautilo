@@ -122,7 +122,7 @@ export async function readColdProofRooms(
  */
 export async function readColdProofRecordStamps(tx: RecordProductPostgresExecutor, refs: readonly string[]) {
   const rows = await tx.query<{record_id: string; immutable_stamp: string; stamp: string; protected_present: boolean; initial_stamp: string; projection_current: boolean}>(`
-    SELECT r.record_id, f.immutable_stamp, coalesce(p.processing_state='current'
+    SELECT r.record_id, f.immutable_stamp, coalesce(p.cutoff_processing_state='current'
       AND public.reflection_authority_is_fresh(p.record_id,p.projection_generation),false) AS projection_current,
       encode(sha256(convert_to(jsonb_build_array(
         f.immutable_stamp, NULL, NULL, NULL, NULL, NULL
