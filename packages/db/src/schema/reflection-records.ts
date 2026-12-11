@@ -1481,6 +1481,8 @@ export const reflectionRecordAuthorityProjections = pgTable(
         "representation_capacity_exceeded",
       ],
     }),
+    // A scheduling hint for an exact missing edge. It never grants access.
+    missingAttachmentKey: bytea("missing_attachment_key"),
     audienceSetCommitment: bytea("audience_set_commitment"),
     current: boolean("current").notNull().default(false),
     computedAt: timestamp("computed_at", { withTimezone: true })
@@ -1493,6 +1495,10 @@ export const reflectionRecordAuthorityProjections = pgTable(
   },
   (table) => [
     primaryKey({ columns: [table.recordId, table.projectionGeneration] }),
+    index("idx_reflection_missing_attachment").on(table.missingAttachmentKey)
+      .where(sql`${table.current} and ${table.missingAttachmentKey} is not null`),
+    check("reflection_missing_attachment_key_size",
+      sql`${table.missingAttachmentKey} is null or octet_length(${table.missingAttachmentKey}) = 32`),
     uniqueIndex("uq_reflection_record_authority_projection_current")
       .on(table.recordId)
       .where(sql`${table.current} = true`),

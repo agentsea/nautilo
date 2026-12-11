@@ -1,3 +1,4 @@
+import { finalizeReflectionAttachmentWake } from "../../scripts/finalize-reflection-attachment-wake";
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { getTableConfig } from "drizzle-orm/pg-core";
@@ -51,6 +52,13 @@ describe("Reflection authority cutoff migration", () => {
     expect(attachment).toContain("cutoff.terminal_leaf_handle = NEW.namespace_id::text AND cutoff.requires_attachment_check");
     expect(attachment).not.toContain("VALUES (OLD.memory_id");
     expect(migration).not.toContain("requires_attachment_check = false");
+  });
+
+  test("a save can only wake a current projection waiting for this edge", () => {
+    const wake = readFileSync(new URL("../../src/migrations/0430_reflection_attachment_wake.sql", import.meta.url), "utf8");
+    expect(finalizeReflectionAttachmentWake(wake)).toBe(wake);
+    expect(wake).toContain("p.current AND p.missing_attachment_key = sha256(uuid_send(NEW.memory_id) || uuid_send(NEW.namespace_id))");
+    expect(wake).not.toContain("AND cutoff.requires_attachment_check");
   });
 
   test("legacy source checks preserve only positively identified native Journals and fence outstanding work", () => {

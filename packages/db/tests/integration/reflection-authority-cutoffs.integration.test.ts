@@ -86,6 +86,25 @@ test("membership cutoff, overlapping causes, bounded fan-out and rollback withou
         const checks = await savepoint.select({ required: reflectionAuthorityCutoffs.requiresAttachmentCheck })
           .from(reflectionAuthorityCutoffs).where(eq(reflectionAuthorityCutoffs.terminalLeafHandle, leaf));
         expect(checks).toEqual([{ required: true }]);
+        // Simulate a denial for one exact detached edge, with an unrelated
+        // projection already repaired. A fresh save must preserve that work.
+        await savepoint.update(projections).set({
+          processingState: "current", dirtySince: null,
+        }).where(eq(projections.recordId, ids[1]!));
+        await savepoint.update(projections).set({
+          processingState: "unavailable", unavailableReason: "source_unavailable", dirtySince: null,
+          missingAttachmentKey: sql`sha256(uuid_send(${memoryId}::uuid) || uuid_send(${leaf}::uuid))`,
+        }).where(eq(projections.recordId, ids[0]!));
+        // As in a newly installed closure, separate this check from the
+        // earlier detach so same-transaction coalescing no longer applies.
+        await savepoint.update(reflectionAuthorityCutoffs).set({changeTransaction: null})
+          .where(eq(reflectionAuthorityCutoffs.terminalLeafHandle, leaf));
+        const freshId = randomUUID();
+        await savepoint.insert(memories).values({ id: freshId, content: "New attachment" });
+        await savepoint.insert(memoryNamespaces).values({ memoryId: freshId, namespaceId: leaf });
+        expect(await states()).toEqual([{state: "unavailable", fresh: true}, available, withheld, available]);
+        await savepoint.insert(memoryNamespaces).values({ memoryId, namespaceId: leaf });
+        expect(await states()).toEqual([withheld, withheld, withheld, available]);
         throw rollback;
       })).rejects.toBe(rollback));
       expect(await states()).toEqual(ids.map(() => available));
@@ -98,6 +117,9 @@ test("membership cutoff, overlapping causes, bounded fan-out and rollback withou
         const obligations = await savepoint.select({ required: reflectionAuthorityCutoffs.requiresAttachmentCheck })
           .from(reflectionAuthorityCutoffs).where(eq(reflectionAuthorityCutoffs.terminalLeafHandle, leaf));
         expect(obligations).toEqual([{ required: true }]);
+        const freshId = randomUUID();
+        await savepoint.insert(memories).values({id: freshId, content: "First save after upgrade"});
+        await savepoint.insert(memoryNamespaces).values({memoryId: freshId, namespaceId: leaf});
         const queued = await savepoint.select({state: receipts.state, generation: receipts.sourceChangeGeneration})
           .from(receipts).where(inArray(receipts.recordId, ids));
         expect(queued).toEqual(ids.map(() => ({state: "pending", generation: 2})));

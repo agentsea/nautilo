@@ -65,6 +65,16 @@ function fixture(options: {
 }
 
 describe("authority repair after Memory attachment changes", () => {
+  test("a denied attachment identifies only the missing edge and keeps it out of error serialization", async () => {
+    const {tx} = fixture();
+    const error = await assertAuthorityAttachments(tx, "record", 1, payload).catch((failure: unknown) => failure);
+    expect(error).toBeInstanceOf(AttachmentAuthorityUnavailable);
+    expect((error as AttachmentAuthorityUnavailable).missingEdge).toEqual({
+      memoryId: memory.logicalObjectRef.slice(7), namespaceId: leaf, revision: "4",
+    });
+    expect(JSON.stringify(error)).not.toContain(leaf);
+  });
+
   test("checks inherited inputs without a session owner lookup in an unaffected Room", async () => {
     const ordinary = {...payload, childRecordIds: ["child"], modelExposureDependencies: [],
       sourceDependencies: [{...memory, sourceKind: "message", logicalObjectRef: "message:42", authorityBearing: true}]};

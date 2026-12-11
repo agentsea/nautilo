@@ -9,6 +9,7 @@ import {
   isNull,
   ne,
   or,
+  memories, memoryNamespaces,
   reflectionRecordAuthorityAlternatives,
   reflectionRecordAuthorityBlocks,
   reflectionRecordAuthorityChanges,
@@ -43,7 +44,7 @@ import {
   type RecordProductPostgresRow,
 } from "./product-postgres";
 
-import { assertAuthorityAttachments } from "./postgres-authority-attachments";
+import { AttachmentAuthorityUnavailable, assertAuthorityAttachments } from "./postgres-authority-attachments";
 import { decodeRecordPayloadV1 } from "../record-payload-v1";
 
 const MAX_TRANSACTION_ATTEMPTS = 3;
@@ -607,10 +608,24 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
       await input.assertCurrent?.();
       const nextGeneration = attachOnly ? current.projectionGeneration : input.expectedProjectionGeneration + 1;
       if (!attachOnly) {
+        const edge = input.missingEdge;
+        let missingAttachmentKey;
+        if (edge && input.unavailableReason === "source_unavailable" && input.terminalAuthorityLeafHandles.includes(edge.namespaceId)) {
+          const [attached] = await executeTypedRecordProductQuery(tx, recordProductTypedDb.select({
+            id: memoryNamespaces.memoryId,
+          }).from(memoryNamespaces).innerJoin(memories, eq(memories.id, memoryNamespaces.memoryId))
+            .where(and(sql`${memories.tier} <= 2 and ${memories.contentRevision}::text = ${edge.revision}`, eq(memoryNamespaces.memoryId, edge.memoryId),
+            eq(memoryNamespaces.namespaceId, edge.namespaceId))).for("share"));
+          // A reattachment can commit between validation and this denial. The
+          // closure write below serializes later insertions on the same leaf.
+          if (attached) throw new AttachmentAuthorityUnavailable(true);
+          missingAttachmentKey = sql`sha256(uuid_send(${edge.memoryId}::uuid) || uuid_send(${edge.namespaceId}::uuid))`;
+        }
         await executeTypedRecordProductQuery(tx, recordProductTypedDb.update(reflectionRecordAuthorityProjections).set({current: false, updatedAt: sql`now()`})
           .where(and(eq(reflectionRecordAuthorityProjections.recordId, input.recordRef), eq(reflectionRecordAuthorityProjections.current, true))));
         await executeTypedRecordProductQuery(tx, recordProductTypedDb.insert(reflectionRecordAuthorityProjections).values({recordId: input.recordRef,
           projectionGeneration: nextGeneration, sourceChangeGeneration: input.sourceChangeGeneration,
+          ...(missingAttachmentKey && {missingAttachmentKey}),
           processingState: input.unavailableReason === undefined ? "current" : "unavailable", unavailableReason: input.unavailableReason ?? null,
           audienceSetCommitment: input.audienceSetCommitment, current: true, computedAt: sql`now()`, updatedAt: sql`now()`}));
         if (input.terminalAuthorityLeafHandles.length > 0) await executeTypedRecordProductQuery(tx, recordProductTypedDb.insert(reflectionRecordAuthorityClosure)

@@ -119,6 +119,7 @@ export interface AuthorityProjectionCasInput {
   readonly audienceSetCommitment: Uint8Array;
   readonly alternatives: readonly MaterializedAuthorityAlternative[];
   readonly unavailableReason?: AuthorityProjectionUnavailableReason;
+  readonly missingEdge?: Readonly<{memoryId: string; namespaceId: string; revision: string}>;
   readonly sealedRepairState?: Uint8Array;
   readonly protectedTransition?: Readonly<{
     representationGeneration: number;

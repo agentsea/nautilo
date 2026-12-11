@@ -424,6 +424,7 @@ export async function reconcileRecordAuthority(
       terminalAuthorityLeafHandles: current.terminalAuthorityLeafHandles,
       audienceSetCommitment: ports.commitments.commitSet([]), alternatives: [],
       unavailableReason: "source_unavailable",
+      ...(error.missingEdge && {missingEdge: error.missingEdge}),
     });
     return applied === "applied" ? {status: "unavailable", reason: "source_unavailable"} : {status: applied};
   }

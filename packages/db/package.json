@@ -39,6 +39,7 @@
     "db:generate:m314-public-rooms": "NAUTILO_DRIZZLE_OFFLINE=1 drizzle-kit generate --custom --name m314_public_room_message_authority && bun scripts/finalize-m314-public-room-message-authority.ts",
     "db:generate:m314-participant-set": "NAUTILO_DRIZZLE_OFFLINE=1 drizzle-kit generate --custom --name m314_participant_set_authority && bun scripts/finalize-m314-public-room-message-authority.ts",
     "db:generate:task-evidence-immutability": "NAUTILO_DRIZZLE_OFFLINE=1 drizzle-kit generate --custom --name task_execution_evidence_immutability && bun scripts/finalize-task-execution-evidence.ts --immutability",
+    "db:generate:reflection-attachment-wake": "NAUTILO_DRIZZLE_OFFLINE=1 drizzle-kit generate --name reflection_attachment_wake && bun scripts/finalize-reflection-attachment-wake.ts",
     "db:generate:reflection-source-checks": "NAUTILO_DRIZZLE_OFFLINE=1 drizzle-kit generate --custom --name reflection_source_checks && bun scripts/finalize-reflection-source-checks.ts",
     "db:generate:reflection-recovery-progress": "NAUTILO_DRIZZLE_OFFLINE=1 drizzle-kit generate --name reflection_recovery_progress",
     "db:generate:reflection-attachment-check": "NAUTILO_DRIZZLE_OFFLINE=1 drizzle-kit generate --name reflection_attachment_check && bun scripts/finalize-reflection-attachment-check.ts",

@@ -10,8 +10,14 @@ import { decodeRecordPayloadV1, type RecordPayloadV1, type RecordPayloadModelExp
 import { executeTypedRecordProductQuery, recordProductTypedDb as db, type RecordProductPostgresExecutor } from "./product-postgres";
 
 export class AttachmentAuthorityUnavailable extends Error {
-  constructor(readonly waitingForDependency: boolean) {
+  constructor(readonly waitingForDependency: boolean,
+    private readonly edge?: Readonly<{memoryId: string; namespaceId: string; revision: string}>) {
     super("Reflection source attachment unavailable");
+    Object.defineProperty(this, "edge", {enumerable: false});
+  }
+
+  get missingEdge() {
+    return this.edge;
   }
 }
 
@@ -154,7 +160,15 @@ export async function assertAuthorityAttachments(
       [memories.map(m => m.logicalObjectRef), memories.map(m => m.terminalAuthorityLeafHandle),
         memories.map(m => m.observedRevision ?? "0")],
     );
-    if (rows.length !== memories.length) throw new AttachmentAuthorityUnavailable(false);
+    if (rows.length !== memories.length) {
+      const found = new Set(rows.map(row => Number(row["ordinal"])));
+      const missing = memories.find((_, i) => !found.has(i + 1));
+      const memoryId = missing?.logicalObjectRef.slice("memory:".length);
+      const namespaceId = missing?.terminalAuthorityLeafHandle;
+      throw new AttachmentAuthorityUnavailable(false, missing?.logicalObjectRef.startsWith("memory:")
+        && memoryId && namespaceId && journalIdentifier.test(memoryId) && journalIdentifier.test(namespaceId)
+        ? {memoryId, namespaceId, revision: missing.observedRevision ?? "0"} : undefined);
+    }
   }
 
   // The first projection of a pre-upgrade parent may have no detachment
