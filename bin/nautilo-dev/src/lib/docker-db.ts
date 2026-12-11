@@ -144,6 +144,7 @@ export function dropAndCreateDb(): void {
   });
 }
 
+/** COPY identities used to verify the selective database restore. */
 export const migrationLedgerTable = "drizzle.__drizzle_migrations";
 export const cutoffTable = "public.reflection_authority_cutoffs";
 export const authorityProjectionTable = "public.reflection_record_authority_projections";
