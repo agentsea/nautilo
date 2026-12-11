@@ -17,7 +17,7 @@ const claimed = [
   "record_id", "generation", "completed_generation", "change_reason", "stage", "state",
   "claim_generation", "attempt_count", "lease_token", "lease_expires_at", "created_at", "updated_at", "due_since",
 ];
-const projection = ["record_id", "projection_generation", "source_change_generation", "processing_state", "current"];
+const projection = ["record_id", "projection_generation", "source_change_generation", "cutoff_processing_state", "current"];
 const closure = ["record_id", "terminal_leaf_handle", "closure_generation"];
 const edge = ["record_id", "dependency_record_id"];
 const hold = ["waiting_reason", "next_attempt_at"];
@@ -30,8 +30,14 @@ export const REVIEWED_PROOF_FIXTURE_WRITERS = new Map([
     ["assertColdAuthorityProof:raw_sql:update:public.server_admission:4", ["admitted"]],
     ["assertColdAuthorityProof:raw_sql:update:public.users:3", disabled],
     ["assertColdAuthorityProof:raw_sql:update:public.users:4", disabled],
+    ["assertColdAuthorityProof:raw_sql:update:public.users:5", disabled],
+    ["assertColdAuthorityProof:raw_sql:update:public.users:6", disabled],
+    ["assertColdAuthorityProof:raw_sql:insert:public.reflection_record_authority_blocks:1", ["block_id", "record_id", "disposition"]],
+    ["compact:raw_sql:insert:public.room_event_rollups:1", "public"],
   ]),
   ...fixture("journal-proof.integration", [
+    ["assertJournalProof:raw_sql:update:public.reflection_record_authority_projections:1", ["cutoff_processing_state", "dirty_since"]],
+    ["assertJournalProof:raw_sql:update:public.reflection_record_authority_projections:2", ["cutoff_processing_state", "dirty_since"]],
     ["assertJournalProof:raw_sql:insert:public.reflection_record_authority_blocks:1", ["block_id", "record_id", "disposition"]],
     ["assertJournalProof:raw_sql:insert:public.reflection_record_authority_blocks:2", ["block_id", "record_id", "disposition"]],
     ["compact:raw_sql:insert:public.room_event_rollups:1", "public"],
@@ -101,6 +107,7 @@ export const REVIEWED_PROOF_FIXTURE_WRITERS = new Map([
     ["assertSharedProofScheduling:raw_sql:delete:public.reflection_record_semantic_work:3", remove],
     ["assertSharedProofScheduling:raw_sql:delete:public.reflection_record_semantic_work:4", remove],
     ["assertSharedProofScheduling:raw_sql:delete:public.reflection_record_semantic_work:5", remove],
+    ["assertSharedProofScheduling:raw_sql:delete:public.reflection_record_semantic_work:6", remove],
     ["assertSharedProofScheduling:raw_sql:insert:public.reflection_record_authority_blocks:1", ["block_id", "record_id", "disposition"]],
     ["assertSharedProofScheduling:raw_sql:insert:public.reflection_record_authority_blocks:2", ["block_id", "terminal_leaf_handle", "disposition"]],
     ["assertSharedProofScheduling:raw_sql:insert:public.reflection_record_authority_closure:1", closure],

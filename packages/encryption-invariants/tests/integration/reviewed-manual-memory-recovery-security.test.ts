@@ -112,9 +112,9 @@ describe("manual Memory recovery encryption review", () => {
   });
 
   test("classifies only the exact new operational metadata surfaces", () => {
-    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(249);
-    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(249);
-    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(253);
+    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(257);
+    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(257);
+    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(261);
 
     for (const entry of REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE) {
       expect(validateCoverageEntry(entry)).toEqual({ ok: true });
@@ -157,13 +157,13 @@ describe("manual Memory recovery encryption review", () => {
         "db.manual-memory-recovery.synthetic-integration-writer.",
       ),
     );
-    expect(syntheticIntegrationWriters).toHaveLength(105);
+    expect(syntheticIntegrationWriters).toHaveLength(112);
     expect(syntheticIntegrationWriters.filter(
       (entry) => entry.classification === "public",
-    )).toHaveLength(31);
+    )).toHaveLength(32);
     expect(syntheticIntegrationWriters.filter(
       (entry) => entry.classification === "bounded_metadata",
-    )).toHaveLength(74);
+    )).toHaveLength(80);
     expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE.filter((entry) =>
       entry !== checkpoint
       && entry !== coldCell
@@ -220,8 +220,9 @@ describe("manual Memory recovery encryption review", () => {
       }
       if (declaration.locator.endsWith("reflection-status")) {
         expect(declaration.structuralSignatures?.join("\n")).toContain("disabledOwnerHolds?:number");
+        expect(declaration.structuralSignatures?.join("\n")).toContain("journalCapacity?:number");
         expect(declaration.structuralSignatures?.join("\n")).toContain("pendingDisabledOwner?:number");
-        expect(declaration.structuralSignatures).toContain("request.query:{assessment?:string;embeddings?:string;ownerHolds?:string;recovery?:string;retired?:string}");
+        expect(declaration.structuralSignatures).toContain("request.query:{assessment?:string;embeddings?:string;journalCapacity?:string;ownerHolds?:string;recovery?:string;retired?:string}");
         expect(declaration.structuralSignatures?.join("\n")).toContain(
           "assessmentReasons?:{disabledSourceOwner:number;incompleteSourceExposure:number;limited:boolean;requiresOrganizer:number;staleAfterDependencyLoss?:number}",
         );

@@ -125,7 +125,7 @@ const SCHEMA_LOCATORS = [
   "public.reflection_record_authority_projections.computed_at",
   "public.reflection_record_authority_projections.current",
   "public.reflection_record_authority_projections.dirty_since",
-  "public.reflection_record_authority_projections.processing_state",
+  "public.reflection_record_authority_projections.cutoff_processing_state",
   "public.reflection_record_authority_projections.projection_generation",
   "public.reflection_record_authority_projections.record_id",
   "public.reflection_record_authority_projections.source_change_generation",

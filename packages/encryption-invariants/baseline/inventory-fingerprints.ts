@@ -3,10 +3,10 @@
 // and OfficeCLI scratch payloads remain explicit release-blocking alarm debt
 // in the review manifest.
 // Enrollment resume and optional Reflection diagnostics emit fixed-string warnings.
-// Journal extraction logs the Room UUID and unreadable-event count. The five offline migration finalizers write only generated migration SQL.
+// Journal extraction logs the Room UUID and unreadable-event count. The seven offline migration finalizers write only generated migration SQL.
 export const SOURCE_ALARM_BASELINE = {
-  "count": 3379,
-  "sha256": "6815c04a0d81bdc7a809ddee1070028291ba67fe45c7d51ebdff95881ee034d4"
+  "count": 3381,
+  "sha256": "09913f0767f1e8ee33aadd498bb10f4ec18e291ddac522bd3ce426272f9e6a84"
 } as const;
 
 // The complete immutable migration tree includes the reviewed protected-Task
@@ -33,11 +33,12 @@ export const SOURCE_ALARM_BASELINE = {
 // Migrations 0426–0428 fence authority changes by leaf, track detachment and
 // associate work with the last recovery request and its exact generation.
 // Migration 0429 holds legacy projections for source and ownership checks.
+// 0430 scopes reattachment wakeups. 0431 fences pre-cutoff application binaries.
 export const MIGRATION_TREE_BASELINE = {
-  "migrations": 430,
-  "snapshots": 401,
-  "tip": 429,
-  "sha256": "fd310c927752b2fe00aa840651360751584633b9a76ed24f677024f883964e35"
+  "migrations": 432,
+  "snapshots": 403,
+  "tip": 431,
+  "sha256": "10fe6e8dfae4e77914c80d611bfa4843993a255b91bc15ccc3976bc55381483e"
 } as const;
 
 /**
@@ -126,13 +127,15 @@ export const MIGRATION_TREE_BASELINE = {
 // into the reviewed SQL page function. The claim extends one manifest owner
 // deadline. Verified Journal work deletes its own superseded proof cells
 // by root and generation. The other 74 additions are disposable fixtures.
+// Seven more synthetic writers cover cold authority, Journal and cyclic claims.
+// The cycle scheduler updates only the existing wait, retry and timing metadata.
 export const DATABASE_WRITER_BASELINE = {
-  "count": 1881,
-  "insert": 594,
-  "update": 1052,
-  "delete": 216,
+  "count": 1889,
+  "insert": 596,
+  "update": 1057,
+  "delete": 217,
   "unresolved": 19,
-  "sha256": "6f520a81bd6e3446b13f2691beff0ba7060f3fd6681e3725400e39bde2aba46c"
+  "sha256": "badc2dd192ec9c93c8173ebba3d155a13cfaa19d451f4592e0ee9fcc98c22d82"
 } as const;
 
 /**

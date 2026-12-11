@@ -349,7 +349,7 @@ export const REVIEWED_MAIN_2026_09_12_DATABASE_WRITER_ENTRIES:
       "record_id",
       "projection_generation",
       "source_change_generation",
-      "processing_state",
+      "cutoff_processing_state",
       "current",
       "dirty_since",
     ],
