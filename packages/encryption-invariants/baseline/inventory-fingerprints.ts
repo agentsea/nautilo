@@ -4,9 +4,10 @@
 // in the review manifest.
 // Enrollment resume and optional Reflection diagnostics emit fixed-string warnings.
 // Journal extraction logs the Room UUID and unreadable-event count. The seven offline migration finalizers write only generated migration SQL.
+// Retiring the legacy artifact script runner removes its audit log write and warning.
 export const SOURCE_ALARM_BASELINE = {
-  "count": 3382,
-  "sha256": "3eafb7b3fd52023fb73884e93993c88f52b10128a09f5c56d30e5403dca365ab"
+  "count": 3380,
+  "sha256": "349aa11787813211fe8952103f3d0506aaa2ea9a1744ae388ad8ab222548b177"
 } as const;
 
 // The complete immutable migration tree includes the reviewed protected-Task

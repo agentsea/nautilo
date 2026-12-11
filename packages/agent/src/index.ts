@@ -1143,9 +1143,7 @@ export {
   type PerFileSweepResult,
   type HourlySweepResult,
 } from "./tools/file/backups";
-export { createExecuteArtifactTool } from "./tools/execute-artifact/execute-artifact";
 export { createTranscribeAudioTool } from "./tools/audio/transcribe-audio";
-export { detectRuntime, listSupportedExtensions, RUNTIME_ALLOWLIST } from "./tools/execute-artifact/runtimes";
 export { buildRelaySandboxProfile } from "./relay/sandbox-profile-builder";
 
 // Prompts

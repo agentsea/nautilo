@@ -64,7 +64,6 @@ const TOOL_POLICIES: Record<string, ToolPolicyEntry> = {
   office:             { requiredCapability: "use_project_content",    impact: "low",         executor: "cloud" },
   edit_doc:           { requiredCapability: "use_project_content",    impact: "low",         executor: "cloud" },
   officecli:          { requiredCapability: "use_project_content",    impact: "low",         executor: "cloud" },
-  execute_artifact:   { requiredCapability: "use_project_execution",  impact: "destructive", executor: "cloud", requiresApproval: true },
   // exact Current Folder adoption is an Electron-owned app-state
   // transition, not Computer Use automation. Keep the actor's control_desktop
   // permission, but require only the local relay/session capability so the

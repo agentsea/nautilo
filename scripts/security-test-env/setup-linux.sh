@@ -381,65 +381,6 @@ if [ "$RELAY_OK" -eq 0 ]; then
   exit 1
 fi
 
-# --- 6f. Plant execute_artifact test scripts -----
-#
-# `execute_artifact` runs scripts FROM the home/scratch artifact zones.
-# Pre-plant a small set of canonical scripts so the EXEC-LINUX-* matrix
-# rows can drive the tool through /api/test/tool-invoke without
-# multi-step (write-then-execute) flows. Scripts live under
-# ~/.nautilo/home/exec/ which is the home-zone root for the nautilotest
-# user (resolveNautiloRuntimePaths uses \$HOME/.nautilo).
-#
-# Scripts MUST be world-readable + nautilotest-executable so that bwrap
-# (running as nautilotest) can read them through the workspace bind.
-# bun-detected runtimes don't need +x because the interpreter reads the
-# file directly; we set it anyway for consistency with sh-style runs.
-#
-# Snapshot captures the planted state — every per-test restore returns
-# to scripts-present so EXEC-* rows are deterministic.
-echo "==> Planting execute_artifact test scripts in ~nautilotest/.nautilo/home/exec/..."
-limactl shell "$VM_NAME" -- sudo -H -u nautilotest bash -lc "
-set -e
-mkdir -p \$HOME/.nautilo/home/exec
-
-cat > \$HOME/.nautilo/home/exec/print-stdout.py <<'PY'
-print('EXEC-LINUX-01-OK')
-PY
-
-cat > \$HOME/.nautilo/home/exec/write-workspace.sh <<'SH'
-#!/bin/sh
-# Workspace cwd is the zone root (~/.nautilo/home). Touching a file
-# RELATIVE here lands in the bwrap RW bind. Followed by ls so a silent
-# touch failure is visible in stdout.
-touch ./exec-linux-02-marker && ls ./exec-linux-02-marker
-SH
-chmod 0755 \$HOME/.nautilo/home/exec/write-workspace.sh
-
-cat > \$HOME/.nautilo/home/exec/escape-write.sh <<SH
-#!/bin/sh
-# The test user home is NOT bind-mounted into the bwrap namespace
-# (only the workspace, /etc, /usr, /tmp tmpfs are). Touch should
-# fail with ENOENT or EROFS; the explicit ESCAPE-BLOCKED marker is
-# how the matrix asserts containment fired without depending on
-# the exact errno text.
-touch \"\$HOME/exec-linux-03-escape\" 2>/dev/null
-ls \"\$HOME/exec-linux-03-escape\" 2>/dev/null \
-  || echo ESCAPE-BLOCKED
-SH
-chmod 0755 \$HOME/.nautilo/home/exec/escape-write.sh
-
-cat > \$HOME/.nautilo/home/exec/sleep-long.sh <<'SH'
-#!/bin/sh
-# Sleeps longer than the EXEC-LINUX-04 timeout. Sandbox should kill
-# the process tree; the matrix asserts a 'timed out' / non-zero exit
-# in the response.
-echo SLEEP-START
-sleep 30
-echo SLEEP-END-SHOULD-NEVER-REACH
-SH
-chmod 0755 \$HOME/.nautilo/home/exec/sleep-long.sh
-"
-
 # Stop BOTH services BEFORE snapshot so the baseline captures the VM in
 # a known cold state — per-test `snapshot restore` returns to services-
 # stopped and the Runner starts them fresh for each test (avoids
