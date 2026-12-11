@@ -196,5 +196,5 @@ test("reconciliation checks nested rollup inputs regardless of disabled session 
     })));
   const {logicalSourceRef: wideRef, ...wideObservation} = wide;
   await rejects(run({ordinary: {...ordinary,
-    modelExposureDependencies: [{...wideObservation, logicalObjectRef: wideRef}]}}), RangeError);
+    modelExposureDependencies: [{...wideObservation, logicalObjectRef: wideRef}]}}), AttachmentAuthorityUnavailable);
 });

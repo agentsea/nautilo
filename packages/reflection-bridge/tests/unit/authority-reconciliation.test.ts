@@ -1,3 +1,4 @@
+import { JournalProofCapacityExceeded } from "../../src/server/journal-proof-graph";
 import {DurableRecordSemanticReadiness} from "../../src/server/durable-semantic-readiness";
 import { describe, expect, test } from "bun:test";
 
@@ -697,6 +698,19 @@ describe("shared logical receipt protected augmentation", () => {
       changeReason: "created", stage: "authority", leaseToken: "lease"} as never)).toEqual({status: "ready"});
     expect(value.protectedRepublisher.publications).toHaveLength(1);
     expect(await value.projections.readCurrent("record")).toMatchObject({projectionGeneration: 2, protectedAuthorityCurrent: true});
+  });
+
+  test("a Journal proof over budget fails closed without misclassifying the source as corrupt", async () => {
+    const value = harness(leaves);
+    const apply = value.projections.applyProjectionCas.bind(value.projections);
+    value.projections.applyProjectionCas = async input => {
+      if (input.alternatives.length) throw new JournalProofCapacityExceeded();
+      return apply(input);
+    };
+    expect(await finish("ordinary", value, 50)).toEqual({ status: "unavailable", reason: "representation_capacity_exceeded" });
+    expect(await value.projections.readCurrent("record")).toMatchObject({
+      unavailableReason: "representation_capacity_exceeded", alternatives: [],
+    });
   });
 
   test("retains the fixed target across a crypto-complete/product-attach crash after ordinary completion", async () => {

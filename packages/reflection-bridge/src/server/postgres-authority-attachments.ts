@@ -1,12 +1,12 @@
 import {
-  and, eq, sql, REFLECTION_RECORD_COLLECTION_LIMITS, reflectionAuthorityCutoffs as cutoffs, reflectionRecordAuthorityClosure as closureRows,
+  and, eq, sql, REFLECTION_RECORD_BYTE_LIMITS, REFLECTION_RECORD_COLLECTION_LIMITS, reflectionAuthorityCutoffs as cutoffs, reflectionRecordAuthorityClosure as closureRows,
   reflectionRecordPayloadRepresentationHeads as heads, reflectionRecordPayloadRepresentations as representations,
 } from "@nautilo/db";
 import { validateLegacyJournalEvents } from "./postgres-cold-proof-sources";
 import { journalIdentifier } from "./postgres-journal-evidence";
 import { verifyJournalAttachments } from "./postgres-journal-attachments";
 import { rollupNodes } from "./postgres-journal-rollups";
-import { rollupPrefix } from "./journal-proof-graph";
+import { JournalProofCapacityExceeded, rollupPrefix } from "./journal-proof-graph";
 import { decodeRecordPayloadV1, type RecordPayloadV1, type RecordPayloadModelExposureDependencyV1 } from "../record-payload-v1";
 import { executeTypedRecordProductQuery, recordProductTypedDb as db, type RecordProductPostgresExecutor } from "./product-postgres";
 
@@ -38,12 +38,16 @@ async function expandJournalSources(tx: RecordProductPostgresExecutor, payload: 
   ordinary: boolean, sources: Observation[], inherited: Map<string, Extract<RecordPayloadModelExposureDependencyV1, {kind: "record"}>>) {
   const fail = (): never => { throw new AttachmentAuthorityUnavailable(false); };
   const pending = new Map<string, Observation>();
+  const frontier: string[] = [];
   const queue = (source: Observation) => {
     const previous = pending.get(source.logicalObjectRef);
     if (previous && (previous.observedContentFingerprint !== source.observedContentFingerprint
       || previous.observedRevision !== source.observedRevision
       || previous.terminalAuthorityLeafHandle !== source.terminalAuthorityLeafHandle)) fail();
-    pending.set(source.logicalObjectRef, source);
+    if (!previous) {
+      pending.set(source.logicalObjectRef, source);
+      frontier.push(source.logicalObjectRef);
+    }
   };
   for (const source of sources) if (source.sourceKind === "journal_rollup") queue(source);
   if (!pending.size) return;
@@ -53,19 +57,23 @@ async function expandJournalSources(tx: RecordProductPostgresExecutor, payload: 
   if (!ordinary || !room || !leaf || origins.length !== 1 || payload.terminalAuthorityLeafHandles.length !== 1
     || ![room, leaf].every(id => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))) return fail();
   const limit = REFLECTION_RECORD_COLLECTION_LIMITS.repairPageMaximum;
-  const processed = new Set<string>();
-  while (processed.size < pending.size) {
-    if (pending.size > limit) throw new RangeError("Journal rollup attachment proof exceeds the repair page");
-    const refs = [...pending.keys()].filter(key => !processed.has(key)).slice(0, Math.floor(Math.sqrt(limit)));
+  let remaining = REFLECTION_RECORD_BYTE_LIMITS.payload * limit;
+  // Retain observations for conflicts, but never rescan completed pages.
+  let cursor = 0;
+  while (cursor < frontier.length) {
+    const refs = frontier.slice(cursor, cursor + Math.floor(Math.sqrt(limit)));
+    cursor += refs.length;
     const rows = await rollupNodes(tx, refs, room, leaf);
+    const expected = new Set(refs);
     if (rows.length !== refs.length) fail();
     for (const node of rows) {
       const observed = pending.get(node.ref);
       const identity = node.sources.find(source => source.logicalSourceRef === node.ref);
       if (!observed || !identity || observed.terminalAuthorityLeafHandle !== leaf
         || observed.observedContentFingerprint !== node.immutableStamp || observed.observedRevision !== identity.observedRevision
-        || processed.has(node.ref)) fail();
-      processed.add(node.ref);
+        || !expected.delete(node.ref)) fail();
+      remaining -= Buffer.byteLength(JSON.stringify(node));
+      if (remaining < 0) throw new JournalProofCapacityExceeded("Journal rollup history exceeds the graph budget");
       for (const source of node.sources) {
         const input = {sourceKind: source.sourceKind, logicalObjectRef: source.logicalSourceRef,
           observedRevision: source.observedRevision ?? null, observedContentFingerprint: source.observedContentFingerprint ?? null,

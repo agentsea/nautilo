@@ -1,6 +1,6 @@
 import { REFLECTION_RECORD_BYTE_LIMITS, REFLECTION_RECORD_COLLECTION_LIMITS } from "@nautilo/db";
 import type { ColdSource } from "./cold-authority-proof";
-import { JournalProofGraph, rollupPrefix, type JournalProofNode } from "./journal-proof-graph";
+import { JournalProofCapacityExceeded, JournalProofGraph, rollupPrefix, type JournalProofNode } from "./journal-proof-graph";
 import { readColdProofRooms } from "./postgres-cold-proof-evidence";
 import { validateLegacyJournalEvents, readColdProofSources } from "./postgres-cold-proof-sources";
 import { coordinates, decodeJournalNode } from "./postgres-journal-evidence";
@@ -20,7 +20,7 @@ export async function verifyJournalAttachments(tx: RecordProductPostgresExecutor
   // There is no saved graph to resume after exhausting this transaction's
   // budget. Surface deterministic exhaustion to the reconciliation quarantine.
   const include = (node: JournalProofNode) => {
-    if (!graph.add(node)) throw new RangeError("Journal attachment proof exceeds the graph budget");
+    if (!graph.add(node)) throw new JournalProofCapacityExceeded("Journal attachment proof exceeds the graph budget");
   };
   const access = new Set<string>();
   let plan = graph.plan(root, bodyPage);

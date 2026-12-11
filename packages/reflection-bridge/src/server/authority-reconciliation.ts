@@ -18,6 +18,7 @@ import type {
   CurrentAuthorityProjection,
 } from "./authority-contracts";
 
+import { JournalProofCapacityExceeded } from "./journal-proof-graph";
 import { AttachmentAuthorityUnavailable } from "./postgres-authority-attachments";
 
 interface ReconciliationCheckpoint {
@@ -413,8 +414,9 @@ export async function reconcileRecordAuthority(
     return await applyMaterializedAuthority(request, ports, current, current.projectionGeneration, materialized,
       ports.commitments.commitSet(logicalAlternatives), checkpoint);
   } catch (error) {
-    if (!(error instanceof AttachmentAuthorityUnavailable)) throw error;
-    if (error.waitingForDependency) return {status: "paused", continuation: encodeCheckpoint(checkpoint, ports)};
+    if (!(error instanceof AttachmentAuthorityUnavailable || error instanceof JournalProofCapacityExceeded)) throw error;
+    const reason = error instanceof JournalProofCapacityExceeded ? "representation_capacity_exceeded" : "source_unavailable";
+    if (error instanceof AttachmentAuthorityUnavailable && error.waitingForDependency) return {status: "paused", continuation: encodeCheckpoint(checkpoint, ports)};
     // The next change to the original edge admits a new cause and wakes this
     // Record. Never swap in another attachment of the same Memory.
     const applied = await ports.projections.applyProjectionCas({
@@ -423,10 +425,10 @@ export async function reconcileRecordAuthority(
       sourceChangeGeneration: request.sourceChangeGeneration,
       terminalAuthorityLeafHandles: current.terminalAuthorityLeafHandles,
       audienceSetCommitment: ports.commitments.commitSet([]), alternatives: [],
-      unavailableReason: "source_unavailable",
-      ...(error.missingEdge && {missingEdge: error.missingEdge}),
+      unavailableReason: reason,
+      ...(error instanceof AttachmentAuthorityUnavailable && error.missingEdge && {missingEdge: error.missingEdge}),
     });
-    return applied === "applied" ? {status: "unavailable", reason: "source_unavailable"} : {status: applied};
+    return applied === "applied" ? {status: "unavailable", reason} : {status: applied};
   }
 }
 

@@ -171,9 +171,17 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
       assert.equal(worker.journalDiagnostics().installAttempts, 0);
     }
     await attachments(nested);
+    // Compaction retains the preceding rollup. A page boundary is not
+    // evidence of damaged history. Recheck the oldest page on every repair.
+    let longHistory = firstRollup;
+    for (let i = 0; i < 256; ++i) longHistory = await compact(i + 3, [longHistory]);
+    const longOwner = await publish([], false, undefined, [longHistory]);
+    await project(longOwner);
+    await attachments(longOwner);
     await handle.query("INSERT INTO reflection_record_authority_blocks(block_id,record_id,disposition) VALUES($1,$2,'blocked')",
       [randomUUID(), a.recordRef]);
     await assert.rejects(attachments(nested), denied);
+    await assert.rejects(attachments(longOwner), denied);
     for (const worker of [running, proofs()]) {
       assert.equal(await worker.verifyJournal(current, input), "invalid");
       assert.equal(await worker.verifyJournal(nestedClaim, nestedInput), "invalid");

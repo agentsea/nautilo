@@ -74,6 +74,8 @@ export function journalEvidenceInputs(exposures: readonly DurableModelExposureDe
   return { sources, inputs, generations: Uint32Array.from(generations) };
 }
 
+export class JournalProofCapacityExceeded extends Error {}
+
 interface Entry {
   node: Omit<JournalProofNode, "inputs">;
   inputIds: Uint32Array;
