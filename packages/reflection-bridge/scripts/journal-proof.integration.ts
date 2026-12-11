@@ -8,6 +8,7 @@ import {
 } from "../src/server";
 import { stenographerJournalRollupObservationFingerprint } from "../src/server/postgres-ordinary-stenographer-publisher";
 import { assertAuthorityAttachments, AttachmentAuthorityUnavailable } from "../src/server/postgres-authority-attachments";
+import { encodeDurableRecordEnvelope } from "../src/server/record-mapping";
 import { buildStenographerRecordPublication } from "../src/server/stenographer-record-publication";
 
 export async function assertJournalProof(handle: RecordProductPostgresHandle, repository: RecordRepositoryPort, kind: "private" | "group" = "private") {
@@ -166,6 +167,32 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
   assert.equal(await running.verifyJournal(owner, request(d)), "verified");
   for (const record of [b,c,d]) assert.equal((await authority.readCurrent(record.recordRef))?.processingState, "current");
   assert.equal(running.journalDiagnostics().edges, 4);
+  // The same verifier runs when protected repair supplies a decoded payload.
+  // b was observed before d retired it. A claim to have observed its *new*
+  // generation as live evidence must never establish an audience.
+  const protectedStore = new PostgresAuthorityProjectionStore(handle,
+    { ...selection, selectedRepresentation: "protected" });
+  const dGeneration = (await authority.readCurrent(d.recordRef))!.projectionGeneration;
+  const checkHistory = (observed: number) => protectedStore.assertProtectedAttachments(d.recordRef, dGeneration,
+    encodeDurableRecordEnvelope({ ...d, semantic: { ...d.semantic,
+      modelExposureDependencies: d.semantic.modelExposureDependencies!.map(dep =>
+        dep.kind === "record" && dep.recordRef === b.recordRef
+          ? { ...dep, observedProcessingGeneration: observed } : dep),
+    } }));
+  await attachments(d);
+  await checkHistory(b.processingGeneration);
+  await assert.rejects(checkHistory(b.processingGeneration + 1), denied);
+  await assert.rejects(checkHistory(b.processingGeneration + 2), denied);
+  const rollback = new Error("undo inconsistent lifecycle fixtures");
+  await assert.rejects(handle.transaction(async tx => {
+    // A mismatched relation and a missing edge must both fail closed.
+    await tx.query("UPDATE reflection_records SET lifecycle='superseded', processing_generation=processing_generation+1 WHERE record_id=$1", [c.recordRef]);
+    await assert.rejects(assertAuthorityAttachments(tx, d.recordRef, dGeneration, "ordinary"), denied);
+    await tx.query("INSERT INTO reflection_record_successors(predecessor_record_id,successor_record_id,relation) VALUES ($1,$2,'resolves')",
+      [c.recordRef, a.recordRef]);
+    await assert.rejects(assertAuthorityAttachments(tx, d.recordRef, dGeneration, "ordinary"), denied);
+    throw rollback;
+  }, { isolationLevel: "serializable" }), (error: unknown) => error === rollback);
   const e = await publish([d, c]);
   const next = await claim(e);
   assert.equal(await running.verifyJournal(next, request(e)), "progress");

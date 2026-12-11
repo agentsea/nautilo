@@ -180,8 +180,8 @@ export async function assertAuthorityAttachments(
     const journalRoom = evidence === "ordinary" && payload.producer.producerRef === "stenographer"
       && payload.sourceOwnedKind?.startsWith("journal_event:") && closure.length === 1 && room && journalIdentifier.test(room) ? room : null;
     const rows = await tx.query<{record_id: string; blocked_history: boolean; handles: readonly string[]; ready: boolean; pending: boolean;
-      processing_generation: number; retired: boolean}>(
-      `SELECT r.record_id, r.processing_generation,
+      processing_generation: number; lifecycle: string; retired: boolean | null}>(
+      `SELECT r.record_id, r.processing_generation, r.lifecycle,
               EXISTS (SELECT 1 FROM reflection_record_authority_blocks ban
                 JOIN room_events e ON e.record_id = ban.record_id WHERE e.room_id = $2::uuid) AS blocked_history,
               (r.lifecycle = 'superseded' AND s.relation = 'supersedes'
@@ -210,9 +210,12 @@ export async function assertAuthorityAttachments(
     let waiting = false;
     for (const row of rows) {
       const exposure = inherited.get(row.record_id);
-      if (!row.handles.length || (exposure && (!same(exposure.terminalAuthorityLeafHandles, row.handles)
-        || (row.processing_generation !== exposure.observedProcessingGeneration
-          && !(row.retired && row.processing_generation === exposure.observedProcessingGeneration + 1))))) {
+      // Equality is meaningful only for live evidence. A retired exposure
+      // must precede exactly one transition with its matching successor.
+      const exact = exposure === undefined || (row.lifecycle === "current"
+        ? row.processing_generation === exposure.observedProcessingGeneration
+        : row.retired === true && row.processing_generation === exposure.observedProcessingGeneration + 1);
+      if (!row.handles.length || !exact || (exposure && !same(exposure.terminalAuthorityLeafHandles, row.handles))) {
         throw new AttachmentAuthorityUnavailable(false);
       }
       for (const handle of row.handles) derived.add(handle);
