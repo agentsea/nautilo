@@ -353,7 +353,7 @@ export function defaultBuildTranscriptContextDeps(
           ),
         )
         .orderBy(asc(roomEvents.sequence));
-      const events = eventRows.map((row) => ({
+      const events = eventRows.filter((row) => row.projectionKind !== "native" || row.recordId !== null).map((row) => ({
         id: row.id,
         roomId: row.roomId,
         sequence: row.sequence,

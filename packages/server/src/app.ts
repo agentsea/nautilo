@@ -2448,6 +2448,25 @@ export async function createApp(options?: CreateAppOptions) {
       get representation() {
         return recordRepositorySelection.selectedRepresentation;
       },
+      async reopenOrdinaryRecord(recordRef) {
+        const runtime = await reflectionRuntime();
+        bound ??= runtime.foregroundRecordContextPortForRoom(roomId);
+        return bound.reopenOrdinaryRecord?.(recordRef) ?? null;
+      },
+      async checkRetiredJournalPredecessor(record) {
+        const runtime = await reflectionRuntime();
+        return await runtime.readRetiredJournalPredecessor(record, roomId) !== null;
+      },
+      async readOrdinaryJournalSource(source) {
+        const room = await findRoomByNamespaceIdWith(
+          getServerDirectDb(), source.terminalAuthorityLeafHandle,
+        );
+        if (room?.roomId !== roomId) return null;
+        const evidence = await memoryEvidence.readSource(source);
+        if (evidence === null) return null;
+        if (source.sourceKind === "journal_event") return [];
+        return evidence.kind === "derived" ? evidence.modelExposureDependencies : null;
+      },
       async select(request) {
         const runtime = await reflectionRuntime();
         bound ??= runtime.foregroundRecordContextPortForRoom(roomId);
