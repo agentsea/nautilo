@@ -1,6 +1,7 @@
 import {
   eq,
   reflectionRecordColdProofCells as proof,
+  reflectionRecordPayloadRepresentationHeads as head,
   reflectionRecords as record,
   reflectionRecordSemanticWork as work,
   sql,
@@ -23,8 +24,18 @@ export function sharedProofOwnerWithinGrace(now: SQL): SQL<boolean> {
 }
 
 /** A manifest can reserve scheduling time only for its own runnable generation. */
-export function sharedProofOwnerIsLive(now: SQL): SQL<boolean> {
+export function sharedProofOwnerIsLive(
+  now: SQL,
+  ordinary: SQL = sql`'without_protected_head'`,
+): SQL<boolean> {
   const withinGrace = sharedProofOwnerWithinGrace(now);
+  // Exact shared proofs run only on the ordinary path. After normal handoff
+  // grace a newly protected owner must not pin an ordinary follower forever.
+  const admitted = sql<boolean>`(${ordinary} IS NULL OR ${ordinary} = 'any'
+    OR (${ordinary} = 'without_protected_head' AND NOT EXISTS (
+      SELECT 1 FROM ${head} WHERE ${head.recordId} = ${work.recordId}
+        AND ${head.representation} = 'protected'
+    )))`;
   return sql<boolean>`
     ${proof.generation} = ${work.generation} AND ${record.disposition} = 'available'
     AND ${proof.expiresAt} > ${now}
@@ -33,7 +44,7 @@ export function sharedProofOwnerIsLive(now: SQL): SQL<boolean> {
         AND ${work.leaseExpiresAt} > ${now} AND ${withinGrace})
       OR (${work.state} IN ('checkpointed','due') AND ${work.waitingReason} = 'authority'
         AND ${work.nextAttemptAt} <= greatest(${now}, ${proof.proofOwnerUntil}) AND ${withinGrace})
-      OR (${retainedProductivePark})
+      OR (${retainedProductivePark} AND (${withinGrace} OR ${admitted}))
     )`;
 }
 
@@ -50,5 +61,5 @@ export const liveSharedProofOwnersSql = recordProductTypedDb
   .from(proof)
   .innerJoin(work, eq(work.recordId, proof.rootRecordId))
   .innerJoin(record, eq(record.recordId, work.recordId))
-  .where(sql`${proof.proofTargetKey} IS NOT NULL AND ${sharedProofOwnerIsLive(sql.raw("$1::timestamptz"))}`)
+  .where(sql`${proof.proofTargetKey} IS NOT NULL AND ${sharedProofOwnerIsLive(sql.raw("$1::timestamptz"), sql.raw("$6::text"))}`)
   .toSQL().sql;

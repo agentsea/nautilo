@@ -1,4 +1,5 @@
 import { prepareSingleSummaryRecovery, verifySingleSummarySpend, type SummaryRecoveryCheck, type SummaryRecoveryPreview } from "./single-summary-recovery";
+import { PostgresProofSchedule } from "./postgres-proof-schedule";
 import { liveSharedProofOwnersSql } from "./postgres-shared-proof-owner";
 import { checkFreshReflectionClaim } from "./fresh-reflection-assessment-claim";
 import { createHmac, randomUUID } from "node:crypto";
@@ -79,9 +80,6 @@ const MAXIMUM_ATTEMPTS = 8;
 const DEFAULT_LEASE_MILLISECONDS = 2 * 60 * 1_000;
 const DEFAULT_RETRY_MILLISECONDS = 15 * 1_000;
 const MAXIMUM_REPAIR_PAGE = 256;
-// A scheduling hint may read two ordinary 256-edge proof pages per direction.
-// Larger degrees continue through normal queue service and canonical proof.
-const PREREQUISITE_HINT_EDGE_LIMIT = 512;
 const COMMITMENT_BYTES = 32;
 const MAXIMUM_DATE_EPOCH_MILLISECONDS = 8_640_000_000_000_000;
 // An old scheduler must pass a parked assessment and continue serving ordinary
@@ -979,6 +977,7 @@ export class PostgresSemanticWorkStore
   readonly #clock: () => Date;
   readonly #leaseMilliseconds: number;
   #proofSchedulingTurn = 0;
+  readonly #proofSchedule = new PostgresProofSchedule();
   readonly #retryMilliseconds: number;
 
   constructor(
@@ -1025,6 +1024,8 @@ export class PostgresSemanticWorkStore
    * server-operations authority cannot spend a Human's provider account.
    */
   requestManualProviderRecovery(input: Readonly<{
+    /** Operator progress identity only. It never authorizes a provider attempt. */
+    requestId?: string;
     now: Date;
     observedThrough: Date;
     authorizedBy: string;
@@ -1447,7 +1448,9 @@ export class PostgresSemanticWorkStore
           frozen += family.filter(row => row.completion_outcome !== "provider_outcome_unknown").length;
           continue;
         }
-        const closed = await closeSettledSunsetQuarantines(tx, family, unsafeRecords, input.observedThrough, input.now);
+        const closed = await closeSettledSunsetQuarantines(
+          tx, family, unsafeRecords, input.observedThrough, input.now, input.requestId,
+        );
         if (closed) {
           queued += closed;
           frozen += family.length - closed;
@@ -1470,6 +1473,10 @@ export class PostgresSemanticWorkStore
             const retried = await executeTypedRecordProductQuery(tx,
               recordProductTypedDb.update(work).set({
                 recoverAfter: input.now,
+                ...(input.requestId === undefined ? {} : {
+                  lastRecoveryRequestId: input.requestId,
+                  lastRecoveryGeneration: row.generation,
+                }),
                 ...(conditionalRecoveryId === null
                   ? {}
                   : {
@@ -1546,6 +1553,10 @@ export class PostgresSemanticWorkStore
           const marked = await executeTypedRecordProductQuery(tx,
             recordProductTypedDb.update(work).set({
               ...(assessment && { nextAttemptAt: new Date(REFLECTION_FRESH_ASSESSMENT_PARKED_AT) }),
+              ...(input.requestId === undefined ? {} : {
+                lastRecoveryRequestId: input.requestId,
+                lastRecoveryGeneration: admitted.generation,
+              }),
               manualRecoveryId: recoveryId,
               manualRecoverySourceGeneration: sourceGeneration,
               manualRecoveryAuthorizedBy: input.authorizedBy,
@@ -2108,6 +2119,11 @@ export class PostgresSemanticWorkStore
     }));
   }
 
+  /** Cumulative local planning observations, independent of durable work totals. */
+  proofSchedulingDiagnostics() {
+    return this.#proofSchedule.diagnostics();
+  }
+
   async claimNext(
     signal?: AbortSignal,
     options: Parameters<DurableSleepWorkPort["claimNext"]>[1] = {},
@@ -2123,13 +2139,10 @@ export class PostgresSemanticWorkStore
     if (representationAdmission !== undefined) {
       assertRepresentationAdmission(representationAdmission);
     }
-    // Rotate through independent work, normal queue order, and shared proof
-    // owners. A wave of aged followers can recheck without monopolizing the
-    // queue while their proof remains live.
-    this.#proofSchedulingTurn = (this.#proofSchedulingTurn + 1) % 6;
-    const preferProofOwner = this.#proofSchedulingTurn % 3 === 0;
-    const preferIndependent = this.#proofSchedulingTurn % 3 === 1;
-    const preferReadyPrerequisite = this.#proofSchedulingTurn === 1;
+    // Reserve FIFO and owner turns even under continuous dependency load.
+    this.#proofSchedulingTurn = (this.#proofSchedulingTurn + 1) % 3;
+    const preferProofOwner = this.#proofSchedulingTurn === 0;
+    const preferPrerequisite = this.#proofSchedulingTurn === 1;
     const mutationStartedAt = performance.now();
     const result: DurableSleepClaimResult = await this.options.handle.transaction(async (tx) => {
       const now = this.#clock();
@@ -2180,71 +2193,15 @@ export class PostgresSemanticWorkStore
             ),
           ),
         )));
+      const frontier = preferPrerequisite && representationAdmission?.ordinary !== "none"
+        ? await this.#proofSchedule.advance(tx, now, maximumStageRank, MAXIMUM_ATTEMPTS, MAXIMUM_REPAIR_PAGE)
+        : [];
       const rows = await tx.query(
         `WITH candidate AS (
             WITH live_proof_owners AS MATERIALIZED (${liveSharedProofOwnersSql}),
-            -- On alternate independent turns, inspect only 16 old jobs. The
-            -- existing edge indexes support both directions without opening
-            -- records or traversing any ancestor's dependencies recursively.
-            prerequisite_shortlist AS MATERIALIZED (
-              SELECT w.record_id, w.generation, w.xmin AS work_version, w.attempt_count,
-                     GREATEST(w.due_since, w.updated_at) AS queue_age
-              FROM reflection_record_semantic_work w
-              JOIN reflection_records r ON r.record_id = w.record_id
-              WHERE $10::boolean AND r.lifecycle = 'current' AND r.disposition = 'available'
-                AND (
-                  (w.stage = 'authority_projection' AND w.state IN ('due', 'checkpointed')
-                    AND (w.waiting_reason IS NULL OR w.waiting_reason = 'authority'))
-                  OR (w.state = 'checkpointed' AND w.waiting_reason = 'authority' AND w.change_reason = 'dependency_lost')
-                )
-                AND w.generation > coalesce(w.completed_generation, 0)
-                AND w.next_attempt_at <= $1 AND w.attempt_count < $2
-                AND (w.waiting_proof_generation IS NULL OR w.waiting_proof_generation = w.generation)
-                AND ($6::text IS NULL OR $6 IN ('any', 'without_protected_head'))
-                AND CASE w.stage WHEN 'authority_projection' THEN 0 WHEN 'search_projection' THEN 1
-                  WHEN 'organization' THEN 2 ELSE 3 END <= $5
-                AND NOT EXISTS (SELECT 1 FROM reflection_record_payload_representation_heads h
-                                WHERE h.record_id = w.record_id AND h.representation = 'protected')
-                AND NOT EXISTS (SELECT 1 FROM live_proof_owners o
-                                WHERE o.root_record_id = w.record_id OR o.proof_target_key = w.waiting_proof_target)
-              -- Serviced rows rotate behind untouched work even when a pause
-              -- restores attempt_count without changing the original due date.
-              ORDER BY w.attempt_count, GREATEST(w.due_since, w.updated_at), w.record_id
-              LIMIT 16
-            ), ready_prerequisite AS MATERIALIZED (
-              SELECT s.record_id, s.generation, s.work_version FROM prerequisite_shortlist s
-              WHERE NOT EXISTS (SELECT 1 FROM reflection_record_authority_projections p
-                                WHERE p.record_id = s.record_id AND p.current)
-                AND NOT EXISTS (SELECT 1 FROM reflection_record_authority_blocks b WHERE b.record_id = s.record_id)
-                AND EXISTS (
-                  WITH consumers AS MATERIALIZED (
-                    SELECT edge.record_id FROM reflection_record_authority_dependencies edge
-                    WHERE edge.dependency_record_id = s.record_id ORDER BY edge.record_id
-                    LIMIT ${PREREQUISITE_HINT_EDGE_LIMIT + 1}
-                  )
-                  SELECT 1 FROM consumers
-                  JOIN reflection_record_semantic_work waiter ON waiter.record_id = consumers.record_id
-                  JOIN reflection_records consumer ON consumer.record_id = waiter.record_id
-                  WHERE NOT EXISTS (SELECT 1 FROM consumers OFFSET ${PREREQUISITE_HINT_EDGE_LIMIT})
-                    AND consumer.lifecycle = 'current' AND consumer.disposition = 'available'
-                    AND waiter.state IN ('due','checkpointed') AND waiter.waiting_reason = 'authority'
-                    AND waiter.generation > coalesce(waiter.completed_generation, 0)
-                    AND (waiter.waiting_proof_generation IS NULL OR waiter.waiting_proof_generation = waiter.generation)
-                )
-                AND NOT EXISTS (
-                  WITH inputs AS MATERIALIZED (
-                    SELECT edge.dependency_record_id FROM reflection_record_authority_dependencies edge
-                    WHERE edge.record_id = s.record_id ORDER BY edge.dependency_record_id
-                    LIMIT ${PREREQUISITE_HINT_EDGE_LIMIT + 1}
-                  )
-                  (SELECT 1 FROM inputs OFFSET ${PREREQUISITE_HINT_EDGE_LIMIT})
-                  UNION ALL
-                  (SELECT 1 FROM inputs WHERE (
-                    SELECT p.processing_state FROM reflection_record_authority_projections p
-                    WHERE p.record_id = inputs.dependency_record_id AND p.current LIMIT 1
-                  ) IS DISTINCT FROM 'current')
-                )
-              ORDER BY s.attempt_count, s.queue_age, s.record_id LIMIT 1
+            ready_prerequisite AS (
+              SELECT * FROM unnest($10::text[], $11::integer[], $12::text[], $13::bigint[])
+                AS hints(record_id, generation, work_version, cold_inputs)
             )
             SELECT work.record_id, work.generation,
                   retained.proof_target_key AS retained_target, retained.parked_at,
@@ -2279,9 +2236,9 @@ export class PostgresSemanticWorkStore
                ON protected_head.record_id = work.record_id
               AND protected_head.representation = 'protected'
              LEFT JOIN ready_prerequisite ready
-               ON ready.record_id = work.record_id AND ready.generation = work.generation AND ready.work_version = work.xmin
+               ON ready.record_id = work.record_id AND ready.generation = work.generation AND ready.work_version = work.xmin::text
              LEFT JOIN live_proof_owners AS retained
-               -- FOR UPDATE can see a concurrently replaced version of the work row.
+               -- The row lock can observe a concurrently replaced work row.
                -- Only reserve from the exact park observed in this statement.
                ON retained.root_record_id = work.record_id AND retained.work_version = work.xmin
               AND retained.parked_at IS NOT NULL
@@ -2338,11 +2295,13 @@ export class PostgresSemanticWorkStore
                   OR work.recovery_policy_version < ${DURABLE_SLEEP_QUARANTINE_RECOVERY_POLICY_VERSION}
                 ))
               )
-              AND (leader.root_record_id IS NULL OR work.updated_at <= $1::timestamptz - interval '2 minutes')
-            ORDER BY CASE WHEN $9::boolean AND leader.root_record_id IS NOT NULL THEN 1 ELSE 0 END,
-                     -- This only orders the regular claim. Admission, leases and
-                     -- source access still run for the selected work generation.
-                     CASE WHEN ready.record_id IS NOT NULL THEN 0 ELSE 1 END,
+              -- Re-evaluating the live manifest on each poll also recovers a
+              -- missed wake. Age alone cannot release an owned prerequisite.
+              AND leader.root_record_id IS NULL
+            ORDER BY ready.cold_inputs ASC NULLS LAST,
+                     CASE WHEN $9::boolean AND work.waiting_reason = 'authority'
+                       AND work.waiting_proof_generation = work.generation
+                       AND work.waiting_proof_target IS NOT NULL THEN 0 ELSE 1 END,
                      CASE WHEN $8::boolean THEN (
                        -- Accumulate priority for time spent waiting by the
                        -- owner and its dependents. Servicing the owner resets
@@ -2467,8 +2426,11 @@ export class PostgresSemanticWorkStore
           representationAdmission?.ordinary ?? null,
           representationAdmission?.protected ?? null,
           preferProofOwner,
-          preferIndependent,
-          preferReadyPrerequisite,
+          preferPrerequisite,
+          frontier.map(job => job.id),
+          frontier.map(job => job.generation),
+          frontier.map(job => job.version),
+          frontier.map(job => job.cold),
         ],
       );
       const row = rows[0];

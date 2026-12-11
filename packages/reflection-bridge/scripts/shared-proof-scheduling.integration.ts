@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
 import { randomBytes, randomUUID } from "node:crypto";
+import { PostgresProofSchedule } from "../src/server/postgres-proof-schedule";
 import {
   createHmacRecordSemanticCommitmentPort, PostgresSemanticWorkStore, verifyRecordProductPostgresHandle, type RecordProductPostgresHandle,
 } from "../src/server";
@@ -8,6 +9,7 @@ import {
 export async function assertSharedProofScheduling(
   handle: RecordProductPostgresHandle,
   publish: (name: string) => Promise<string>,
+  leaf: string,
 ) {
   const now = new Date("1999-01-01T00:00:00Z");
   const newStore = (connection = handle) => new PostgresSemanticWorkStore({
@@ -53,16 +55,20 @@ export async function assertSharedProofScheduling(
   const nextIndependent = await work("next-independent", 700);
   const thirdIndependent = await work("third-independent", 600);
 
+  const fourthIndependent = await work("fourth-independent", 500);
   assert.equal((await claim()).recordRef, independent);
-  assert.equal((await claim()).recordRef, oldestFollower);
+  assert.equal((await claim()).recordRef, nextIndependent, "age cannot release a follower behind a live owner");
   const shared = await claim();
   assert.equal(shared.recordRef, busy.id, "service the larger accumulated wait on the owner turn");
   assert.equal((await store.pause({ claim: shared, waitingReason: "authority" })).status, "accepted");
-  assert.equal((await claim()).recordRef, nextIndependent);
   assert.equal((await claim()).recordRef, thirdIndependent);
+  assert.equal((await claim()).recordRef, fourthIndependent);
   assert.equal((await claim()).recordRef, quiet.id, "the older small group must also get a turn");
   await handle.query("DELETE FROM reflection_record_cold_proof_cells WHERE root_record_id IN ($1, $2)",
     [busy.id, quiet.id]);
+  const awakened = await newStore().claimNext();
+  assert.equal(awakened.status, "claimed");
+  assert.equal(awakened.claim.recordRef, oldestFollower, "a restart sees completion without a wake notification");
   await handle.query("DELETE FROM reflection_record_semantic_work WHERE record_id = ANY($1::text[])", [fixtureRows]);
   fixtureRows.length = 0;
 
@@ -99,6 +105,8 @@ export async function assertSharedProofScheduling(
   await handle.query(`INSERT INTO reflection_record_authority_projections
     (record_id,projection_generation,source_change_generation,processing_state,current)
     VALUES ($1,1,1,'current',true)`, [projected]);
+  await handle.query(`INSERT INTO reflection_record_authority_closure
+    (record_id,terminal_leaf_handle,closure_generation) VALUES ($1,$2,1)`, [projected, leaf]);
   const unready = await sharedInput("older-unready-prerequisite", 1_000);
   const ordinary = await work("unrelated-older-than-ready", 900);
   const unrelated = await work("another-unrelated", 800);
@@ -129,9 +137,9 @@ export async function assertSharedProofScheduling(
   assert.equal((await claim()).recordRef, ready, "the causal turn finds the ready shared input before older unready work");
   assert.equal((await claim()).recordRef, unready, "ordinary FIFO still dispatches older work");
   assert.equal((await claim()).recordRef, proofOwner.id, "owner demand still receives its own turn");
-  assert.equal((await claim()).recordRef, ordinary, "the other independent turn remains unrelated FIFO");
+  assert.equal((await claim()).recordRef, laterReady, "the next causal turn serves the other ready input");
+  assert.equal((await claim()).recordRef, ordinary, "FIFO remains available");
   assert.equal((await claim()).recordRef, unrelated);
-  assert.equal((await claim()).recordRef, laterReady);
   const blocked = await sharedInput("ready-with-record-block", 80);
   await edge(blocked, projected);
   await edge(await work("waiting-on-blocked-record", 5), blocked);
@@ -176,8 +184,7 @@ export async function assertSharedProofScheduling(
   await handle.query("DELETE FROM reflection_record_semantic_work WHERE record_id = ANY($1::text[])", [fixtureRows]);
   fixtureRows.length = 0;
 
-  // Publication-sized hubs can be much larger on a different server. Passing
-  // either edge budget skips the hint, even if every inspected input is healthy.
+  // Neither direction of a high-degree hub loses priority at a page boundary.
   const bounded = await sharedInput("both-directions-at-limit", 75);
   const tooManyInputs = await sharedInput("outbound-overflow", 90);
   const tooManyConsumers = await sharedInput("inbound-overflow", 85);
@@ -195,6 +202,9 @@ export async function assertSharedProofScheduling(
     await tx.query(`INSERT INTO reflection_record_authority_projections
       (record_id,projection_generation,source_change_generation,processing_state,current)
       SELECT id,1,1,'current',true FROM unnest($1::text[]) AS refs(id)`, [inputs]);
+    await tx.query(`INSERT INTO reflection_record_authority_closure
+      (record_id,terminal_leaf_handle,closure_generation)
+      SELECT id,$2,1 FROM unnest($1::text[]) AS refs(id)`, [inputs, leaf]);
     const exposeInputs = (id: string, refs: string[]) => tx.query(
       `INSERT INTO reflection_record_authority_dependencies(record_id,dependency_record_id)
        SELECT $1,ref FROM unnest($2::text[]) AS deps(ref)`, [id, refs],
@@ -209,12 +219,19 @@ export async function assertSharedProofScheduling(
     await exposeToConsumers(bounded, [demand, ...consumers.slice(0, 511)]);
     await exposeToConsumers(tooManyConsumers, [demand, ...consumers]);
     await exposeInputs(demand, [tooManyInputs]);
-    const atLimit = await newStore(connection).claimNext();
-    assert.equal(atLimit.status, "claimed");
-    assert.equal(atLimit.claim.recordRef, bounded, "exact edge limit earns the hint before older oversized jobs");
-    const overLimit = await newStore(connection).claimNext();
-    assert.equal(overLimit.status, "claimed");
-    assert.equal(overLimit.claim.recordRef, queuedFirst, "both overflow cases fall back to ordinary scheduling");
+    const schedule = new PostgresProofSchedule();
+    const readyIds = new Set<string>();
+    for (let i = 0; i < Math.ceil((512 + 513 + 1) / 256); i++) {
+      for (const job of await schedule.advance(connection, now, 2, 8, 256)) readyIds.add(job.id);
+    }
+    assert.ok(readyIds.has(bounded), "a page boundary must not hide a fully projected input");
+    assert.ok(readyIds.has(tooManyInputs), "keyset paging checks all outbound pages");
+    assert.ok(readyIds.has(tooManyConsumers), "high fan-out retains scheduling priority");
+    assert.ok(!readyIds.has(queuedFirst), "ordinary work does not acquire spurious demand");
+    const dispatch = await newStore(connection).claimNext();
+    assert.equal(dispatch.status, "claimed");
+    assert.ok([queuedFirst, tooManyConsumers].includes(dispatch.claim.recordRef),
+      "the first page can only prioritize an input whose adjacency has been fully inspected");
     throw rollback;
   }, { isolationLevel: "read committed" }), error => error === rollback);
   await handle.query("DELETE FROM reflection_record_semantic_work WHERE record_id=ANY($1::text[])", [fixtureRows]);
