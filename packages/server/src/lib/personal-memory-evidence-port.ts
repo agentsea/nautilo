@@ -8,6 +8,7 @@ import {
   and,
   eq,
   inArray,
+  isNull,
   findReflectionEnabledHumanOwnersWith,
   findReflectionLegacyJournalEventSourceWith,
   findReflectionMemoryNamespaceIdsWith,
@@ -20,6 +21,7 @@ import {
   reflectionRecordPublications,
   reflectionRecordSuccessors,
   reflectionRecords,
+  rooms,
   type ReflectionSourceReader,
 } from "@nautilo/db";
 import type { OrganizerEvidenceBudget } from "@nautilo/reflection";
@@ -81,6 +83,13 @@ export interface PersonalMemoryEvidencePortOptions {
     ): Promise<Readonly<{ roomId: string }> | null>;
     getRoomWithAccess(roomId: string): Promise<CurrentRoomAccess | null>;
   }>;
+}
+
+interface ServerMemoryEvidencePort extends PersonalMemoryEvidencePort {
+  readForegroundJournalSource(
+    roomId: string,
+    dependency: SourceDependency,
+  ): Promise<readonly DurableModelExposureDependency[] | null>;
 }
 
 function sameAuthorityLeaves(
@@ -375,16 +384,34 @@ function sourceResult(
  */
 export function createPersonalMemoryEvidencePort(
   options: PersonalMemoryEvidencePortOptions,
-): PersonalMemoryEvidencePort {
+): ServerMemoryEvidencePort {
   const roomQueries = options.roomQueries ?? {
     findRoomByNamespaceId,
     getRoomWithAccess,
   };
 
-  const readAudience = async (namespaceId: string): Promise<Audience | null> => {
+  const readAudience = async (
+    namespaceId: string,
+    journalRoomId?: string,
+  ): Promise<Audience | null> => {
     const room = await roomQueries.findRoomByNamespaceId(namespaceId);
     if (room === null) return null;
-    const access = await roomQueries.getRoomWithAccess(room.roomId);
+    const sourceRoomId = journalRoomId ?? room.roomId;
+    if (sourceRoomId !== room.roomId) {
+      // A subthread inherits the parent's Namespace but stores its own Journal.
+      const [subthread] = await options.db.select({ id: rooms.id })
+        .from(rooms)
+        .where(and(
+          eq(rooms.id, sourceRoomId),
+          eq(rooms.parentRoomId, room.roomId),
+          eq(rooms.namespaceId, namespaceId),
+          eq(rooms.kind, "subthread"),
+          isNull(rooms.archivedAt),
+        ))
+        .limit(1);
+      if (subthread === undefined) return null;
+    }
+    const access = await roomQueries.getRoomWithAccess(sourceRoomId);
     if (access === null || access.namespaceId !== namespaceId) return null;
     const humanIds = await findReflectionEnabledHumanOwnersWith(
       options.db,
@@ -394,7 +421,7 @@ export function createPersonalMemoryEvidencePort(
     if (humanIds === null) return null;
     options.observeOwners?.(humanIds);
     return Object.freeze({
-      roomId: room.roomId,
+      roomId: sourceRoomId,
       namespaceId,
       humanIds,
       includesPublicBoundary:
@@ -404,9 +431,11 @@ export function createPersonalMemoryEvidencePort(
 
   const readOrdinarySource = async (
     dependency: SourceDependency,
+    journalRoomId?: string,
   ): Promise<MemorySourceDerivation | null> => {
     const audience = await readAudience(
       dependency.terminalAuthorityLeafHandle,
+      journalRoomId,
     );
     if (audience === null) return null;
 
@@ -636,8 +665,16 @@ export function createPersonalMemoryEvidencePort(
     return null;
   };
 
-  const result: PersonalMemoryEvidencePort = {
+  const result: ServerMemoryEvidencePort = {
     readRecord: options.readRecord,
+    async readForegroundJournalSource(roomId, dependency) {
+      if (options.selected().selectedRepresentation !== "ordinary"
+        || (dependency.sourceKind !== "journal_rollup" && dependency.sourceKind !== "journal_event")) return null;
+      const evidence = await readOrdinarySource(dependency, roomId);
+      if (evidence === null) return null;
+      if (dependency.sourceKind === "journal_event") return [];
+      return evidence.kind === "derived" ? evidence.modelExposureDependencies : null;
+    },
     async readSource(dependency: SourceDependency) {
       const selection = options.selected();
       return selection.selectedRepresentation === "ordinary"

@@ -2457,15 +2457,8 @@ export async function createApp(options?: CreateAppOptions) {
         const runtime = await reflectionRuntime();
         return await runtime.readRetiredJournalPredecessor(record, roomId) !== null;
       },
-      async readOrdinaryJournalSource(source) {
-        const room = await findRoomByNamespaceIdWith(
-          getServerDirectDb(), source.terminalAuthorityLeafHandle,
-        );
-        if (room?.roomId !== roomId) return null;
-        const evidence = await memoryEvidence.readSource(source);
-        if (evidence === null) return null;
-        if (source.sourceKind === "journal_event") return [];
-        return evidence.kind === "derived" ? evidence.modelExposureDependencies : null;
+      readOrdinaryJournalSource(source) {
+        return memoryEvidence.readForegroundJournalSource(roomId, source);
       },
       async select(request) {
         const runtime = await reflectionRuntime();
