@@ -2,11 +2,15 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { expect, test } from "bun:test";
 import {
   actors,
+  and,
   getSharedDirectDb,
   createPostgresJsBridgeConnection,
   eq,
+  memories,
+  memoryNamespaces,
   namespaces,
   reflectionRecordSemanticWork,
+  roomMembers,
   rooms,
   serverAdmission,
   sessionMessages,
@@ -32,10 +36,12 @@ import {
   PostgresGroundedDependencyRecordState,
   PostgresRecordProductStore,
   ProjectedAuthorityEligibility,
+  reconcileRecordAuthority,
   stenographerMessageObservationFingerprint,
   verifyRecordProductPostgresHandle,
 } from "@nautilo/reflection-bridge/server";
 import {
+  CanonicalRoomNamespaceSourceAuthority,
   createCanonicalRecordAccessAudience,
   createRecordProductPostgresConnection,
   createCanonicalSameRoomBindingPorts,
@@ -112,6 +118,7 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
         humanActorIds: [actor.id],
         kind: "access",
       });
+      await tx.insert(roomMembers).values({ roomId: room, actorId: actor.id, roomRole: "admin" });
       const fixtureSessionId = randomUUID();
       await tx.insert(sessions).values({
         id: fixtureSessionId,
@@ -319,6 +326,9 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
       type: "shared", kind: "access", label: prefix, graphThreadId: `${prefix}:materialized`,
       humanActorIds: [identity.humanActorId],
     });
+    await db.insert(roomMembers).values({
+      roomId: materializedRoom, actorId: identity.humanActorId, roomRole: "admin",
+    });
     expect(await projections.installInitialClosure({
       recordRef: currentRef,
       closureGeneration: 1,
@@ -368,6 +378,26 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
       return "progress";
     })).toBe("changed");
     expect(visitsWithStaleEvidence).toBe(0);
+    // The revision bump also revokes the old audience. Repair the independent
+    // current child before asking the replacement resolver to reuse it.
+    const dirty = await projections.readCurrent(currentRef);
+    expect(dirty?.processingState).toBe("dirty");
+    expect(await publications.read(currentRef)).toBeNull();
+    const repairAuthority = async (recordRef: string) => {
+      const current = await projections.readCurrent(recordRef);
+      if (!current) throw new Error("missing source projection");
+      const [repair] = await projections.claimDueReconciliations(1, {
+        recordRef, sourceChangeGeneration: current.sourceChangeGeneration,
+      });
+      if (!repair) throw new Error("missing source reconciliation");
+      return reconcileRecordAuthority({
+        ...repair, workBindingRef: binding, maxOperations: 256,
+      }, {
+        selection, projections, accessAudiences, commitments: authorityCommitments,
+        sourceAuthority: new CanonicalRoomNamespaceSourceAuthority(),
+      });
+    };
+    expect(await repairAuthority(currentRef)).toMatchObject({status: "applied"});
 
     let beforeInstall: (() => Promise<void>) | undefined;
     let afterInstall: (() => Promise<void>) | undefined;
@@ -794,6 +824,44 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
     }
     expect(invalidProviderCalls).toBe(0);
     expect(await projections.readCurrent(invalidReplacementRef)).toBeNull();
+
+    // Losing the original Memory edge must withhold a direct Record and its
+    // exposure-only ancestor, even if an equally broad attachment survives.
+    const memoryId = randomUUID();
+    const memoryRecord = envelope(`${prefix}:memory`);
+    const memoryParent = envelope(`${prefix}:memory-parent`, {exposures: [memoryRecord.recordRef]});
+    await db.insert(memories).values({id: memoryId, content: "Attachment fixture", contentRevision: 1});
+    try {
+      const edge = {memoryId, namespaceId: identity.namespaceId};
+      await db.insert(memoryNamespaces).values([edge, {memoryId, namespaceId: materializedNamespace}]);
+      await publish({...memoryRecord, semantic: {...memoryRecord.semantic, sourceDependencies: [{
+        sourceKind: "memory", logicalSourceRef: `memory:${memoryId}`, observedRevision: "1",
+        observedContentFingerprint: "fixture", authorityBearing: true, terminalAuthorityLeafHandle: identity.namespaceId,
+      }]}});
+      await publish(memoryParent);
+      const refs = [memoryRecord.recordRef, memoryParent.recordRef];
+      for (const recordRef of refs) {
+        expect(await projections.installInitialClosure({
+          recordRef, closureGeneration: 1, terminalAuthorityLeafHandles: [identity.namespaceId],
+        })).toBe("installed");
+        expect(await repairAuthority(recordRef)).toMatchObject({status: "applied"});
+      }
+      await db.delete(memoryNamespaces).where(and(
+        eq(memoryNamespaces.memoryId, memoryId), eq(memoryNamespaces.namespaceId, identity.namespaceId),
+      ));
+      for (const recordRef of refs) {
+        expect(await publications.read(recordRef)).toBeNull();
+        expect(await repairAuthority(recordRef)).toEqual({status: "unavailable", reason: "source_unavailable"});
+      }
+      await db.insert(memoryNamespaces).values(edge);
+      for (const recordRef of refs) {
+        expect(await repairAuthority(recordRef)).toMatchObject({status: "applied"});
+        expect(await publications.read(recordRef)).not.toBeNull();
+      }
+      expect(providerCalls).toBe(1);
+    } finally {
+      await db.delete(memories).where(eq(memories.id, memoryId));
+    }
   } finally {
     for (const recordRef of createdRecordRefs) {
       await repository.purge({ recordRef });

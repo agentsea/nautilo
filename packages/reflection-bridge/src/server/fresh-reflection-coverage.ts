@@ -39,7 +39,8 @@ export async function readFreshReflectionCoverage(
      WHERE p.record_id=$2 AND p.lifecycle='current' AND p.disposition='available' AND p.structural_height>0 AND p.updated_at <= $3
        AND h.updated_at <= $3 AND payload.created_at <= $3 AND payload.crypto_object_id IS NULL
        AND octet_length(payload.plaintext_payload_bytes) BETWEEN 1 AND 262144
-       AND a.processing_state='current' AND a.unavailable_reason IS NULL AND a.audience_set_commitment IS NOT NULL AND a.updated_at <= $3
+       AND a.processing_state='current'
+       AND public.reflection_authority_is_fresh(a.record_id, a.projection_generation) AND a.unavailable_reason IS NULL AND a.audience_set_commitment IS NOT NULL AND a.updated_at <= $3
        AND NOT EXISTS (SELECT 1 FROM reflection_record_payload_representation_heads h2 WHERE h2.record_id=p.record_id AND h2.representation<>'ordinary')
        AND NOT EXISTS (SELECT 1 FROM reflection_record_authority_blocks b WHERE b.record_id IN ($1,$2) OR b.terminal_leaf_handle=room.namespace_id::text)
        AND (SELECT count(*) FROM (SELECT 1 FROM reflection_record_publications published WHERE published.record_id=p.record_id

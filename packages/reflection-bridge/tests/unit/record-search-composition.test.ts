@@ -127,7 +127,8 @@ test("streams exact pages so redundant top candidates do not under-fill results"
       },
     } as never,
     authorityProjections: {
-      readCurrent: async (recordRef: string) => ({
+      canDisclose: async () => true,
+      readCurrent: async (recordRef: string) => ({ processingState: "current",
         recordRef,
         projectionGeneration: 1,
         representationGeneration: 1,
@@ -193,7 +194,8 @@ test("returns stale_restart when authority is lost after the exact SQL snapshot"
       check: async () => ({ status: "unavailable", reason: "not_eligible" }),
     } as never,
     authorityProjections: {
-      readCurrent: async () => ({ projectionGeneration: 1, representationGeneration: 1 }),
+      canDisclose: async () => true,
+      readCurrent: async () => ({ processingState: "current", projectionGeneration: 1, representationGeneration: 1 }),
     } as never,
     repository: {
       read: async () => {
@@ -218,6 +220,7 @@ test("returns stale_restart when authority is lost after the exact SQL snapshot"
 test("opens full search results through each selected head's current access binding", async () => {
   const commitments = createHmacRecordSearchCommitmentPort(new Uint8Array(32).fill(20));
   const openedBindings: string[] = [];
+  let disclosureAllowed = true;
   const search = new DualModeAuthorityFilteredRecordSearch({
     selection: { selectedRepresentation: "protected", migrationGeneration: 5 },
     bindings: {
@@ -240,7 +243,8 @@ test("opens full search results through each selected head's current access bind
     } as never,
     eligibility: { check: async () => ({ status: "eligible" }) } as never,
     authorityProjections: {
-      readCurrent: async () => ({ projectionGeneration: 1, representationGeneration: 1 }),
+      canDisclose: async () => disclosureAllowed,
+      readCurrent: async () => ({ processingState: "current", projectionGeneration: 1, representationGeneration: 1 }),
     } as never,
     recordBindings: {
       read: async (recordRef) => currentBinding(recordRef),
@@ -276,6 +280,10 @@ test("opens full search results through each selected head's current access bind
     "read:current:record:reprojected",
     "read:current:record:reprojected",
   ]);
+  disclosureAllowed = false;
+  expect(await search.search({
+    query: "current protected record", limit: 1, searchBindingRef: "bind",
+  })).toEqual({ status: "unavailable", reason: "stale_restart" });
 });
 
 test("does not open a result when its current access binding has a different generation", async () => {
@@ -303,7 +311,8 @@ test("does not open a result when its current access binding has a different gen
     } as never,
     eligibility: { check: async () => ({ status: "eligible" }) } as never,
     authorityProjections: {
-      readCurrent: async () => ({ projectionGeneration: 1, representationGeneration: 1 }),
+      canDisclose: async () => true,
+      readCurrent: async () => ({ processingState: "current", projectionGeneration: 1, representationGeneration: 1 }),
     } as never,
     recordBindings: {
       read: async (recordRef) => currentBinding(recordRef, { representationGeneration: 2 }),
@@ -353,7 +362,8 @@ test("uses the invocation's explicit current alternative instead of choosing by 
     } as never,
     eligibility: { check: async () => ({ status: "eligible" }) } as never,
     authorityProjections: {
-      readCurrent: async () => ({ projectionGeneration: 1, representationGeneration: 1 }),
+      canDisclose: async () => true,
+      readCurrent: async () => ({ processingState: "current", projectionGeneration: 1, representationGeneration: 1 }),
     } as never,
     recordBindings: {
       read: async () => ({
@@ -421,7 +431,8 @@ test("ordinary composition selects a reprojected protected structural head witho
     } as never,
     eligibility: { check: async () => ({ status: "eligible" }) } as never,
     authorityProjections: {
-      readCurrent: async () => ({ projectionGeneration: 1, representationGeneration: 1, protectedRepresentationGeneration: protectedGeneration }),
+      canDisclose: async () => true,
+      readCurrent: async () => ({ processingState: "current", projectionGeneration: 1, representationGeneration: 1, protectedRepresentationGeneration: protectedGeneration }),
     } as never,
     recordBindings: {
       read: async (recordRef) => {
@@ -499,7 +510,8 @@ test("ordinary after protected reprojection and protected compositions rank, con
       } as never,
       eligibility: { check: async () => ({ status: "eligible" }) } as never,
       authorityProjections: {
-        readCurrent: async () => ({
+        canDisclose: async () => true,
+        readCurrent: async () => ({ processingState: "current",
           projectionGeneration: 1,
           representationGeneration: 1,
           ...(representation === "ordinary"
@@ -535,7 +547,8 @@ test("ordinary after protected reprojection and protected compositions rank, con
       bindings: { resolve: async () => binding },
       eligibility: { check: async () => ({ status: "eligible" }) } as never,
       authorityProjections: {
-        readCurrent: async () => ({
+        canDisclose: async () => true,
+        readCurrent: async () => ({ processingState: "current",
           projectionGeneration: 1,
           representationGeneration: 1,
           ...(representation === "ordinary"
@@ -588,7 +601,8 @@ test("evidence returns capacity_exceeded instead of an unchanged oversized-child
     },
     eligibility: { check: async () => ({ status: "eligible" }) } as never,
     authorityProjections: {
-      readCurrent: async (recordRef: string) => ({ recordRef, projectionGeneration: 1, representationGeneration: 1 }),
+      canDisclose: async () => true,
+      readCurrent: async (recordRef: string) => ({ processingState: "current", recordRef, projectionGeneration: 1, representationGeneration: 1 }),
     } as never,
     repository: {
       read: async ({ recordRef }: { recordRef: string }) => ({
@@ -628,7 +642,8 @@ test("opens evidence roots and children through their own current access binding
     },
     eligibility: { check: async () => ({ status: "eligible" }) } as never,
     authorityProjections: {
-      readCurrent: async (recordRef: string) => ({
+      canDisclose: async () => true,
+      readCurrent: async (recordRef: string) => ({ processingState: "current",
         recordRef,
         projectionGeneration: 1,
         representationGeneration: 1,
@@ -702,7 +717,8 @@ test("evidence seals mid-page state and resumes without exposing skipped handles
         : { status: "eligible" as const },
     } as never,
     authorityProjections: {
-      readCurrent: async (recordRef: string) => ({
+      canDisclose: async () => true,
+      readCurrent: async (recordRef: string) => ({ processingState: "current",
         recordRef,
         projectionGeneration: 1,
         representationGeneration: 1,

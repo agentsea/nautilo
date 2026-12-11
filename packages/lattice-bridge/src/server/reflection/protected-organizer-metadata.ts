@@ -166,6 +166,7 @@ export class PostgresProtectedOrganizerMetadata {
               reflectionRecords.recordId,
             ),
             eq(reflectionRecordAuthorityProjections.current, true),
+            sql`public.reflection_authority_is_fresh(${reflectionRecordAuthorityProjections.recordId}, ${reflectionRecordAuthorityProjections.projectionGeneration})`,
           ),
         )
         .innerJoin(

@@ -37,6 +37,7 @@ import {
   roomJournalState,
   roomMembers,
   rooms,
+  serverAdmission,
   sessionMessages,
   sessions,
   sql,
@@ -1377,6 +1378,7 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
     const fixture = await makeFixture("retired-predecessor");
     const recordRefs: string[] = [];
     try {
+      await db.insert(serverAdmission).values({ userId: fixture.userId, admitted: true });
       await initializeFixtureJournal(fixture);
       const firstClaim = await claimNextExtraction({ db, now: FIRST_EXTRACTION_TIME });
       expect(firstClaim?.roomId).toBe(fixture.roomId);

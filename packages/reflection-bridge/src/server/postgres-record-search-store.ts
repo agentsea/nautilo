@@ -248,7 +248,8 @@ export class PostgresAuthorityFilteredRecordSearchStore {
                 AND eligible_authority.invocation_eligible IS TRUE
               WHERE record.disposition = 'available'
                 AND record.lifecycle <> 'sunset'
-                AND authority.processing_state NOT IN ('unavailable', 'purged')
+                AND authority.processing_state = 'current'
+                AND public.reflection_authority_is_fresh(authority.record_id, authority.projection_generation)
                 AND NOT EXISTS (
                   SELECT 1
                     FROM reflection_record_authority_blocks AS direct_block

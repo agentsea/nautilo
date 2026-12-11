@@ -146,6 +146,12 @@ export function bindReflectionSemanticDataOperationPort(input: Readonly<{
   policy: DataOperationPolicyBinding;
   work: DurableSleepWorkPort;
   ordinary: DurableSleepSemanticPort;
+  reconcileOrdinaryAuthority?(input: Readonly<{
+    limit: number;
+    representation: "ordinary" | "without_protected_head";
+    assertCurrent: () => Promise<void>;
+    signal?: AbortSignal;
+  }>): Promise<void>;
   /** Shared provider dispatch consumes already prepared independent questions.
    * Installed with the complete protected path; it must not reopen content. */
   invokePreparedOrganizerBatch?: NonNullable<DurableSleepSemanticPort["invokeOrganizerBatch"]>;
@@ -155,7 +161,7 @@ export function bindReflectionSemanticDataOperationPort(input: Readonly<{
     /** Proves no semantic execution began and atomically cancels pending grant attempts. */
     releaseWaitingSemantic?(claim: DurableSleepClaim, stage: "search_projection" | "organization",
       failure?: DataOperationFailureClass): Promise<boolean>;
-    maintain?: (input: Readonly<{limit: number; signal?: AbortSignal}>) => Promise<void>;
+    maintain?: (input: Readonly<{limit: number; signal?: AbortSignal; assertCurrent?: () => Promise<void>}>) => Promise<void>;
   }>;
 }>): ReflectionSemanticDataOperationPorts {
   const claims = new WeakMap<DurableSleepClaim, ClaimSelection>();
@@ -580,8 +586,16 @@ export function bindReflectionSemanticDataOperationPort(input: Readonly<{
       throwIfAborted(operation.signal);
       const snapshot = snapshotCopy(await input.policy.resolve());
       await revalidate({snapshot, executionRepresentation: "protected", maximumStage: "authority_projection"}, operation.signal);
-      if (admissionFor(snapshot, input.protected.semantic !== undefined).protected === "none") return;
-      await input.protected.maintain?.(operation);
+      const admission = admissionFor(snapshot, input.protected.semantic !== undefined);
+      const assertCurrent = () => input.policy.revalidate(snapshot.revalidationToken);
+      if (admission.ordinary !== "none") {
+        await input.reconcileOrdinaryAuthority?.({
+          ...operation,
+          representation: admission.ordinary === "any" ? "ordinary" : "without_protected_head",
+          assertCurrent,
+        });
+      }
+      if (admission.protected !== "none") await input.protected.maintain?.({...operation, assertCurrent});
       await input.policy.revalidate(snapshot.revalidationToken);
       throwIfAborted(operation.signal);
     },

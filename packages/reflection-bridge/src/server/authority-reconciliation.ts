@@ -9,6 +9,7 @@ import type {
 
 import type {
   AuthorityReconciliationPorts,
+  AuthorityReconciliationRepresentation,
   AuthorityReconciliationRequest,
   AuthorityReconciliationResult,
   AuthorityProjectionCommitmentPort,
@@ -17,8 +18,11 @@ import type {
   CurrentAuthorityProjection,
 } from "./authority-contracts";
 
+import { AttachmentAuthorityUnavailable } from "./postgres-authority-attachments";
+
 interface ReconciliationCheckpoint {
   readonly version: 1;
+  readonly sourceChangeGeneration?: number;
   readonly recordRef: string;
   readonly projectionGeneration: number;
   readonly terminalAuthorityLeafHandles: readonly string[];
@@ -81,6 +85,7 @@ function parseCheckpoint(
     || parsed === null
     || !("version" in parsed)
     || parsed.version !== 1
+    || ("sourceChangeGeneration" in parsed && !Number.isSafeInteger(parsed.sourceChangeGeneration))
     || !("recordRef" in parsed)
     || parsed.recordRef !== recordRef
     || !("projectionGeneration" in parsed)
@@ -182,11 +187,11 @@ async function applyMaterializedAuthority(
   audienceSetCommitment: Uint8Array,
   waitingCheckpoint?: ReconciliationCheckpoint,
 ): Promise<AuthorityReconciliationResult> {
-  const projection = {recordRef: request.recordRef, expectedProjectionGeneration,
+  const projection = {...reconciliationFence(request), recordRef: request.recordRef, expectedProjectionGeneration,
     sourceChangeGeneration: request.sourceChangeGeneration, terminalAuthorityLeafHandles: current.terminalAuthorityLeafHandles,
     audienceSetCommitment, alternatives: materialized};
   if (ports.selection.selectedRepresentation === "ordinary") {
-    const applied = await ports.projections.applyProjectionCas(projection);
+    const applied = await ports.projections.applyProjectionCas({...projection, fromTerminalClosure: true});
     return applied === "applied" ? {status: "applied", projectionGeneration: expectedProjectionGeneration + 1,
       alternativeCount: materialized.length, formerCryptoRetirementPending: false} : {status: applied};
   }
@@ -207,6 +212,7 @@ async function applyMaterializedAuthority(
       if (!active || invoked) throw new Error("Protected authority attachment callback is scoped and one-use");
       invoked = true;
       const recorded = await projections.recordProtectedCryptoComplete({recordRef: request.recordRef, expectedProjectionGeneration,
+        ...(request.leaseToken === undefined ? {} : {leaseToken: request.leaseToken}),
         sourceChangeGeneration: request.sourceChangeGeneration, targetRepresentationGeneration, targetCryptoObjectId: cryptoObjectId,
         targetAccessNamespaceIds: access, targetAudienceSetCommitment: audienceSetCommitment});
       attachment = recorded === "blocked" || recorded === "stale" ? recorded
@@ -233,7 +239,15 @@ async function applyMaterializedAuthority(
     alternativeCount: materialized.length, formerCryptoRetirementPending};
 }
 
-/** Deterministic dormant ordinary/protected authority transition. */
+function reconciliationFence(request: AuthorityReconciliationRequest) {
+  return {
+    ...(request.requireAbsentProtectedHead ? {requireAbsentProtectedHead: true as const} : {}),
+    ...(request.leaseToken === undefined ? {} : { leaseToken: request.leaseToken }),
+    ...(request.assertCurrent === undefined ? {} : { assertCurrent: request.assertCurrent }),
+  };
+}
+
+/** Recompute only the audience from the already verified terminal closure. */
 export async function reconcileRecordAuthority(
   request: AuthorityReconciliationRequest,
   ports: AuthorityReconciliationPorts,
@@ -245,6 +259,7 @@ export async function reconcileRecordAuthority(
     !Number.isSafeInteger(ports.selection.migrationGeneration)
     || ports.selection.migrationGeneration < 1
   ) throw new TypeError("Authority reconciliation selection is invalid");
+  await request.assertCurrent?.();
   const current = await ports.projections.readCurrent(request.recordRef);
   if (current === null) return { status: "stale" };
   const immediate = await ports.projections.isImmediatelyBlocked({
@@ -252,7 +267,9 @@ export async function reconcileRecordAuthority(
     terminalAuthorityLeafHandles: current.terminalAuthorityLeafHandles,
   });
   if (immediate !== null) return { status: "blocked" };
-  if (request.sourceChangeGeneration < current.sourceChangeGeneration) {
+  if (current.recordDisposition !== "available" || current.processingState === "purged") return { status: "blocked" };
+  if (request.sourceChangeGeneration < current.sourceChangeGeneration
+    || (request.leaseToken !== undefined && request.sourceChangeGeneration !== current.sourceChangeGeneration)) {
     return { status: "stale" };
   }
   if (request.sourceChangeGeneration === current.sourceChangeGeneration && current.processingState === "current"
@@ -271,6 +288,7 @@ export async function reconcileRecordAuthority(
   ) return { status: "stale" };
   const initial: ReconciliationCheckpoint = {
     version: 1,
+    sourceChangeGeneration: request.sourceChangeGeneration,
     recordRef: request.recordRef,
     projectionGeneration: current.projectionGeneration,
     terminalAuthorityLeafHandles: current.terminalAuthorityLeafHandles,
@@ -286,6 +304,13 @@ export async function reconcileRecordAuthority(
         ports.commitments,
       );
 
+  // Legacy continuations are still bound to their exact receipt. New ones
+  // also carry the cause because multiple changes can share a projection.
+  if ((checkpoint.sourceChangeGeneration !== undefined
+      && checkpoint.sourceChangeGeneration !== request.sourceChangeGeneration)
+    || JSON.stringify(checkpoint.terminalAuthorityLeafHandles) !== JSON.stringify(current.terminalAuthorityLeafHandles)) {
+    return { status: "stale" };
+  }
   let work = 0;
   const resolvedLeaves = [...checkpoint.resolvedLeaves];
   while (
@@ -296,6 +321,7 @@ export async function reconcileRecordAuthority(
     const resolved = await ports.sourceAuthority.resolve(handle);
     if (resolved.status === "unavailable") {
       const applied = await ports.projections.applyProjectionCas({
+        ...reconciliationFence(request),
         recordRef: request.recordRef,
         expectedProjectionGeneration: current.projectionGeneration,
         sourceChangeGeneration: request.sourceChangeGeneration,
@@ -345,6 +371,7 @@ export async function reconcileRecordAuthority(
   if (algebra.outcome.kind === "unavailable") {
     const reason = algebra.outcome.reason;
     const applied = await ports.projections.applyProjectionCas({
+      ...reconciliationFence(request),
       recordRef: request.recordRef,
       expectedProjectionGeneration: current.projectionGeneration,
       sourceChangeGeneration: request.sourceChangeGeneration,
@@ -366,6 +393,7 @@ export async function reconcileRecordAuthority(
       algebraContinuation: JSON.stringify({ completeAlternatives: logicalAlternatives }),
     });
     const applied = await ports.projections.applyProjectionCas({
+      ...reconciliationFence(request),
       recordRef: request.recordRef,
       expectedProjectionGeneration: current.projectionGeneration,
       sourceChangeGeneration: request.sourceChangeGeneration,
@@ -381,6 +409,91 @@ export async function reconcileRecordAuthority(
   }
 
   const materialized = await materializeAlternatives(logicalAlternatives, ports);
-  return applyMaterializedAuthority(request, ports, current, current.projectionGeneration, materialized,
-    ports.commitments.commitSet(logicalAlternatives), checkpoint);
+  try {
+    return await applyMaterializedAuthority(request, ports, current, current.projectionGeneration, materialized,
+      ports.commitments.commitSet(logicalAlternatives), checkpoint);
+  } catch (error) {
+    if (!(error instanceof AttachmentAuthorityUnavailable)) throw error;
+    if (error.waitingForDependency) return {status: "paused", continuation: encodeCheckpoint(checkpoint, ports)};
+    // The next change to the original edge admits a new cause and wakes this
+    // Record. Never swap in another attachment of the same Memory.
+    const applied = await ports.projections.applyProjectionCas({
+      ...reconciliationFence(request), recordRef: request.recordRef,
+      expectedProjectionGeneration: current.projectionGeneration,
+      sourceChangeGeneration: request.sourceChangeGeneration,
+      terminalAuthorityLeafHandles: current.terminalAuthorityLeafHandles,
+      audienceSetCommitment: ports.commitments.commitSet([]), alternatives: [],
+      unavailableReason: "source_unavailable",
+    });
+    return applied === "applied" ? {status: "unavailable", reason: "source_unavailable"} : {status: applied};
+  }
+}
+
+/** A bounded permission-only turn. It never starts semantic work.
+ * Protected bytes remain inside the existing scoped republisher.
+ */
+export async function reconcileDueRecordAuthority(
+  input: Readonly<{
+    limit: number;
+    representation: AuthorityReconciliationRepresentation;
+    maxOperations: number;
+    retryAt: () => Date;
+    assertCurrent: () => Promise<void>;
+    signal?: AbortSignal;
+  }>,
+  ports: AuthorityReconciliationPorts,
+): Promise<void> {
+  if ((input.representation === "protected") !== (ports.selection.selectedRepresentation === "protected")) {
+    throw new TypeError("Authority reconciliation representation mismatch");
+  }
+  const assertCurrent = async () => {
+    input.signal?.throwIfAborted();
+    await input.assertCurrent();
+    input.signal?.throwIfAborted();
+  };
+  await assertCurrent();
+  const claims = await ports.projections.claimDueReconciliations(input.limit, undefined, input.representation);
+  for (const claim of claims) {
+    let checkpoint: Uint8Array | undefined;
+    try {
+      await assertCurrent();
+      const continuation = readAuthorityReconciliationContinuation(claim, ports.commitments);
+      const result = await reconcileRecordAuthority({
+        recordRef: claim.recordRef,
+        sourceChangeGeneration: claim.sourceChangeGeneration,
+        leaseToken: claim.leaseToken,
+        ...(input.representation === "without_protected_head" ? {requireAbsentProtectedHead: true} : {}),
+        assertCurrent,
+        workBindingRef: `authority:${claim.recordRef}:${claim.sourceChangeGeneration}`,
+        maxOperations: input.maxOperations,
+        ...(continuation === undefined ? {} : { continuation }),
+      }, ports);
+      if (result.status === "applied" || result.status === "unavailable") continue;
+      if (result.status === "paused") {
+        checkpoint = sealedAuthorityReconciliationContinuation({
+          ...claim,
+          continuation: result.continuation,
+        }, ports.commitments);
+      }
+      await ports.projections.deferReconciliation({
+        ...claim,
+        ...(checkpoint === undefined ? {failureCode: "mapping_conflict"} : {sealedCheckpoint: checkpoint}),
+        nextAttemptAt: input.retryAt(),
+        terminal: result.status !== "paused",
+      });
+    } catch (error) {
+      input.signal?.throwIfAborted();
+      // Preserve progress and isolate a failed source from other due records.
+      const invalid = error instanceof TypeError || error instanceof RangeError;
+      await ports.projections.deferReconciliation({
+        ...claim,
+        failureCode: invalid ? "integrity_failure" : "storage_transient",
+        terminal: invalid,
+        nextAttemptAt: input.retryAt(),
+      });
+    } finally {
+      checkpoint?.fill(0);
+      claim.sealedCheckpoint?.fill(0);
+    }
+  }
 }

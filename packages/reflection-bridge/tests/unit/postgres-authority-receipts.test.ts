@@ -18,7 +18,7 @@ async function fixture(options: {dirty?: boolean; ordinary?: boolean; complete?:
       queries.push({statement, parameters});
       let rows: readonly RecordProductPostgresRow[] = [];
       if (statement.startsWith("select")) {
-        if (statement.includes('from "reflection_record_authority_reconciliations"')) rows = statement.includes('1 as "found"') ? options.newer ? [{found: 1}] : [] : [receipt];
+        if (statement.includes('from "reflection_record_authority_reconciliations"') && !statement.includes('from "reflection_record_authority_projections"')) rows = statement.includes('1 as "found"') ? options.newer ? [{found: 1}] : [] : [receipt];
         else if (statement.includes('from "reflection_record_authority_projections"')) rows = [{record_id: "record", lifecycle: "current", disposition: "available", selected_representation_generation: options.selectedGeneration ?? 4, current_representation_generation: options.protectedGeneration ?? options.selectedGeneration ?? 4, crypto_object_id: options.complete ? "new-object" : "old-object", projection_generation: 2, source_change_generation: 2, processing_state: options.dirty ? "dirty" : "current", audience_set_commitment: options.dirty ? null : commitment}];
         else if (statement.includes('from "reflection_record_payload_representation_heads"')) rows = statement.includes('1 as "found"')
           ? options.currentTarget ? [{found: 1}] : []
@@ -139,7 +139,7 @@ describe("Postgres protected authority receipt attachment", () => {
     expect(claimQuery.statement).toContain(
       "receipt.source_change_generation = $3",
     );
-    expect(claimQuery.parameters).toEqual([1, "record", 2]);
+    expect(claimQuery.parameters).toEqual([1, "record", 2, null]);
 
     expect(await store.deferReconciliation({
       recordRef: "record",

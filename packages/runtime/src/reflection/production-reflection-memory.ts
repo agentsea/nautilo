@@ -78,6 +78,7 @@ import {
   PostgresSemanticWorkStore,
   PostgresGroundedDependencyRecordState,
   ProjectedAuthorityEligibility,
+  reconcileDueRecordAuthority,
   ProtectedUnavailableCrossRoomOrganizerPartition,
   SameRoomDurableSemanticComposition,
   createHmacAuthorityProjectionCheckpointPort,
@@ -231,6 +232,12 @@ export interface ProductionReflectionMemoryInput {
   readonly bindSemanticDataOperations?: (input: Readonly<{
     work: DurableSleepWorkPort;
     ordinary: DurableSleepSemanticPort;
+    reconcileOrdinaryAuthority(input: Readonly<{
+      limit: number;
+      representation: "ordinary" | "without_protected_head";
+      assertCurrent: () => Promise<void>;
+      signal?: AbortSignal;
+    }>): Promise<void>;
     embedding: RecordEmbeddingPort;
     sourceInvalidation: RecordSourceInvalidationPort;
     invokePreparedOrganizerBatch: NonNullable<
@@ -628,17 +635,22 @@ export async function createProductionReflectionMemoryRuntime(
     },
   };
 
-  const contextForRecord = async (recordRef: string) => {
-    const work = await bindings.semantic.resolveWork(recordRef);
-    if (work === null) return null;
+  const openBoundRecord = async (recordRef: string, readBindingRef: string) => {
     const opened = await repository.read({
       recordRef,
-      readBindingRef: work.readBindingRef,
+      readBindingRef,
     });
     if (opened.status !== "available") return null;
     const resolved = await bindings.semantic.resolve(opened.record);
-    if (resolved.status !== "available") return null;
-    return { opened: opened.record, binding: resolved.binding };
+    return resolved.status === "available" ? { opened: opened.record, binding: resolved.binding } : null;
+  };
+  const contextForRecord = async (recordRef: string) => {
+    const work = await bindings.semantic.resolveWork(recordRef);
+    if (work === null || (await eligibility.check({recordRef, invocationAudience: work.invocationAudience})).status !== "eligible") return null;
+    const context = await openBoundRecord(recordRef, work.readBindingRef);
+    return context !== null
+      && (await eligibility.check({ recordRef, invocationAudience: context.binding.invocationAudience })).status === "eligible"
+      ? context : null;
   };
   const readHistoricalJournalEvidenceRecord = async (
     dependency: MemoryEvidenceRecordDependency,
@@ -650,7 +662,14 @@ export async function createProductionReflectionMemoryRuntime(
       terminalAuthorityLeafHandles: dependency.terminalAuthorityLeafHandles,
     });
     if (blocked !== null) return null;
-    const context = await contextForRecord(dependency.recordRef);
+    // A native predecessor can retire before its first projection. Only this
+    // historical proof may open it on the original ordinary publication. A
+    // missing projection never exempts it from source, edge or block checks.
+    const projection = await authorityProjections.readCurrent(dependency.recordRef);
+    const unprojected = projection === null ? await bindings.semantic.resolveWork(dependency.recordRef) : null;
+    const context = unprojected !== null
+      ? await openBoundRecord(dependency.recordRef, unprojected.readBindingRef)
+      : await contextForRecord(dependency.recordRef);
     if (
       context === null
       || (roomId !== undefined && context.binding.roomAnchorRef !== roomId)
@@ -680,7 +699,28 @@ export async function createProductionReflectionMemoryRuntime(
       || successors.page.items[0]?.relation
         !== (opened.lifecycle === "superseded" ? "supersedes" : "resolves")
     ) return null;
-    return opened;
+    if (projection !== null) {
+      return (await eligibility.check({
+        recordRef: opened.recordRef, invocationAudience: context.binding.invocationAudience,
+        expectedProjectionGeneration: projection.projectionGeneration,
+      })).status === "eligible" ? opened : null;
+    }
+    const [namespace] = dependency.terminalAuthorityLeafHandles;
+    if (namespace === undefined || dependency.terminalAuthorityLeafHandles.length !== 1
+      || opened.semantic.observedLogicalObjectRef !== opened.recordRef
+      || opened.structuralHeight !== 0 || opened.semantic.childRecordRefs.length !== 0
+      || opened.semantic.sourceDependencies.some(source => source.sourceKind !== "message"
+        || source.terminalAuthorityLeafHandle !== namespace)) return null;
+    const source = await sourceAuthority.resolve(namespace);
+    if (source.status !== "available"
+      || !invocationAudienceIsEligible(context.binding.invocationAudience, source.leaf.alternatives)) return null;
+    const publication = await publicationBindings.read(opened.recordRef);
+    if (publication === null || publication.authorityProjectionGeneration !== null
+      || publication.currentAccessBindingRefs[0] !== context.binding.readBindingRef
+      || !context.binding.readBindingRef.startsWith(`journal:namespace:${namespace}:ordinary:`)) return null;
+    return await authorityProjections.isImmediatelyBlocked({
+      recordRef: opened.recordRef, terminalAuthorityLeafHandles: [namespace],
+    }) === null ? opened : null;
   };
   type ModelInvocationContext = Readonly<{ roomId: string }>;
   const modelInvocationState = new ReflectionModelInvocationState<AdmittedReflectionMemoryModel>();
@@ -1219,6 +1259,16 @@ export async function createProductionReflectionMemoryRuntime(
           ...(input.selection.selectedRepresentation === "ordinary"
             ? {
                 replacementAuthority: {
+                  async verifyJournal() {
+                    const result = await coldProof.verifyJournal(lossInput.claim, {
+                      record: lossInput.record, room: lossInput.binding.roomAnchorRef,
+                      invocation: lossInput.binding.invocationAudience,
+                      ...(lossInput.signal ? { signal: lossInput.signal } : {}),
+                    });
+                    if (result === "verified" || result === "fallback") return result;
+                    return { status: "waiting", retryAt: result === "progress" ? "after_checkpoint"
+                      : Date.now() + REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.scanIntervalMilliseconds };
+                  },
                   async ensureHistoricalJournalInput({ ownerProcessingGeneration, historicalRecordRef, signal }) {
                     const result = await readiness.ensureHistoricalJournalInput(
                       lossInput.claim, ownerProcessingGeneration, historicalRecordRef, signal,
@@ -1292,6 +1342,16 @@ export async function createProductionReflectionMemoryRuntime(
       },
     },
   });
+  const reconcileOrdinaryAuthority = (
+    operation: Pick<Parameters<typeof reconcileDueRecordAuthority>[0], "limit" | "representation" | "assertCurrent" | "signal">,
+  ) => reconcileDueRecordAuthority({
+    ...operation,
+    maxOperations: REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.sourceRepairPageMaximum,
+    retryAt: () => new Date(Date.now() + REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.scanIntervalMilliseconds),
+  }, {
+    ...authorityReconciliation,
+    selection: { ...input.selection, selectedRepresentation: "ordinary" },
+  });
   const dataOperations: Readonly<{
     work: DurableSleepWorkPort;
     semantic: DurableSleepSemanticPort;
@@ -1302,15 +1362,28 @@ export async function createProductionReflectionMemoryRuntime(
   }> = input.bindSemanticDataOperations?.({
     work: semanticWork,
     ordinary: semantic,
+    reconcileOrdinaryAuthority,
     embedding,
     sourceInvalidation: invalidation,
     invokePreparedOrganizerBatch,
-  }) ?? { work: semanticWork, semantic };
+  }) ?? {
+    work: semanticWork,
+    semantic,
+    ...(input.selection.selectedRepresentation !== "ordinary" ? {} : {
+      maintain: (operation) => reconcileOrdinaryAuthority({
+        ...operation, representation: "ordinary", assertCurrent: () => Promise.resolve(operation.signal?.throwIfAborted()),
+      }),
+    }),
+  };
   // Persisted admissions and current projection metadata make this scan restart-safe.
   let roomProjectionContinuation: string | undefined;
   let candidateRecoveryContinuation: string | undefined;
   let candidateRecoveryComplete = false;
   const worker = new ReflectionSemanticWorker({
+    proofDiagnostics: () => ({
+      schedule: semanticWork.proofSchedulingDiagnostics(),
+      journal: coldProof.journalDiagnostics(),
+    }),
     maintenanceGate: input.maintenanceGate,
     ...(input.resolveStageAdmission === undefined
       ? {}
@@ -1321,7 +1394,8 @@ export async function createProductionReflectionMemoryRuntime(
     bootstrap: {
       async bootstrapPage(pageInput, signal) {
         await coldProof.sweepExpired(pageInput.limit);
-        await dataOperations.maintain?.({ limit: pageInput.limit });
+        await authorityProjections.expandSourceChanges();
+        await dataOperations.maintain?.({ limit: pageInput.limit, signal });
         const bootstrapInput = {
           limit: pageInput.limit,
           ...(pageInput.continuation === undefined
@@ -1399,8 +1473,7 @@ export async function createProductionReflectionMemoryRuntime(
     if (state.memoryAccessEnvelope?.externalContext === true) return undefined;
     if (typeof state.roomId !== "string" || state.roomId.length === 0) return undefined;
     const roomId = state.roomId;
-    let resolvedPort: Promise<RecallRecordsPort | null> | undefined;
-    const resolve = () => resolvedPort ??= getExternalRoomPolicy(roomId).then((policy) => policy ? null : bindings.evidence.resolveRoom(roomId)).then((room) =>
+    const resolve = (): Promise<RecallRecordsPort | null> => getExternalRoomPolicy(roomId).then((policy) => policy ? null : bindings.evidence.resolveRoom(roomId)).then((room) =>
       room === null
         ? null
         : createForegroundRecordRecallPort({
@@ -1433,8 +1506,7 @@ export async function createProductionReflectionMemoryRuntime(
   const foregroundRecordContextPortForRoom = (
     roomId: string,
   ): ForegroundRecordContextPort => {
-    let resolvedPort: Promise<ForegroundRecordContextPort | null> | undefined;
-    const resolve = () => resolvedPort ??= getExternalRoomPolicy(roomId).then((policy) => policy ? null : bindings.evidence.resolveRoom(roomId)).then((room) =>
+    const resolve = (): Promise<ForegroundRecordContextPort | null> => getExternalRoomPolicy(roomId).then((policy) => policy ? null : bindings.evidence.resolveRoom(roomId)).then((room) =>
       room === null
         ? null
         : createForegroundRecordContextPort({
@@ -1445,6 +1517,10 @@ export async function createProductionReflectionMemoryRuntime(
               reopenOrdinaryRecord: async (recordRef: string) => {
                 const context = await contextForRecord(recordRef);
                 if (context === null || context.opened.lifecycle !== "current") return null;
+                const invocation = await bindings.search.resolve(bindingRef(room.namespaceId, input.selection));
+                if (invocation === null || (await eligibility.check({
+                  recordRef, invocationAudience: invocation.invocationAudience,
+                })).status !== "eligible") return null;
                 return {
                   recordRef: context.opened.recordRef,
                   statement: context.opened.semantic.statement,
@@ -1560,7 +1636,8 @@ export async function createProductionReflectionMemoryRuntime(
         || successors.page.items[0]?.relation
           !== (opened.lifecycle === "superseded" ? "supersedes" : "resolves")
       ) return null;
-      return opened;
+      return await authorityProjections.canDisclose(new Map([[opened.recordRef, authority.projectionGeneration]]))
+        ? opened : null;
     },
     readHistoricalJournalEvidenceRecord,
     async readRetiredJournalPredecessor(dependency, roomId) {

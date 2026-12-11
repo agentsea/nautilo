@@ -1,6 +1,7 @@
 import {
   and,
   eq,
+  sql,
   reflectionRecordAuthorityAlternatives,
   reflectionRecordAuthorityProjections,
   reflectionRecordPayloadRepresentationHeads,
@@ -86,6 +87,7 @@ export class PostgresProtectedReflectionSearchMetadata {
               reflectionRecords.recordId,
             ),
             eq(reflectionRecordAuthorityProjections.current, true),
+            sql`public.reflection_authority_is_fresh(${reflectionRecordAuthorityProjections.recordId}, ${reflectionRecordAuthorityProjections.projectionGeneration})`,
           ),
         )
         .innerJoin(

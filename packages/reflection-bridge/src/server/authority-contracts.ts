@@ -107,6 +107,11 @@ export interface AuthorityProjectionCommitmentPort {
 }
 
 export interface AuthorityProjectionCasInput {
+  /** Terminal-only repair has not just completed a full source proof. */
+  readonly fromTerminalClosure?: true;
+  readonly requireAbsentProtectedHead?: true;
+  readonly assertCurrent?: () => Promise<void>;
+  readonly leaseToken?: string;
   readonly recordRef: string;
   readonly expectedProjectionGeneration: number;
   readonly sourceChangeGeneration: number;
@@ -125,6 +130,8 @@ export interface AuthorityProjectionCasInput {
 
 export interface AuthorityProjectionStorePort {
   readCurrent(recordRef: string): Promise<CurrentAuthorityProjection | null>;
+  /** Recheck the entire hydrated result against one snapshot before disclosure. */
+  canDisclose(generations: ReadonlyMap<string, number>): Promise<boolean>;
   readProtectedReconciliation(input: Readonly<{recordRef: string; sourceChangeGeneration: number}>): Promise<AuthorityProtectedReconciliationReceipt | null>;
   isImmediatelyBlocked(input: Readonly<{
     recordRef: string;
@@ -142,6 +149,7 @@ export interface AuthorityProjectionStorePort {
   }>): Promise<Readonly<{ dirtyRecordCount: number; replayed: boolean }>>;
   applyProjectionCas(input: AuthorityProjectionCasInput): Promise<"applied" | "stale" | "blocked">;
   recordProtectedCryptoComplete(input: Readonly<{
+    readonly leaseToken?: string;
     recordRef: string;
     expectedProjectionGeneration: number;
     sourceChangeGeneration: number;
@@ -153,6 +161,7 @@ export interface AuthorityProjectionStorePort {
   claimDueReconciliations(
     limit: number,
     exact?: AuthorityReconciliationClaimCoordinates,
+    representation?: AuthorityReconciliationRepresentation,
   ): Promise<readonly ClaimedAuthorityReconciliation[]>;
   deferReconciliation(input: Readonly<{
     recordRef: string;
@@ -187,6 +196,9 @@ export type AuthorityReconciliationFailureCode =
   | "mapping_conflict"
   | "source_unavailable"
   | "storage_transient";
+
+/** Selected by the live data-operation policy, never by a queued receipt. */
+export type AuthorityReconciliationRepresentation = "ordinary" | "without_protected_head" | "protected";
 
 export interface AuthorityReconciliationClaimCoordinates {
   readonly recordRef: string;
@@ -280,6 +292,9 @@ export interface AuthorityReconciliationPorts {
 }
 
 export interface AuthorityReconciliationRequest {
+  readonly requireAbsentProtectedHead?: true;
+  readonly assertCurrent?: () => Promise<void>;
+  readonly leaseToken?: string;
   readonly recordRef: string;
   readonly sourceChangeGeneration: number;
   readonly workBindingRef: string;

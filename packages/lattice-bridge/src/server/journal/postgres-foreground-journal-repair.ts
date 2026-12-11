@@ -380,6 +380,7 @@ async function loadRecordAuthoritySnapshot(input: Readonly<{
       .where(and(
         eq(reflectionRecordAuthorityProjections.recordId, input.recordRef),
         eq(reflectionRecordAuthorityProjections.current, true),
+        sql`public.reflection_authority_is_fresh(${reflectionRecordAuthorityProjections.recordId}, ${reflectionRecordAuthorityProjections.projectionGeneration})`,
       )).limit(2));
   if (projections.length === 0) {
     throw new ForegroundAuthorityConvergingError(
@@ -1255,6 +1256,7 @@ async function restoreRecordOrdinaryInTransaction(input: Readonly<{
     }).from(reflectionRecordAuthorityProjections).where(and(
       eq(reflectionRecordAuthorityProjections.recordId, input.source.recordRef),
       eq(reflectionRecordAuthorityProjections.current, true),
+      sql`public.reflection_authority_is_fresh(${reflectionRecordAuthorityProjections.recordId}, ${reflectionRecordAuthorityProjections.projectionGeneration})`,
     )).limit(2);
     if (
       projections.length !== 1

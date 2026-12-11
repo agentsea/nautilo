@@ -34,9 +34,11 @@ interface TestProductClient {
   ): Promise<unknown>;
 }
 
-function productDb(): DirectDatabase {
+function productDb(observe?: (statement: string) => void): DirectDatabase {
   const client: TestProductClient = {
     unsafe(statement: string) {
+      observe?.(statement);
+      if (statement.includes("expand_reflection_authority_changes")) return Promise.resolve([{expanded_count: 0}]);
       return Promise.resolve(statement.includes("current_user")
         ? [{ current_role: "nautilo", session_role: "nautilo" }]
         : statement.includes("pg_try_advisory_xact_lock")
@@ -154,6 +156,26 @@ describe("production Reflection semantic policy", () => {
       "test:configured-haiku",
     )).toBeInstanceOf(DurableSleepModelLaneUnavailableError);
   });
+  test("scans authority expansion and reconciliation on an idle ordinary poll", async () => {
+    const queries: string[] = [];
+    const runtime = await createProductionReflectionMemoryRuntime({
+      db: productDb(statement => queries.push(statement)),
+      selection: {selectedRepresentation: "ordinary", migrationGeneration: 1},
+      commitmentKey: new Uint8Array(32).fill(7),
+      maintenanceGate: {isAcceptingWork: async () => true},
+      resolveStageAdmission: async () => ({maximumStage: "authority_projection"}),
+      resolveModelId: () => {throw new Error("idle authority scan reached a model");},
+    });
+    try {
+      runtime.worker.start();
+      await waitFor(() => queries.some(q => q.includes("FROM reflection_record_authority_reconciliations AS receipt")));
+      expect(queries.filter(q => q.includes("expand_reflection_authority_changes"))).toHaveLength(1);
+      expect(queries.filter(q => q.includes("FROM reflection_record_authority_reconciliations AS receipt"))).toHaveLength(1);
+    } finally {
+      await runtime.worker.stop();
+    }
+  });
+
   test.each(["authority_projection", "organization"] as const)("binds one supplied data-operation pair and processes a deterministic claim under %s admission", async (maximumStage) => {
     const claim: DurableSleepClaim = {
       logicalObjectRef: "logical:record:bound",

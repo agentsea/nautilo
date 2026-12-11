@@ -493,6 +493,35 @@ async function runCheckpointOwnerBoundary(input: Readonly<{
 }
 
 describe("Reflection semantic data operation port", () => {
+  for (const [mode, expected] of [
+    ["plain", ["ordinary"]],
+    ["fallback", ["without_protected_head", "protected"]],
+    ["strict", ["protected"]],
+    ["full", ["protected"]],
+  ] as const) {
+    test(`${mode} scans only admitted permission work without a semantic claim`, async () => {
+      const calls: string[] = [];
+      const ports = bindReflectionSemanticDataOperationPort({
+        policy: policyBinding({policy: POLICIES[mode]}),
+        work: workPort({next: async () => {throw new Error("unexpected semantic claim");}}),
+        ordinary: semanticPort({calls, label: "ordinary"}),
+        async reconcileOrdinaryAuthority(operation) {
+          await operation.assertCurrent();
+          calls.push(operation.representation);
+        },
+        protected: {
+          ...semanticPort({calls, label: "protected"}),
+          async maintain(operation) {
+            await operation.assertCurrent?.();
+            calls.push("protected");
+          },
+        },
+      });
+      await ports.maintain?.({limit: 1});
+      expect(calls).toEqual([...expected]);
+    });
+  }
+
   test("Plain routes Organizer checkpoint reads and saves through policy revalidation", async () => {
     const selected = claim("plain-checkpoint", "organization");
     const calls: string[] = [];

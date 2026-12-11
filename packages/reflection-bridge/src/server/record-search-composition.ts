@@ -137,6 +137,7 @@ function authorityMatches(input: {
   readonly preferProtectedHead?: boolean;
 }): boolean {
   return input.projection !== null
+    && input.projection.processingState === "current"
     && input.projection.projectionGeneration === input.authorityGeneration
     && (input.preferProtectedHead
       ? input.projection.protectedRepresentationGeneration ?? input.projection.representationGeneration
@@ -347,6 +348,7 @@ export class DualModeAuthorityFilteredRecordSearch implements RecordSearchPort {
       (coordinate) => !alreadyEmitted.has(coordinate.recordRef),
     );
     const results = [];
+    const disclosures = new Map<string, number>();
     let openedBytes = 0;
     for (const coordinate of newlySelected) {
       const eligibleImmediatelyBeforeOpen = await this.ports.eligibility.check({
@@ -364,6 +366,7 @@ export class DualModeAuthorityFilteredRecordSearch implements RecordSearchPort {
         authorityGeneration: coordinate.authorityProjectionGeneration,
         representationGeneration: coordinate.payloadRepresentationGeneration,
       })) return { status: "unavailable", reason: "stale_restart" };
+      disclosures.set(coordinate.recordRef, coordinate.authorityProjectionGeneration);
       if (structural) {
         results.push({
           recordRef: coordinate.recordRef,
@@ -402,13 +405,16 @@ export class DualModeAuthorityFilteredRecordSearch implements RecordSearchPort {
       const directParentRecordRefs: string[] = [];
       if (parentPage.status === "available") {
         for (const parentRef of parentPage.page.items) {
+          const parentProjection = await this.ports.authorityProjections.readCurrent(parentRef);
+          if (parentProjection?.processingState !== "current") continue;
           const parentEligible = await this.ports.eligibility.check({
             recordRef: parentRef,
             invocationAudience: binding.invocationAudience,
+            expectedProjectionGeneration: parentProjection.projectionGeneration,
           });
           if (parentEligible.status !== "eligible") continue;
-          const parentProjection = await this.ports.authorityProjections.readCurrent(parentRef);
-          if (parentProjection !== null) directParentRecordRefs.push(parentRef);
+          directParentRecordRefs.push(parentRef);
+          disclosures.set(parentRef, parentProjection.projectionGeneration);
         }
       }
       results.push({
@@ -463,6 +469,11 @@ export class DualModeAuthorityFilteredRecordSearch implements RecordSearchPort {
     if (returnedBytes(response) > RECORD_SEARCH_POLICY_V1.returnedBytesMaximum) {
       return { status: "unavailable", reason: "capacity_exceeded" };
     }
+    const latest = await this.ports.bindings.resolve(input.searchBindingRef);
+    if (latest?.invocationAudienceCommitment !== audienceCommitment
+      || !await this.ports.authorityProjections.canDisclose(disclosures)) {
+      return { status: "unavailable", reason: "stale_restart" };
+    }
     return response;
   }
 }
@@ -502,17 +513,17 @@ export class DualModeSyntheticRecordEvidence implements RecordEvidencePort {
 
     // The exact authority check and generation read immediately precede the
     // ordinary/protected repository open.
+    const rootProjection = await this.ports.authorityProjections.readCurrent(input.rootRecordRef);
+    if (rootProjection?.processingState !== "current") return { status: "unavailable", reason: "unauthorized" };
     const rootEligible = await this.ports.eligibility.check({
       recordRef: input.rootRecordRef,
       invocationAudience: binding.invocationAudience,
+      expectedProjectionGeneration: rootProjection.projectionGeneration,
     });
     if (rootEligible.status !== "eligible") {
       return { status: "unavailable", reason: "unauthorized" };
     }
-    const rootProjection = await this.ports.authorityProjections.readCurrent(
-      input.rootRecordRef,
-    );
-    if (rootProjection === null) return { status: "unavailable", reason: "unauthorized" };
+    const disclosures = new Map([[input.rootRecordRef, rootProjection.projectionGeneration]]);
     const rootReadBindingRef = await currentReadBinding({
       bindings: this.ports.recordBindings,
       recordRef: input.rootRecordRef,
@@ -611,21 +622,12 @@ export class DualModeSyntheticRecordEvidence implements RecordEvidencePort {
         const childRef = children.page.items[pageIndex]!;
         const childPosition = checkpoint.absoluteChildPosition;
         work += 1;
-        const childEligible = await this.ports.eligibility.check({
+        const childAuthority = await this.ports.authorityProjections.readCurrent(childRef);
+        if (childAuthority?.processingState !== "current" || (await this.ports.eligibility.check({
           recordRef: childRef,
           invocationAudience: binding.invocationAudience,
-        });
-        if (childEligible.status !== "eligible") {
-          pageIndex += 1;
-          checkpoint = {
-            ...checkpoint,
-            currentPageIndex: pageIndex,
-            absoluteChildPosition: childPosition + 1,
-          };
-          continue;
-        }
-        const childAuthority = await this.ports.authorityProjections.readCurrent(childRef);
-        if (childAuthority === null) {
+          expectedProjectionGeneration: childAuthority.projectionGeneration,
+        })).status !== "eligible") {
           pageIndex += 1;
           checkpoint = {
             ...checkpoint,
@@ -686,6 +688,7 @@ export class DualModeSyntheticRecordEvidence implements RecordEvidencePort {
         }
         openedBytes += childPayloadBytes;
         outputBytes += returnedBytes(node) + returnedBytes(edge);
+        disclosures.set(childRef, childAuthority.projectionGeneration);
         nodes.push(node);
         edges.push(edge);
         emittedBeyondRoot = true;
@@ -780,6 +783,11 @@ export class DualModeSyntheticRecordEvidence implements RecordEvidencePort {
     } as const;
     if (returnedBytes(response) > input.returnedBytesLimit) {
       return { status: "unavailable", reason: "capacity_exceeded" };
+    }
+    const latest = await this.ports.bindings.resolve(input.evidenceBindingRef);
+    if (latest?.invocationAudienceCommitment !== audienceCommitment
+      || !await this.ports.authorityProjections.canDisclose(disclosures)) {
+      return { status: "unavailable", reason: "stale_restart" };
     }
     return response;
   }

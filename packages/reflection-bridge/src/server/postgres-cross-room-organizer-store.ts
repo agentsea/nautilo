@@ -570,6 +570,7 @@ function recordRankSql(
              WHERE record.disposition = 'available'
                AND record.lifecycle = 'current'
                AND authority.processing_state = 'current'
+               AND public.reflection_authority_is_fresh(authority.record_id, authority.projection_generation)
                ${intent === "promotion" ? `AND record.structural_height > 0
                AND record.created_at <= now() - ($13::integer * interval '1 millisecond')` : ""}
                AND record.record_id <> $9
@@ -649,6 +650,7 @@ function changedCoordinateSql(
                 ON authority.record_id = record.record_id
                AND authority.current = true
                AND authority.processing_state = 'current'
+               AND public.reflection_authority_is_fresh(authority.record_id, authority.projection_generation)
               JOIN reflection_record_payload_representation_heads AS head
                 ON head.record_id = record.record_id
                AND head.representation = $9
@@ -1060,6 +1062,7 @@ function currentParentPathsSql(
                 ON authority.record_id = record.record_id
                AND authority.current = true
                AND authority.processing_state = 'current'
+               AND public.reflection_authority_is_fresh(authority.record_id, authority.projection_generation)
               JOIN reflection_record_payload_representation_heads AS head
                 ON head.record_id = record.record_id
                AND head.representation = $9
@@ -1170,6 +1173,7 @@ function recordFenceSql(
               ON authority.record_id = record.record_id
              AND authority.current = true
              AND authority.processing_state = 'current'
+             AND public.reflection_authority_is_fresh(authority.record_id, authority.projection_generation)
              AND authority.projection_generation
                = requested.authority_generation
             JOIN reflection_record_payload_representation_heads AS head

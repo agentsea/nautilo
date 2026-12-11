@@ -312,6 +312,7 @@ implements DurableSemanticReadinessPort {
         this.ports.authorityReconciliation.commitments,
       );
       const reconciled = await reconcileRecordAuthority({
+        leaseToken: lease.leaseToken,
         recordRef: input.recordRef,
         sourceChangeGeneration: input.current.sourceChangeGeneration,
         workBindingRef: input.workBindingRef,
@@ -887,6 +888,11 @@ implements DurableSemanticReadinessPort {
         && current.roomAnchorCommitment === roomAnchorCommitment
         ? { status: "ready" } : unavailable("projection_unavailable");
     }
+    const eligibleForDispatch = async () => (await this.ports.eligibility.check({
+      recordRef: claim.recordRef,
+      invocationAudience: resolved.binding.invocationAudience,
+    })).status === "eligible";
+    if (!await eligibleForDispatch()) return unavailable("authority_unavailable");
     const embedded = await this.ports.embedding.embed({
       purpose: "record.statement_embedding",
       plaintext: opened.record.semantic.statement,
@@ -896,6 +902,7 @@ implements DurableSemanticReadinessPort {
       return { status: "waiting_for_embedding_provider" };
     }
     if (embedded.status !== "available") return unavailable("embedding_unavailable");
+    if (!await eligibleForDispatch()) return unavailable("authority_unavailable");
     const current = await this.ports.searchProjections.readCurrent(claim.recordRef);
     const desired: RecordSearchProjectionV1 = {
       recordRef: claim.recordRef,

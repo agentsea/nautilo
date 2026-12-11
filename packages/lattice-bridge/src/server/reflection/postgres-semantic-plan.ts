@@ -7,7 +7,7 @@ import {
   reflectionRecordPayloadRepresentations, reflectionRecordSemanticWork, reflectionRecords,
   rooms, type PostgresJsBridgeConnection,
 } from "@nautilo/db";
-import {sql, moderationEffectiveHumanActorIdsSql} from "@nautilo/db";
+import {sql, moderationEffectiveHumanActorIdsSql, reflectionRoomAuthorityAvailableSql} from "@nautilo/db";
 import {assertPortableId, type LatticeCrypto} from "@nautilo/lattice-crypto";
 import {
   BACKGROUND_REFLECTION_MAX_NAMESPACES_V2, REFLECTION_BACKGROUND_MAX_INPUTS_V2, REFLECTION_BACKGROUND_MAX_OUTPUT_NAMESPACES_V2, type BackgroundNamespaceAuthorityV2,
@@ -97,6 +97,7 @@ export async function readPostgresReflectionSemanticSourcePlan(input: Readonly<{
         )).innerJoin(reflectionRecordAuthorityProjections, and(
           eq(reflectionRecordAuthorityProjections.recordId, reflectionRecords.recordId),
           eq(reflectionRecordAuthorityProjections.current, true),
+          sql`public.reflection_authority_is_fresh(${reflectionRecordAuthorityProjections.recordId}, ${reflectionRecordAuthorityProjections.projectionGeneration})`,
         )).where(and(eq(reflectionRecordPayloadRepresentations.cryptoObjectId, binding.objectId),
           eq(reflectionRecordPayloadRepresentations.representation, "protected"))).limit(2));
       const record = records[0];
@@ -186,7 +187,8 @@ export async function readPostgresReflectionSemanticSourcePlan(input: Readonly<{
   if (roomNamespaces.length > BACKGROUND_REFLECTION_MAX_NAMESPACES_V2) return null;
   const query = cryptoTypedDb.select({id: rooms.id, namespaceId: rooms.namespaceId, humanActorIds: rooms.humanActorIds, effective_human_actor_ids: moderationEffectiveHumanActorIdsSql(sql`${rooms.humanActorIds}`, sql`${rooms.id}`).as("effective_human_actor_ids"),
     kind: rooms.kind, archivedAt: rooms.archivedAt}).from(rooms)
-    .where(and(inArray(rooms.namespaceId, roomNamespaces), isNull(rooms.parentRoomId))).orderBy(asc(rooms.id));
+    .where(and(inArray(rooms.namespaceId, roomNamespaces), isNull(rooms.parentRoomId),
+      reflectionRoomAuthorityAvailableSql(sql`${rooms.id}`, sql`${rooms.humanActorIds}`))).orderBy(asc(rooms.id));
   const roomRows = await executeTypedCryptoQuery(input.product, input.lock === true ? query.for("update") : query);
   const byNamespace = new Map(roomRows.map(row => [row.namespace_id, row]));
   if (roomRows.length !== roomNamespaces.length || byNamespace.size !== roomNamespaces.length

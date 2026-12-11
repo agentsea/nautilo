@@ -263,6 +263,7 @@ function eligibleWhereSql(): string {
   return `record.disposition = 'available'
                 AND record.lifecycle = 'current'
                 AND authority.processing_state = 'current'
+                AND public.reflection_authority_is_fresh(authority.record_id, authority.projection_generation)
                 AND NOT EXISTS (
                   SELECT 1
                     FROM reflection_record_successors AS successor

@@ -395,7 +395,9 @@ describe("durable semantic readiness", () => {
       "authority",
       "open",
       "room-binding",
+      "authority",
       "embed",
+      "authority",
       "projection-read",
       "projection-publish",
     ]);
