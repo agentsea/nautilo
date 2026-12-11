@@ -3,13 +3,16 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import { buildReflectionCutoffRestoreSql, DATA_TABLES, extractCopyBlocksStreaming, restoreAuthorityProjectionHeader } from "../../src/lib/docker-db";
-
 import {
+  buildReflectionCutoffRestoreSql,
+  DATA_TABLES,
+  extractCopyBlocksStreaming,
+  restoreAuthorityProjectionHeader,
   hasCurrentReflectionRestoreEvidence,
   migrationLedgerTable,
   reflectionRestoreEvidenceTables,
-} from "../../src/lib/reflection-data-restore";
+} from "../../src/lib/docker-db";
+
 
 const table = "public.reflection_authority_cutoffs";
 const header = `COPY ${table} (terminal_leaf_handle, pending_since, expanded_through, requested_generation, next_boundary_at, change_transaction) FROM stdin;\n`;

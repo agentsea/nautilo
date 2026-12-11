@@ -4,14 +4,16 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildReflectionCutoffRestoreSql, DATA_TABLES, extractCopyBlocksStreaming } from "../../src/lib/docker-db";
-import { parseDatabaseMigrationLedger } from "../../src/lib/migration-lineage";
 import {
+  buildReflectionCutoffRestoreSql,
+  DATA_TABLES,
+  extractCopyBlocksStreaming,
   cutoffTable,
   hasCurrentReflectionRestoreEvidence,
   REFLECTION_RESTORE_EVIDENCE_COLUMNS_SQL,
   reflectionRestoreEvidenceTables,
-} from "../../src/lib/reflection-data-restore";
+} from "../../src/lib/docker-db";
+import { parseDatabaseMigrationLedger } from "../../src/lib/migration-lineage";
 
 const enabled = process.env["NAUTILO_REFLECTION_RESTORE_PG"] === "1";
 
