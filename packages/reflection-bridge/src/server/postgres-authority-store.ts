@@ -766,7 +766,9 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
               AND (receipt.attempt_count < 8 OR receipt.state = 'leased')
               AND (receipt.next_attempt_at IS NULL OR receipt.next_attempt_at <= now())
               AND (receipt.lease_expires_at IS NULL OR receipt.lease_expires_at <= now())
-            ORDER BY receipt.created_at, receipt.reconciliation_id
+            -- A paused parent can be due again on every idle poll. Rotate it
+            -- behind unserved inputs even when checkpointing costs no attempt.
+            ORDER BY receipt.updated_at, receipt.created_at, receipt.reconciliation_id
             FOR UPDATE SKIP LOCKED
             LIMIT $1
          )

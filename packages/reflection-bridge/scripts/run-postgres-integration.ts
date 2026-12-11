@@ -2862,17 +2862,43 @@ try {
     assert(plan.includes("idx_reflection_record_search_projections_provenance"), "search provenance query missed its B-tree index");
   }, { isolationLevel: "read committed" });
 
+  assert(await authority.installInitialClosure({
+    recordRef: promotionRecordId,
+    closureGeneration: 1,
+    terminalAuthorityLeafHandles: [terminalLeafHandle],
+  }) === "installed", "parent authority closure was not installed");
   const change = {
     changeRef: `change:${randomUUID()}`,
     terminalAuthorityLeafHandle: terminalLeafHandle,
     sourceChangeGeneration: 3,
   };
   const admitted = await authority.admitSourceChange(change);
-  assert(admitted.dirtyRecordCount === 1 && !admitted.replayed, "authority change admission failed");
+  assert(admitted.dirtyRecordCount === 2 && !admitted.replayed, "authority change missed the parent or child");
   const replayedChange = await authority.admitSourceChange(change);
   assert(replayedChange.replayed, "authority change replay failed");
-  const [claimed] = await authority.claimDueReconciliations(1);
-  assert(claimed?.attemptCount === 1, "authority reconciliation lease failed");
+  // Simulate an idle worker whose whole page pauses and is due again by
+  // the next poll. The other receipt must still get a turn after a restart.
+  const [paused] = await authority.claimDueReconciliations(1, undefined, "ordinary");
+  assert(paused?.attemptCount === 1, "authority reconciliation lease failed");
+  const checkpoint = randomBytes(32);
+  assert(await authority.deferReconciliation({
+    ...paused, sealedCheckpoint: checkpoint, nextAttemptAt: new Date(0), terminal: false,
+  }) === "deferred", "authority reconciliation checkpoint failed");
+  const restarted = new PostgresAuthorityProjectionStore(handle);
+  const [other] = await restarted.claimDueReconciliations(1, undefined, "ordinary");
+  assert(other?.attemptCount === 1 && other.recordRef !== paused.recordRef,
+    "a due checkpoint starved another permission check");
+  const [resumed] = await restarted.claimDueReconciliations(1, undefined, "ordinary");
+  assert(resumed?.recordRef === paused.recordRef && resumed.attemptCount === 1
+    && resumed.sealedCheckpoint && checkpoint.equals(resumed.sealedCheckpoint),
+    "rotating the permission queue lost a checkpoint or consumed a retry");
+  const claimed = other.recordRef === recordId ? other : resumed;
+  const parentClaim = other.recordRef === promotionRecordId ? other : resumed;
+  assert(claimed.recordRef === recordId && parentClaim.recordRef === promotionRecordId,
+    "authority reconciliation did not serve both parent and child");
+  assert(await authority.deferReconciliation({
+    ...parentClaim, failureCode: "mapping_conflict", nextAttemptAt: new Date(0), terminal: true,
+  }) === "quarantined", "parent authority reconciliation quarantine failed");
   assert(await authority.deferReconciliation({
     recordRef: recordId,
     sourceChangeGeneration: 3,
