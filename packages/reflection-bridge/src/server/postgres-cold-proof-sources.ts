@@ -6,7 +6,9 @@ import {
   stenographerMessageObservationFingerprint,
 } from "./postgres-ordinary-stenographer-publisher";
 
-import type { ColdSource } from "./cold-authority-proof";
+import type { ColdRollupInputs, ColdSource } from "./cold-authority-proof";
+import { rollupPrefix } from "./journal-proof-graph";
+import { rollupNodes } from "./postgres-journal-rollups";
 export interface ColdSourceFingerprints {
   memory(row: { id: string; type: string; content: string; contentRevision: number }): string;
   profileSoul(row: { agentId: string; profileId: string; userId: string; soulRevision: number; soulFile: string }): string;
@@ -28,14 +30,38 @@ function coordinate(input: ColdSource, idx: number) {
   return uuid.test(id) ? {idx, k: input.sourceKind, obj: id, ns: input.terminalAuthorityLeafHandle} : null;
 }
 
+/** Authenticate a single ordinary rollup, then let the checkpointed traversal
+ * open each child. Only its tuple identity is needed at final installation. */
+export async function readColdRollup(tx: RecordProductPostgresExecutor, source: ColdSource):
+  Promise<{ stamp: string; inputs: ColdRollupInputs } | null> {
+  const { originRoomId: room, terminalAuthorityLeafHandle: leaf, logicalSourceRef: ref } = source;
+  if (!room || !uuid.test(room) || !ref.startsWith(rollupPrefix) || !uuid.test(leaf)) return null;
+  const rows = await rollupNodes(tx, [ref], room, leaf);
+  const node = rows[0];
+  if (rows.length !== 1 || !node || node.ref !== ref || node.immutableStamp !== source.observedContentFingerprint) return null;
+  // rollupNodes appends the authenticated rollup itself after its inputs.
+  const identity = node.sources.at(-1);
+  if (identity?.logicalSourceRef !== ref || identity.observedRevision !== source.observedRevision) return null;
+  const [stamp] = await readColdProofSources(tx, [source]);
+  if (!stamp) return null;
+  const sources = node.sources.slice(0, -1).map(s => ({
+    sourceKind: s.sourceKind, logicalSourceRef: s.logicalSourceRef, terminalAuthorityLeafHandle: leaf,
+    observedRevision: s.observedRevision!, observedContentFingerprint: s.observedContentFingerprint!, originRoomId: room,
+  }));
+  const exposures = node.inputs.flatMap((recordRef, i) => recordRef.startsWith(rollupPrefix) ? [] : [{
+    kind: "record" as const, recordRef, observedProcessingGeneration: node.generations[i]!, terminalAuthorityLeafHandles: [leaf],
+  }]);
+  return { stamp, inputs: { sources, exposures } };
+}
+
 /** Payloads are used once to compare the producing observation's canonical fingerprint.
  * Final validation requests only MVCC identities, exact source revision and access edges. */
 export async function readColdProofSources(
-  tx: RecordProductPostgresExecutor, requests: readonly ColdSource[], fingerprints?: ColdSourceFingerprints,
+  tx: RecordProductPostgresExecutor, requests: readonly ColdSource[], fingerprints?: ColdSourceFingerprints | "messages",
   options?: ColdProofSourceReadOptions,
 ): Promise<(string | null)[]> {
   const result: (string | null)[] = Array.from({ length: requests.length }, () => null);
-  const coords = requests.map(coordinate).filter(c => c !== null);
+  const coords = requests.map(coordinate).filter(c => c !== null && (fingerprints !== "messages" || c.k === "message"));
   if (!coords.length) return result;
   const lock = (tables: "m, s, u" | "m, e" | "p, u" | "e") => options?.lockSourceRows ? `FOR SHARE OF ${tables}` : "";
   const rows = await tx.query<{idx: number; stamp: string | null; revision: string; payload: string | null}>(`
@@ -93,8 +119,10 @@ export async function readColdProofSources(
         case "message":
           fingerprint = stenographerMessageObservationFingerprint({messageId: Number(v[0]), editRevision: Number(v[1]), content: v[2]}); break;
         case "memory":
+          if (fingerprints === "messages") continue;
           fingerprint = fingerprints.memory({id: v[0], type: v[1], content: v[2], contentRevision: Number(v[3])}); break;
         case "profile_soul":
+          if (fingerprints === "messages") continue;
           fingerprint = fingerprints.profileSoul({agentId: v[0], profileId: v[1], userId: v[2], soulRevision: Number(v[3]), soulFile: String(v[4])}); break;
         case "journal_event":
           fingerprint = stenographerJournalEventObservationFingerprint({ eventId: v[0], sequence: Number(v[1]),

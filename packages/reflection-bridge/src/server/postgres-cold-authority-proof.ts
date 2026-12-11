@@ -14,7 +14,7 @@ import type { ColdCellKind, ColdProofCells, ColdProofObservation, ColdProofResul
 import type { RecordRepositorySelection } from "./contracts";
 import { JournalProofConflict, PostgresJournalProof, type JournalProofRequest } from "./postgres-journal-proof";
 import { installInitialAuthorityClosureWithinTransaction } from "./postgres-authority-store";
-import { readColdProofSources, type ColdSourceFingerprints } from "./postgres-cold-proof-sources";
+import { readColdProofSources, readColdRollup, type ColdSourceFingerprints } from "./postgres-cold-proof-sources";
 import { ColdProofEvidence, ColdProofPayloadCache, readColdProofRecordStamps, readColdProofRooms, roomStampsMatch } from "./postgres-cold-proof-evidence";
 import { executeTypedRecordProductQuery, recordProductTypedDb as db, verifyRecordProductPostgresHandle, type RecordProductPostgresHandle } from "./product-postgres";
 
@@ -452,7 +452,10 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
             // opening its body, even if a prior slice sealed the same leaf.
             const access = (await readColdProofRooms(tx, [source.terminalAuthorityLeafHandle], { reportDisabledOwner: true })).get(source.terminalAuthorityLeafHandle);
             if (!access || access.external || !access.audience.humanRefs.length) return null;
-            return (await readColdProofSources(tx, [source], sourceFingerprints, { reportDisabledOwner: true }))[0] ?? null;
+            if (source.sourceKind === "journal_rollup") return readColdRollup(tx, source);
+            return (await readColdProofSources(tx, [source], sourceFingerprints, {
+              reportDisabledOwner: true, ...(source.originRoomId ? { originRoomId: source.originRoomId } : {}),
+            }))[0] ?? null;
           },
           async leaf(handle) {
             const current = (await readColdProofRooms(tx, [handle], { reportDisabledOwner: true })).get(handle);
@@ -487,6 +490,9 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
                   rooms.push(...observed.flatMap(o => o.rooms));
                 } else if (kind === "source") {
                   const observed = (await Promise.all(page.map(row => decode(kind, row.cell_key, row.sealed_value)))) as { source: ColdSource; stamp: string }[];
+                  // Earlier proofs recorded only the outer fingerprint. Restart
+                  // those proofs without dropping unrelated valid checkpoints.
+                  if (observed.some(o => o.source.sourceKind === "journal_rollup" && !o.source.originRoomId)) return "changed";
                   const stamps = await readColdProofSources(tx, observed.map(o => o.source), undefined, { reportDisabledOwner: true });
                   if (observed.some((o, i) => stamps[i] !== o.stamp)) return "changed";
                 } else {

@@ -229,15 +229,20 @@ export class ColdProofEvidence {
     }
     if (record.semantic.producer.policyVersion !== row.producerPolicyVersion) return null;
     const exposures = record.semantic.modelExposureDependencies ?? [];
+    const sources = [...record.semantic.sourceDependencies.filter(d => d.authorityBearing),
+      ...exposures.filter(d => d.kind === "source")];
+    const origins = record.semantic.anchors.filter(a => a.kind === "room" && a.role === "origin");
+    const room = origins[0]?.anchorRef;
+    if (sources.some(d => d.sourceKind === "journal_rollup")
+      && (origins.length !== 1 || !room || !namespacePattern.test(room))) return null;
     const coordinates: PayloadCoordinates = {
       lifecycle: record.lifecycle, generation: record.processingGeneration,
       children: record.semantic.childRecordRefs, declared: record.semantic.terminalAuthorityLeafHandles,
       exposures: exposures.filter(dep => dep.kind === "record"),
-      direct: [...record.semantic.sourceDependencies.filter(d => d.authorityBearing).map(d => d.terminalAuthorityLeafHandle),
-        ...exposures.flatMap(d => d.kind === "source" ? [d.terminalAuthorityLeafHandle] : [])],
-      sources: [...record.semantic.sourceDependencies.filter(d => d.authorityBearing),
-        ...exposures.filter(d => d.kind === "source")].map(d => ({sourceKind: d.sourceKind,
+      direct: sources.map(d => d.terminalAuthorityLeafHandle),
+      sources: sources.map(d => ({sourceKind: d.sourceKind,
           logicalSourceRef: d.logicalSourceRef, terminalAuthorityLeafHandle: d.terminalAuthorityLeafHandle,
+          ...(d.sourceKind === "journal_rollup" ? { originRoomId: room! } : {}),
           ...(d.observedRevision === undefined ? {} : { observedRevision: d.observedRevision }),
           ...(d.observedContentFingerprint === undefined ? {} : { observedContentFingerprint: d.observedContentFingerprint }),
         })),

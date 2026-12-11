@@ -8,9 +8,15 @@ import type { CurrentAuthorityProjection, MaterializedAccessAudience } from "./a
 export const SHARED_PROOF_QUEUE_GRACE_SECONDS = 180;
 
 export type ColdSource = Pick<DurableRecordEnvelope["semantic"]["sourceDependencies"][number],
-  "sourceKind" | "logicalSourceRef" | "terminalAuthorityLeafHandle" | "observedRevision" | "observedContentFingerprint">;
+  "sourceKind" | "logicalSourceRef" | "terminalAuthorityLeafHandle" | "observedRevision" | "observedContentFingerprint">
+  & { readonly originRoomId?: string };
 
 type RecordExposure = Extract<NonNullable<DurableRecordEnvelope["semantic"]["modelExposureDependencies"]>[number], {kind: "record"}>;
+
+export interface ColdRollupInputs {
+  sources: readonly ColdSource[];
+  exposures: readonly RecordExposure[];
+}
 
 /** The selected envelope is opened once. Only these authority coordinates survive the visit. */
 export interface ColdProofObservation {
@@ -49,7 +55,7 @@ export interface ColdProofCells {
   install(input: { recordRef: string; handles: readonly string[]; observations: number; leaves: number; sources: number; audience: EffectiveAudienceAlternative; access: MaterializedAccessAudience }): Promise<"installed" | "busy" | "changed" | "unavailable">;
   accessVisible(access: MaterializedAccessAudience): Promise<boolean>;
   observe(recordRef: string): Promise<ColdProofObservation | null>;
-  source(coordinate: ColdSource): Promise<string | null>;
+  source(coordinate: ColdSource): Promise<string | { stamp: string; inputs: ColdRollupInputs } | null>;
   leaf(handle: string): Promise<{ handle: string; stamp: string; audience: EffectiveAudienceAlternative } | null>;
 }
 export interface ColdProofStore {
@@ -97,6 +103,7 @@ interface State {
 }
 interface Frame {
   ref: string;
+  rollupKey?: string;
   index: number;
   handles: string[];
   following: string | null;
@@ -113,6 +120,8 @@ const exposureClosureKey = (ref: string) => key(1, "exposure-only", ref);
 const visitKey = (scope: Scope, ref: string) =>
   scope.verifyAllCoordinates ? key(1, "all-coordinates", scope.root, ref) : key(scope.root, ref);
 const frameKey = (scope: Scope) => key(scope.root, scope.depth);
+const rollupVisit = (scope: Scope, owner: string, source: string) =>
+  key("rollup", visitKey(scope, owner), source);
 function same(a: readonly string[], b: readonly string[]): boolean {
   const right = [...b].sort();
   return a.length === b.length && [...a].sort().every((v, i) => v === right[i]);
@@ -206,8 +215,15 @@ export async function advanceColdAuthorityProof(
     const id = frameKey(scope);
     const frame = await cells.get<Frame>("frame", id);
     if (frame === null) return "unavailable";
-    const node = await read(frame.ref);
+    let node = await read(frame.ref);
     if (!node) return "unavailable";
+    if (frame.rollupKey) {
+      // The inputs inherit the referring Record's invocation and historical
+      // scope. A rollup has no publication, successor or projection of its own.
+      const inputs = await cells.get<ColdRollupInputs>("state", frame.rollupKey);
+      if (!inputs) return "changed";
+      node = { ...node, ...inputs, children: [] };
+    }
     if (frame.index === -1) {
       if (state.history === null && node.lifecycle !== "current") return "unavailable";
       frame.handles = [...new Set(node.direct)];
@@ -228,13 +244,29 @@ export async function advanceColdAuthorityProof(
     }
     if (frame.sourceIndex < node.sources.length) {
       const source = node.sources[frame.sourceIndex++]!;
+      const rollup = source.sourceKind === "journal_rollup";
+      // Pre-expansion checkpoints lack the scope needed to open a rollup.
+      if (rollup && !source.originRoomId) return "changed";
       const sourceKey = JSON.stringify([source.sourceKind, source.logicalSourceRef, source.terminalAuthorityLeafHandle,
-        source.observedRevision, source.observedContentFingerprint]);
+        source.observedRevision, source.observedContentFingerprint, ...(source.originRoomId ? [source.originRoomId] : [])]);
       if (!await cells.get("source", sourceKey)) {
-        const stamp = await cells.source(source);
-        if (stamp === null) return "unavailable";
+        const observed = await cells.source(source);
+        if (observed === null || rollup !== (typeof observed === "object")) return "unavailable";
+        const stamp = typeof observed === "string" ? observed : observed.stamp;
+        if (typeof observed === "object") await cells.set("state", sourceKey, observed.inputs);
         await cells.set("source", sourceKey, { source, stamp });
         state.sources++;
+      }
+      if (rollup) {
+        const visit = rollupVisit(scope, frame.ref, sourceKey);
+        const seen = await cells.get("visit", visit);
+        if (seen === "active") return "unavailable";
+        frame.exposureOnly = false;
+        if (seen !== "complete") {
+          await cells.set("visit", visit, "active");
+          scope.depth++;
+          await cells.set("frame", frameKey(scope), { ...initialFrame(frame.ref), index: 0, rollupKey: sourceKey });
+        }
       }
       await cells.set("frame", id, frame);
       continue;
@@ -252,6 +284,11 @@ export async function advanceColdAuthorityProof(
     const exposure = structural ? undefined : node.exposures[frame.index - node.children.length];
     const target = frame.following ?? (structural ? node.children[frame.index] : exposure?.recordRef);
     if (target === undefined) {
+      if (frame.rollupKey) {
+        await cells.set("visit", rollupVisit(scope, frame.ref, frame.rollupKey), "complete");
+        scope.depth--;
+        continue;
+      }
       if (scope.depth === 0 && frame.leafIndex < node.declared.length) {
         const leaf = await readLeaf(node.declared[frame.leafIndex++]!);
         if (!leaf) return "unavailable";
