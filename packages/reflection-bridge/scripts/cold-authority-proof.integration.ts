@@ -18,6 +18,7 @@ export async function assertColdAuthorityProof(input: {
 }) {
   const { handle } = input;
   await assertJournalProof(handle, input.repository);
+  await assertJournalProof(handle, input.repository, "group");
   const run = randomUUID();
   // Create an admitted synthetic Human so the real moderation resolver
   // participates. No existing disposable fixture principal is modified.

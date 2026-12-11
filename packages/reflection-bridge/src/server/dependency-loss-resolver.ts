@@ -861,9 +861,9 @@ implements GroundedDependencyLossPort {
     let verifiedJournal = false;
     const checkedSources = new Set<string>();
     if (currentNativeEvent && !lost && verifier?.verifyJournal && input.claim.recordRef === input.record.recordRef
-      && input.record.semantic.modelExposureDependencies?.some(dep => dep.kind === "record")) {
+      && input.record.semantic.modelExposureDependencies?.some(dep => dep.kind === "record" || dep.sourceKind === "journal_rollup")) {
       for (const exposure of input.record.semantic.modelExposureDependencies) {
-        if (exposure.kind !== "source" || exposureIdentities.has(`source\0${exposure.sourceKind}\0${exposure.logicalSourceRef}`)) continue;
+        if (exposure.kind !== "source" || exposure.sourceKind === "journal_rollup" || exposureIdentities.has(`source\0${exposure.sourceKind}\0${exposure.logicalSourceRef}`)) continue;
         const current = await retainSource({ ...exposure, authorityBearing: true }, false);
         checkedSources.add(exposure.logicalSourceRef);
         if (current === "unavailable") return { status: "unavailable" };
@@ -893,6 +893,9 @@ implements GroundedDependencyLossPort {
         if (current === "excluded") recomputeWithoutHistoricalExposure = true;
         continue;
       }
+      // A rollup is neither a message nor text available for a rewrite.
+      // Only a successful native proof verified its full input graph.
+      if (verifiedJournal && exposure.sourceKind === "journal_rollup") continue;
       if (checkedSources.has(exposure.logicalSourceRef)) continue;
       const current = await retainSource({ ...exposure, authorityBearing: true }, false);
       if (current === "unavailable") return { status: "unavailable" };

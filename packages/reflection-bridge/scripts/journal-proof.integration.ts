@@ -1,14 +1,15 @@
 import { strict as assert } from "node:assert";
 import { randomBytes, randomUUID } from "node:crypto";
-import type { DurableRecordEnvelope, DurableSleepClaim } from "@nautilo/reflection/durable";
+import type { DurableModelExposureDependency, DurableRecordEnvelope, DurableSleepClaim } from "@nautilo/reflection/durable";
 import {
   createHmacAuthorityProjectionCheckpointPort, ExactGroundedDependencyLossResolver, PostgresAuthorityProjectionStore, PostgresColdAuthorityProof,
   PostgresCurrentRecordPublicationBinding,
   ProjectedAuthorityEligibility, stenographerMessageObservationFingerprint, type RecordProductPostgresHandle, type RecordRepositoryPort,
 } from "../src/server";
+import { stenographerJournalRollupObservationFingerprint } from "../src/server/postgres-ordinary-stenographer-publisher";
 import { buildStenographerRecordPublication } from "../src/server/stenographer-record-publication";
 
-export async function assertJournalProof(handle: RecordProductPostgresHandle, repository: RecordRepositoryPort) {
+export async function assertJournalProof(handle: RecordProductPostgresHandle, repository: RecordRepositoryPort, kind: "private" | "group" = "private") {
   const origin = randomUUID();
   const leaf = randomUUID();
   const session = randomUUID();
@@ -22,10 +23,10 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
     "INSERT INTO actors(owner_id,display_name,kind) VALUES($1,'Proof test','user') RETURNING id", [user!.id]);
   await handle.query("INSERT INTO server_admission(user_id,admitted) VALUES($1,true) ON CONFLICT(user_id) DO UPDATE SET admitted=true", [user!.id]);
   const humans = [actor!.id];
-  for (const [id, ns, kind] of [[origin, leaf, "private"], [accessRoom, accessLeaf, "access"]] as const) {
+  for (const [id, ns, roomKind] of [[origin, leaf, kind], [accessRoom, accessLeaf, "access"]] as const) {
     await handle.query("INSERT INTO namespaces(id,scope,label) VALUES ($1,'integration',$2)", [ns, "proof-" + ns]);
     await handle.query(`INSERT INTO rooms(id,owner_id,type,label,graph_thread_id,namespace_id,human_actor_ids,kind)
-      VALUES($1,$2,'shared',$3,$3,$4,$5::uuid[],$6)`, [id, user!.id, "proof-" + id, ns, humans, kind]);
+      VALUES($1,$2,'shared',$3,$3,$4,$5::uuid[],$6)`, [id, user!.id, "proof-" + id, ns, humans, roomKind]);
     await handle.query("INSERT INTO room_members(room_id,actor_id) VALUES ($1,$2)", [id, actor!.id]);
   }
   await handle.query("INSERT INTO sessions(id,thread_id,owner_id,room_id,message_count) VALUES($1,$2,$3,$4,2)",
@@ -36,7 +37,8 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
     extractor_version,status,attempt_count,started_at,lane,observation_publication_version)
     VALUES($1,$2,0,$3,'proof-test','running',1,now(),'live',1)`, [batch, origin, messages[1]!.id]);
   let ordinal = 0;
-  const publish = async (children: DurableRecordEnvelope[], first = false, retire?: DurableRecordEnvelope) => {
+  const publish = async (children: DurableRecordEnvelope[], first = false, retire?: DurableRecordEnvelope,
+    extra: readonly DurableModelExposureDependency[] = []) => {
     const messageId = messages[first ? 0 : 1]!.id;
     const id = randomUUID();
     const publication = buildStenographerRecordPublication({
@@ -46,8 +48,8 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
       }) }], sourceBatchId: batch, batchLocalOrdinal: ordinal++, extractorVersion: "proof-test", rebuildGeneration: 0,
       transition: retire ? { operation: "supersede", predecessorEventId: retire.recordRef } : { operation: "append" },
       publicationBindingRef: `journal:namespace:${leaf}:ordinary:v1`,
-      modelExposureDependencies: children.map(child => ({ kind: "record", recordRef: child.recordRef,
-        observedProcessingGeneration: child.processingGeneration, terminalAuthorityLeafHandles: [leaf] })),
+      modelExposureDependencies: [...extra, ...children.map(child => ({ kind: "record" as const, recordRef: child.recordRef,
+        observedProcessingGeneration: child.processingGeneration, terminalAuthorityLeafHandles: [leaf] }))],
     });
     assert.equal((await repository.publish(publication)).status, "published");
     await handle.transaction(async tx => {
@@ -83,6 +85,36 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
     sourceChangeGeneration: 1, terminalAuthorityLeafHandles: [leaf], audienceSetCommitment: commitments.commitSet([invocation]),
     alternatives: [{ accessNamespaceId: accessLeaf, includesPublicBoundary: false,
       alternativeCommitment: commitments.commitAlternative(invocation) }] }), "applied");
+  const compact = async (through: number, deps: DurableModelExposureDependency[]) => {
+    const id = randomUUID();
+    const content = "synthetic history";
+    const version = "test-v1";
+    await handle.query(`INSERT INTO room_event_rollups(id,room_id,through_event_sequence,content,
+      model_exposure_dependencies,source_event_count,model_id,compactor_version)
+      VALUES($1,$2,$3,$4,$5::text::jsonb,1,'test',$6)`, [id, origin, through, content, JSON.stringify(deps), version]);
+    return {
+      kind: "source", sourceKind: "journal_rollup", logicalSourceRef: "journal-rollup:" + id,
+      terminalAuthorityLeafHandle: leaf, observedRevision: "through:" + through + ":version:" + version,
+      observedContentFingerprint: stenographerJournalRollupObservationFingerprint({
+        rollupId: id, throughEventSequence: through, content, compactorVersion: version, modelExposureDependencies: deps,
+      }),
+    } as const;
+  };
+  const firstRollup = await compact(1, [{ kind: "record", recordRef: a.recordRef,
+    observedProcessingGeneration: a.processingGeneration, terminalAuthorityLeafHandles: [leaf] }]);
+  if (kind === "group") {
+    const nested = await publish([], false, undefined, [firstRollup]);
+    const consumer = await publish([nested]);
+    const current = await claim(consumer);
+    const input = { record: consumer, room: origin, invocation };
+    assert.equal(await running.verifyJournal(current, input), "fallback");
+    assert.equal(await authority.readCurrent(nested.recordRef), null);
+    await handle.query("INSERT INTO reflection_record_authority_blocks(block_id,record_id,disposition) VALUES($1,$2,'blocked')",
+      [randomUUID(), a.recordRef]);
+    for (const worker of [running, proofs()]) assert.equal(await worker.verifyJournal(current, input), "invalid");
+    assert.equal(await authority.readCurrent(consumer.recordRef), null);
+    return;
+  }
   const b = await publish([a]);
   const c = await publish([a]);
   const d = await publish([b, c], false, b);
@@ -104,7 +136,20 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
   assert.equal(await running.verifyJournal(next, request(e)), "verified");
   assert.equal(running.journalDiagnostics().edges, 6, "warm proof reopened grandchildren");
   assert.equal(await proofs().verifyJournal(next, request(e)), "verified", "restart required process memory");
-  await handle.query("UPDATE session_messages SET content='edited',edit_revision=edit_revision+1 WHERE id=$1", [messages[0]!.id]);
+  const noncanonical = await publish([], false, undefined, [{ ...firstRollup,
+    logicalSourceRef: "journal-rollup:AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA" }]);
+  assert.equal(await running.verifyJournal(await claim(noncanonical), request(noncanonical)), "invalid");
+  const secondRollup = await compact(2, [firstRollup, { kind: "record", recordRef: b.recordRef,
+    observedProcessingGeneration: b.processingGeneration, terminalAuthorityLeafHandles: [leaf] }]);
+  const summarized = await publish([], false, undefined, [secondRollup]);
+  const summaryClaim = await claim(summarized);
+  assert.equal(await running.verifyJournal(summaryClaim, request(summarized)), "progress");
+  assert.equal(await running.verifyJournal(summaryClaim, request(summarized)), "verified");
+  assert.equal(await proofs().verifyJournal(summaryClaim, request(summarized)), "verified");
+  const mismatched = await publish([e], false, undefined, [{ ...secondRollup, observedRevision: "wrong" }]);
+  assert.equal(await running.verifyJournal(await claim(mismatched), request(mismatched)), "invalid");
+  assert.equal(await authority.readCurrent(mismatched.recordRef), null);
+  assert.equal(await running.verifyJournal(summaryClaim, request(summarized)), "verified");
   // The projected owner and all direct Records still have current access.
   // Neither a warm graph nor a fresh worker may settle it from that alone.
   const eligibility = new ProjectedAuthorityEligibility({
@@ -117,8 +162,8 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
       resolveOrCreateExact() { return assert.fail("unexpected new audience"); },
     },
   });
-  const assertInvalidAncestry = async () => {
-    for (const record of [e, d, c]) {
+  const assertInvalidAncestry = async (subject = e, activeClaim = next, direct = [d, c]) => {
+    for (const record of [subject, ...direct]) {
       assert.equal((await eligibility.check({ recordRef: record.recordRef, invocationAudience: invocation })).status, "eligible");
     }
     for (const worker of [running, proofs()]) {
@@ -128,7 +173,7 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
         source: { readExact() { return Promise.resolve({ status: "verified", kind: "message" }); } },
         replacementAuthority: {
           async verifyJournal() {
-            const result = await worker.verifyJournal(next, request(e));
+            const result = await worker.verifyJournal(activeClaim, request(subject));
             assert.equal(result, "invalid");
             return result;
           },
@@ -139,13 +184,52 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
       });
       const binding = `journal:namespace:${accessLeaf}:ordinary:v1`;
       assert.deepEqual(await resolver.resolve({
-        claim: next, record: e, maxVisitedRecords: 256, binding: {
+        claim: activeClaim, record: subject, maxVisitedRecords: 256, binding: {
           roomAnchorRef: origin, invocationAudience: invocation, readBindingRef: binding, searchBindingRef: binding,
           publicationBindingRef: `journal:namespace:${leaf}:ordinary:v1`,
         },
       }), { status: "journal_repair_required" });
     }
   };
+  const indirect = await publish([summarized]);
+  const indirectClaim = await claim(indirect);
+  assert.equal(await running.verifyJournal(indirectClaim, request(indirect)), "progress");
+  const warm = async () => {
+    assert.equal(await running.verifyJournal(indirectClaim, request(indirect)), "verified");
+  };
+  await warm();
+  const rollupId = firstRollup.logicalSourceRef.split(":")[1]!;
+  await handle.query("UPDATE room_event_rollups SET model_exposure_dependencies='[{}]'::jsonb WHERE id=$1", [rollupId]);
+  await assertInvalidAncestry(indirect, indirectClaim, [summarized]);
+  const originalInputs = [{ kind: "record", recordRef: a.recordRef,
+    observedProcessingGeneration: a.processingGeneration, terminalAuthorityLeafHandles: [leaf] }];
+  await handle.query("UPDATE room_event_rollups SET model_exposure_dependencies=$2::text::jsonb WHERE id=$1",
+    [rollupId, JSON.stringify(originalInputs)]);
+  await warm();
+  await handle.query("UPDATE room_event_rollups SET model_exposure_dependencies=jsonb_build_array(repeat('x',300000)) WHERE id=$1", [rollupId]);
+  await assertInvalidAncestry(indirect, indirectClaim, [summarized]);
+  await handle.query("UPDATE room_event_rollups SET model_exposure_dependencies=$2::text::jsonb WHERE id=$1",
+    [rollupId, JSON.stringify(originalInputs)]);
+  await warm();
+  // The grandchild is permanently blocked even though its direct parent still looks eligible.
+  const isolated = await publish([]);
+  const blockedRollup = await compact(3, [{ kind: "record", recordRef: isolated.recordRef,
+    observedProcessingGeneration: isolated.processingGeneration, terminalAuthorityLeafHandles: [leaf] }]);
+  const child = await publish([e], false, undefined, [blockedRollup]);
+  const childClaim = await claim(child);
+  assert.equal(await running.verifyJournal(childClaim, request(child)), "progress");
+  assert.equal(await running.verifyJournal(childClaim, request(child)), "verified");
+  const parent = await publish([child]);
+  const parentClaim = await claim(parent);
+  assert.equal(await running.verifyJournal(parentClaim, request(parent)), "progress");
+  assert.equal(await running.verifyJournal(parentClaim, request(parent)), "verified");
+  await handle.query("INSERT INTO reflection_record_authority_blocks(block_id,record_id,disposition) VALUES($1,$2,'blocked')",
+    [randomUUID(), isolated.recordRef]);
+  await assertInvalidAncestry(parent, parentClaim, [child]);
+  await warm();
+  await handle.query("UPDATE session_messages SET content='edited',edit_revision=edit_revision+1 WHERE id=$1", [messages[0]!.id]);
+  assert.equal(await running.verifyJournal(summaryClaim, request(summarized)), "invalid", "a rollup hid an edited source");
+  assert.equal(await proofs().verifyJournal(summaryClaim, request(summarized)), "invalid");
   await assertInvalidAncestry();
   const f = await publish([e]);
   const last = await claim(f);
@@ -158,5 +242,6 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
   await handle.query("UPDATE rooms SET human_actor_ids='{}' WHERE id=$1", [origin]);
   assert.equal(await authority.canDisclose(new Map([[d.recordRef, 2]])), false);
   assert.equal(await running.verifyJournal(next, request(e)), "fallback");
-  process.stdout.write("Native Journal diamond, historical input, takeover, restart, edit, delete and cutoff: PASS\n");
+  assert.equal(await running.verifyJournal(summaryClaim, request(summarized)), "fallback");
+  process.stdout.write("Native Journal diamond, nested rollups, historical input, takeover, restart, edit, delete and cutoff: PASS\n");
 }

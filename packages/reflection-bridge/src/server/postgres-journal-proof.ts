@@ -1,11 +1,12 @@
 import { REFLECTION_RECORD_BYTE_LIMITS, REFLECTION_RECORD_COLLECTION_LIMITS } from "@nautilo/db";
 import { invocationAudienceIsEligible, type EffectiveAudienceAlternative } from "@nautilo/reflection/authority";
-import type { DurableRecordEnvelope } from "@nautilo/reflection/durable";
+import type { DurableModelExposureDependency, DurableRecordEnvelope } from "@nautilo/reflection/durable";
 import type { AuthorityProjectionCommitmentPort } from "./authority-contracts";
 import type { ColdSource } from "./cold-authority-proof";
 import { assertStenographerRecordPayloadBinding, type StenographerRecordPayloadBinding } from "./stenographer-record-publication";
 import { orderRequiredInputs } from "./required-input-order";
-import { JournalProofGraph, journalProofNode } from "./journal-proof-graph";
+import { stenographerJournalRollupObservationFingerprint } from "./postgres-ordinary-stenographer-publisher";
+import { JournalProofGraph, journalProofNode, journalEvidenceInputs, rollupPrefix, type JournalProofNode } from "./journal-proof-graph";
 import { readColdProofRooms } from "./postgres-cold-proof-evidence";
 import { readColdProofSources, type ColdSourceFingerprints } from "./postgres-cold-proof-sources";
 import { installInitialAuthorityClosureWithinTransaction, PostgresAuthorityProjectionStore } from "./postgres-authority-store";
@@ -81,6 +82,39 @@ async function coordinates(tx: RecordProductPostgresHandle, refs: string[], room
      ORDER BY r.record_id FOR SHARE OF r,h,b,pub,e NOWAIT`, [refs, room, leaf, bodies]);
 }
 
+// Decode only bounded, ordinary, same-Room history. The rollup's own
+// fingerprint must agree with every referring observation, including on
+// warm reads. A changed rollup must never lend its old graph to a new proof.
+async function rollupNodes(tx: RecordProductPostgresHandle, refs: string[], room: string, leaf: string) {
+  const ids = refs.map(ref => ref.slice(rollupPrefix.length));
+  if (!ids.length || !ids.every(id => identifier.test(id) && id === id.toLowerCase())) return [];
+  const rows = await tx.query<{ id: string; through: number; content: string; version: string; inputs: string }>(`
+    SELECT e.id, e.through_event_sequence AS through, e.content, e.compactor_version AS version,
+           e.model_exposure_dependencies::text AS inputs
+      FROM room_event_rollups e JOIN rooms r ON r.id=e.room_id
+     WHERE e.id=ANY($1::uuid[]) AND e.room_id=$2::uuid AND r.namespace_id=$3::uuid
+       AND e.crypto_object_id IS NULL AND e.content IS NOT NULL
+       AND octet_length(e.content)+octet_length(e.model_exposure_dependencies::text)<=$4
+     ORDER BY e.id FOR SHARE OF e NOWAIT`, [ids, room, leaf, REFLECTION_RECORD_BYTE_LIMITS.payload]);
+  const result: JournalProofNode[] = [];
+  for (const row of rows) {
+    const deps = JSON.parse(row.inputs) as DurableModelExposureDependency[];
+    if (!Array.isArray(deps) || !deps.length || !Number.isSafeInteger(row.through)) return [];
+    const edges = journalEvidenceInputs(deps, leaf, []);
+    if (!edges || !edges.inputs.length) return [];
+    const ref = rollupPrefix + row.id;
+    const fingerprint = stenographerJournalRollupObservationFingerprint({
+      rollupId: row.id, throughEventSequence: row.through, content: row.content,
+      compactorVersion: row.version, modelExposureDependencies: deps,
+    });
+    edges.sources.push({ sourceKind: "journal_rollup", logicalSourceRef: ref,
+      observedRevision: `through:${row.through}:version:${row.version}`,
+      observedContentFingerprint: fingerprint, terminalAuthorityLeafHandle: leaf });
+    result.push({ ref, lifecycle: "current", generation: 1, immutableStamp: fingerprint, ...edges });
+  }
+  return result;
+}
+
 function boundNode(record: DurableRecordEnvelope, row: JournalRow, roomId: string, namespaceId: string) {
   try {
     assertStenographerRecordPayloadBinding(record, {
@@ -115,7 +149,7 @@ export class PostgresJournalProof {
       || !identifier.test(room) || !identifier.test(record.recordRef)
       || invocation.includesPublicBoundary || !invocation.humanRefs.length) return "fallback";
     const origin = (await readColdProofRooms(tx, [leaf], { lockAudience: true, reportDisabledOwner: true })).get(leaf);
-    if (!origin || origin.id !== room || origin.kind !== "private" || origin.external
+    if (!origin || origin.id !== room || !["private", "group", "multi_agent"].includes(origin.kind) || origin.external
       || !invocationAudienceIsEligible(invocation, [origin.audience])) return "fallback";
     const roots = await coordinates(tx, [record.recordRef], room, leaf, true);
     const root = roots[0];
@@ -125,39 +159,48 @@ export class PostgresJournalProof {
     const graph = this.graph;
     // A stale graph must be rebuilt before deciding whether the current
     // ancestry is valid. Capacity alone can use the general proof path.
-    const invalidate = (result: "fallback" | "progress" | "invalid") => {
+    const invalidate = (result: "progress" | "invalid") => {
       if (this.graph === graph) this.graph = new JournalProofGraph(pageBytes);
       return result;
     };
     const owner = boundNode(record, root, room, leaf);
     if (!owner || !owner.inputs.length) return "fallback";
-    if (!graph.add(owner)) return invalidate(graph.get(owner.ref) ? "progress" : "fallback");
+    if (!graph.add(owner)) return invalidate(graph.get(owner.ref) ? "progress" : "invalid");
     let plan = graph.plan(owner.ref, pageSize);
     // Limit large body reads independently of the number of index edges.
-    // Unsupported or oversized shapes retain the sealed paged fallback.
+    // Once the owner has entered native verification a failed descendant
+    // cannot fall back to a shallow direct Record check. That would hide a
+    // missing or blocked input behind an otherwise eligible projection.
     for (let count = 0; plan.status === "missing";) {
       signal?.throwIfAborted();
       if (count >= pageSize) return "progress";
       const missing = plan.missing.slice(0, pageSize - count);
       for (let start = 0; start < missing.length; start += bodyPage) {
         signal?.throwIfAborted();
-        const refs = missing.slice(start, start + bodyPage);
-        const rows = await coordinates(tx, refs, room, leaf, true);
-        if (rows.length !== refs.length) return "fallback";
+        const page = missing.slice(start, start + bodyPage);
+        const rollups = page.filter(ref => ref.startsWith(rollupPrefix));
+        const summaries = await rollupNodes(tx, rollups, room, leaf);
+        if (summaries.length !== rollups.length) return invalidate("invalid");
+        for (const summary of summaries) {
+          if (!graph.add(summary)) return invalidate("invalid");
+        }
+        const refs = page.filter(ref => !ref.startsWith(rollupPrefix));
+        const rows = refs.length ? await coordinates(tx, refs, room, leaf, true) : [];
+        if (rows.length !== refs.length) return invalidate("invalid");
         for (const row of rows) {
-          if (!row.body || (row.lifecycle !== "current" && row.lifecycle !== "superseded" && row.lifecycle !== "resolved")) return "fallback";
+          if (!row.body || (row.lifecycle !== "current" && row.lifecycle !== "superseded" && row.lifecycle !== "resolved")) return invalidate("invalid");
           let child: DurableRecordEnvelope;
           try {
             child = decodeDurableRecordEnvelope({ recordRef: row.id, lifecycle: row.lifecycle, structuralHeight: 0,
               processingGeneration: row.generation, payloadBytes: row.body });
-          } catch { return "fallback"; }
+          } catch { return invalidate("invalid"); }
           this.metrics.bodies++;
-          if (row.producer !== child.semantic.producer.policyVersion) return "fallback";
+          if (row.producer !== child.semantic.producer.policyVersion) return invalidate("invalid");
           const node = boundNode(child, row, room, leaf);
-          if (!node) return "fallback";
-          if (!graph.add(node)) return invalidate(graph.get(node.ref) ? "progress" : "fallback");
+          if (!node) return invalidate("invalid");
+          if (!graph.add(node)) return invalidate(graph.get(node.ref) ? "progress" : "invalid");
         }
-        count += rows.length;
+        count += page.length;
       }
       plan = graph.plan(owner.ref, pageSize);
     }
@@ -170,28 +213,44 @@ export class PostgresJournalProof {
     for (let i = 0; i < plan.required.length; i += pageSize) {
       signal?.throwIfAborted();
       const batch = plan.required.slice(i, i + pageSize);
-      const rows = await coordinates(tx, batch.map(n => n.ref), room, leaf, false);
-      if (rows.length !== batch.length) return "fallback";
+      const summaries = batch.filter(node => node.ref.startsWith(rollupPrefix));
+      // Apply the same size, scope and shape limits after a cache hit. The
+      // digest binds the graph we traversed to the row locked for this claim.
+      for (let start = 0; start < summaries.length; start += bodyPage) {
+        const refs = summaries.slice(start, start + bodyPage).map(node => node.ref);
+        const live = await rollupNodes(tx, refs, room, leaf);
+        if (live.length !== refs.length || live.some(node => graph.get(node.ref)?.immutableStamp !== node.immutableStamp)) {
+          return invalidate("invalid");
+        }
+      }
+      const ids = batch.map(n => n.ref).filter(ref => !ref.startsWith(rollupPrefix));
+      const rows = ids.length ? await coordinates(tx, ids, room, leaf, false) : [];
+      if (rows.length !== ids.length) return invalidate("invalid");
       this.metrics.legacyGuards += rows.length;
       for (const row of rows) {
         const node = graph.get(row.id);
         if (!node || node.immutableStamp !== row.stamp) return invalidate("progress");
         if (row.access) audiences.add(row.access);
         else if (needed.has(row.id)) pending.push(row.id);
+      }
+      for (const node of batch) {
         for (const source of node.sources) {
           const previous = sources.get(source.logicalSourceRef);
           if (previous && (previous.observedRevision !== source.observedRevision
-            || previous.observedContentFingerprint !== source.observedContentFingerprint)) return "invalid";
+            || previous.observedContentFingerprint !== source.observedContentFingerprint)) return invalidate("invalid");
           sources.set(source.logicalSourceRef, source);
         }
       }
     }
-    if (audiences.size !== 1) return "fallback";
+    const includesRollup = plan.required.some(node => node.ref.startsWith(rollupPrefix));
+    if (audiences.size !== 1) return includesRollup ? "invalid" : "fallback";
     const [namespace] = audiences;
     const access = (await readColdProofRooms(tx, [namespace!], { lockAudience: true, reportDisabledOwner: true })).get(namespace!);
     if (!access || access.external || access.kind !== "access"
-      || JSON.stringify(access.humans) !== JSON.stringify(origin.audience.humanRefs)) return "fallback";
-    const requests = [...sources.values()];
+      || JSON.stringify(access.humans) !== JSON.stringify(origin.audience.humanRefs)) return includesRollup ? "invalid" : "fallback";
+    // Rollup fingerprints were checked under their row locks above, including
+    // the equality check against each use in the immutable parent payload.
+    const requests = [...sources.values()].filter(source => source.sourceKind === "message");
     for (let i = 0; i < requests.length; i += pageSize) {
       signal?.throwIfAborted();
       const batch = requests.slice(i, i + pageSize);
@@ -202,6 +261,9 @@ export class PostgresJournalProof {
       // higher in its ancestry changed. A shallow reopen cannot undo this result.
       if (stamps.some(stamp => stamp === null)) return "invalid";
     }
+    // Group membership still goes through ordinary individual eligibility.
+    // Validate its ancestry before falling back, without installing any grant.
+    if (origin.kind !== "private") return "fallback";
     // Only the exact owner and the observations in its authenticated envelope
     // may be installed. Supporting evidence does not confer a separate claim.
     const authority = new PostgresAuthorityProjectionStore(tx, selection);
@@ -210,7 +272,7 @@ export class PostgresJournalProof {
       ref, graph.get(ref)!.inputs.filter(child => installing.has(child)),
     ])));
     const candidates = ordered.waves.flat();
-    if (candidates.length !== pending.length) return "fallback";
+    if (candidates.length !== pending.length) return "invalid";
     for (const ref of candidates.slice(0, bodyPage)) {
       signal?.throwIfAborted();
       const [lock] = await tx.query<{ locked: boolean }>(`

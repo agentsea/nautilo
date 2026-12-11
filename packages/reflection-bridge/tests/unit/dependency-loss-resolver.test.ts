@@ -2088,6 +2088,13 @@ test("native joint verification is limited to unchanged messages and the fenced 
   expect(await resolver.resolve(request)).toEqual({ status: "stable" });
   expect(calls).toEqual(["message:1", "message:2", "fence", "joint"]);
   calls.length = 0;
+  const rollup = { ...request, record: { ...native, semantic: { ...native.semantic,
+    modelExposureDependencies: [{ ...uncited, kind: "source" as const,
+      sourceKind: "journal_rollup", logicalSourceRef: "journal-rollup:prior" }],
+  } } };
+  expect(await resolver.resolve(rollup)).toEqual({ status: "stable" });
+  expect(calls).toEqual(["message:1", "fence", "joint"]);
+  calls.length = 0;
   proof = "invalid";
   expect(await resolver.resolve(request)).toEqual({ status: "journal_repair_required" });
   expect(calls).toEqual(["message:1", "message:2", "fence", "joint"]);

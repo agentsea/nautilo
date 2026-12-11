@@ -1,4 +1,4 @@
-import type { DurableRecordEnvelope } from "@nautilo/reflection/durable";
+import type { DurableModelExposureDependency, DurableRecordEnvelope } from "@nautilo/reflection/durable";
 import type { ColdSource } from "./cold-authority-proof";
 import { orderRequiredInputs } from "./required-input-order";
 
@@ -31,13 +31,34 @@ export function journalProofNode(
     || (lifecycle !== "current" && lifecycle !== "superseded" && lifecycle !== "resolved")
     || s.observedRevision !== String(generation - (lifecycle === "current" ? 0 : 1))
     || !s.sourceDependencies.length || s.sourceDependencies.some(d => !d.authorityBearing)) return null;
-  const sources: ColdSource[] = [...s.sourceDependencies];
+  if (s.sourceDependencies.some(d => d.sourceKind !== "message")) return null;
+  const edges = journalEvidenceInputs(s.modelExposureDependencies ?? [], leaf, s.sourceDependencies);
+  return edges && { ref, generation, lifecycle, immutableStamp, ...edges };
+}
+
+export const rollupPrefix = "journal-rollup:";
+
+// A rollup is an authenticated source, never a Record or publication target.
+// Its graph edge uses one fixed slot. Exact revision and content (including
+// the complete ordered input identities) are checked separately on every use.
+export function journalEvidenceInputs(exposures: readonly DurableModelExposureDependency[], leaf: string,
+  initial: readonly ColdSource[]) {
+  const sources: ColdSource[] = [...initial];
   const inputs: string[] = [];
   const generations: number[] = [];
-  for (const exposure of s.modelExposureDependencies ?? []) {
-    if (exposure.kind === "source") sources.push(exposure);
-    else {
-      if (!single(exposure.terminalAuthorityLeafHandles, leaf)
+  for (const exposure of exposures) {
+    if (!exposure || (exposure.kind !== "source" && exposure.kind !== "record")) return null;
+    if (exposure.kind === "source") {
+      if (typeof exposure.logicalSourceRef !== "string") return null;
+      if (exposure.sourceKind === "journal_rollup") {
+        if (!exposure.logicalSourceRef.startsWith(rollupPrefix)) return null;
+        inputs.push(exposure.logicalSourceRef);
+        generations.push(1);
+      } else if (exposure.sourceKind !== "message") return null;
+      sources.push(exposure);
+    } else {
+      if (typeof exposure.recordRef !== "string" || exposure.recordRef.startsWith(rollupPrefix)
+        || !Array.isArray(exposure.terminalAuthorityLeafHandles) || !single(exposure.terminalAuthorityLeafHandles, leaf)
         || !Number.isSafeInteger(exposure.observedProcessingGeneration)
         || exposure.observedProcessingGeneration < 1
         || exposure.observedProcessingGeneration > 0x7fff_ffff) return null;
@@ -45,9 +66,10 @@ export function journalProofNode(
       generations.push(exposure.observedProcessingGeneration);
     }
   }
-  if (new Set(inputs).size !== inputs.length || sources.some(s => s.sourceKind !== "message"
-    || !s.observedContentFingerprint || !s.observedRevision || s.terminalAuthorityLeafHandle !== leaf)) return null;
-  return { ref, generation, lifecycle, immutableStamp, sources, inputs, generations: Uint32Array.from(generations) };
+  if (new Set(inputs).size !== inputs.length || sources.some(s =>
+    typeof s.observedContentFingerprint !== "string" || !s.observedContentFingerprint
+    || typeof s.observedRevision !== "string" || !s.observedRevision || s.terminalAuthorityLeafHandle !== leaf)) return null;
+  return { sources, inputs, generations: Uint32Array.from(generations) };
 }
 
 interface Entry {
