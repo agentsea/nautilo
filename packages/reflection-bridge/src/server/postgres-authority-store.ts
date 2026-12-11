@@ -825,6 +825,8 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
     failureCode?: AuthorityReconciliationFailureCode;
     nextAttemptAt: Date;
     terminal: boolean;
+    /** A failed projection CAS can lose to a pending cutoff before its receipt is superseded. */
+    staleProjection?: true;
   }>): Promise<"deferred" | "retry_exhausted" | "quarantined" | "conflict"> {
     return this.#serializable(async (tx) => {
       if (!Number.isFinite(input.nextAttemptAt.getTime())) return "conflict";
@@ -832,6 +834,11 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
         && input.failureCode === undefined
         && !input.terminal;
       await this.#lock(tx, [input.recordRef, input.leaseToken]);
+      // A cutoff can already hide this row while its page is still queued.
+      // Leave the lease for expansion to cancel with the original cause. A
+      // worker conflict on a fresh projection still retains its deadline.
+      if (input.staleProjection && input.terminal && input.failureCode === "mapping_conflict"
+        && await this.#readProjection(tx, input.recordRef) === null) return "conflict";
       const rows = await tx.query(
         `SELECT state, attempt_count, lease_token
            FROM reflection_record_authority_reconciliations

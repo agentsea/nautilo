@@ -2924,6 +2924,26 @@ try {
   const health = await authority.readContentFreeHealth("ordinary");
   assert(health.dirtyCount >= 1 && health.maximumAttemptCount >= 2, "authority health is incomplete");
 
+  // The second mutation has already withheld the leaf, but has no foreground
+  // expansion budget left. The previous worker still owns an unexpired lease.
+  await handle.query("SELECT public.invalidate_reflection_authority($1, 256)", [terminalLeafHandle]);
+  const [racing] = await authority.claimDueReconciliations(1, undefined, "ordinary");
+  assert(racing && [recordId, promotionRecordId].includes(racing.recordRef), "expected a leased permission check");
+  await handle.query("SELECT public.invalidate_reflection_authority($1, 0)", [terminalLeafHandle]);
+  assert(await authority.deferReconciliation({
+    ...racing, failureCode: "mapping_conflict", nextAttemptAt: new Date(0), terminal: true, staleProjection: true,
+  }) === "conflict", "stale worker terminally vetoed pending cutoff expansion");
+  await handle.query("SELECT public.expand_reflection_authority_page($1, 256)", [terminalLeafHandle]);
+  const [cancelled] = await handle.query(
+    `SELECT state, next_attempt_at, lease_token FROM reflection_record_authority_reconciliations
+      WHERE record_id = $1 AND source_change_generation = $2`, [racing.recordRef, racing.sourceChangeGeneration]);
+  assert(cancelled?.["state"] === "quarantined" && cancelled["next_attempt_at"] === null && cancelled["lease_token"] === null,
+    "pending cutoff failed to cancel its predecessor cleanly");
+  const [cutoffSuccessor] = await authority.claimDueReconciliations(1, {
+    recordRef: racing.recordRef, sourceChangeGeneration: racing.sourceChangeGeneration + 1,
+  });
+  assert(cutoffSuccessor?.recordRef === racing.recordRef, "next permission check cannot resume");
+
   const cascadeChangedRecordIds = [recordId, ...cascadeRecordIds.slice(0, 2)];
   for (const [offset, changedRecordId] of cascadeChangedRecordIds.entries()) {
     const transition = await semanticRepository.transitionLifecycle({

@@ -480,6 +480,7 @@ export async function reconcileDueRecordAuthority(
         ...(checkpoint === undefined ? {failureCode: "mapping_conflict"} : {sealedCheckpoint: checkpoint}),
         nextAttemptAt: input.retryAt(),
         terminal: result.status !== "paused",
+        ...(result.status === "stale" && { staleProjection: true as const }),
       });
     } catch (error) {
       input.signal?.throwIfAborted();

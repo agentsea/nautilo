@@ -361,6 +361,26 @@ describe("authority projection reconciliation", () => {
     expect((await value.projections.readCurrent("record"))?.processingState).toBe("dirty");
   });
 
+  test.each(["stale", "blocked"] as const)("only a %s projection CAS can request a cutoff check", async status => {
+    const value = harness(leaves);
+    await value.projections.admitSourceChange({
+      changeRef: "overlap", terminalAuthorityLeafHandle: "one", sourceChangeGeneration: 2,
+    });
+    const deferred: unknown[] = [];
+    value.projections.applyProjectionCas = async () => status;
+    value.projections.deferReconciliation = async input => {
+      deferred.push(input);
+      return "conflict";
+    };
+    await reconcileDueRecordAuthority({
+      limit: 1, representation: "ordinary", maxOperations: 100,
+      assertCurrent: async () => {}, retryAt: () => new Date(0),
+    }, value.ports);
+    expect(deferred).toHaveLength(1);
+    expect(deferred[0]).toMatchObject({ failureCode: "mapping_conflict", terminal: true });
+    expect(Object.hasOwn(deferred[0] as object, "staleProjection")).toBe(status === "stale");
+  });
+
   test("leases resumable work and quarantines only at the bounded retry ceiling", async () => {
     const value = harness(leaves);
     await value.projections.admitSourceChange({

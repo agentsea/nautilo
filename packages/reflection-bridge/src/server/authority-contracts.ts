@@ -171,6 +171,8 @@ export interface AuthorityProjectionStorePort {
     failureCode?: AuthorityReconciliationFailureCode;
     nextAttemptAt: Date;
     terminal: boolean;
+    /** A failed projection CAS can lose to a pending cutoff before its receipt is superseded. */
+    staleProjection?: true;
   }>): Promise<"deferred" | "retry_exhausted" | "quarantined" | "conflict">;
   withProtectedRetirementFence(input: Readonly<{recordRef: string; sourceChangeGeneration: number; cryptoObjectId: string; kind: "former" | "target"}>, retire: () => Promise<void>): Promise<"completed" | "replayed" | "conflict">;
   listDueProtectedTargetRetirements(limit: number): Promise<readonly AuthorityProtectedTargetRetirement[]>;
