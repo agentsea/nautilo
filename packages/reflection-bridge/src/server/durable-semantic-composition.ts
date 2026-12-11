@@ -183,12 +183,14 @@ export interface DurableOrganizerModelPort {
     prompt: string,
     signal?: AbortSignal,
     modelExposureDependencies?: readonly DurableModelExposureDependency[],
+    assertPreparedCurrent?: () => Promise<void>,
   ): Promise<string>;
   invokeBatch(
     claims: readonly DurableSleepClaim[],
     prompt: string,
     signal?: AbortSignal,
     modelExposureDependencies?: readonly DurableModelExposureDependency[],
+    assertPreparedCurrent?: () => Promise<void>,
   ): Promise<string>;
 }
 

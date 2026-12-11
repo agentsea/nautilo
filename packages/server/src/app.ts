@@ -2243,7 +2243,7 @@ export async function createApp(options?: CreateAppOptions) {
                 selection: {...recordRepositorySelection, selectedRepresentation: "protected"}, commitmentKey,
                 operation: authority, readiness: {ensureAuthority: authority.ensureAuthority, ensureSearchProjection: search.ensureSearchProjection},
                 model: {readiness: signal => ordinary.modelLaneReadiness?.(signal) ?? Promise.resolve({status: "ready"}),
-                  invoke: (claim, prompt, signal, dependencies) => invokePreparedOrganizerBatch([claim], prompt, signal, dependencies), invokeBatch: invokePreparedOrganizerBatch},
+                  invoke: (claim, prompt, signal, dependencies, assertPreparedCurrent) => invokePreparedOrganizerBatch([claim], prompt, signal, dependencies, assertPreparedCurrent), invokeBatch: invokePreparedOrganizerBatch},
                 resolveParentConflict: operation => ordinary.resolveParentConflict(operation), sourceInvalidation,
                 nextRetryAt: () => Date.now() + REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.scanIntervalMilliseconds,
               });
@@ -2268,8 +2268,8 @@ export async function createApp(options?: CreateAppOptions) {
             ),
             resolveParentConflict: async operation => (await resolveProtected()).resolveParentConflict(operation),
             resolveDependencyLoss: async operation => (await resolveProtected()).resolveDependencyLoss(operation),
-            invokeOrganizer: async (claim, prompt, signal, dependencies) => (await resolveProtected()).invokeOrganizer(claim, prompt, signal, dependencies),
-            invokeOrganizerBatch: async (claims, prompt, signal, dependencies) => (await resolveProtected()).invokeOrganizerBatch!(claims, prompt, signal, dependencies),
+            invokeOrganizer: async (claim, prompt, signal, dependencies, assertPreparedCurrent) => (await resolveProtected()).invokeOrganizer(claim, prompt, signal, dependencies, assertPreparedCurrent),
+            invokeOrganizerBatch: async (claims, prompt, signal, dependencies, assertPreparedCurrent) => (await resolveProtected()).invokeOrganizerBatch!(claims, prompt, signal, dependencies, assertPreparedCurrent),
             applyProposal: async operation => (await resolveProtected()).applyProposal(operation),
             modelLaneReadiness: signal => ordinary.modelLaneReadiness?.(signal) ?? Promise.resolve({status: "ready"}),
           };

@@ -1253,10 +1253,10 @@ describe("Reflection semantic data operation port", () => {
     expect(calls).not.toContain("paid");
   });
 
-  for (const revoked of ["policy", "second attempt"] as const) {
-    test(`prepared ordinary batch checks the original ${revoked} again at dispatch`, async () => {
+  for (const representation of ["ordinary", "protected"] as const) for (const revoked of ["policy", "second attempt"] as const) {
+    test(`prepared ${representation} batch checks the original ${revoked} again at dispatch`, async () => {
       const calls: string[] = [];
-      const policy = policyBinding({ policy: POLICIES.plain });
+      const policy = policyBinding({ policy: representation === "ordinary" ? POLICIES.plain : POLICIES.full });
       const batch = [claim("first", "organization"), claim("second", "organization")];
       const queue = [...batch];
       const ordinary = semanticPort({ calls, label: "ordinary", includeBatch: true });
@@ -1269,18 +1269,20 @@ describe("Reflection semantic data operation port", () => {
         close: async () => {},
       });
       ordinary.loadOrganizerView = async current => organizerView(current);
+      const dispatch: NonNullable<DurableSleepSemanticPort["invokeOrganizerBatch"]> = async (_batch, _prompt, _signal, _dependencies, assertCurrent) => {
+        routed = true;
+        if (revoked === "policy") policy.token++;
+        await assertCurrent!();
+        calls.push("sent");
+        return "answers";
+      };
+      ordinary.invokeOrganizerBatch = dispatch;
       const ports = bindReflectionSemanticDataOperationPort({
         policy,
         work: workPort({ next: async () => ({ status: "claimed", claim: queue.shift()!,
-          executionRepresentation: "ordinary", maximumStage: "organization" }) }),
-        ordinary, protected: { ensureAuthority: ordinary.ensureAuthority },
-        invokePreparedOrganizerBatch: async (_batch, _prompt, _signal, _dependencies, assertCurrent) => {
-          routed = true;
-          if (revoked === "policy") policy.token++;
-          await assertCurrent!();
-          calls.push("sent");
-          return "answers";
-        },
+          executionRepresentation: representation, maximumStage: "organization" }) }),
+        ordinary, protected: { ensureAuthority: ordinary.ensureAuthority, semantic: ordinary },
+        invokePreparedOrganizerBatch: dispatch,
       });
       for (const current of batch) {
         await ports.work.claimNext();
@@ -1316,8 +1318,15 @@ describe("Reflection semantic data operation port", () => {
       calls.push("protected:live-model-wrapper");
       return paid(claims, prompt, signal, exposure);
     };
+    const policy = policyBinding({policy: POLICIES.full, calls});
+    protectedSemantic.invokeOrganizer = async (current, prompt, signal, exposure, assertCurrent) => {
+      calls.push("protected:single");
+      policy.token++;
+      await assertCurrent!();
+      return paid([current], prompt, signal, exposure);
+    };
     const ports = bindReflectionSemanticDataOperationPort({
-      policy: policyBinding({policy: POLICIES.full, calls}),
+      policy,
       work: workPort({next: async () => ({status: "claimed", claim: queue.shift()!,
         executionRepresentation: "protected", maximumStage: "organization"})}),
       ordinary: semanticPort({calls, label: "ordinary"}),
@@ -1336,6 +1345,11 @@ describe("Reflection semantic data operation port", () => {
     expect(calls.filter(value => value === "protected:live-model-wrapper")).toHaveLength(1);
     expect(calls.filter(value => value.startsWith("paid:"))).toEqual(["paid:private-a,private-b"]);
     expect(forwardedExposure).toEqual(exposure);
+    const denied = await ports.semantic.invokeOrganizer(a, "prompt", undefined, exposure).catch((error: unknown) => error);
+    expect(denied).toBeInstanceOf(Error);
+    expect((denied as Error).message).toBe("policy changed");
+    expect(calls).toContain("protected:single");
+    expect(calls.filter(value => value.startsWith("paid:"))).toEqual(["paid:private-a,private-b"]);
     await first.close("cancelled"); await second.close("cancelled");
   });
 

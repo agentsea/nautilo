@@ -505,12 +505,7 @@ export type DurableOrganizerProposalCheckpoint = Readonly<
 >;
 
 /** Keep the prepared questions' permission checks alive across provider routing. */
-export type InvokePreparedOrganizerBatch = (
-  ...args: [
-    ...Parameters<NonNullable<DurableSleepSemanticPort["invokeOrganizerBatch"]>>,
-    assertPreparedCurrent?: () => Promise<void>,
-  ]
-) => Promise<string>;
+export type InvokePreparedOrganizerBatch = NonNullable<DurableSleepSemanticPort["invokeOrganizerBatch"]>;
 
 export interface DurableSleepSemanticPort {
   /** Optional recovery for a validated, already-produced Organizer result. */
@@ -586,6 +581,7 @@ export interface DurableSleepSemanticPort {
     prompt: string,
     signal?: AbortSignal,
     modelExposureDependencies?: readonly DurableModelExposureDependency[],
+    assertPreparedCurrent?: () => Promise<void>,
   ): Promise<string>;
   /**
    * Optional production batching seam. Claims are already independently
@@ -596,6 +592,7 @@ export interface DurableSleepSemanticPort {
     prompt: string,
     signal?: AbortSignal,
     modelExposureDependencies?: readonly DurableModelExposureDependency[],
+    assertPreparedCurrent?: () => Promise<void>,
   ): Promise<string>;
   /** Publishes or replays one immutable deterministic application. */
   applyProposal(input: {

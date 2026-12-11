@@ -410,7 +410,7 @@ export function bindReflectionSemanticDataOperationPort(input: Readonly<{
     },
     async invokeOrganizer(claim, prompt, signal, modelExposureDependencies) {
       if (input.invokePreparedOrganizerBatch !== undefined) {
-        return invokePrepared([claim], prompt, signal, modelExposureDependencies);
+        return invokePrepared([claim], prompt, signal, modelExposureDependencies, true);
       }
       return useSemantic(claim, "organization", signal, port =>
         port.invokeOrganizer(claim, prompt, signal, modelExposureDependencies));
@@ -506,7 +506,7 @@ export function bindReflectionSemanticDataOperationPort(input: Readonly<{
   }
 
   async function invokePrepared(batch: readonly DurableSleepClaim[], prompt: string, signal?: AbortSignal,
-    modelExposureDependencies?: Parameters<DurableSleepSemanticPort["invokeOrganizer"]>[3]): Promise<string> {
+    modelExposureDependencies?: Parameters<DurableSleepSemanticPort["invokeOrganizer"]>[3], single = false): Promise<string> {
     if (batch.length === 0 || new Set(batch).size !== batch.length) {
       throw invalidClaimResult("Prepared Organizer batch is empty or duplicated");
     }
@@ -530,6 +530,15 @@ export function bindReflectionSemanticDataOperationPort(input: Readonly<{
       }
     };
     await assertPreparedCurrent();
+    if (selections[0]!.executionRepresentation === "protected") {
+      const port = input.protected.semantic;
+      if (port === undefined || (!single && port.invokeOrganizerBatch === undefined)) unsupportedProtectedOperation();
+      const value = single
+        ? await port.invokeOrganizer(batch[0]!, prompt, signal, modelExposureDependencies, assertPreparedCurrent)
+        : await port.invokeOrganizerBatch!(batch, prompt, signal, modelExposureDependencies, assertPreparedCurrent);
+      await assertPreparedCurrent();
+      return value;
+    }
     const result = await input.invokePreparedOrganizerBatch!(
       batch, prompt, signal, modelExposureDependencies, assertPreparedCurrent,
     );
@@ -557,25 +566,6 @@ export function bindReflectionSemanticDataOperationPort(input: Readonly<{
         throw invalidClaimResult("Organizer batch mixes policy or representation");
       }
       if (input.invokePreparedOrganizerBatch !== undefined) {
-        // Protected questions must enter their live grant owner before the
-        // shared provider callback. Mixed representations cannot share one
-        // disclosure scope and were rejected above.
-        if (representation === "protected") {
-          if (port?.invokeOrganizerBatch === undefined) unsupportedProtectedOperation();
-          for (const [index, selection] of selections.entries()) {
-            if (!readyQuestions.has(batch[index]!) || selection.maximumStage !== "organization") {
-              throw invalidClaimResult("Organizer question is not ready under the current policy");
-            }
-            await revalidate(selection, signal);
-            await attempts.get(batch[index]!)?.assertCurrent();
-          }
-          const value = await port.invokeOrganizerBatch(batch, prompt, signal, modelExposureDependencies);
-          for (const [index, selection] of selections.entries()) {
-            await attempts.get(batch[index]!)?.assertCurrent();
-            await revalidate(selection, signal);
-          }
-          return value;
-        }
         return invokePrepared(batch, prompt, signal, modelExposureDependencies);
       }
       for (const selection of selections) await revalidate(selection, signal);
