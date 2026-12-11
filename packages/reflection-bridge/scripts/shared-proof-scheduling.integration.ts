@@ -291,4 +291,39 @@ export async function assertSharedProofScheduling(
   assert.equal(recheck.status, "claimed");
   assert.ok([a, b].includes(recheck.claim.recordRef), "unchanged indexes cannot suppress real validation forever");
   await handle.query("DELETE FROM reflection_record_semantic_work WHERE record_id=ANY($1::text[])", [fixtureRows]);
+
+  // Use a deterministic keyset and roll it back. The dependency at the
+  // start of page two must not cause the first page to become runnable.
+  await assert.rejects(handle.transaction(async tx => {
+    const prefix = "integration:cross-page:" + randomUUID() + ":";
+    const ids = Array.from({length: 257}, (_, i) => prefix + String(i).padStart(3, "0"));
+    const first = ids[0]!, dependent = ids[1]!, independent = ids[2]!, last = ids[256]!;
+    await tx.query(`INSERT INTO reflection_records
+      (record_id,lifecycle,structural_height,producer_policy_version,processing_generation)
+      SELECT id,'current',0,'integration',1 FROM unnest($1::text[]) refs(id)`, [ids]);
+    await tx.query(`INSERT INTO reflection_record_semantic_work
+      (record_id,generation,completed_generation,change_reason,stage,state,waiting_reason,due_since,next_attempt_at,updated_at)
+      SELECT id,1,0,'dependency_lost','organization','checkpointed','authority',$2,$2,$2
+      FROM unnest($1::text[]) refs(id)`, [ids, now]);
+    await tx.query(`INSERT INTO reflection_record_authority_dependencies(record_id,dependency_record_id)
+      VALUES ($1,$2),($2,$1),($3,$1),($4,$5)`, [first, last, dependent, ids[3]!, independent]);
+    const retry = new Date(now.getTime() + 60_000);
+    const step = (planner: PostgresProofSchedule) => planner.advance(tx, now, 2, 8, 256, retry);
+    const parked = () => tx.query<{id: string; target: string}>(`
+      SELECT record_id AS id,waiting_proof_target AS target FROM reflection_record_semantic_work
+      WHERE record_id=ANY($1::text[]) AND waiting_proof_target IS NOT NULL ORDER BY record_id`, [ids]);
+    const stale = new PostgresProofSchedule();
+    assert.deepEqual((await step(stale)).map(h => h.id), [independent]);
+    await tx.query("UPDATE reflection_record_semantic_work SET generation=generation+1, stage='authority_projection', state='due', waiting_reason=NULL WHERE record_id=$1", [first]);
+    assert.deepEqual(await step(stale), []);
+    assert.equal((await parked()).length, 0, "a changed work generation breaks the earlier cycle");
+    const fresh = new PostgresProofSchedule();
+    assert.deepEqual((await step(fresh)).map(h => h.id), [independent]);
+    assert.equal((await parked()).length, 0);
+    assert.deepEqual(await step(fresh), []);
+    assert.deepEqual([...await parked()].map(r => [r.id, r.target]), [
+      [first, "cycle_member"], [dependent, "waiting_on_cycle"], [last, "cycle_member"],
+    ]);
+    throw rollback;
+  }, {isolationLevel: "read committed"}), error => error === rollback);
 }

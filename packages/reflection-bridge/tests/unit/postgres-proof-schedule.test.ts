@@ -125,3 +125,51 @@ describe("paged proof scheduling", () => {
     expect(f.queries[6]!.params).not.toContain("c");
   });
 });
+
+describe("cross-page proof residuals", () => {
+  const retryAt = new Date(now.getTime() + 1000);
+  const sparse = () => [
+    [job("a"), job("b")], [], [edge("a", "e"), edge("b", "a")],
+    [job("c"), job("d")], [], [],
+    [job("e"), job("f")], [edge("e", "i")], [],
+    [job("g"), job("h")], [], [],
+    [job("i")], [], [edge("i", "a")],
+  ];
+
+  test("three nonadjacent work pages close a cycle independently of unrelated hints", async () => {
+    const f = fixture(...sparse(), ["a", "b", "e", "i"].map(id => job(id)), []);
+    const ready: string[] = [];
+    for (let i = 0; i < 5; i++) ready.push(...(await f.next(2, retryAt)).map(hint => hint.id));
+    expect(ready).toEqual(["c", "d", "f", "g", "h"]);
+    expect(f.schedule.diagnostics()).toMatchObject({cycleMembers: 3, waitingOnCycle: 1, jobs: 9});
+    const update = f.queries.at(-1)!;
+    expect(update.sql).toContain("then 'cycle_member' else 'waiting_on_cycle'");
+    expect(update.params.filter((p): p is readonly string[] => Array.isArray(p)).map(ids => [...ids].sort())).toEqual([
+      ["a", "e", "i"], ["a", "b", "e", "i"],
+    ]);
+  });
+
+  test.each(["locked", "generation", "processing_generation", "work_version"] as const)(
+    "a %s middle member prevents parking the whole sparse chain", async field => {
+      const current = [job("a"), job("b"), job("i")];
+      if (field !== "locked") current.push({...job("e"), [field]: field === "work_version" ? "changed" : 99});
+      const f = fixture(...sparse(), current);
+      for (let i = 0; i < 5; i++) await f.next(2, retryAt);
+      expect(f.queries.at(-1)!.sql).toContain("skip locked");
+      expect(f.queries.some(q => q.sql.startsWith("update "))).toBe(false);
+    },
+  );
+
+  test("overloaded residuals rotate without treating unknown inputs as runnable", async () => {
+    const sweep = () => [
+      [job("a"), job("b")], [], [edge("a", "unknown"), edge("b", "unknown")],
+      [job("c"), job("d")], [], [edge("c", "unknown"), edge("d", "unknown")],
+      [job("e"), job("f")], [], [edge("e", "g"), edge("f", "e")],
+      [job("g")], [], [edge("g", "e")],
+    ];
+    const f = fixture(...sweep(), ...sweep(), [job("e"), job("f"), job("g")], []);
+    for (let i = 0; i < 8; i++) expect(await f.next(2, retryAt)).toEqual([]);
+    expect(f.schedule.diagnostics()).toMatchObject({cycleMembers: 2, waitingOnCycle: 1});
+    expect(f.queries.at(-1)!.sql).toContain("then 'cycle_member' else 'waiting_on_cycle'");
+  });
+});

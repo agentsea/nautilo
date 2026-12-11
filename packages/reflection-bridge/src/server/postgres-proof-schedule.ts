@@ -33,6 +33,7 @@ type Batch = {
   jobs: Map<string, Job>;
   cursors: Record<Lane, Cursor | null | undefined>;
   completePrefix: number;
+  outsideEdges: number;
 };
 
 type Frontier = {
@@ -168,13 +169,17 @@ function hints(jobs: Map<string, Job>, ready: Iterable<string>) {
 // The two non-hex targets cannot match an HMAC owner key. When the timer fires
 // they prevent another park until claimNext clears them for a real validation.
 async function parkCycleWaiters(tx: RecordProductPostgresExecutor, jobs: Map<string, Job>,
-  cycles: Set<string>, waiting: Set<string>, now: Date, retryAt: Date) {
+  cycles: Set<string>, waiting: Set<string>, now: Date, retryAt: Date, page: number) {
+  // A sparse component can outgrow one work page. Use one array binding
+  // instead of expanding a sweep's worth of IDs into protocol parameters.
+  const selected = (ids: string[]) => ids.length > page
+    ? sql`${work.recordId} = ANY(${sql.param(ids)}::text[])` : inArray(work.recordId, ids);
   const candidates = [...cycles, ...waiting];
   const locked = await read(tx, db.select({
     record_id: work.recordId, generation: work.generation, processing_generation: record.processingGeneration,
     work_version: sql<string>`${work}.xmin::text`.as("work_version"),
   }).from(work).innerJoin(record, eq(record.recordId, work.recordId))
-    .where(and(inArray(work.recordId, candidates), inArray(work.state, ["due", "checkpointed"]),
+    .where(and(selected(candidates), inArray(work.state, ["due", "checkpointed"]),
       lte(work.nextAttemptAt, now), isNull(work.waitingProofTarget),
       isNull(work.manualRecoveryId), isNull(work.narrowedOrganizerQuestion),
       eq(record.lifecycle, "current"), eq(record.disposition, "available"),
@@ -198,21 +203,39 @@ async function parkCycleWaiters(tx: RecordProductPostgresExecutor, jobs: Map<str
   if (!residual.cycles.size) return;
   await read(tx, db.update(work).set({
     waitingReason: "authority", waitingProofGeneration: work.generation,
-    waitingProofTarget: sql`case when ${inArray(work.recordId, [...residual.cycles])}
+    waitingProofTarget: sql`case when ${selected([...residual.cycles])}
       then 'cycle_member' else 'waiting_on_cycle' end`,
     nextAttemptAt: retryAt, updatedAt: sql`greatest(${work.updatedAt}, ${now})`,
-  }).where(inArray(work.recordId, [...residual.cycles, ...residual.waitingOnCycle])));
+  }).where(selected([...residual.cycles, ...residual.waitingOnCycle])));
 }
 
 /**
- * Retain at most one work page, its internal edges and counts for external
- * inputs. Reconstruct from durable facts after a restart. Each advance reads at
+ * Hints and releases are local to one page. Keep only unresolved topology
+ * across keysets, never permission or readiness. Each advance reads at
  * most one page per indexed relation. Never treat an unfinished page as a leaf.
  */
 export class PostgresProofSchedule {
   #after: string | undefined;
   #batch: Batch | undefined;
   #advancing = false;
+  readonly #residual = new Map<string, Job>();
+  readonly #targets = new Map<string, number>();
+  #weight = 0;
+  #skip = 0;
+  #position = 0;
+  #overflow: number | undefined;
+  #scope: string | undefined;
+
+  #finishSweep() {
+    // When a sweep fills the budget, start retaining at the first job
+    // that did not fit next time. Still visit every page for normal work.
+    this.#skip = this.#overflow ?? 0;
+    this.#overflow = undefined;
+    this.#position = this.#weight = 0;
+    this.#residual.clear();
+    this.#targets.clear();
+  }
+
   #frontier: Frontier | undefined;
   readonly #counts = {
     plans: 0, jobs: 0, edges: 0, pages: 0, released: 0, coldInputs: 0,
@@ -252,6 +275,13 @@ export class PostgresProofSchedule {
     this.#advancing = true;
     const started = performance.now();
     try {
+      const scope = JSON.stringify([maximumStage, attempts, page]);
+      if (scope !== this.#scope) {
+        this.#scope = scope;
+        this.#batch = this.#frontier = this.#after = undefined;
+        this.#finishSweep();
+        this.#skip = 0;
+      }
       if (this.#frontier) {
         const updated = await this.#releaseInstalled(tx, this.#frontier);
         if (updated.length) return updated;
@@ -261,11 +291,14 @@ export class PostgresProofSchedule {
         const rows = await readJobs(tx, now, this.#after, maximumStage, attempts, page);
         this.#counts.pages++;
         this.#after = rows.length === page ? rows.at(-1)!.record_id : undefined;
-        if (!rows.length) return [];
+        if (!rows.length) {
+          this.#finishSweep();
+          return [];
+        }
         this.#counts.plans++;
         this.#counts.jobs += rows.length;
         this.#batch = {
-          completePrefix: 0,
+          completePrefix: 0, outsideEdges: 0,
           jobs: new Map(rows.map(row => [row.record_id, {
             id: row.record_id, generation: row.generation, version: row.work_version,
             processingGeneration: row.processing_generation, demanded: row.proof_demand, required: new Set<string>(), cold: 0,
@@ -288,8 +321,12 @@ export class PostgresProofSchedule {
             job.cold++;
             this.#counts.coldInputs++;
           } else if (edge.reason !== "job") job.hold = edge.reason;
-          else if (jobs.has(edge.target)) job.required.add(edge.target);
-          else job.hold = "outside_page";
+          else if (!job.required.has(edge.target)) {
+            if (jobs.has(edge.target) || this.#batch.outsideEdges < page * page) {
+              if (!jobs.has(edge.target)) this.#batch.outsideEdges++;
+              job.required.add(edge.target);
+            } else job.hold ??= "outside_page";
+          }
         }
         cursors[lane] = rows.length > page ? rows[page - 1]! : null;
       }
@@ -311,19 +348,66 @@ export class PostgresProofSchedule {
           case "unavailable_source": this.#counts.unavailableSources++; break;
           case "invalid_successor": this.#counts.invalidSuccessors++; break;
           case "outside_page": this.#counts.outsidePage++; break;
-          default: inputs.set(job.id, job.required);
+          default:
+            if ([...job.required].some(id => !jobs.has(id))) this.#counts.outsidePage++;
+            inputs.set(job.id, job.required);
         }
       }
-      const { waves, dependents, cycles, waitingOnCycle } = orderRequiredInputs(inputs);
+      const local = orderRequiredInputs(inputs);
+      const { waves, dependents } = local;
+      // Only the missing-input residual can participate in a cycle on
+      // another page. Keep its edges intact: observing a job elsewhere
+      // never makes its parent ready. Revalidate all members under lock.
+      // An unrelated page cannot close any earlier path. Avoid copying
+      // or traversing the entire residual for each intervening page.
+      const connected = ids.some(id => this.#targets.has(id));
+      const candidates = connected ? new Map(this.#residual) : jobs;
+      if (connected) for (const id of inputs.keys()) candidates.set(id, jobs.get(id)!);
+      const { cycles, waitingOnCycle } = connected
+        ? orderRequiredInputs(new Map([...candidates].map(([id, job]) => [id, job.required])))
+        : local;
       this.#counts.cycleMembers += cycles.size;
       this.#counts.waitingOnCycle += waitingOnCycle.size;
-      if (cycles.size && retryAt) await parkCycleWaiters(tx, jobs, cycles, waitingOnCycle, now, retryAt);
+      if (cycles.size && retryAt) await parkCycleWaiters(tx, candidates, cycles, waitingOnCycle, now, retryAt, page);
+      for (const id of [...cycles, ...waitingOnCycle]) {
+        const previous = this.#residual.get(id);
+        if (previous) {
+          this.#weight -= 1 + previous.required.size;
+          this.#residual.delete(id);
+          for (const target of previous.required) {
+            const count = this.#targets.get(target)!;
+            if (count === 1) this.#targets.delete(target);
+            else this.#targets.set(target, count - 1);
+          }
+        }
+      }
+      // Two indexed lanes can already contribute a dense page each.
+      // Charge one slot per job and per unique edge, so sparse chains can
+      // span many unrelated work pages without retaining those pages.
+      const capacity = 2 * page * page;
+      for (const id of local.waitingOnMissing) {
+        if (cycles.has(id) || waitingOnCycle.has(id)) continue;
+        const position = this.#position++;
+        if (position < this.#skip) continue;
+        const job = jobs.get(id)!;
+        const weight = 1 + job.required.size;
+        if (this.#weight + weight > capacity) {
+          this.#overflow ??= position;
+          continue;
+        }
+        this.#weight += weight;
+        this.#residual.set(id, { ...job, required: new Set(job.required) });
+        for (const target of job.required) this.#targets.set(target, (this.#targets.get(target) ?? 0) + 1);
+      }
+      if (this.#after === undefined) this.#finishSweep();
       const ready = new Set(waves[0]);
       if (ready.size && waves.length > 1) this.#frontier = { jobs, ready, dependents };
       // A cold no-job input can only advance under its admitted consumer.
       // Prefer fully projected inputs, then the smallest such proof frontier.
       return hints(jobs, ready);
     } catch (error) {
+      this.#finishSweep();
+      this.#after = undefined;
       this.#batch = undefined;
       this.#frontier = undefined;
       throw error;
