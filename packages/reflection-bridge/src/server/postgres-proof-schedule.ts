@@ -4,6 +4,7 @@ import {
   reflectionRecordAuthorityClosure as closure,
   reflectionRecordAuthorityDependencies as exposure,
   reflectionRecordAuthorityProjections as projection,
+  reflectionRecordColdProofCells as proof,
   reflectionRecordDependencies as support,
   reflectionRecordPayloadRepresentationHeads as head,
   reflectionRecords as record,
@@ -22,6 +23,7 @@ type Job = {
   id: string;
   version: string;
   generation: number;
+  processingGeneration: number;
   demanded: boolean;
   required: Set<string>;
   cold: number;
@@ -61,6 +63,7 @@ async function readJobs(tx: RecordProductPostgresExecutor, now: Date, after: str
   return read(tx, db.select({
     record_id: work.recordId,
     generation: work.generation,
+    processing_generation: record.processingGeneration,
     work_version: sql<string>`${work}.xmin::text`.as("work_version"),
     proof_demand: sql<boolean>`${demanded}`.as("proof_demand"),
   }).from(work).innerJoin(record, eq(record.recordId, work.recordId))
@@ -160,6 +163,47 @@ function hints(jobs: Map<string, Job>, ready: Iterable<string>) {
     .map(job => ({ id: job.id, generation: job.generation, version: job.version, cold: job.cold }));
 }
 
+// A scheduling cycle is not proof of a corrupt payload. Park only the exact
+// observed work, without consuming attempts or replacing a shared proof wait.
+// The two non-hex targets cannot match an HMAC owner key. When the timer fires
+// they prevent another park until claimNext clears them for a real validation.
+async function parkCycleWaiters(tx: RecordProductPostgresExecutor, jobs: Map<string, Job>,
+  cycles: Set<string>, waiting: Set<string>, now: Date, retryAt: Date) {
+  const candidates = [...cycles, ...waiting];
+  const locked = await read(tx, db.select({
+    record_id: work.recordId, generation: work.generation, processing_generation: record.processingGeneration,
+    work_version: sql<string>`${work}.xmin::text`.as("work_version"),
+  }).from(work).innerJoin(record, eq(record.recordId, work.recordId))
+    .where(and(inArray(work.recordId, candidates), inArray(work.state, ["due", "checkpointed"]),
+      lte(work.nextAttemptAt, now), isNull(work.waitingProofTarget),
+      isNull(work.manualRecoveryId), isNull(work.narrowedOrganizerQuestion),
+      eq(record.lifecycle, "current"), eq(record.disposition, "available"),
+      notExists(db.select({ id: proof.rootRecordId }).from(proof).where(and(
+        eq(proof.rootRecordId, work.recordId), eq(proof.generation, work.generation),
+        eq(proof.kind, "state"), eq(proof.cellKey, "manifest"), gt(proof.expiresAt, now)))),
+      notExists(db.select({ id: projection.recordId }).from(projection)
+        .where(and(eq(projection.recordId, work.recordId), eq(projection.current, true)))),
+      notExists(db.select({ id: head.recordId }).from(head)
+        .where(and(eq(head.recordId, work.recordId), eq(head.representation, "protected")))),
+    )).orderBy(asc(work.recordId)).for("update", { of: work, skipLocked: true }));
+  // An edge page can span transactions. Dropping a changed or locked member
+  // must release its dependents too, without disturbing independent cycles.
+  const current = new Map<string, Set<string>>();
+  for (const row of locked) {
+    const job = jobs.get(row.record_id)!;
+    if (job.generation === row.generation && job.version === row.work_version
+      && job.processingGeneration === row.processing_generation) current.set(job.id, job.required);
+  }
+  const residual = orderRequiredInputs(current);
+  if (!residual.cycles.size) return;
+  await read(tx, db.update(work).set({
+    waitingReason: "authority", waitingProofGeneration: work.generation,
+    waitingProofTarget: sql`case when ${inArray(work.recordId, [...residual.cycles])}
+      then 'cycle_member' else 'waiting_on_cycle' end`,
+    nextAttemptAt: retryAt, updatedAt: sql`greatest(${work.updatedAt}, ${now})`,
+  }).where(inArray(work.recordId, [...residual.cycles, ...residual.waitingOnCycle])));
+}
+
 /**
  * Retain at most one work page, its internal edges and counts for external
  * inputs. Reconstruct from durable facts after a restart. Each advance reads at
@@ -201,7 +245,7 @@ export class PostgresProofSchedule {
     return hints(jobs, ready);
   }
 
-  async advance(tx: RecordProductPostgresExecutor, now: Date, maximumStage: number, attempts: number, page: number) {
+  async advance(tx: RecordProductPostgresExecutor, now: Date, maximumStage: number, attempts: number, page: number, retryAt?: Date) {
     // Concurrent claimers can always use FIFO. They must not advance the same
     // keyset twice or see a partially updated graph.
     if (this.#advancing) return [];
@@ -224,7 +268,7 @@ export class PostgresProofSchedule {
           completePrefix: 0,
           jobs: new Map(rows.map(row => [row.record_id, {
             id: row.record_id, generation: row.generation, version: row.work_version,
-            demanded: row.proof_demand, required: new Set<string>(), cold: 0,
+            processingGeneration: row.processing_generation, demanded: row.proof_demand, required: new Set<string>(), cold: 0,
           }])),
           cursors: { structural: undefined, exposure: undefined },
         };
@@ -273,6 +317,7 @@ export class PostgresProofSchedule {
       const { waves, dependents, cycles, waitingOnCycle } = orderRequiredInputs(inputs);
       this.#counts.cycleMembers += cycles.size;
       this.#counts.waitingOnCycle += waitingOnCycle.size;
+      if (cycles.size && retryAt) await parkCycleWaiters(tx, jobs, cycles, waitingOnCycle, now, retryAt);
       const ready = new Set(waves[0]);
       if (ready.size && waves.length > 1) this.#frontier = { jobs, ready, dependents };
       // A cold no-job input can only advance under its admitted consumer.

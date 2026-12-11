@@ -5,7 +5,7 @@ import type { RecordProductPostgresExecutor, RecordProductPostgresRow, RecordPro
 
 const now = new Date("2026-07-01T10:30:00Z");
 const job = (record_id: string, proof_demand = true) =>
-  ({ record_id, generation: 9, work_version: "12345", proof_demand });
+  ({ record_id, generation: 9, processing_generation: 3, work_version: "12345", proof_demand });
 const edge = (parent: string, input: string, reason = "job") => ({ parent, input, target: input, reason });
 
 function fixture(...pages: RecordProductPostgresRow[][]) {
@@ -19,7 +19,7 @@ function fixture(...pages: RecordProductPostgresRow[][]) {
     },
   };
   const schedule = new PostgresProofSchedule();
-  const next = (page = 256) => schedule.advance(db, now, 2, 8, page);
+  const next = (page = 256, retryAt?: Date) => schedule.advance(db, now, 2, 8, page, retryAt);
   return { schedule, next, queries };
 }
 
@@ -83,6 +83,38 @@ describe("paged proof scheduling", () => {
     });
     expect(Object.values(f.schedule.diagnostics()).every(value => typeof value === "number")).toBe(true);
   });
+
+  test("parks only the locked cycle and its descendants, leaving unrelated work runnable", async () => {
+    const rows = ["a", "b", "c", "d", "e", "f", "ready"].map(id => job(id));
+    const retryAt = new Date(now.getTime() + 1234);
+    const f = fixture(rows, [edge("a", "b"), edge("c", "a"), edge("d", "e"), edge("f", "d")],
+      [edge("b", "a"), edge("e", "d")],
+      // An independently locked sibling e disappears before the scheduling write.
+      rows.filter(row => row.record_id !== "e" && row.record_id !== "ready"), []);
+    expect((await f.next(256, retryAt)).map(hint => hint.id)).toEqual(["ready"]);
+    const lock = f.queries[3]!;
+    expect(lock.sql).toContain("for update of reflection_record_semantic_work skip locked");
+    expect(lock.sql).toContain("waiting_proof_target is null");
+    expect(lock.sql).toContain("manual_recovery_id is null");
+    expect(lock.sql).toContain("narrowed_organizer_question is null");
+    const update = f.queries[4]!;
+    expect(update.sql).toContain("then 'cycle_member' else 'waiting_on_cycle'");
+    expect(update.sql).not.toContain("attempt_count");
+    expect(update.sql).not.toContain("lease_token");
+    expect(update.params).toContain(retryAt.toISOString());
+    expect(update.params.filter(value => rows.some(row => value === row.record_id)).sort()).toEqual(["a", "a", "b", "b", "c"]);
+  });
+
+  test.each(["generation", "processing_generation", "work_version"] as const)(
+    "a changed %s invalidates the cycle and every dependent wait", async field => {
+      const rows = ["a", "b", "c"].map(id => job(id));
+      const f = fixture(rows, [edge("a", "b"), edge("b", "a"), edge("c", "a")], [],
+        [job("a"), { ...job("b"), [field]: field === "work_version" ? "12346" : 10 }, job("c")]);
+      expect(await f.next(256, new Date(now.getTime() + 1))).toEqual([]);
+      expect(f.queries).toHaveLength(4);
+      expect(f.queries.some(query => query.sql.startsWith("update "))).toBe(false);
+    },
+  );
 
   test("advances work keysets without a fixed shortlist and wraps after the last work page", async () => {
     const f = fixture([job("a"), job("b")], [], [], [job("c")], [], [], [job("a")], [], []);

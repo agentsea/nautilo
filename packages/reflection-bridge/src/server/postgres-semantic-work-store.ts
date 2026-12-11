@@ -783,6 +783,8 @@ async function admitSerializedSemanticWorkWithinTransaction(
         failureCode: null,
         failureDetail: null,
         waitingReason: null,
+        waitingProofTarget: null,
+        waitingProofGeneration: null,
         completionOutcome: null,
         projectionRefreshOnly: false,
         ordinaryFallbackReason: null,
@@ -2196,7 +2198,8 @@ export class PostgresSemanticWorkStore
           ),
         )));
       const frontier = preferPrerequisite && representationAdmission?.ordinary !== "none"
-        ? await this.#proofSchedule.advance(tx, now, maximumStageRank, MAXIMUM_ATTEMPTS, MAXIMUM_REPAIR_PAGE)
+        ? await this.#proofSchedule.advance(tx, now, maximumStageRank, MAXIMUM_ATTEMPTS, MAXIMUM_REPAIR_PAGE,
+          new Date(now.getTime() + this.#retryMilliseconds))
         : [];
       const rows = await tx.query(
         `WITH candidate AS (
@@ -2303,7 +2306,8 @@ export class PostgresSemanticWorkStore
             ORDER BY ready.cold_inputs ASC NULLS LAST,
                      CASE WHEN $9::boolean AND work.waiting_reason = 'authority'
                        AND work.waiting_proof_generation = work.generation
-                       AND work.waiting_proof_target IS NOT NULL THEN 0 ELSE 1 END,
+                       AND work.waiting_proof_target IS NOT NULL
+                       AND work.waiting_proof_target NOT IN ('cycle_member', 'waiting_on_cycle') THEN 0 ELSE 1 END,
                      CASE WHEN $8::boolean THEN (
                        -- Accumulate priority for time spent waiting by the
                        -- owner and its dependents. Servicing the owner resets

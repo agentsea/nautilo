@@ -609,6 +609,8 @@ describe("PostgreSQL semantic work commitments and admission", () => {
     })).toEqual({ admitted: true, generation: 3 });
     expect(reason).toBe("dependency_lost");
     expect(lastWorkMutationStatement).toContain("ordinary_fallback_reason =");
+    expect(lastWorkMutationStatement).toContain("waiting_proof_target =");
+    expect(lastWorkMutationStatement).toContain("waiting_proof_generation =");
     expect(lastWorkMutationStatement).toContain("accepted_model_binding =");
     expect(lastWorkMutationStatement).toContain(
       "accepted_model_binding_generation =",

@@ -12,8 +12,8 @@ export async function assertSharedProofScheduling(
   leaf: string,
 ) {
   const now = new Date("1999-01-01T00:00:00Z");
-  const newStore = (connection = handle) => new PostgresSemanticWorkStore({
-    handle: connection, clock: () => now, commitments: createHmacRecordSemanticCommitmentPort(randomBytes(32)),
+  const newStore = (connection = handle, at = now) => new PostgresSemanticWorkStore({
+    handle: connection, clock: () => at, commitments: createHmacRecordSemanticCommitmentPort(randomBytes(32)),
   });
   const store = newStore();
   const fixtureRows: string[] = [];
@@ -243,5 +243,52 @@ export async function assertSharedProofScheduling(
     assert.ok(blockedSchedule.diagnostics().unavailableSources >= 2);
     throw rollback;
   }, { isolationLevel: "read committed" }), error => error === rollback);
+  await handle.query("DELETE FROM reflection_record_semantic_work WHERE record_id=ANY($1::text[])", [fixtureRows]);
+  fixtureRows.length = 0;
+
+  // A cyclic index is a scheduling hint. It can justify a bounded wait,
+  // never terminal failure or success without a real proof.
+  const a = await sharedInput("cycle-a", 900);
+  const b = await sharedInput("cycle-b", 800);
+  const c = await sharedInput("cycle-dependent", 700);
+  // Other fixtures can have recoverable quarantines outside this synthetic
+  // clock. Give every turn an unrelated due row instead of assuming an empty DB.
+  const free = await work("cycle-independent", 4);
+  const fifo = await work("cycle-fifo", 3);
+  const ownerTurn = await work("cycle-owner-turn", 2);
+  const restarted = await work("cycle-restart", 1);
+  await edge(a, b);
+  await edge(b, a);
+  await edge(c, a);
+  const cycleStore = newStore();
+  const expectDispatch = async (scheduler: PostgresSemanticWorkStore, expected: string) => {
+    const admitted = await scheduler.claimNext();
+    assert.equal(admitted.status, "claimed");
+    assert.equal(admitted.claim.recordRef, expected, "the older cycle and its dependent must remain parked");
+  };
+  await expectDispatch(cycleStore, free);
+  await expectDispatch(cycleStore, fifo);
+  await expectDispatch(cycleStore, ownerTurn);
+  await expectDispatch(newStore(), restarted);
+  const waits = await handle.query(`SELECT record_id, waiting_reason, waiting_proof_target, waiting_proof_generation,
+    attempt_count, lease_token, (extract(epoch from next_attempt_at) * 1000)::bigint AS retry_ms
+    FROM reflection_record_semantic_work WHERE record_id=ANY($1::text[])`, [[a, b, c]]);
+  assert.equal(waits.length, 3);
+  for (const row of waits) {
+    assert.equal(row["waiting_reason"], "authority");
+    assert.equal(row["waiting_proof_target"], row["record_id"] === c ? "waiting_on_cycle" : "cycle_member");
+    assert.equal(row["waiting_proof_generation"], 1);
+    assert.equal(row["attempt_count"], 0);
+    assert.equal(row["lease_token"], null);
+    assert.ok(Number(row["retry_ms"]) > now.getTime());
+  }
+  await cycleStore.enqueue({ logicalObjectRef: c, recordRef: c, generation: 2, changeReason: "revised" });
+  const changed = await newStore().claimNext();
+  assert.equal(changed.status, "claimed");
+  assert.equal(changed.claim.recordRef, c, "a new generation must not inherit the previous wait");
+  assert.equal(changed.claim.generation, 2);
+  const recheck = await newStore(handle, new Date(Number(waits[0]!["retry_ms"]))).claimNext();
+  assert.equal(recheck.status, "claimed");
+  assert.ok([a, b].includes(recheck.claim.recordRef), "unchanged indexes cannot suppress real validation forever");
   await handle.query("DELETE FROM reflection_record_semantic_work WHERE record_id=ANY($1::text[])", [fixtureRows]);
 }
