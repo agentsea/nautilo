@@ -1,5 +1,5 @@
 import {
-  and, eq, sql, reflectionRecordAuthorityDependencies as edge,
+  and, eq, sql, reflectionRecordAuthorityDependencies as edge, reflectionRecordFreshAssessments as assessment,
   reflectionRecordAuthorityProjections as projection, reflectionRecordSemanticWork as work,
   REFLECTION_FRESH_ASSESSMENT_PARKED_AT, type DirectDatabase,
 } from "@nautilo/db";
@@ -14,8 +14,15 @@ export async function reflectionExecution(db: Pick<DirectDatabase, "select" | "s
   const unknown = sql`${work.state} = 'complete' AND ${work.completionOutcome} = 'provider_outcome_unknown'`;
   const done = sql`NOT (${unknown}) AND ${work.state} = 'complete' AND ${work.completedGeneration} = ${work.generation}`;
   const wake = sql`coalesce(${work.nextAttemptAt}, ${work.recoverAfter})`;
-  const held = sql`((${unknown}) OR ${wake} >= ${REFLECTION_FRESH_ASSESSMENT_PARKED_AT}::timestamptz)`;
-  const retry = sql`${work.state} in ('deferred','quarantined') AND ${wake} > statement_timestamp() AND NOT (${held})`;
+  // Older workers skip this date. Current workers can claim an exact fresh
+  // assessment or a narrowed question immediately, even from quarantine.
+  const parkedAt = sql`${REFLECTION_FRESH_ASSESSMENT_PARKED_AT}::timestamptz`;
+  const runnablePark = sql`(${wake} = ${parkedAt} AND
+    (${assessment.recoveryId} IS NOT NULL OR ${work.narrowedOrganizerQuestion} IS NOT NULL))`;
+  const held = sql`((${unknown}) OR ${work.waitingReason} IS NOT DISTINCT FROM 'source_owner_disabled'
+    OR (${wake} >= ${parkedAt} AND NOT ${runnablePark}))`;
+  const retry = sql`${work.state} in ('deferred','quarantined') AND ${wake} > statement_timestamp()
+    AND ${wake} < ${parkedAt} AND NOT (${held})`;
   const jobs = db.select({
     tracked: sql<number>`count(*)::int`.as("tracked"),
     replaced: sql<number>`count(*) filter (where not (${exact}))::int`.as("replaced"),
@@ -26,7 +33,10 @@ export async function reflectionExecution(db: Pick<DirectDatabase, "select" | "s
       and ${work.state} in ('due','checkpointed') and not (${held}))::int`.as("waiting"),
     retryScheduled: sql<number>`count(*) filter (where ${exact} and ${retry})::int`.as("retry_scheduled"),
     nextRetryAt: sql<string | null>`min(${wake}) filter (where ${exact} and ${retry})`.as("next_retry_at"),
-  }).from(work).where(own).as("jobs");
+  }).from(work).leftJoin(assessment, and(
+    eq(assessment.recoveryId, work.manualRecoveryId), eq(assessment.recordId, work.recordId),
+    eq(assessment.freshGeneration, work.generation),
+  )).where(own).as("jobs");
   // Deduplicate before checking permission cutoffs. A shared input counts
   // once, even if every queued summary needs it. No content is opened.
   const inputs = db.selectDistinct({ id: edge.dependencyRecordId }).from(work)

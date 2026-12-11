@@ -14,6 +14,7 @@ import {
   readReflectionAssessmentReasons,
   readReflectionRecoveryDiagnostics,
   queryReflectionAdminStatus,
+  REFLECTION_FRESH_ASSESSMENT_PARKED_AT,
   reflectionRecordDependencies,
   reflectionRecordFreshAssessments,
   reflectionSummaryRecoveries,
@@ -143,6 +144,23 @@ test("a replacement generation, unknown provider outcome and repeated lease cann
       retryScheduled: 0, nextRetryAt: null, lastProgressAt: now.toISOString(),
     });
     expect(await reflectionExecution(tx, requestId, observed, 4)).toBeUndefined();
+    const recordId = randomUUID();
+    await tx.insert(reflectionRecords).values({
+      recordId, lifecycle: "current", structuralHeight: 0, producerPolicyVersion: "test", processingGeneration: 1,
+    });
+    await tx.insert(reflectionRecordSemanticWork).values({
+      recordId, generation: 1, stage: "authority_projection", changeReason: "created",
+      lastRecoveryRequestId: requestId, lastRecoveryGeneration: 1, state: "due", dueSince: now,
+      waitingReason: "source_owner_disabled", nextAttemptAt: new Date(now.getTime() + 60_000),
+    });
+    expect(await reflectionExecution(tx, requestId, observed, 4)).toMatchObject({
+      held: 2, waiting: 0, retryScheduled: 0, nextRetryAt: null,
+    });
+    // A compatibility date alone does not prove a runnable grant.
+    await tx.update(reflectionRecordSemanticWork).set({
+      waitingReason: null, nextAttemptAt: new Date(REFLECTION_FRESH_ASSESSMENT_PARKED_AT),
+    }).where(eq(reflectionRecordSemanticWork.recordId, recordId));
+    expect(await reflectionExecution(tx, requestId, observed, 4)).toMatchObject({ held: 2, retryScheduled: 0 });
     throw rollback;
   }).catch((error: unknown) => error);
   expect(result).toBe(rollback);
@@ -424,7 +442,8 @@ test.each([
     const before = await workRow(target);
     const settledSibling = await workRow(sibling);
     const originalCharges = await charges();
-    const click = () => requestManualReflectionRecovery({ db: tx, executor, authorizedBy: operatorId, modelId,
+    const requestId = randomUUID();
+    const click = () => requestManualReflectionRecovery({ db: tx, executor, authorizedBy: operatorId, modelId, requestId,
       observedThrough: cutoff, now: new Date(cutoff.getTime() + 2) });
     await click();
     const after = await workRow(target);
@@ -451,6 +470,10 @@ test.each([
       expect(await receipts()).toEqual(approved);
 
       if (scenario === "paid") {
+        expect(after[0]?.nextAttemptAt?.toISOString()).toBe(REFLECTION_FRESH_ASSESSMENT_PARKED_AT);
+        expect(await reflectionExecution(tx, requestId, cutoff, 1)).toMatchObject({
+          total: 1, completed: 0, held: 0, retryScheduled: 0, nextRetryAt: null,
+        });
         const [receipt] = approved;
         if (!receipt) throw new Error("missing immutable assessment");
         expect(await tx.transaction(inner => inner.insert(reflectionRecordFreshAssessments).values({
