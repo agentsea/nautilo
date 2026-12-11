@@ -67,7 +67,7 @@ describe("reviewed Memory recovery source alarms", () => {
       REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS,
     )).toMatchObject({
       errors: [],
-      counts: { declaration: 0, baselineDebt: 0, reviewedExclusion: 16, unmapped: 0 },
+      counts: { declaration: 0, baselineDebt: 0, reviewedExclusion: 17, unmapped: 0 },
     });
 
     for (const review of REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS) {
