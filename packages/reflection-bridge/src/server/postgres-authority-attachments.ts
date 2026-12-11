@@ -2,6 +2,8 @@ import {
   and, eq, sql, REFLECTION_RECORD_COLLECTION_LIMITS, reflectionAuthorityCutoffs as cutoffs, reflectionRecordAuthorityClosure as closureRows,
   reflectionRecordPayloadRepresentationHeads as heads, reflectionRecordPayloadRepresentations as representations,
 } from "@nautilo/db";
+import { journalIdentifier } from "./postgres-journal-evidence";
+import { verifyJournalAttachments } from "./postgres-journal-attachments";
 import { rollupNodes } from "./postgres-journal-rollups";
 import { rollupPrefix } from "./journal-proof-graph";
 import { decodeRecordPayloadV1, type RecordPayloadV1, type RecordPayloadModelExposureDependencyV1 } from "../record-payload-v1";
@@ -14,7 +16,7 @@ export class AttachmentAuthorityUnavailable extends Error {
 }
 
 type AttachmentEvidence = Pick<RecordPayloadV1, "anchors" | "childRecordIds" | "modelExposureDependencies"
-  | "sourceDependencies" | "terminalAuthorityLeafHandles">;
+  | "sourceDependencies" | "terminalAuthorityLeafHandles" | "producer" | "sourceOwnedKind">;
 
 const same = (first: readonly string[], second: readonly string[]) =>
   JSON.stringify([...first].sort()) === JSON.stringify([...second].sort());
@@ -46,7 +48,7 @@ async function expandJournalSources(tx: RecordProductPostgresExecutor, payload: 
   const limit = REFLECTION_RECORD_COLLECTION_LIMITS.repairPageMaximum;
   const processed = new Set<string>();
   while (processed.size < pending.size) {
-    if (pending.size > limit) fail();
+    if (pending.size > limit) throw new RangeError("Journal rollup attachment proof exceeds the repair page");
     const refs = [...pending.keys()].filter(key => !processed.has(key)).slice(0, Math.floor(Math.sqrt(limit)));
     const rows = await rollupNodes(tx, refs, room, leaf);
     if (rows.length !== refs.length) fail();
@@ -160,9 +162,14 @@ export async function assertAuthorityAttachments(
   const dependencies = [...new Set([...payload.childRecordIds, ...inherited.keys()])];
   const derived = new Set(sources.map(source => source.terminalAuthorityLeafHandle));
   if (dependencies.length) {
-    const rows = await tx.query<{record_id: string; handles: readonly string[]; ready: boolean; pending: boolean;
+    const room = payload.anchors.find(anchor => anchor.kind === "room" && anchor.role === "origin")?.anchorRef;
+    const journalRoom = evidence === "ordinary" && payload.producer.producerRef === "stenographer"
+      && payload.sourceOwnedKind?.startsWith("journal_event:") && closure.length === 1 && room && journalIdentifier.test(room) ? room : null;
+    const rows = await tx.query<{record_id: string; blocked_history: boolean; handles: readonly string[]; ready: boolean; pending: boolean;
       processing_generation: number; retired: boolean}>(
       `SELECT r.record_id, r.processing_generation,
+              EXISTS (SELECT 1 FROM reflection_record_authority_blocks ban
+                JOIN room_events e ON e.record_id = ban.record_id WHERE e.room_id = $2::uuid) AS blocked_history,
               (r.lifecycle = 'superseded' AND s.relation = 'supersedes'
                 OR r.lifecycle = 'resolved' AND s.relation = 'resolves') AS retired,
               ARRAY(SELECT c.terminal_leaf_handle FROM reflection_record_authority_closure c
@@ -175,8 +182,16 @@ export async function assertAuthorityAttachments(
          LEFT JOIN reflection_record_successors s ON s.predecessor_record_id = r.record_id
         WHERE r.record_id = ANY($1::text[]) AND r.disposition = 'available' AND r.lifecycle <> 'sunset'
           AND NOT EXISTS (SELECT 1 FROM reflection_record_authority_blocks b WHERE b.record_id = r.record_id)`,
-      [dependencies],
+      [dependencies, journalRoom],
     );
+    // A hidden input may never have had a projection of its own. Conversely,
+    // an individual block can outlive an apparently current intermediate
+    // projection. Neither condition can be decided from immediate grants.
+    if (journalRoom && (rows.length !== dependencies.length || rows.some(row => row.blocked_history))) {
+      const result = await verifyJournalAttachments(tx, recordRef, journalRoom, closure[0]!.terminal_leaf_handle);
+      if (result !== "verified") throw new AttachmentAuthorityUnavailable(result === "waiting");
+      return;
+    }
     if (rows.length !== dependencies.length) throw new AttachmentAuthorityUnavailable(false);
     let waiting = false;
     for (const row of rows) {

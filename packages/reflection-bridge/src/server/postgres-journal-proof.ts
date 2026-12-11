@@ -3,94 +3,20 @@ import { invocationAudienceIsEligible, type EffectiveAudienceAlternative } from 
 import type { DurableRecordEnvelope } from "@nautilo/reflection/durable";
 import type { AuthorityProjectionCommitmentPort } from "./authority-contracts";
 import type { ColdSource } from "./cold-authority-proof";
-import { assertStenographerRecordPayloadBinding, type StenographerRecordPayloadBinding } from "./stenographer-record-publication";
+import { boundNode, coordinates, decodeJournalNode, journalIdentifier as identifier } from "./postgres-journal-evidence";
 import { orderRequiredInputs } from "./required-input-order";
 import { rollupNodes } from "./postgres-journal-rollups";
-import { JournalProofGraph, journalProofNode, rollupPrefix, type JournalProofNode } from "./journal-proof-graph";
+import { JournalProofGraph, rollupPrefix, type JournalProofNode } from "./journal-proof-graph";
 import { readColdProofRooms } from "./postgres-cold-proof-evidence";
 import { readColdProofSources, type ColdSourceFingerprints } from "./postgres-cold-proof-sources";
 import { installInitialAuthorityClosureWithinTransaction, PostgresAuthorityProjectionStore } from "./postgres-authority-store";
 import type { RecordProductPostgresHandle } from "./product-postgres";
-import { decodeDurableRecordEnvelope, encodeDurableRecordEnvelope } from "./record-mapping";
+import { encodeDurableRecordEnvelope } from "./record-mapping";
 import type { RecordRepositorySelection } from "./contracts";
 
 const pageSize = REFLECTION_RECORD_COLLECTION_LIMITS.repairPageMaximum;
 const pageBytes = pageSize * REFLECTION_RECORD_BYTE_LIMITS.payload;
 const bodyPage = Math.floor(Math.sqrt(pageSize));
-const identifier = /^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu;
-
-type JournalRow = {
-  id: string;
-  stamp: string;
-  kind: StenographerRecordPayloadBinding["kind"];
-  status: StenographerRecordPayloadBinding["status"];
-  sources: number[];
-  extractor: string;
-  generation: number;
-  lifecycle: string;
-  producer: string;
-  access: string | null;
-  body: Uint8Array | null;
-};
-
-/**
- * Restrict this optimization to the ordinary native representation with a
- * single unambiguous publication, private origin and exact access alternative.
- * Every predicate is necessary on a warm read too. No scheduling index or
- * historical approval is authoritative here.
- */
-async function coordinates(tx: RecordProductPostgresHandle, refs: string[], room: string,
-  leaf: string, bodies: boolean) {
-  if (!refs.every(ref => identifier.test(ref))) return [];
-  return tx.query<JournalRow>(`
-    SELECT r.record_id AS id, e.kind, e.status, e.source_message_ids AS sources, e.extractor_version AS extractor,
-           r.processing_generation AS generation, r.lifecycle,
-           r.producer_policy_version AS producer, a.access_namespace_id AS access,
-           CASE WHEN $4::boolean THEN b.plaintext_payload_bytes END AS body,
-           jsonb_build_array(r.xmin::text,h.xmin::text,b.xmin::text,h.current_representation_generation,
-             e.xmin::text,pub.xmin::text,s.xmin::text,s.successor_record_id)::text AS stamp
-      FROM unnest($1::text[]) wanted(id)
-      JOIN reflection_records r ON r.record_id=wanted.id
-      JOIN room_events e ON e.id=wanted.id::uuid AND e.record_id=r.record_id AND e.room_id=$2::uuid
-        AND e.projection_kind='native' AND e.native_attached_at IS NOT NULL
-      JOIN reflection_record_payload_representation_heads h ON h.record_id=r.record_id AND h.representation='ordinary'
-      JOIN reflection_record_payload_representations b ON b.record_id=r.record_id AND b.representation=h.representation
-        AND b.representation_generation=h.current_representation_generation
-      JOIN reflection_record_publications pub ON pub.record_id=r.record_id AND pub.state='complete'
-        AND pub.representation=h.representation AND pub.representation_generation=h.current_representation_generation
-      LEFT JOIN reflection_record_successors s ON s.predecessor_record_id=r.record_id
-      LEFT JOIN reflection_record_authority_projections p ON p.record_id=r.record_id AND p.current
-      LEFT JOIN reflection_record_authority_alternatives a ON a.record_id=r.record_id AND a.projection_generation=p.projection_generation
-     WHERE r.disposition='available' AND r.structural_height=0
-       AND ((r.lifecycle='current' AND e.status='active' AND s.successor_record_id IS NULL)
-         OR (r.lifecycle='resolved' AND e.status='resolved' AND s.relation='resolves')
-         OR (r.lifecycle='superseded' AND e.status='superseded' AND s.relation='supersedes'))
-       AND pub.publication_binding_ref ~ ('^journal:namespace:' || $3::text || ':ordinary:v[1-9][0-9]*$')
-       AND (pub.origin_publication_binding_ref IS NULL OR pub.origin_publication_binding_ref=pub.publication_binding_ref)
-       AND NOT EXISTS (SELECT 1 FROM reflection_record_publications other WHERE other.record_id=r.record_id
-         AND other.state='complete' AND other.publication_id<>pub.publication_id)
-       AND NOT EXISTS (SELECT 1 FROM reflection_record_payload_representation_heads ph
-         WHERE ph.record_id=r.record_id AND ph.representation='protected')
-       AND NOT EXISTS (SELECT 1 FROM reflection_record_authority_blocks ban WHERE ban.record_id=r.record_id)
-       AND (p.record_id IS NULL OR (p.processing_state='current'
-         AND public.reflection_authority_is_fresh(p.record_id,p.projection_generation)
-         AND a.alternative_ordinal=0 AND NOT a.includes_public_boundary
-         AND NOT EXISTS (SELECT 1 FROM reflection_record_authority_alternatives extra
-           WHERE extra.record_id=p.record_id AND extra.projection_generation=p.projection_generation AND extra.alternative_ordinal<>0)
-         AND ARRAY(SELECT c.terminal_leaf_handle FROM reflection_record_authority_closure c
-           WHERE c.record_id=p.record_id AND c.closure_generation=p.projection_generation)=ARRAY[$3::text]))
-     ORDER BY r.record_id FOR SHARE OF r,h,b,pub,e NOWAIT`, [refs, room, leaf, bodies]);
-}
-
-function boundNode(record: DurableRecordEnvelope, row: JournalRow, roomId: string, namespaceId: string) {
-  try {
-    assertStenographerRecordPayloadBinding(record, {
-      eventId: row.id, roomId, namespaceId, kind: row.kind, status: row.status,
-      sourceMessageIds: row.sources, extractorVersion: row.extractor,
-    });
-  } catch { return null; }
-  return journalProofNode(record, roomId, namespaceId, row.kind, row.stamp);
-}
 
 export interface JournalProofRequest {
   record: DurableRecordEnvelope;
@@ -168,15 +94,8 @@ export class PostgresJournalProof {
         const rows = refs.length ? await coordinates(tx, refs, room, leaf, true) : [];
         if (rows.length !== refs.length) return invalidate("invalid");
         for (const row of rows) {
-          if (!row.body || (row.lifecycle !== "current" && row.lifecycle !== "superseded" && row.lifecycle !== "resolved")) return invalidate("invalid");
-          let child: DurableRecordEnvelope;
-          try {
-            child = decodeDurableRecordEnvelope({ recordRef: row.id, lifecycle: row.lifecycle, structuralHeight: 0,
-              processingGeneration: row.generation, payloadBytes: row.body });
-          } catch { return invalidate("invalid"); }
+          const node = decodeJournalNode(row, room, leaf);
           this.metrics.bodies++;
-          if (row.producer !== child.semantic.producer.policyVersion) return invalidate("invalid");
-          const node = boundNode(child, row, room, leaf);
           if (!node) return invalidate("invalid");
           const wait = include(node);
           if (wait) return wait;

@@ -92,6 +92,7 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
     return handle.transaction(tx => assertAuthorityAttachments(tx, subject.recordRef, projection!.projectionGeneration, "ordinary"),
       {isolationLevel: "serializable"});
   };
+  const denied = (error: unknown) => error instanceof AttachmentAuthorityUnavailable && !error.waitingForDependency;
   const a = await publish([], true);
   await project(a);
   const compact = async (through: number, deps: DurableModelExposureDependency[]) => {
@@ -128,6 +129,10 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
     const mixedInput = { record: mixed, room: origin, invocation };
     assert.equal(await running.verifyJournal(mixedClaim, mixedInput), "fallback", "missing transitive projection");
     assert.equal(await authority.readCurrent(nested.recordRef), null);
+    // Only the already-projected owner is being repaired. Its supporting
+    // history can be proved without installing a group grant for nested.
+    await attachments(mixed);
+    assert.equal(await authority.readCurrent(nested.recordRef), null);
     await project(nested);
     for (const worker of [running, proofs()]) {
       assert.equal(await worker.verifyJournal(nestedClaim, nestedInput), "rollups_verified");
@@ -137,7 +142,7 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
     await attachments(nested);
     await handle.query("INSERT INTO reflection_record_authority_blocks(block_id,record_id,disposition) VALUES($1,$2,'blocked')",
       [randomUUID(), a.recordRef]);
-    await assert.rejects(attachments(nested), AttachmentAuthorityUnavailable);
+    await assert.rejects(attachments(nested), denied);
     for (const worker of [running, proofs()]) {
       assert.equal(await worker.verifyJournal(current, input), "invalid");
       assert.equal(await worker.verifyJournal(nestedClaim, nestedInput), "invalid");
@@ -254,11 +259,29 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
   const parentClaim = await claim(parent);
   assert.equal(await running.verifyJournal(parentClaim, request(parent)), "progress");
   assert.equal(await running.verifyJournal(parentClaim, request(parent)), "verified");
+  // Cold proof deliberately granted only the owner and its direct Records.
+  // A permission-only change must not strand this verified historical input.
+  assert.equal(await authority.readCurrent(isolated.recordRef), null);
+  await attachments(child);
+  await attachments(parent);
+  await publish([isolated], false, isolated);
+  await attachments(child);
+  // A retired grandparent still has authority, but a dirty generation must
+  // pause repair without converting the child to source_unavailable.
+  await handle.query(`UPDATE reflection_record_authority_projections SET processing_state='dirty',dirty_since=now()
+    WHERE current AND record_id=$1`, [b.recordRef]);
+  await assert.rejects(attachments(child), (error: unknown) =>
+    error instanceof AttachmentAuthorityUnavailable && error.waitingForDependency);
+  await handle.query(`UPDATE reflection_record_authority_projections SET processing_state='current',dirty_since=NULL
+    WHERE current AND record_id=$1`, [b.recordRef]);
+  await attachments(child);
+  assert.equal(await authority.readCurrent(isolated.recordRef), null);
   await handle.query("INSERT INTO reflection_record_authority_blocks(block_id,record_id,disposition) VALUES($1,$2,'blocked')",
     [randomUUID(), isolated.recordRef]);
   await assertInvalidAncestry(parent, parentClaim, [child]);
   await attachments(summarized);
-  await assert.rejects(attachments(child), AttachmentAuthorityUnavailable);
+  await assert.rejects(attachments(child), denied);
+  await assert.rejects(attachments(parent), denied);
   // A disabled former session owner activates the owner check. No direct
   // message on either parent belongs to them. Only the hidden blocked input
   // distinguishes the two paths through permission-only reconciliation.
@@ -269,9 +292,11 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
   await handle.query("INSERT INTO sessions(id,thread_id,owner_id,room_id,message_count) VALUES($1,$2,$3,$4,0)",
     [former, "proof-" + former, disabled!.id, origin]);
   await attachments(summarized);
-  await assert.rejects(attachments(child), AttachmentAuthorityUnavailable);
+  await assert.rejects(attachments(child), denied);
+  await assert.rejects(attachments(parent), denied);
   await warm();
   await handle.query("UPDATE session_messages SET content='edited',edit_revision=edit_revision+1 WHERE id=$1", [messages[0]!.id]);
+  await assert.rejects(attachments(summarized), denied);
   assert.equal(await running.verifyJournal(summaryClaim, request(summarized)), "invalid", "a rollup hid an edited source");
   assert.equal(await proofs().verifyJournal(summaryClaim, request(summarized)), "invalid");
   await assertInvalidAncestry();

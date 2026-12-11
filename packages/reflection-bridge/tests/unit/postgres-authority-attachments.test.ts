@@ -1,5 +1,6 @@
 import { stenographerJournalRollupObservationFingerprint } from "../../src/server/postgres-ordinary-stenographer-publisher";
 import { rejects } from "node:assert/strict";
+import { REFLECTION_RECORD_COLLECTION_LIMITS } from "@nautilo/db";
 import { describe, expect, test } from "bun:test";
 import { encodeRecordPayloadV1, type RecordPayloadV1 } from "../../src/record-payload-v1";
 import { assertAuthorityAttachments, AttachmentAuthorityUnavailable } from "../../src/server/postgres-authority-attachments";
@@ -52,7 +53,7 @@ function fixture(options: {
         expect(sql).toContain("FOR SHARE OF m, e");
         rows = options.attached ? [{ordinal: 1}] : [];
       } else if (sql.includes("FROM reflection_records r")) {
-        expect(parameters).toEqual([["child"]]);
+        expect(parameters).toEqual([["child"], null]);
         expect(sql).toContain("reflection_authority_is_fresh");
         rows = [{record_id: "child", processing_generation: 3, retired: true, handles: [leaf],
           ready: options.dependency === "current", pending: options.dependency === "waiting"}];
@@ -178,4 +179,12 @@ test("reconciliation checks nested rollup inputs regardless of disabled session 
   const protectedCheck = fixture(options);
   await rejects(assertAuthorityAttachments(protectedCheck.tx, "record", 2, ordinary), AttachmentAuthorityUnavailable);
   expect(protectedCheck.queries.some(q => q.includes("room_event_rollups"))).toBe(false);
+
+  const wide = compact("00000000-0000-4000-8000-000000000008",
+    Array.from({length: REFLECTION_RECORD_COLLECTION_LIMITS.repairPageMaximum}, (_, i) => ({
+      ...first, logicalSourceRef: "journal-rollup:00000000-0000-4000-8001-" + String(i).padStart(12, "0"),
+    })));
+  const {logicalSourceRef: wideRef, ...wideObservation} = wide;
+  await rejects(run({ordinary: {...ordinary,
+    modelExposureDependencies: [{...wideObservation, logicalObjectRef: wideRef}]}}), RangeError);
 });
