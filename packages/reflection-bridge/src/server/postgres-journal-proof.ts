@@ -8,7 +8,8 @@ import { orderRequiredInputs } from "./required-input-order";
 import { rollupNodes } from "./postgres-journal-rollups";
 import { JournalProofGraph, rollupPrefix, type JournalProofNode } from "./journal-proof-graph";
 import { readColdProofRooms } from "./postgres-cold-proof-evidence";
-import { validateLegacyJournalEvents, readColdProofSources, type ColdSourceFingerprints } from "./postgres-cold-proof-sources";
+import { verifyJournalMessages } from "./postgres-journal-messages";
+import { validateLegacyJournalEvents } from "./postgres-cold-proof-sources";
 import { installInitialAuthorityClosureWithinTransaction, PostgresAuthorityProjectionStore } from "./postgres-authority-store";
 import type { RecordProductPostgresHandle } from "./product-postgres";
 import { encodeDurableRecordEnvelope } from "./record-mapping";
@@ -38,7 +39,7 @@ export class PostgresJournalProof {
   get diagnostics() { return { ...this.metrics }; }
 
   async advance(tx: RecordProductPostgresHandle, input: JournalProofRequest, selection: RecordRepositorySelection,
-    commitments: AuthorityProjectionCommitmentPort, fingerprints: ColdSourceFingerprints) {
+    commitments: AuthorityProjectionCommitmentPort) {
     const { record, room, invocation, signal } = input;
     const leaf = record.semantic.terminalAuthorityLeafHandles[0];
     if (selection.selectedRepresentation !== "ordinary" || !leaf || !identifier.test(leaf)
@@ -76,6 +77,17 @@ export class PostgresJournalProof {
     };
     const ownerWait = include(owner);
     if (ownerWait) return ownerWait;
+    // These coordinates are already locked for this transaction. They
+    // must never be carried into a later claim alongside the graph.
+    const locked = new Set([owner.ref]);
+    const audiences = new Set<string>();
+    const needed = new Set([...owner.inputs, owner.ref]);
+    const pending: string[] = [];
+    const observe = (id: string, access: string | null) => {
+      if (access) audiences.add(access);
+      else if (origin.kind !== "private" || needed.has(id)) pending.push(id);
+    };
+    observe(root.id, root.access);
     let plan = graph.plan(owner.ref, pageSize);
     // Limit large body reads independently of the number of index edges.
     // Once the owner has entered native verification a failed descendant
@@ -92,6 +104,7 @@ export class PostgresJournalProof {
         const summaries = await rollupNodes(tx, rollups, room, leaf);
         if (summaries.length !== rollups.length) return invalidate("invalid");
         for (const summary of summaries) {
+          locked.add(summary.ref);
           const wait = include(summary);
           if (wait) return wait;
         }
@@ -102,6 +115,8 @@ export class PostgresJournalProof {
           const node = decodeJournalNode(row, room, leaf);
           this.metrics.bodies++;
           if (!node) return invalidate("invalid");
+          locked.add(row.id);
+          observe(row.id, row.access);
           const wait = include(node);
           if (wait) return wait;
         }
@@ -112,13 +127,11 @@ export class PostgresJournalProof {
     if (plan.status !== "complete") return invalidate("invalid");
     this.metrics.edges += plan.checks;
     const sources = new Map<string, ColdSource>();
-    const audiences = new Set<string>();
-    const needed = new Set([...owner.inputs, owner.ref]);
-    const pending: string[] = [];
     for (let i = 0; i < plan.required.length; i += pageSize) {
       signal?.throwIfAborted();
       const batch = plan.required.slice(i, i + pageSize);
-      const summaries = batch.filter(node => node.ref.startsWith(rollupPrefix));
+      const warm = batch.filter(node => !locked.has(node.ref));
+      const summaries = warm.filter(node => node.ref.startsWith(rollupPrefix));
       // Apply the same size, scope and shape limits after a cache hit. The
       // digest binds the graph we traversed to the row locked for this claim.
       for (let start = 0; start < summaries.length; start += bodyPage) {
@@ -128,20 +141,20 @@ export class PostgresJournalProof {
           return invalidate("invalid");
         }
       }
-      const ids = batch.map(n => n.ref).filter(ref => !ref.startsWith(rollupPrefix));
-      const rows = ids.length ? await coordinates(tx, ids, room, leaf, false) : [];
-      if (rows.length !== ids.length) return invalidate("invalid");
-      this.metrics.legacyGuards += rows.length;
-      for (const row of rows) {
-        const node = graph.get(row.id);
-        if (!node || node.immutableStamp !== row.stamp) return invalidate("progress");
-        if (row.access) audiences.add(row.access);
-        else if (origin.kind !== "private" || needed.has(row.id)) pending.push(row.id);
+      const records = warm.filter(node => !node.ref.startsWith(rollupPrefix));
+      if (records.length) {
+        const [guard] = await coordinates(tx, records.map(n => n.ref), room, leaf, false, false,
+          records.map(n => n.immutableStamp));
+        if (guard?.matched !== records.length) return invalidate("invalid");
+        this.metrics.legacyGuards += records.length;
+        if (!guard.unchanged) return invalidate("progress");
+        for (const id of guard.unprojected ?? []) observe(id, null);
+        for (const namespace of guard.audiences ?? []) audiences.add(namespace);
       }
       for (const node of batch) {
         for (const source of node.sources) {
           const previous = sources.get(source.logicalSourceRef);
-          if (previous && (previous.observedRevision !== source.observedRevision
+          if (previous && (previous.sourceKind !== source.sourceKind || previous.observedRevision !== source.observedRevision
             || previous.observedContentFingerprint !== source.observedContentFingerprint)) return invalidate("invalid");
           sources.set(source.logicalSourceRef, source);
         }
@@ -155,17 +168,16 @@ export class PostgresJournalProof {
       || JSON.stringify(access.humans) !== JSON.stringify(origin.audience.humanRefs)) return includesRollup ? "invalid" : "fallback";
     // Rollup fingerprints were checked under their row locks above, including
     // the equality check against each use in the immutable parent payload.
-    if (!await validateLegacyJournalEvents(tx, [...sources.values()], room, leaf)) return invalidate("invalid");
-    const requests = [...sources.values()].filter(source => source.sourceKind === "message");
+    const observations = [...sources.values()];
+    if (!await validateLegacyJournalEvents(tx, observations, room, leaf)) return invalidate("invalid");
+    const requests = observations.filter(source => source.sourceKind === "message");
     for (let i = 0; i < requests.length; i += pageSize) {
       signal?.throwIfAborted();
       const batch = requests.slice(i, i + pageSize);
-      const stamps = await readColdProofSources(tx, batch, fingerprints,
-        { lockSourceRows: true, reportDisabledOwner: true, originRoomId: room });
       this.metrics.sourceChecks += batch.length;
       // A direct Record can still have a current projection after a message
       // higher in its ancestry changed. A shallow reopen cannot undo this result.
-      if (stamps.some(stamp => stamp === null)) return "invalid";
+      if (!await verifyJournalMessages(tx, batch, room, leaf, true)) return "invalid";
     }
     // Group proofs never install a grant. Only already-projected ancestry
     // can establish a direct rollup, and each direct Record still needs

@@ -4,7 +4,7 @@ import {
 } from "@nautilo/db";
 import { validateLegacyJournalEvents } from "./postgres-cold-proof-sources";
 import { journalIdentifier } from "./postgres-journal-evidence";
-import { verifyJournalAttachments } from "./postgres-journal-attachments";
+import { verifyJournalAttachments, type JournalAttachmentCache } from "./postgres-journal-attachments";
 import { rollupNodes } from "./postgres-journal-rollups";
 import { JournalProofCapacityExceeded, rollupPrefix } from "./journal-proof-graph";
 import { decodeRecordPayloadV1, type RecordPayloadV1, type RecordPayloadModelExposureDependencyV1 } from "../record-payload-v1";
@@ -105,6 +105,7 @@ export async function assertAuthorityAttachments(
   recordRef: string,
   generation: number,
   evidence: "ordinary" | AttachmentEvidence,
+  journalCache?: JournalAttachmentCache,
 ): Promise<void> {
   const closure = await executeTypedRecordProductQuery(tx, db.select({
     terminalLeafHandle: closureRows.terminalLeafHandle,
@@ -221,7 +222,7 @@ export async function assertAuthorityAttachments(
     // an individual block can outlive an apparently current intermediate
     // projection. Neither condition can be decided from immediate grants.
     if (journalRoom && (rows.length !== dependencies.length || rows.some(row => row.blocked_history))) {
-      const result = await verifyJournalAttachments(tx, recordRef, journalRoom, closure[0]!.terminal_leaf_handle);
+      const result = await verifyJournalAttachments(tx, recordRef, journalRoom, closure[0]!.terminal_leaf_handle, journalCache);
       if (result !== "verified") throw new AttachmentAuthorityUnavailable(result === "waiting");
       return;
     }

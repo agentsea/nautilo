@@ -159,7 +159,7 @@ test("native verification returns a capacity hold before installing anything whe
   });
   const proof = new PostgresJournalProof(400);
   const result = await proof.advance(tx, {record, room, invocation: { humanRefs: [human], includesPublicBoundary: false }},
-    { selectedRepresentation: "ordinary", migrationGeneration: 1 }, {} as never, {} as never);
+    { selectedRepresentation: "ordinary", migrationGeneration: 1 }, {} as never);
   expect(result).toBe("capacity");
   expect(proof.diagnostics).toMatchObject({ bodies: 1, capacityHolds: 1, installAttempts: 0 });
 });
@@ -178,4 +178,33 @@ test("dense UUID edges fit as compact indexes while retaining each exact generat
   expect(graph.inputs(root)).toEqual(refs.slice(-201, -1));
   expect(graph.add(node("changed", [root], { generations: Uint32Array.of(2) }))).toBe(true);
   expect(graph.plan("changed", 1).status).toBe("invalid");
+});
+
+test("cold discovery resumes across narrow pages without rescanning a deep prefix", () => {
+  const graph = new JournalProofGraph(1024 * 1024);
+  const depth = 4096;
+  for (let index = 0; index < depth; index++) {
+    const ref = String(index);
+    expect(graph.plan("0", 256)).toEqual({status: "missing", missing: [ref]});
+    expect(graph.add(node(ref, index + 1 === depth ? [] : [String(index + 1)]))).toBe(true);
+  }
+  const result = graph.plan("0", 256);
+  if (result.status !== "complete") throw new Error("incomplete chain");
+  expect(result.required.length).toBe(depth);
+  expect(result.checks).toBe(depth - 1);
+  expect(graph.discoveryVisits).toBe(depth * 2);
+});
+
+test("partial pages and interleaved roots cannot forget outstanding inputs", () => {
+  const graph = new JournalProofGraph(4096);
+  graph.add(node("owner", ["a", "b", "c"]));
+  expect(graph.plan("owner", 2)).toEqual({status: "missing", missing: ["a", "b"]});
+  graph.add(node("b", ["d"]));
+  expect(graph.plan("owner", 2)).toEqual({status: "missing", missing: ["a", "c"]});
+  expect(graph.plan("b", 2)).toEqual({status: "missing", missing: ["d"]});
+  graph.add(node("a", []));
+  graph.add(node("c", ["d"]));
+  expect(graph.plan("owner", 2)).toEqual({status: "missing", missing: ["d"]});
+  graph.add(node("d", ["owner"]));
+  expect(graph.plan("owner", 2)).toEqual({status: "invalid"});
 });

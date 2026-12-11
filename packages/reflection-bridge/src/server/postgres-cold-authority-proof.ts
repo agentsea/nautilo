@@ -51,7 +51,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
   /** A native no-change repair may verify its exact exposure set as a unit.
    * This path can neither dispatch a model nor modify another work lease. */
   async verifyJournal(claim: DurableSleepClaim, input: JournalProofRequest): Promise<"verified" | "rollups_verified" | "progress" | "waiting" | "fallback" | "invalid" | "capacity"> {
-    const { handle, selection, commitments, sourceFingerprints } = this.options;
+    const { handle, selection, commitments } = this.options;
     if (selection.selectedRepresentation !== "ordinary" || claim.changeReason !== "dependency_lost"
       || claim.stage !== "organization" || claim.recordRef !== input.record.recordRef
       || claim.recordRef !== claim.logicalObjectRef || claim.freshAssessmentId) return "fallback";
@@ -79,7 +79,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
             }
           },
         });
-        const result = await this.journal.advance(snapshot, input, selection, commitments, sourceFingerprints);
+        const result = await this.journal.advance(snapshot, input, selection, commitments);
         input.signal?.throwIfAborted();
         if (!(await executeTypedRecordProductQuery(tx, fence)).length) throw new JournalProofConflict();
         if (result === "verified") {

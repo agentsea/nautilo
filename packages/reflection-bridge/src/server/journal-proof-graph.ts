@@ -168,24 +168,56 @@ export class JournalProofGraph {
     return retained;
   }
 
+  // One resumable discovery cursor per bounded graph. Entries are only
+  // appended, and eviction constructs a different graph with its own cursor.
+  private discovery: undefined | {
+    root: string;
+    needed: Set<string>;
+    queue: string[];
+    index: number;
+    pending: Set<string>;
+  };
+  private visits = 0;
+  get discoveryVisits() { return this.visits; }
+
   /** Missing IDs are read from decoded payloads, never inferred from absence
    * in the scheduling index. Partial results carry no positive evidence. */
   plan(root: string, limit: number) {
-    const needed = new Set([root]);
-    const missing: string[] = [];
-    for (const ref of needed) {
+    if (this.discovery?.root !== root) {
+      const needed = new Set([root]);
+      this.discovery = { root, needed, queue: [root], index: 0, pending: new Set() };
+    }
+    const { needed, queue, pending } = this.discovery;
+    const expand = (ref: string) => {
+      this.visits++;
       const entry = this.entries.get(ref);
-      if (!entry) {
-        missing.push(ref);
-        if (missing.length === limit) break;
-      } else if (entry.coverage === undefined) {
+      if (!entry) return false;
+      if (entry.coverage === undefined) {
         for (const id of entry.inputIds) {
           const child = this.refs[id]!;
-          if (this.entries.get(child)?.coverage === undefined) needed.add(child);
+          if (!needed.has(child) && this.entries.get(child)?.coverage === undefined) {
+            needed.add(child);
+            queue.push(child);
+          }
         }
+      }
+      return true;
+    };
+    const missing: string[] = [];
+    for (const ref of pending) {
+      if (expand(ref)) pending.delete(ref);
+      else missing.push(ref);
+      if (missing.length === limit) break;
+    }
+    while (missing.length < limit && this.discovery.index < queue.length) {
+      const ref = queue[this.discovery.index++]!;
+      if (!expand(ref)) {
+        pending.add(ref);
+        missing.push(ref);
       }
     }
     if (missing.length) return { status: "missing", missing } as const;
+    this.discovery = undefined;
 
     // Iterative postorder keeps only one frame per ancestor. Rebuilding a
     // reverse adjacency map here would unpack every compact edge into a Set.
@@ -223,10 +255,11 @@ export class JournalProofGraph {
       frame.next++;
     }
     if (complete) return { status: "complete", required: Array.from(complete, entry => entry.node), checks } as const;
-    const mask = first.coverage!;
+    const mask = first.coverage!.toString(2);
     const required: Entry["node"][] = [];
     for (const { node, ordinal } of this.entries.values()) {
-      if ((mask & (1n << BigInt(ordinal))) !== 0n) required.push(node);
+      if (ordinal >= mask.length) break;
+      if (mask[mask.length - ordinal - 1] === "1") required.push(node);
     }
     return { status: "complete", required, checks } as const;
   }

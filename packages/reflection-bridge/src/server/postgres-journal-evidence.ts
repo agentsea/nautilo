@@ -21,16 +21,31 @@ type JournalRow = {
   body: Uint8Array | null;
 };
 
+type GuardPage = {
+  matched: number;
+  unchanged: boolean;
+  waiting: boolean;
+  audiences: string[] | null;
+  unprojected: string[] | null;
+};
+
 /**
  * Restrict this optimization to the ordinary native representation with a
  * single unambiguous publication, private origin and exact access alternative.
  * Every predicate is necessary on a warm read too. No scheduling index or
  * historical approval is authoritative here.
  */
+export function coordinates(tx: RecordProductPostgresExecutor, refs: string[], room: string,
+  leaf: string, bodies: true, includePending?: boolean): Promise<readonly JournalRow[]>;
+export function coordinates(tx: RecordProductPostgresExecutor, refs: string[], room: string,
+  leaf: string, bodies: false, includePending: boolean, expected: string[]): Promise<readonly GuardPage[]>;
 export async function coordinates(tx: RecordProductPostgresExecutor, refs: string[], room: string,
-  leaf: string, bodies: boolean, includePending = false) {
+  leaf: string, bodies: boolean, includePending = false, expected?: string[]) {
   if (!journalIdentifier.test(room) || !journalIdentifier.test(leaf) || !refs.every(ref => journalIdentifier.test(ref))) return [];
-  return tx.query<JournalRow>(`
+  // Reduce warm guards after locking. A missing row cannot be hidden by
+  // another matching twice, even if the latter carries an identical stamp.
+  return tx.query<JournalRow | GuardPage>(`
+    WITH locked AS MATERIALIZED (
     SELECT r.record_id AS id, e.kind, e.status, e.source_message_ids AS sources, e.extractor_version AS extractor,
            r.processing_generation AS generation, r.lifecycle,
            r.producer_policy_version AS producer, a.access_namespace_id AS access,
@@ -72,7 +87,15 @@ export async function coordinates(tx: RecordProductPostgresExecutor, refs: strin
            WHERE extra.record_id=p.record_id AND extra.projection_generation=p.projection_generation AND extra.alternative_ordinal<>0)
          AND ARRAY(SELECT c.terminal_leaf_handle FROM reflection_record_authority_closure c
            WHERE c.record_id=p.record_id AND c.closure_generation=p.projection_generation)=ARRAY[$3::text]))
-     ORDER BY r.record_id FOR SHARE OF r,h,b,pub,e NOWAIT`, [refs, room, leaf, bodies, includePending]);
+     ORDER BY r.record_id FOR SHARE OF r,h,b,pub,e NOWAIT)
+    ${bodies ? "SELECT * FROM locked" : `
+      SELECT count(DISTINCT l.id)::int AS matched,
+        bool_and(l.stamp = q.expected) AND count(*) = count(DISTINCT l.id) AS unchanged,
+        bool_or(l.pending) AS waiting,
+        array_agg(DISTINCT l.access::text) FILTER (WHERE l.access IS NOT NULL) AS audiences,
+        array_agg(l.id) FILTER (WHERE l.access IS NULL) AS unprojected
+      FROM locked l JOIN unnest($1::text[], $6::text[]) q(id, expected) ON q.id=l.id`}`,
+  bodies ? [refs, room, leaf, bodies, includePending] : [refs, room, leaf, bodies, includePending, expected!]);
 }
 
 export function boundNode(record: DurableRecordEnvelope, row: JournalRow, roomId: string, namespaceId: string) {

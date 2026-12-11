@@ -1,3 +1,4 @@
+import { JournalAttachmentCache } from "./postgres-journal-attachments";
 import {
   REFLECTION_RECORD_COLLECTION_LIMITS,
   alias,
@@ -158,6 +159,7 @@ export async function installInitialAuthorityClosureWithinTransaction(tx: Record
 /** Product-role authority projection persistence. */
 export class PostgresAuthorityProjectionStore implements AuthorityProjectionStorePort {
   private readonly selection: RecordRepositorySelection;
+  private readonly journalCache = new JournalAttachmentCache();
 
   constructor(
     private readonly handle: RecordProductPostgresHandle,
@@ -599,7 +601,7 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
       }
       if (input.fromTerminalClosure && transition === undefined && input.unavailableReason === undefined) {
         if (input.requireAbsentProtectedHead && await this.#readHead(tx, input.recordRef) !== null) return "stale";
-        await assertAuthorityAttachments(tx, input.recordRef, current.projectionGeneration, "ordinary");
+        await assertAuthorityAttachments(tx, input.recordRef, current.projectionGeneration, "ordinary", this.journalCache);
       }
       if (transition !== undefined) {
         const checkedAt = await transition.authorizeCommit();

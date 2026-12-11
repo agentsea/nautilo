@@ -1,3 +1,4 @@
+import { assertJournalMessageGuards } from "./journal-message-guards.integration";
 import { strict as assert } from "node:assert";
 import { DurableSleepSourceOwnerDisabledError } from "@nautilo/reflection";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -442,4 +443,5 @@ export async function assertColdAuthorityProof(input: {
   const staleClaim = await lease(staleHistory);
   assert.equal((await readiness().ensureAuthority(staleClaim)).status,"unavailable");
   assert.equal(await projections.readCurrent(staleHistory),null);
+  await assertJournalMessageGuards(handle, accessRoomId, ns, messageId);
 }
