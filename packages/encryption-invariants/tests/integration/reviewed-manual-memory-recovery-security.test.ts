@@ -112,9 +112,9 @@ describe("manual Memory recovery encryption review", () => {
   });
 
   test("classifies only the exact new operational metadata surfaces", () => {
-    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(257);
-    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(257);
-    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(261);
+    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(271);
+    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(271);
+    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(275);
 
     for (const entry of REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE) {
       expect(validateCoverageEntry(entry)).toEqual({ ok: true });
@@ -157,13 +157,13 @@ describe("manual Memory recovery encryption review", () => {
         "db.manual-memory-recovery.synthetic-integration-writer.",
       ),
     );
-    expect(syntheticIntegrationWriters).toHaveLength(112);
+    expect(syntheticIntegrationWriters).toHaveLength(126);
     expect(syntheticIntegrationWriters.filter(
       (entry) => entry.classification === "public",
-    )).toHaveLength(32);
+    )).toHaveLength(38);
     expect(syntheticIntegrationWriters.filter(
       (entry) => entry.classification === "bounded_metadata",
-    )).toHaveLength(80);
+    )).toHaveLength(88);
     expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE.filter((entry) =>
       entry !== checkpoint
       && entry !== coldCell
