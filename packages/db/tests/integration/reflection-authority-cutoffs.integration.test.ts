@@ -6,7 +6,8 @@ import {
   moderationActions, moderationRestrictions, moderationSubjects,
   reflectionAuthorityCutoffs, reflectionRecordAuthorityClosure as closure,
   reflectionRecordAuthorityProjections as projections, reflectionRecordAuthorityReconciliations as receipts,
-  reflectionRecords, roomMembers, rooms, sql, users,
+  reflectionRecordAuthorityAlternatives, reflectionRecordPublications, reflectionRecords,
+  roomEvents, roomJournalBatches, roomMembers, rooms, serverAdmission, sql, users,
 } from "@nautilo/db";
 import { bootstrapTestDbInstance } from "../../src/testing/instance-guard";
 
@@ -185,5 +186,94 @@ test("cutover refuses a connected server without disconnecting its pool", async 
     });
   } finally {
     await Promise.all([server.end(), migration.end()]);
+  }
+});
+
+test("upgrade and restore queue native Journal leaves missing a human or the public boundary", async () => {
+  bootstrapTestDbInstance();
+  await ensureDatabase();
+  const db = createDirectDb(1);
+  const rollback = new Error("rollback Journal fixture");
+  try {
+    for (const scenario of ["joined", "opened", "matching", "derived"] as const) {
+      await Promise.resolve(expect(db.transaction(async tx => {
+        const ownerId = randomUUID();
+        const human = randomUUID();
+        const members = [{ id: human, ownerId }];
+        if (scenario === "joined" || scenario === "derived") members.push({ id: randomUUID(), ownerId: randomUUID() });
+        await tx.insert(users).values(members.map(member => ({ id: member.ownerId, name: "Journal member" })));
+        await tx.insert(actors).values(members.map(member => ({ ...member, displayName: "Human", kind: "user" as const })));
+        await tx.insert(serverAdmission).values(members.map(member => ({ userId: member.ownerId, admitted: true })));
+
+        // Install the current membership before the historical projection so
+        // no live trigger can repair it on behalf of the upgrade.
+        const roomId = randomUUID();
+        const leaf = randomUUID();
+        const accessNamespaceId = randomUUID();
+        for (const room of [
+          { id: roomId, namespaceId: leaf, kind: scenario === "opened" ? "open" : "group", humanActorIds: members.map(m => m.id).sort() },
+          { id: randomUUID(), namespaceId: accessNamespaceId, kind: "access", humanActorIds: [human] },
+        ] as const) {
+          await tx.insert(namespaces).values({ id: room.namespaceId, scope: "room", label: "Journal" });
+          await tx.insert(rooms).values({
+            ...room, humanActorIds: [...room.humanActorIds], ownerId, type: "shared", label: "Journal", graphThreadId: room.id,
+          });
+          await tx.insert(roomMembers).values(room.humanActorIds.map(actorId => ({ roomId: room.id, actorId })));
+        }
+        const recordId = randomUUID();
+        await tx.insert(reflectionRecords).values({
+          recordId, processingGeneration: 1, lifecycle: "current", structuralHeight: scenario === "derived" ? 1 : 0,
+          producerPolicyVersion: "v1",
+        });
+        await tx.insert(projections).values({
+          recordId, projectionGeneration: 1, sourceChangeGeneration: 1, processingState: "current", current: true,
+        });
+        await tx.insert(closure).values({ recordId, closureGeneration: 1, terminalLeafHandle: leaf });
+        await tx.insert(reflectionRecordAuthorityAlternatives).values({
+          recordId, projectionGeneration: 1, alternativeOrdinal: 0, accessNamespaceId,
+          includesPublicBoundary: false, alternativeCommitment: new Uint8Array(32).fill(1),
+        });
+        if (scenario !== "derived") {
+          const batch = randomUUID();
+          const now = new Date();
+          await tx.insert(roomJournalBatches).values({
+            id: batch, roomId, status: "completed", fromMessageIdExclusive: 0, throughMessageIdInclusive: 1,
+            extractorVersion: "v1", observationPublicationVersion: 2, completedAt: now,
+          });
+          await tx.insert(reflectionRecordPublications).values({
+            recordId, publicationId: `journal:${batch}:0`, publicationBindingRef: `journal:namespace:${leaf}:ordinary:v1`,
+            representation: "ordinary", representationGeneration: 1, state: "complete",
+            requestCommitment: new Uint8Array(32).fill(1), productAttachedAt: now, completedAt: now,
+            createdAt: now, updatedAt: now,
+          });
+          await tx.execute(sql`SELECT set_config('nautilo.stenographer_writer_version', '2', true)`);
+          await tx.insert(roomEvents).values({
+            id: recordId, recordId, roomId, sequence: 1, kind: "fact", status: "active", statement: null,
+            sourceMessageIds: [1], sourceBatchId: batch, batchLocalOrdinal: 0, extractorVersion: "v1",
+            projectionKind: "native", nativeAttachedAt: now,
+          });
+        }
+        const state = () => tx.select({
+          native: sql<boolean>`public.reflection_is_native_journal(${projections.recordId}, 1)`,
+          fresh: sql<boolean>`public.reflection_authority_is_fresh(${projections.recordId}, 1)`,
+          state: projections.processingState,
+        }).from(projections).where(eq(projections.recordId, recordId));
+        const initial = { native: scenario !== "derived", fresh: true, state: "current" } as const;
+        expect(await state()).toEqual([initial]);
+        await tx.execute(sql`SELECT public.seed_reflection_authority_cutoffs()`);
+        const stale = scenario === "joined" || scenario === "opened";
+        expect(await state()).toEqual([{ ...initial, fresh: !stale }]);
+        if (scenario !== "derived") {
+          await tx.execute(sql`SELECT public.seed_reflection_source_checks()`);
+          await tx.execute(sql`SELECT public.expand_reflection_authority_page(${leaf}, 1)`);
+          expect(await state()).toEqual([{ ...initial, state: stale ? "dirty" : "current" }]);
+          expect(await tx.select({ state: receipts.state }).from(receipts).where(eq(receipts.recordId, recordId)))
+            .toEqual(stale ? [{ state: "pending" }] : []);
+        }
+        throw rollback;
+      })).rejects.toBe(rollback));
+    }
+  } finally {
+    await db.end();
   }
 });

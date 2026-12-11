@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { finalizeReflectionJournalAudiences } from "../../scripts/finalize-reflection-journal-audiences";
 import { finalizeReflectionCutoffProtocol } from "../../scripts/finalize-reflection-cutoff-protocol";
 import { reflectionRecordAuthorityProjections } from "../../src/schema/reflection-records";
 
@@ -25,4 +26,12 @@ test("the cutoff protocol preserves stored states while fencing legacy readers a
     expect(statement).not.toMatch(/\bprocessing_state\b/u);
   }
   expect(migration).not.toMatch(/DISABLE ROW LEVEL SECURITY|ALTER ROLE|GRANT |REVOKE |pg_terminate_backend/u);
+});
+
+test("the Journal audience correction replaces and reruns the restore seed", () => {
+  const correction = readFileSync(new URL("../../src/migrations/0432_reflection_journal_audiences.sql", import.meta.url), "utf8");
+  expect(finalizeReflectionJournalAudiences("-- Custom SQL migration file, put your code below! --")).toBe(correction);
+  expect(finalizeReflectionJournalAudiences(correction)).toBe(correction);
+  expect(() => finalizeReflectionJournalAudiences("SELECT 1")).toThrow();
+  expect(correction.trimEnd().split(separator)[1]).toBe("SELECT public.seed_reflection_authority_cutoffs();");
 });
