@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import type { DurableRecordEnvelope, DurableSleepClaim } from "@nautilo/reflection/durable";
 import {
   createHmacAuthorityProjectionCheckpointPort, ExactGroundedDependencyLossResolver, PostgresAuthorityProjectionStore, PostgresColdAuthorityProof,
+  PostgresCurrentRecordPublicationBinding,
   ProjectedAuthorityEligibility, stenographerMessageObservationFingerprint, type RecordProductPostgresHandle, type RecordRepositoryPort,
 } from "../src/server";
 import { buildStenographerRecordPublication } from "../src/server/stenographer-record-publication";
@@ -89,11 +90,17 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
   const owner = await claim(d);
   assert.equal(await running.verifyJournal({ ...owner, leaseToken: randomUUID() }, request(d)), "waiting");
   assert.equal(await authority.readCurrent(b.recordRef), null);
+  const bindings = new PostgresCurrentRecordPublicationBinding(handle, selection);
+  assert.deepEqual((await bindings.read(d.recordRef))?.currentAccessBindingRefs, [`journal:namespace:${leaf}:ordinary:v1`]);
+  assert.equal(await running.verifyJournal(owner, request(d)), "progress",
+    "settlement under the original Room binding would consume a failed attempt");
+  assert.deepEqual((await bindings.read(d.recordRef))?.currentAccessBindingRefs, [`journal:namespace:${accessLeaf}:ordinary:v1`]);
   assert.equal(await running.verifyJournal(owner, request(d)), "verified");
   for (const record of [b,c,d]) assert.equal((await authority.readCurrent(record.recordRef))?.processingState, "current");
   assert.equal(running.journalDiagnostics().edges, 4);
   const e = await publish([d, c]);
   const next = await claim(e);
+  assert.equal(await running.verifyJournal(next, request(e)), "progress");
   assert.equal(await running.verifyJournal(next, request(e)), "verified");
   assert.equal(running.journalDiagnostics().edges, 6, "warm proof reopened grandchildren");
   assert.equal(await proofs().verifyJournal(next, request(e)), "verified", "restart required process memory");

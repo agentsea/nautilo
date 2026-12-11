@@ -226,6 +226,10 @@ export class PostgresJournalProof {
       if (status !== "applied") throw new JournalProofConflict();
       this.metrics.installAttempts++;
     }
-    return pending.length > bodyPage ? "progress" : "verified";
+    // Installing the owner's first projection moves its read binding from
+    // the origin Room to the exact Access namespace. The open attempt must
+    // never settle across that boundary. Yield the lease as committed work
+    // so the next attempt reopens under the new binding without a failure.
+    return pending.length > bodyPage || installing.has(owner.ref) ? "progress" : "verified";
   }
 }
