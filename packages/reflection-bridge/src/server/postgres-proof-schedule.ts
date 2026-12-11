@@ -82,6 +82,13 @@ async function readJobs(tx: RecordProductPostgresExecutor, now: Date, after: str
     )).orderBy(asc(work.recordId)).limit(page));
 }
 
+function hasBlockedLeaf() {
+  return exists(db.select({ id: closure.recordId }).from(closure)
+    .innerJoin(block, eq(block.terminalLeafHandle, closure.terminalLeafHandle))
+    .where(and(eq(closure.recordId, projection.recordId),
+      eq(closure.closureGeneration, projection.projectionGeneration))));
+}
+
 // Neither index contains the observed generation, historical scope, exact
 // alternatives or authenticated payload. These are scheduling facts only.
 // Existence in one lane cannot stand in for an observation in the other.
@@ -111,7 +118,7 @@ async function readInputs(tx: RecordProductPostgresExecutor, now: Date, ids: str
     sql`${record.lifecycle} not in ('current','resolved','superseded')`,
     structural ? and(retired, or(isNull(replacement.recordId), ne(replacement.lifecycle, "current"),
       ne(replacement.disposition, "available"))) : undefined,
-    exists(db.select({ id: block.recordId }).from(block).where(eq(block.recordId, target))));
+    exists(db.select({ id: block.recordId }).from(block).where(eq(block.recordId, target))), hasBlockedLeaf());
   return read(tx, db.select({
     parent: sql<string>`${parent}`.as("parent"),
     input: sql<string>`${input}`.as("input"),
@@ -143,8 +150,7 @@ async function installedInputs(tx: RecordProductPostgresExecutor, ids: string[])
     .where(and(inArray(projection.recordId, ids), eq(projection.current, true),
       eq(projection.processingState, "current"), eq(record.lifecycle, "current"), eq(record.disposition, "available"),
       notExists(db.select({ id: block.recordId }).from(block).where(eq(block.recordId, projection.recordId))),
-      exists(db.select({ id: closure.recordId }).from(closure).where(and(eq(closure.recordId, projection.recordId),
-        eq(closure.closureGeneration, projection.projectionGeneration)))),
+      sql`not ${hasBlockedLeaf()}`,
       sql`public.reflection_authority_is_fresh(${projection.recordId}, ${projection.projectionGeneration})`)));
 }
 

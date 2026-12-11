@@ -20,6 +20,8 @@ import {
   reflectionSummaryRecoveries,
   reflectionRecordAuthorityProjections,
   reflectionRecordAuthorityClosure,
+  reflectionRecordAuthorityBlocks,
+  reflectionRecordAuthorityDependencies,
   reflectionRecordAuthorityAlternatives,
   reflectionRecordAuthorityReconciliations,
   reflectionRecordPayloadRepresentationHeads,
@@ -161,6 +163,44 @@ test("a replacement generation, unknown provider outcome and repeated lease cann
       waitingReason: null, nextAttemptAt: new Date(REFLECTION_FRESH_ASSESSMENT_PARKED_AT),
     }).where(eq(reflectionRecordSemanticWork.recordId, recordId));
     expect(await reflectionExecution(tx, requestId, observed, 4)).toMatchObject({ held: 2, retryScheduled: 0 });
+    throw rollback;
+  }).catch((error: unknown) => error);
+  expect(result).toBe(rollback);
+});
+
+test("current projections with blocked records or leaves do not report permission progress", async () => {
+  const rollback = new Error("roll back blocked input fixtures");
+  const result = await db.transaction(async tx => {
+    const requestId = randomUUID();
+    const parent = randomUUID();
+    const direct = randomUUID();
+    const indirect = randomUUID();
+    const leaf = randomUUID();
+    const now = new Date();
+    await tx.insert(reflectionRecords).values([parent, direct, indirect].map(recordId => ({
+      recordId, lifecycle: "current" as const, structuralHeight: 0, producerPolicyVersion: "test", processingGeneration: 1,
+    })));
+    await tx.insert(reflectionRecordSemanticWork).values({
+      recordId: parent, generation: 1, stage: "authority_projection", changeReason: "created",
+      lastRecoveryRequestId: requestId, lastRecoveryGeneration: 1, state: "due", dueSince: now,
+      waitingReason: "authority", nextAttemptAt: now,
+    });
+    for (const dependencyRecordId of [direct, indirect]) {
+      await tx.insert(reflectionRecordAuthorityDependencies).values({ recordId: parent, dependencyRecordId });
+      await tx.insert(reflectionRecordAuthorityProjections).values({
+        recordId: dependencyRecordId, projectionGeneration: 1, sourceChangeGeneration: 1,
+        processingState: "current", current: true, computedAt: now,
+      });
+      await tx.insert(reflectionRecordAuthorityClosure).values({
+        recordId: dependencyRecordId, closureGeneration: 1, terminalLeafHandle: dependencyRecordId === direct ? randomUUID() : leaf,
+      });
+    }
+    const progress = () => reflectionExecution(tx, requestId, now, 1);
+    expect(await progress()).toMatchObject({ requiredInputs: 2, readyInputs: 2, lastProgressAt: now.toISOString() });
+    await tx.insert(reflectionRecordAuthorityBlocks).values({ blockId: randomUUID(), recordId: direct, disposition: "blocked" });
+    expect(await progress()).toMatchObject({ requiredInputs: 2, readyInputs: 1 });
+    await tx.insert(reflectionRecordAuthorityBlocks).values({ blockId: randomUUID(), terminalLeafHandle: leaf, disposition: "purged" });
+    expect(await progress()).toMatchObject({ requiredInputs: 2, readyInputs: 0, lastProgressAt: null });
     throw rollback;
   }).catch((error: unknown) => error);
   expect(result).toBe(rollback);

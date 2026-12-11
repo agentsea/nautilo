@@ -36,7 +36,9 @@ describe("paged proof scheduling", () => {
     expect((await f.next()).map(hint => hint.id)).toEqual(["C"]);
     expect((await f.next()).map(hint => hint.id)).toEqual(["D"]);
     expect(f.schedule.diagnostics()).toMatchObject({ plans: 1, jobs: 4, released: 3, edges: 5, pages: 6 });
-    for (const query of f.queries.slice(3)) {
+    for (const query of f.queries.slice(1)) {
+      expect(query.sql).toContain("reflection_record_authority_blocks.terminal_leaf_handle = reflection_record_authority_closure.terminal_leaf_handle");
+      expect(query.sql).toContain("reflection_record_authority_closure.closure_generation = reflection_record_authority_projections.projection_generation");
       expect(query.sql).toContain("reflection_authority_is_fresh");
       expect(query.sql).toContain("reflection_record_authority_closure");
     }

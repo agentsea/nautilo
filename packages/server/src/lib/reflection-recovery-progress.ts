@@ -1,5 +1,6 @@
 import {
-  and, eq, sql, reflectionRecordAuthorityDependencies as edge, reflectionRecordFreshAssessments as assessment,
+  and, eq, ne, notExists, sql, reflectionRecords as record, reflectionRecordAuthorityBlocks as block,
+  reflectionRecordAuthorityClosure as closure, reflectionRecordAuthorityDependencies as edge, reflectionRecordFreshAssessments as assessment,
   reflectionRecordAuthorityProjections as projection, reflectionRecordSemanticWork as work,
   REFLECTION_FRESH_ASSESSMENT_PARKED_AT, type DirectDatabase,
 } from "@nautilo/db";
@@ -41,14 +42,19 @@ export async function reflectionExecution(db: Pick<DirectDatabase, "select" | "s
   // once, even if every queued summary needs it. No content is opened.
   const inputs = db.selectDistinct({ id: edge.dependencyRecordId }).from(work)
     .innerJoin(edge, eq(edge.recordId, work.recordId)).where(and(own, exact)).as("inputs");
-  const ready = sql`${projection.processingState} = 'current' and
-    public.reflection_authority_is_fresh(${projection.recordId}, ${projection.projectionGeneration})`;
+  const ready = and(eq(projection.recordId, record.recordId), eq(projection.current, true),
+    eq(projection.processingState, "current"), eq(record.disposition, "available"), ne(record.lifecycle, "sunset"),
+    sql`public.reflection_authority_is_fresh(${projection.recordId}, ${projection.projectionGeneration})`,
+    notExists(db.select({ id: block.recordId }).from(block).where(eq(block.recordId, projection.recordId))),
+    notExists(db.select({ id: closure.recordId }).from(closure)
+      .innerJoin(block, eq(block.terminalLeafHandle, closure.terminalLeafHandle))
+      .where(and(eq(closure.recordId, projection.recordId),
+        eq(closure.closureGeneration, projection.projectionGeneration)))));
   const evidence = db.select({
     requiredInputs: sql<number>`count(*)::int`.as("required_inputs"),
-    readyInputs: sql<number>`count(*) filter (where ${ready})::int`.as("ready_inputs"),
-    lastReady: sql<string | null>`max(${projection.computedAt}) filter (where ${ready}
-      and ${projection.computedAt} >= ${observedThrough.toISOString()}::timestamptz)`.as("last_ready"),
-  }).from(inputs).leftJoin(projection, and(eq(projection.recordId, inputs.id), eq(projection.current, true))).as("evidence");
+    readyInputs: sql<number>`count(${projection.recordId})::int`.as("ready_inputs"),
+    lastReady: sql<string | null>`max(${projection.computedAt}) filter (where ${projection.computedAt} >= ${observedThrough.toISOString()}::timestamptz)`.as("last_ready"),
+  }).from(inputs).leftJoin(record, eq(record.recordId, inputs.id)).leftJoin(projection, ready).as("evidence");
   const [result] = await db.select().from(jobs).crossJoin(evidence);
   // A legacy receipt, concurrent admission or missing work is not evidence
   // of success. Do not present a partial denominator as the full request.

@@ -232,6 +232,15 @@ export async function assertSharedProofScheduling(
     assert.equal(dispatch.status, "claimed");
     assert.ok([queuedFirst, tooManyConsumers].includes(dispatch.claim.recordRef),
       "the first page can only prioritize an input whose adjacency has been fully inspected");
+    await tx.query(`INSERT INTO reflection_record_authority_blocks(block_id,terminal_leaf_handle,disposition)
+      VALUES ($1,$2,'blocked')`, [randomUUID(), leaf]);
+    const blockedSchedule = new PostgresProofSchedule();
+    for (let i = 0; i < Math.ceil((512 + 513 + 1) / 256); i++) {
+      const hints = await blockedSchedule.advance(connection, now, 2, 8, 256);
+      assert.ok(!hints.some(job => job.id === bounded || job.id === tooManyInputs || job.id === tooManyConsumers),
+        "a blocked terminal leaf prevents priority even when the projection remains current");
+    }
+    assert.ok(blockedSchedule.diagnostics().unavailableSources >= 2);
     throw rollback;
   }, { isolationLevel: "read committed" }), error => error === rollback);
   await handle.query("DELETE FROM reflection_record_semantic_work WHERE record_id=ANY($1::text[])", [fixtureRows]);
