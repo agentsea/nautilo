@@ -90,6 +90,7 @@ import {
   createForegroundRecordContextPort,
   createRecordSearchContinuationCodec,
   verifyRecordProductPostgresHandle,
+  type SameRoomSemanticBinding,
   type ProtectedAuthorityRepublisherPort,
   type DurableOrganizerProposalApplicationPort,
   type ProtectedRecordPublicationPort,
@@ -455,6 +456,17 @@ function bindingRef(
   return `journal:namespace:${namespaceId}:${selection.selectedRepresentation}:v${selection.migrationGeneration}`;
 }
 
+type BoundRecord = Readonly<{ opened: DurableRecordEnvelope; binding: SameRoomSemanticBinding }>;
+
+function predecessorCoordinates({ opened, binding }: BoundRecord) {
+  return {
+    recordRef: opened.recordRef,
+    processingGeneration: opened.processingGeneration,
+    terminalAuthorityLeafHandles: opened.semantic.terminalAuthorityLeafHandles,
+    binding,
+  };
+}
+
 /** Compose the one current server-selected same-Room Reflection vertical. */
 export async function createProductionReflectionMemoryRuntime(
   input: ProductionReflectionMemoryInput,
@@ -651,6 +663,43 @@ export async function createProductionReflectionMemoryRuntime(
     return context !== null
       && (await eligibility.check({ recordRef, invocationAudience: context.binding.invocationAudience })).status === "eligible"
       ? context : null;
+  };
+  /**
+   * A repair may target a derived parent that lost a child before its first
+   * projection. Return only routing and lifecycle coordinates. The original
+   * statement is never support for the rewrite or part of its payer evidence.
+   */
+  const repairPredecessor = async (claim: DurableSleepClaim) => {
+    const { recordRef } = claim;
+    if (claim.changeReason !== "dependency_lost" || claim.stage !== "organization"
+      || claim.logicalObjectRef !== recordRef || claim.freshAssessmentId !== undefined
+      || !await semanticWork.isClaimCurrent(claim)) return null;
+    const publication = await publicationBindings.read(recordRef);
+    if (!publication) return null;
+    if (publication.authorityProjectionGeneration !== null || input.selection.selectedRepresentation !== "ordinary") {
+      const projected = await contextForRecord(recordRef);
+      return projected && predecessorCoordinates(projected);
+    }
+    const [binding] = publication.currentAccessBindingRefs;
+    if (!binding || publication.currentAccessBindingRefs.length !== 1
+      || binding !== publication.originPublicationBindingRef
+      || await authorityProjections.isImmediatelyBlocked({ recordRef }) !== null) return null;
+    const room = await bindings.evidence.resolve(binding);
+    if (room === null) return null;
+    const context = await openBoundRecord(recordRef, binding);
+    if (!context || context.opened.recordRef !== recordRef
+      || context.binding.readBindingRef !== binding || context.binding.publicationBindingRef !== binding
+      || (context.opened.lifecycle !== "current" && context.opened.lifecycle !== "stale")
+      || context.opened.semantic.posture !== "derived" || context.opened.structuralHeight < 1
+      || !context.opened.semantic.childRecordRefs.length) return null;
+    const origin = await sourceAuthority.resolve(room.namespaceId);
+    if (origin.status !== "available" || !context.binding.invocationAudience.humanRefs.length
+      || !invocationAudienceIsEligible(context.binding.invocationAudience, origin.leaf.alternatives)
+      || await authorityProjections.readCurrent(recordRef) !== null
+      || await authorityProjections.isImmediatelyBlocked({
+        recordRef, terminalAuthorityLeafHandles: [room.namespaceId, ...context.opened.semantic.terminalAuthorityLeafHandles],
+      }) !== null) return null;
+    return predecessorCoordinates(context);
   };
   const readHistoricalJournalEvidenceRecord = async (
     dependency: MemoryEvidenceRecordDependency,
@@ -935,10 +984,11 @@ export async function createProductionReflectionMemoryRuntime(
           ? {}
           : { fundingSession: admitted.fundingSession }),
         assertCurrent: assertInvocationCurrent,
-        ...(singleSummaryClaim ? {
+        ...(singleSummaryClaim || assertAdditionalCurrent ? {
           beforeProviderDispatch: async () => {
+            // The provider lane can queue after the initial access check.
             await assertInvocationCurrent();
-            await semanticWork.assertSummaryDispatchCurrent(singleSummaryClaim, dependencies);
+            if (singleSummaryClaim) await semanticWork.assertSummaryDispatchCurrent(singleSummaryClaim, dependencies);
           },
         } : {}),
       })(prompt, signal);
@@ -968,7 +1018,6 @@ export async function createProductionReflectionMemoryRuntime(
     prompt: string,
     signal?: AbortSignal,
     dependencies?: readonly DurableModelExposureDependency[],
-    assertAdditionalCurrent?: () => Promise<void>,
   ): Promise<string> => dispatchForRecords(
     claims,
     prompt,
@@ -982,7 +1031,6 @@ export async function createProductionReflectionMemoryRuntime(
     })),
     signal,
     dependencies,
-    assertAdditionalCurrent,
   );
   const invokePreparedOrganizerBatch: NonNullable<
     DurableSleepSemanticPort["invokeOrganizerBatch"]
@@ -1003,9 +1051,8 @@ export async function createProductionReflectionMemoryRuntime(
     prompt: string,
     signal?: AbortSignal,
     dependencies?: readonly DurableModelExposureDependency[],
-    assertAdditionalCurrent?: () => Promise<void>,
   ): Promise<string> => invokeForRecords(
-    [claim], prompt, signal, dependencies, assertAdditionalCurrent,
+    [claim], prompt, signal, dependencies,
   );
   const proposals: DurableOrganizerProposalApplicationPort = {
     async apply(application) {
@@ -1016,7 +1063,14 @@ export async function createProductionReflectionMemoryRuntime(
       const admitted = modelInvocationState.admissionFor(application.claim);
       try {
         await admitted?.assertCurrent();
-        const context = await contextForRecord(application.claim.recordRef);
+        const repairing = changeReason === "dependency_lost" && (
+          application.publicationPlan?.predecessorOnlyRecordRef === application.claim.recordRef
+          || (application.proposal.operation === "dissolve_parent"
+            && application.proposal.parentRecordRef === application.claim.recordRef)
+        );
+        const context = repairing
+          ? await repairPredecessor(application.claim)
+          : await contextForRecord(application.claim.recordRef).then(current => current && predecessorCoordinates(current));
         if (context === null) {
           return {
             status: "unavailable" as const,
@@ -1024,7 +1078,7 @@ export async function createProductionReflectionMemoryRuntime(
             failureDetail: "publication_evidence_unavailable" as const,
           };
         }
-        const handles = context.opened.semantic.terminalAuthorityLeafHandles;
+        const handles = context.terminalAuthorityLeafHandles;
         const legacyLeaf = resolveOrganizerPublicationLegacyLeafOutcome({
           terminalAuthorityLeafHandles: handles,
           hasExactPublicationPlan: application.publicationPlan !== undefined,
@@ -1079,7 +1133,7 @@ export async function createProductionReflectionMemoryRuntime(
                     || dependency.observedRevision.trim().length === 0
                     || typeof dependency.observedContentFingerprint !== "string"
                     || dependency.observedContentFingerprint.trim().length === 0
-                    || !context.opened.semantic.terminalAuthorityLeafHandles.includes(
+                    || !context.terminalAuthorityLeafHandles.includes(
                       dependency.terminalAuthorityLeafHandle,
                     )
                     || resolved === null
@@ -1088,7 +1142,7 @@ export async function createProductionReflectionMemoryRuntime(
                       [resolved.audience],
                     )
                     || await authorityProjections.isImmediatelyBlocked({
-                      recordRef: context.opened.recordRef,
+                      recordRef: context.recordRef,
                       terminalAuthorityLeafHandles: [
                         dependency.terminalAuthorityLeafHandle,
                       ],
@@ -1265,7 +1319,7 @@ export async function createProductionReflectionMemoryRuntime(
                       invocation: lossInput.binding.invocationAudience,
                       ...(lossInput.signal ? { signal: lossInput.signal } : {}),
                     });
-                    if (result === "verified" || result === "fallback") return result;
+                    if (result === "verified" || result === "fallback" || result === "invalid") return result;
                     return { status: "waiting", retryAt: result === "progress" ? "after_checkpoint"
                       : Date.now() + REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.scanIntervalMilliseconds };
                   },
@@ -1304,24 +1358,23 @@ export async function createProductionReflectionMemoryRuntime(
               const result = await runDependencyLossRewrite({
                 remainingSupportStatements: rewriteInput.remainingSupportStatements,
                 invoke: async (prompt, signal) => {
-                  const assertEvidenceCurrent = rewriteInput.assertEvidenceCurrent;
-                  return invokeForRecord(
-                    lossInput.claim,
-                    prompt,
-                    signal,
-                    rewriteInput.modelExposureDependencies,
-                    async () => {
-                      await lossInput.assertCurrent?.();
-                      const current = await contextForRecord(
-                        lossInput.claim.recordRef,
-                      );
-                      if (
-                        current === null
-                        || !await assertEvidenceCurrent(
-                          current.binding.invocationAudience,
-                        )
-                      ) throw new DurableSleepOrganizationUnavailableError();
-                    },
+                  const currentPredecessor = async () => {
+                    await lossInput.assertCurrent?.();
+                    const current = await repairPredecessor(lossInput.claim);
+                    if (current === null || current.recordRef !== lossInput.claim.recordRef
+                      || current.processingGeneration !== lossInput.record.processingGeneration
+                      || current.binding.roomAnchorRef !== lossInput.binding.roomAnchorRef
+                      || current.binding.readBindingRef !== lossInput.binding.readBindingRef
+                      || current.binding.publicationBindingRef !== lossInput.binding.publicationBindingRef
+                      || !await rewriteInput.assertEvidenceCurrent(current.binding.invocationAudience)) {
+                      throw new DurableSleepOrganizationUnavailableError();
+                    }
+                    return { roomId: current.binding.roomAnchorRef };
+                  };
+                  return dispatchForRecords(
+                    [lossInput.claim], prompt, async () => [await currentPredecessor()],
+                    signal, rewriteInput.modelExposureDependencies,
+                    async () => { await currentPredecessor(); },
                   );
                 },
                 ...(rewriteInput.signal === undefined

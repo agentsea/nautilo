@@ -88,7 +88,7 @@ export interface DeclaredInheritedMemorySourceReadPort {
 export interface ExactReplacementAuthorityReadinessPort {
   /** A verified result authenticates every Record exposure of this exact
    * native origin. It grants no text for a replacement or a provider call. */
-  verifyJournal?(): Promise<"verified" | "fallback" | Extract<DurableSleepReadinessResult, { status: "waiting" }>>;
+  verifyJournal?(): Promise<"verified" | "fallback" | "invalid" | Extract<DurableSleepReadinessResult, { status: "waiting" }>>;
   /** Prove an exact retired exposure only by traversing the current Journal owner. */
   ensureHistoricalJournalInput?(input: Readonly<{
     ownerProcessingGeneration: number;
@@ -874,6 +874,7 @@ implements GroundedDependencyLossPort {
         await input.assertCurrent?.();
         const proof = await verifier.verifyJournal();
         if (typeof proof !== "string") return proof;
+        if (proof === "invalid") return { status: "journal_repair_required" };
         verifiedJournal = proof === "verified";
       }
     }

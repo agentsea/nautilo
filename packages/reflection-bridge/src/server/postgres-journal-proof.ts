@@ -123,13 +123,15 @@ export class PostgresJournalProof {
       || root.producer !== record.semantic.producer.policyVersion
       || !Buffer.from(root.body).equals(encodeDurableRecordEnvelope(record))) return "fallback";
     const graph = this.graph;
-    const invalidate = () => {
+    // A stale graph must be rebuilt before deciding whether the current
+    // ancestry is valid. Capacity alone can use the general proof path.
+    const invalidate = (result: "fallback" | "progress" | "invalid") => {
       if (this.graph === graph) this.graph = new JournalProofGraph(pageBytes);
-      return "fallback" as const;
+      return result;
     };
     const owner = boundNode(record, root, room, leaf);
     if (!owner || !owner.inputs.length) return "fallback";
-    if (!graph.add(owner)) return invalidate();
+    if (!graph.add(owner)) return invalidate(graph.get(owner.ref) ? "progress" : "fallback");
     let plan = graph.plan(owner.ref, pageSize);
     // Limit large body reads independently of the number of index edges.
     // Unsupported or oversized shapes retain the sealed paged fallback.
@@ -153,13 +155,13 @@ export class PostgresJournalProof {
           if (row.producer !== child.semantic.producer.policyVersion) return "fallback";
           const node = boundNode(child, row, room, leaf);
           if (!node) return "fallback";
-          if (!graph.add(node)) return invalidate();
+          if (!graph.add(node)) return invalidate(graph.get(node.ref) ? "progress" : "fallback");
         }
         count += rows.length;
       }
       plan = graph.plan(owner.ref, pageSize);
     }
-    if (plan.status !== "complete") return "fallback";
+    if (plan.status !== "complete") return invalidate("invalid");
     this.metrics.edges += plan.checks;
     const sources = new Map<string, ColdSource>();
     const audiences = new Set<string>();
@@ -173,13 +175,13 @@ export class PostgresJournalProof {
       this.metrics.legacyGuards += rows.length;
       for (const row of rows) {
         const node = graph.get(row.id);
-        if (!node || node.immutableStamp !== row.stamp) return invalidate();
+        if (!node || node.immutableStamp !== row.stamp) return invalidate("progress");
         if (row.access) audiences.add(row.access);
         else if (needed.has(row.id)) pending.push(row.id);
         for (const source of node.sources) {
           const previous = sources.get(source.logicalSourceRef);
           if (previous && (previous.observedRevision !== source.observedRevision
-            || previous.observedContentFingerprint !== source.observedContentFingerprint)) return "fallback";
+            || previous.observedContentFingerprint !== source.observedContentFingerprint)) return "invalid";
           sources.set(source.logicalSourceRef, source);
         }
       }
@@ -196,7 +198,9 @@ export class PostgresJournalProof {
       const stamps = await readColdProofSources(tx, batch, fingerprints,
         { lockSourceRows: true, reportDisabledOwner: true, originRoomId: room });
       this.metrics.sourceChecks += batch.length;
-      if (stamps.some(stamp => stamp === null)) return "fallback";
+      // A direct Record can still have a current projection after a message
+      // higher in its ancestry changed. A shallow reopen cannot undo this result.
+      if (stamps.some(stamp => stamp === null)) return "invalid";
     }
     // Only the exact owner and the observations in its authenticated envelope
     // may be installed. Supporting evidence does not confer a separate claim.

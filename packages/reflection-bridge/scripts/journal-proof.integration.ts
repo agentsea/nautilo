@@ -2,8 +2,8 @@ import { strict as assert } from "node:assert";
 import { randomBytes, randomUUID } from "node:crypto";
 import type { DurableRecordEnvelope, DurableSleepClaim } from "@nautilo/reflection/durable";
 import {
-  createHmacAuthorityProjectionCheckpointPort, PostgresAuthorityProjectionStore, PostgresColdAuthorityProof,
-  stenographerMessageObservationFingerprint, type RecordProductPostgresHandle, type RecordRepositoryPort,
+  createHmacAuthorityProjectionCheckpointPort, ExactGroundedDependencyLossResolver, PostgresAuthorityProjectionStore, PostgresColdAuthorityProof,
+  ProjectedAuthorityEligibility, stenographerMessageObservationFingerprint, type RecordProductPostgresHandle, type RecordRepositoryPort,
 } from "../src/server";
 import { buildStenographerRecordPublication } from "../src/server/stenographer-record-publication";
 
@@ -98,12 +98,55 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
   assert.equal(running.journalDiagnostics().edges, 6, "warm proof reopened grandchildren");
   assert.equal(await proofs().verifyJournal(next, request(e)), "verified", "restart required process memory");
   await handle.query("UPDATE session_messages SET content='edited',edit_revision=edit_revision+1 WHERE id=$1", [messages[0]!.id]);
+  // The projected owner and all direct Records still have current access.
+  // Neither a warm graph nor a fresh worker may settle it from that alone.
+  const eligibility = new ProjectedAuthorityEligibility({
+    projections: authority,
+    accessAudiences: {
+      readExactSet(ids) {
+        assert.deepEqual(ids, [accessLeaf]);
+        return Promise.resolve({ status: "available", audiences: [humans] });
+      },
+      resolveOrCreateExact() { return assert.fail("unexpected new audience"); },
+    },
+  });
+  const assertInvalidAncestry = async () => {
+    for (const record of [e, d, c]) {
+      assert.equal((await eligibility.check({ recordRef: record.recordRef, invocationAudience: invocation })).status, "eligible");
+    }
+    for (const worker of [running, proofs()]) {
+      const resolver = new ExactGroundedDependencyLossResolver({
+        repository,
+        eligibility,
+        source: { readExact() { return Promise.resolve({ status: "verified", kind: "message" }); } },
+        replacementAuthority: {
+          async verifyJournal() {
+            const result = await worker.verifyJournal(next, request(e));
+            assert.equal(result, "invalid");
+            return result;
+          },
+          ensureCurrentAuthority() { return assert.fail("unexpected replacement"); },
+        },
+        invalidation: { admit() { return assert.fail("owner message is unchanged"); } },
+        statements: { rewrite() { return assert.fail("unexpected model dispatch"); } },
+      });
+      const binding = `journal:namespace:${accessLeaf}:ordinary:v1`;
+      assert.deepEqual(await resolver.resolve({
+        claim: next, record: e, maxVisitedRecords: 256, binding: {
+          roomAnchorRef: origin, invocationAudience: invocation, readBindingRef: binding, searchBindingRef: binding,
+          publicationBindingRef: `journal:namespace:${leaf}:ordinary:v1`,
+        },
+      }), { status: "journal_repair_required" });
+    }
+  };
+  await assertInvalidAncestry();
   const f = await publish([e]);
   const last = await claim(f);
-  assert.equal(await running.verifyJournal(last, request(f)), "fallback", "changed grandparent message retained authority");
+  assert.equal(await running.verifyJournal(last, request(f)), "invalid", "changed grandparent message retained authority");
   assert.equal(await authority.readCurrent(f.recordRef), null);
   await handle.query("DELETE FROM session_messages WHERE id=$1", [messages[0]!.id]);
-  assert.equal(await running.verifyJournal(last, request(f)), "fallback");
+  await assertInvalidAncestry();
+  assert.equal(await running.verifyJournal(last, request(f)), "invalid");
   assert.equal(await authority.readCurrent(f.recordRef), null);
   await handle.query("UPDATE rooms SET human_actor_ids='{}' WHERE id=$1", [origin]);
   assert.equal(await authority.canDisclose(new Map([[d.recordRef, 2]])), false);

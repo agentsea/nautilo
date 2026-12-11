@@ -2068,6 +2068,7 @@ test("native joint verification is limited to unchanged messages and the fenced 
   } };
   const calls: string[] = [];
   let changed = false;
+  let proof: "verified" | "invalid" | "fallback" = "verified";
   const resolver = new ExactGroundedDependencyLossResolver({
     repository: { async read() { calls.push("cold"); return { status: "unavailable" }; } } as never,
     eligibility: {} as never,
@@ -2077,7 +2078,7 @@ test("native joint verification is limited to unchanged messages and the fenced 
       return { status: "verified", kind: "message" };
     } },
     replacementAuthority: {
-      async verifyJournal() { calls.push("joint"); return "verified"; },
+      async verifyJournal() { calls.push("joint"); return proof; },
       async ensureCurrentAuthority() { throw new Error("unexpected individual repair"); },
     },
     invalidation: { async admit() { calls.push("invalidated"); } },
@@ -2086,6 +2087,15 @@ test("native joint verification is limited to unchanged messages and the fenced 
   const request = { ...input, record: native, assertCurrent: async () => { calls.push("fence"); } };
   expect(await resolver.resolve(request)).toEqual({ status: "stable" });
   expect(calls).toEqual(["message:1", "message:2", "fence", "joint"]);
+  calls.length = 0;
+  proof = "invalid";
+  expect(await resolver.resolve(request)).toEqual({ status: "journal_repair_required" });
+  expect(calls).toEqual(["message:1", "message:2", "fence", "joint"]);
+  calls.length = 0;
+  proof = "fallback";
+  expect(await resolver.resolve(request)).toEqual({ status: "unavailable" });
+  expect(calls).toContain("cold");
+  proof = "verified";
   calls.length = 0;
   changed = true;
   expect((await resolver.resolve(request)).status).not.toBe("stable");

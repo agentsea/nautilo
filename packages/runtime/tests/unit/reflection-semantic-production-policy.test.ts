@@ -350,7 +350,7 @@ describe("production Reflection semantic policy", () => {
       source.indexOf("const dataOperations", source.indexOf("dependencyLoss: {")),
     );
     expect(dependencyLoss).toContain("rewriteInput.modelExposureDependencies");
-    expect(dependencyLoss).toContain("contextForRecord(");
+    expect(dependencyLoss).toContain("repairPredecessor(lossInput.claim)");
     expect(dependencyLoss).toContain("lossInput.claim.recordRef");
     expect(dependencyLoss).toContain("current.binding.invocationAudience");
     expect(dependencyLoss).toContain("assertEvidenceCurrent");

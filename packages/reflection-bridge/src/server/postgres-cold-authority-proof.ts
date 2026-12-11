@@ -50,7 +50,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
 
   /** A native no-change repair may verify its exact exposure set as a unit.
    * This path can neither dispatch a model nor modify another work lease. */
-  async verifyJournal(claim: DurableSleepClaim, input: JournalProofRequest): Promise<"verified" | "progress" | "waiting" | "fallback"> {
+  async verifyJournal(claim: DurableSleepClaim, input: JournalProofRequest): Promise<"verified" | "progress" | "waiting" | "fallback" | "invalid"> {
     const { handle, selection, commitments, sourceFingerprints } = this.options;
     if (selection.selectedRepresentation !== "ordinary" || claim.changeReason !== "dependency_lost"
       || claim.stage !== "organization" || claim.recordRef !== input.record.recordRef
