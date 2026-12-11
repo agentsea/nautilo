@@ -2053,6 +2053,55 @@ describe("exact grounded dependency loss", () => {
   });
 });
 
+test("a group rollup proof still requires each direct Journal Record to be eligible", async () => {
+  const message = { ...dependency, sourceKind: "message", logicalSourceRef: "message:1" };
+  const rollup = {
+    kind: "source" as const, sourceKind: "journal_rollup", logicalSourceRef: "journal-rollup:prior",
+    terminalAuthorityLeafHandle: "namespace:one", observedRevision: "through:1:version:v1",
+    observedContentFingerprint: "sha256:rollup",
+  };
+  const direct = ["prior", "other"].map(recordRef => ({
+    kind: "record" as const, recordRef, observedProcessingGeneration: 1,
+    terminalAuthorityLeafHandles: ["namespace:one"],
+  }));
+  const record = { ...input.record, structuralHeight: 0, semantic: {
+    ...input.record.semantic, childRecordRefs: [], sourceDependencies: [message],
+    producer: { producerRef: "stenographer", policyVersion: "v1" },
+    sourceOwnedKind: "journal_event:decision", observedLogicalObjectRef: input.record.recordRef,
+    modelExposureDependencies: [rollup, ...direct],
+  } };
+  let proof: "rollups_verified" | "fallback" = "rollups_verified";
+  const checked: string[] = [];
+  let denied = false;
+  const resolver = new ExactGroundedDependencyLossResolver({
+    repository: { async read({ recordRef }: { recordRef: string }) {
+      return { status: "available", record: { ...input.record, recordRef } };
+    } } as never,
+    eligibility: { async check({ recordRef }: { recordRef: string }) {
+      checked.push(recordRef);
+      return { status: denied && recordRef === "other" ? "unavailable" : "eligible" };
+    } } as never,
+    source: { async readExact({ dependency }) {
+      return dependency.sourceKind === "message"
+        ? { status: "verified", kind: "message" } : { status: "unavailable", reason: "outside_binding" };
+    } },
+    replacementAuthority: {
+      async verifyJournal() { return proof; },
+      async ensureCurrentAuthority() { return { status: "unavailable" }; },
+    },
+    invalidation: { async admit() { throw new Error("unexpected source invalidation"); } },
+    statements: { async rewrite() { throw new Error("unexpected Journal rewrite"); } },
+  });
+  expect(await resolver.resolve({ ...input, record })).toEqual({ status: "stable" });
+  expect(checked).toEqual(["prior", "other"]);
+  checked.length = 0;
+  denied = true;
+  expect(await resolver.resolve({ ...input, record })).toEqual({ status: "journal_repair_required" });
+  expect(checked).toEqual(["prior", "other"]);
+  proof = "fallback";
+  expect(await resolver.resolve({ ...input, record })).toEqual({ status: "unavailable" });
+});
+
 test("native joint verification is limited to unchanged messages and the fenced owner", async () => {
   const message = { ...dependency, sourceKind: "message", logicalSourceRef: "message:1" };
   const { authorityBearing, ...uncited } = { ...message, logicalSourceRef: "message:2" };

@@ -86,9 +86,9 @@ export interface DeclaredInheritedMemorySourceReadPort {
  * that projection; an unavailable result never grants read authority.
  */
 export interface ExactReplacementAuthorityReadinessPort {
-  /** A verified result authenticates every Record exposure of this exact
-   * native origin. It grants no text for a replacement or a provider call. */
-  verifyJournal?(): Promise<"verified" | "fallback" | "invalid" | Extract<DurableSleepReadinessResult, { status: "waiting" }>>;
+  /** Only "verified" covers direct Records. "rollups_verified" covers
+   * rollup sources alone. Neither grants text for a rewrite or provider call. */
+  verifyJournal?(): Promise<"verified" | "rollups_verified" | "fallback" | "invalid" | Extract<DurableSleepReadinessResult, { status: "waiting" }>>;
   /** Prove an exact retired exposure only by traversing the current Journal owner. */
   ensureHistoricalJournalInput?(input: Readonly<{
     ownerProcessingGeneration: number;
@@ -858,7 +858,7 @@ implements GroundedDependencyLossPort {
     // First verify the origin's own messages, including uncited ones. Only
     // a no-change decision can omit opening every individual Record body.
     const verifier = this.ports.replacementAuthority;
-    let verifiedJournal = false;
+    let journalProof: "verified" | "rollups_verified" | "fallback" = "fallback";
     const checkedSources = new Set<string>();
     if (currentNativeEvent && !lost && verifier?.verifyJournal && input.claim.recordRef === input.record.recordRef
       && input.record.semantic.modelExposureDependencies?.some(dep => dep.kind === "record" || dep.sourceKind === "journal_rollup")) {
@@ -875,7 +875,7 @@ implements GroundedDependencyLossPort {
         const proof = await verifier.verifyJournal();
         if (typeof proof !== "string") return proof;
         if (proof === "invalid") return { status: "journal_repair_required" };
-        verifiedJournal = proof === "verified";
+        journalProof = proof;
       }
     }
 
@@ -885,7 +885,7 @@ implements GroundedDependencyLossPort {
         : `source\0${exposure.sourceKind}\0${exposure.logicalSourceRef}`;
       if (exposureIdentities.has(identity)) continue;
       if (exposure.kind === "record") {
-        if (verifiedJournal) continue;
+        if (journalProof === "verified") continue;
         const current = await retainExactRecordExposure(exposure);
         if (typeof current !== "string") return current;
         if (current === "unavailable") return { status: "unavailable" };
@@ -895,7 +895,8 @@ implements GroundedDependencyLossPort {
       }
       // A rollup is neither a message nor text available for a rewrite.
       // Only a successful native proof verified its full input graph.
-      if (verifiedJournal && exposure.sourceKind === "journal_rollup") continue;
+      if (exposure.sourceKind === "journal_rollup"
+        && (journalProof === "verified" || journalProof === "rollups_verified")) continue;
       if (checkedSources.has(exposure.logicalSourceRef)) continue;
       const current = await retainSource({ ...exposure, authorityBearing: true }, false);
       if (current === "unavailable") return { status: "unavailable" };

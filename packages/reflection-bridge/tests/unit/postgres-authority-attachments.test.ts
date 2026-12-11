@@ -1,3 +1,4 @@
+import { stenographerJournalRollupObservationFingerprint } from "../../src/server/postgres-ordinary-stenographer-publisher";
 import { rejects } from "node:assert/strict";
 import { describe, expect, test } from "bun:test";
 import { encodeRecordPayloadV1, type RecordPayloadV1 } from "../../src/record-payload-v1";
@@ -19,6 +20,7 @@ const payload: RecordPayloadV1 = {
 
 function fixture(options: {
   unmarked?: boolean; attached?: boolean; dependency?: "waiting" | "current" | "unavailable";
+  rollups?: readonly RecordProductPostgresRow[];
   disabledOwner?: boolean; native?: boolean; messageAllowed?: boolean; ordinary?: RecordPayloadV1;
 } = {}) {
   const bytes = encodeRecordPayloadV1(options.ordinary ?? payload);
@@ -33,7 +35,13 @@ function fixture(options: {
         rows = [{terminal_leaf_handle: leaf, requires_attachment_check: !options.unmarked,
           disabled_owner: !!options.disabledOwner, native_journal: !!options.native}];
       } else if (sql.includes("plaintext_payload_bytes")) rows = [{plaintext_payload_bytes: bytes}];
-      else if (sql.includes("JOIN session_messages")) {
+      else if (sql.includes("FROM room_event_rollups")) {
+        expect(sql).toContain("e.crypto_object_id IS NULL");
+        expect(sql).toContain("r.namespace_id=$3::uuid");
+        expect(sql).toContain("FOR SHARE OF e");
+        const ids = parameters?.[0] as string[];
+        rows = (options.rollups ?? []).filter(row => ids.includes(row["id"] as string));
+      } else if (sql.includes("JOIN session_messages")) {
         expect(parameters).toEqual([["message:42"], [leaf]]);
         expect(sql).toContain("u.id = s.owner_id AND u.disabled_at IS NULL");
         expect(sql).toContain("r.namespace_id::text = q.leaf");
@@ -131,4 +139,39 @@ describe("authority repair after Memory attachment changes", () => {
     await assertAuthorityAttachments(tx, "record", 1, inherited(2));
     await rejects(assertAuthorityAttachments(tx, "record", 1, inherited(1)), AttachmentAuthorityUnavailable);
   });
+});
+
+test("reconciliation checks the exact nested rollup inputs before regranting a former owner's sources", async () => {
+  const room = "00000000-0000-4000-8000-000000000004";
+  const rollups: RecordProductPostgresRow[] = [];
+  const compact = (id: string, deps: Parameters<typeof stenographerJournalRollupObservationFingerprint>[0]["modelExposureDependencies"]) => {
+    rollups.push({id, inputs: JSON.stringify(deps), through: 3, version: "1", content: "history"});
+    return {kind: "source" as const, sourceKind: "journal_rollup", logicalSourceRef: "journal-rollup:" + id,
+      terminalAuthorityLeafHandle: leaf, observedRevision: "through:3:version:1",
+      observedContentFingerprint: stenographerJournalRollupObservationFingerprint({
+        rollupId: id, throughEventSequence: 3, content: "history", compactorVersion: "1", modelExposureDependencies: deps!,
+      })};
+  };
+  const first = compact("00000000-0000-4000-8000-000000000006", [
+    {kind: "record", recordRef: "child", observedProcessingGeneration: 2, terminalAuthorityLeafHandles: [leaf]},
+    {kind: "source", sourceKind: "message", logicalSourceRef: "message:42", terminalAuthorityLeafHandle: leaf,
+      observedRevision: "0", observedContentFingerprint: "old"},
+  ]);
+  const latest = compact("00000000-0000-4000-8000-000000000007", [first]);
+  const {logicalSourceRef, ...observation} = latest;
+  const ordinary: RecordPayloadV1 = {...payload, anchors: [{kind: "room", role: "origin", anchorRef: room}],
+    modelExposureDependencies: [{...observation, logicalObjectRef: logicalSourceRef}]};
+  const options = {native: true, disabledOwner: true, ordinary, rollups, messageAllowed: true, dependency: "current" as const};
+  const run = (overrides: Partial<typeof options> | {dependency: "unavailable" | "waiting"}) =>
+    assertAuthorityAttachments(fixture({...options, ...overrides}).tx, "record", 2, "ordinary");
+  await rejects(run({messageAllowed: false}), AttachmentAuthorityUnavailable);
+  await rejects(run({dependency: "unavailable"}), AttachmentAuthorityUnavailable);
+  await rejects(run({dependency: "waiting"}), (error: unknown) =>
+    error instanceof AttachmentAuthorityUnavailable && error.waitingForDependency);
+  await rejects(run({rollups: [rollups[1]!]}), AttachmentAuthorityUnavailable);
+  await rejects(run({rollups: [{...rollups[0], content: "changed"}, rollups[1]!]}), AttachmentAuthorityUnavailable);
+  await run({});
+  const protectedCheck = fixture(options);
+  await rejects(assertAuthorityAttachments(protectedCheck.tx, "record", 2, ordinary), AttachmentAuthorityUnavailable);
+  expect(protectedCheck.queries.some(q => q.includes("room_event_rollups"))).toBe(false);
 });

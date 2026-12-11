@@ -1,6 +1,5 @@
 import type { DurableModelExposureDependency, DurableRecordEnvelope } from "@nautilo/reflection/durable";
 import type { ColdSource } from "./cold-authority-proof";
-import { orderRequiredInputs } from "./required-input-order";
 
 export interface JournalProofNode {
   readonly ref: string;
@@ -73,7 +72,8 @@ export function journalEvidenceInputs(exposures: readonly DurableModelExposureDe
 }
 
 interface Entry {
-  node: JournalProofNode;
+  node: Omit<JournalProofNode, "inputs">;
+  inputIds: Uint32Array;
   ordinal: number;
   // A bit identifies a required immutable input, never an access decision.
   coverage?: bigint;
@@ -88,20 +88,72 @@ interface Entry {
  */
 export class JournalProofGraph {
   private readonly entries = new Map<string, Entry>();
+  private readonly ids = new Map<string, number>();
+  private readonly refs: string[] = [];
   private used = 0;
   constructor(private readonly byteBudget: number) {}
 
   get(ref: string) { return this.entries.get(ref)?.node; }
 
+  inputs(ref: string) {
+    return Array.from(this.entries.get(ref)!.inputIds, id => this.refs[id]!);
+  }
+
   add(node: JournalProofNode): boolean {
     const existing = this.entries.get(node.ref);
     if (existing) return existing.node.immutableStamp === node.immutableStamp;
-    const bytes = Buffer.byteLength(JSON.stringify([node.ref, node.immutableStamp, node.sources, node.inputs]))
-      + node.generations.byteLength + Math.ceil((this.entries.size + 1) / 8);
-    if (this.used + bytes > this.byteBudget) return false;
+    // An edge needs one interned ID and its exact observed generation. Charge
+    // missing IDs too, before extending the dictionary. A parent loaded before
+    // its children can need the highest bit, even if its own ordinal is zero.
+    const { inputs, ...coordinates } = node;
+    const added = new Set([node.ref, ...inputs].filter(ref => !this.ids.has(ref)));
+    const size = this.entries.size + 1;
+    const bytes = Buffer.byteLength(JSON.stringify([node.immutableStamp, node.sources, ...added]))
+      + node.generations.byteLength + inputs.length * Uint32Array.BYTES_PER_ELEMENT;
+    if (this.used + bytes + size * Math.ceil(size / 8) > this.byteBudget) return false;
     this.used += bytes;
-    this.entries.set(node.ref, { node, ordinal: this.entries.size });
+    for (const ref of added) {
+      this.ids.set(ref, this.refs.length);
+      this.refs.push(ref);
+    }
+    const inputIds = Uint32Array.from(inputs, ref => this.ids.get(ref)!);
+    this.entries.set(node.ref, { node: coordinates, inputIds, ordinal: this.entries.size });
     return true;
+  }
+
+  /** Evict unrelated history only under pressure. Copy instead of renumbering
+   * another in-flight proof's coordinates. Never drop a required observation
+   * or accept a partial proof when the active history itself exceeds budget. */
+  include(root: string, node: JournalProofNode): Readonly<{
+    status: "added" | "stale" | "capacity";
+    graph: JournalProofGraph;
+  }> {
+    if (this.add(node)) return { status: "added", graph: this } as const;
+    if (this.entries.has(node.ref)) return { status: "stale", graph: this } as const;
+    const retained = this.reachable([root, ...node.inputs]);
+    if (retained.size === this.entries.size) return { status: "capacity", graph: this } as const;
+    const graph = new JournalProofGraph(this.byteBudget);
+    for (const entry of retained) {
+      if (!graph.add({ ...entry.node, inputs: this.inputs(entry.node.ref) })) {
+        return { status: "capacity", graph: this } as const;
+      }
+    }
+    return { status: graph.add(node) ? "added" : "capacity", graph } as const;
+  }
+
+  private reachable(roots: readonly string[]) {
+    const retained = new Set<Entry>();
+    for (const root of roots) {
+      const first = this.entries.get(root);
+      if (first) retained.add(first);
+    }
+    for (const entry of retained) {
+      for (const id of entry.inputIds) {
+        const child = this.entries.get(this.refs[id]!);
+        if (child) retained.add(child);
+      }
+    }
+    return retained;
   }
 
   /** Missing IDs are read from decoded payloads, never inferred from absence
@@ -109,40 +161,55 @@ export class JournalProofGraph {
   plan(root: string, limit: number) {
     const needed = new Set([root]);
     const missing: string[] = [];
-    const graph = new Map<string, string[]>();
     for (const ref of needed) {
       const entry = this.entries.get(ref);
       if (!entry) {
         missing.push(ref);
         if (missing.length === limit) break;
       } else if (entry.coverage === undefined) {
-        const inputs = entry.node.inputs.filter(child => this.entries.get(child)?.coverage === undefined);
-        graph.set(ref, inputs);
-        for (const child of inputs) needed.add(child);
+        for (const id of entry.inputIds) {
+          const child = this.refs[id]!;
+          if (this.entries.get(child)?.coverage === undefined) needed.add(child);
+        }
       }
     }
     if (missing.length) return { status: "missing", missing } as const;
-    const ordered = orderRequiredInputs(graph);
-    if (ordered.cycles.size || ordered.missing.size) return { status: "invalid" } as const;
+
+    // Iterative postorder keeps only one frame per ancestor. Rebuilding a
+    // reverse adjacency map here would unpack every compact edge into a Set.
     let checks = 0;
-    for (const wave of ordered.waves) {
-      for (const ref of wave) {
-        const entry = this.entries.get(ref)!;
-        let coverage = 1n << BigInt(entry.ordinal);
-        for (const [index, child] of entry.node.inputs.entries()) {
-          const dependency = this.entries.get(child)!;
-          checks++;
-          if (dependency.coverage === undefined || dependency.node.generation !==
-            entry.node.generations[index]! + (dependency.node.lifecycle === "current" ? 0 : 1)) {
-            return { status: "invalid" } as const;
-          }
-          coverage |= dependency.coverage;
-        }
-        entry.coverage = coverage;
+    const first = this.entries.get(root)!;
+    const stack: { entry: Entry; next: number; coverage: bigint }[] = [];
+    const active = new Set<Entry>();
+    const enter = (entry: Entry) => {
+      active.add(entry);
+      stack.push({ entry, next: 0, coverage: 1n << BigInt(entry.ordinal) });
+    };
+    if (first.coverage === undefined) enter(first);
+    while (stack.length) {
+      const frame = stack.at(-1)!;
+      const { entry, next } = frame;
+      if (next === entry.inputIds.length) {
+        entry.coverage = frame.coverage;
+        active.delete(entry);
+        stack.pop();
+        continue;
       }
+      const dependency = this.entries.get(this.refs[entry.inputIds[next]!]!)!;
+      if (active.has(dependency)) return { status: "invalid" } as const;
+      if (dependency.coverage === undefined) {
+        enter(dependency);
+        continue;
+      }
+      checks++;
+      if (dependency.node.generation !== entry.node.generations[next]! + (dependency.node.lifecycle === "current" ? 0 : 1)) {
+        return { status: "invalid" } as const;
+      }
+      frame.coverage |= dependency.coverage;
+      frame.next++;
     }
-    const mask = this.entries.get(root)!.coverage!;
-    const required: JournalProofNode[] = [];
+    const mask = first.coverage!;
+    const required: Entry["node"][] = [];
     for (const { node, ordinal } of this.entries.values()) {
       if ((mask & (1n << BigInt(ordinal))) !== 0n) required.push(node);
     }

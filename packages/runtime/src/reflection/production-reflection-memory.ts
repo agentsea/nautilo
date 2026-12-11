@@ -1319,7 +1319,7 @@ export async function createProductionReflectionMemoryRuntime(
                       invocation: lossInput.binding.invocationAudience,
                       ...(lossInput.signal ? { signal: lossInput.signal } : {}),
                     });
-                    if (result === "verified" || result === "fallback" || result === "invalid") return result;
+                    if (result === "verified" || result === "rollups_verified" || result === "fallback" || result === "invalid") return result;
                     return { status: "waiting", retryAt: result === "progress" ? "after_checkpoint"
                       : Date.now() + REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.scanIntervalMilliseconds };
                   },

@@ -62,3 +62,56 @@ test("overlapping dense journals verify each edge once across independently requ
     expect(checks).toBe(edges);
   }
 });
+
+test("an unrelated full cache can admit a valid proof without forgetting a required ancestor", () => {
+  const graph = new JournalProofGraph(256);
+  const owner = node("owner", ["first", "second"]);
+  expect(graph.add(owner)).toBe(true);
+  expect(graph.add(node("first", []))).toBe(true);
+  expect(graph.add(node("elsewhere", [], { immutableStamp: "X".repeat(155) }))).toBe(true);
+  const fresh = graph.include(owner.ref, node("second", ["first"]));
+  expect(fresh.status).toBe("added");
+  expect(fresh.graph).not.toBe(graph);
+  expect(fresh.graph.get("elsewhere")).toBeUndefined();
+  expect(graph.get("elsewhere")).toBeDefined();
+  expect(fresh.graph.inputs("owner")).toEqual(["first", "second"]);
+  expect(fresh.graph.plan(owner.ref, 1)).toMatchObject({ status: "complete", checks: 3 });
+  expect(fresh.graph.include(owner.ref, node("first", [], { immutableStamp: "different" })).status).toBe("stale");
+});
+
+test("an oversized active proof waits on the same missing input and cannot lend partial coverage", () => {
+  let graph = new JournalProofGraph(128);
+  const owner = node("owner", ["a"]);
+  expect(graph.add(owner)).toBe(true);
+  expect(graph.add(node("a", ["b"]))).toBe(true);
+  const oversized = node("b", [], { immutableStamp: "x".repeat(90) });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const result = graph.include(owner.ref, oversized);
+    expect(result.status).toBe("capacity");
+    expect(result.graph).toBe(graph);
+    expect(graph.plan(owner.ref, 1)).toEqual({ status: "missing", missing: ["b"] });
+  }
+  // Another job can still reclaim this cache even if the oversized one cannot fit.
+  const other = node("other", ["child"], { immutableStamp: "x".repeat(50) });
+  const admitted = graph.include(other.ref, other);
+  expect(admitted.status).toBe("added");
+  graph = admitted.graph;
+  expect(graph.add(node("child", []))).toBe(true);
+  expect(graph.plan(other.ref, 1)).toMatchObject({ status: "complete", checks: 1 });
+});
+
+test("dense UUID edges fit as compact indexes while retaining each exact generation", () => {
+  const graph = new JournalProofGraph(1024 * 1024);
+  const refs = Array.from({ length: 500 }, (_, index) => "00000000-0000-4000-8000-" + String(index).padStart(12, "0"));
+  let checks = 0;
+  for (let index = refs.length - 1; index >= 0; index--) {
+    const inputs = refs.slice(Math.max(0, index - 200), index);
+    checks += inputs.length;
+    expect(graph.add(node(refs[index]!, inputs))).toBe(true);
+  }
+  const root = refs.at(-1)!;
+  expect(graph.plan(root, 256)).toMatchObject({ status: "complete", checks });
+  expect(graph.inputs(root)).toEqual(refs.slice(-201, -1));
+  expect(graph.add(node("changed", [root], { generations: Uint32Array.of(2) }))).toBe(true);
+  expect(graph.plan("changed", 1).status).toBe("invalid");
+});

@@ -1,8 +1,10 @@
 import {
-  and, eq, sql, reflectionAuthorityCutoffs as cutoffs, reflectionRecordAuthorityClosure as closureRows,
+  and, eq, sql, REFLECTION_RECORD_COLLECTION_LIMITS, reflectionAuthorityCutoffs as cutoffs, reflectionRecordAuthorityClosure as closureRows,
   reflectionRecordPayloadRepresentationHeads as heads, reflectionRecordPayloadRepresentations as representations,
 } from "@nautilo/db";
-import { decodeRecordPayloadV1, type RecordPayloadV1 } from "../record-payload-v1";
+import { rollupNodes } from "./postgres-journal-rollups";
+import { rollupPrefix } from "./journal-proof-graph";
+import { decodeRecordPayloadV1, type RecordPayloadV1, type RecordPayloadModelExposureDependencyV1 } from "../record-payload-v1";
 import { executeTypedRecordProductQuery, recordProductTypedDb as db, type RecordProductPostgresExecutor } from "./product-postgres";
 
 export class AttachmentAuthorityUnavailable extends Error {
@@ -11,11 +13,68 @@ export class AttachmentAuthorityUnavailable extends Error {
   }
 }
 
-type AttachmentEvidence = Pick<RecordPayloadV1, "childRecordIds" | "modelExposureDependencies"
+type AttachmentEvidence = Pick<RecordPayloadV1, "anchors" | "childRecordIds" | "modelExposureDependencies"
   | "sourceDependencies" | "terminalAuthorityLeafHandles">;
 
 const same = (first: readonly string[], second: readonly string[]) =>
   JSON.stringify([...first].sort()) === JSON.stringify([...second].sort());
+
+type Source = Extract<RecordPayloadModelExposureDependencyV1, { kind: "source" }>;
+type Observation = Omit<Source, "kind">;
+
+// A rollup reference binds its own ordered inputs, not their current owners.
+// Expand only ordinary, authenticated history. A protected rollup needs its
+// own scoped opener. Neither a leaf match nor ordinary bytes may replace it.
+async function expandJournalSources(tx: RecordProductPostgresExecutor, payload: AttachmentEvidence,
+  ordinary: boolean, sources: Observation[], inherited: Map<string, Extract<RecordPayloadModelExposureDependencyV1, {kind: "record"}>>) {
+  const fail = (): never => { throw new AttachmentAuthorityUnavailable(false); };
+  if (sources.some(source => source.sourceKind === "journal_event")) fail();
+  const pending = new Map<string, Observation>();
+  const queue = (source: Observation) => {
+    const previous = pending.get(source.logicalObjectRef);
+    if (previous && (previous.observedContentFingerprint !== source.observedContentFingerprint
+      || previous.observedRevision !== source.observedRevision
+      || previous.terminalAuthorityLeafHandle !== source.terminalAuthorityLeafHandle)) fail();
+    pending.set(source.logicalObjectRef, source);
+  };
+  for (const source of sources) if (source.sourceKind === "journal_rollup") queue(source);
+  if (!pending.size) return;
+  const origins = payload.anchors.filter(a => a.kind === "room" && a.role === "origin");
+  const room = origins[0]?.anchorRef;
+  const leaf = payload.terminalAuthorityLeafHandles[0];
+  if (!ordinary || !room || !leaf || origins.length !== 1 || payload.terminalAuthorityLeafHandles.length !== 1
+    || ![room, leaf].every(id => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))) return fail();
+  const limit = REFLECTION_RECORD_COLLECTION_LIMITS.repairPageMaximum;
+  const processed = new Set<string>();
+  while (processed.size < pending.size) {
+    if (pending.size > limit) fail();
+    const refs = [...pending.keys()].filter(key => !processed.has(key)).slice(0, Math.floor(Math.sqrt(limit)));
+    const rows = await rollupNodes(tx, refs, room, leaf);
+    if (rows.length !== refs.length) fail();
+    for (const node of rows) {
+      const observed = pending.get(node.ref);
+      const identity = node.sources.find(source => source.logicalSourceRef === node.ref);
+      if (!observed || !identity || observed.terminalAuthorityLeafHandle !== leaf
+        || observed.observedContentFingerprint !== node.immutableStamp || observed.observedRevision !== identity.observedRevision
+        || processed.has(node.ref)) fail();
+      processed.add(node.ref);
+      for (const source of node.sources) {
+        const input = {sourceKind: source.sourceKind, logicalObjectRef: source.logicalSourceRef,
+          observedRevision: source.observedRevision ?? null, observedContentFingerprint: source.observedContentFingerprint ?? null,
+          terminalAuthorityLeafHandle: leaf};
+        if (source.sourceKind === "journal_rollup") queue(input);
+        else sources.push(input);
+      }
+      for (const [index, recordId] of node.inputs.entries()) {
+        if (recordId.startsWith(rollupPrefix)) continue;
+        const generation = node.generations[index]!;
+        const prior = inherited.get(recordId);
+        if (prior && (prior.observedProcessingGeneration !== generation || !same(prior.terminalAuthorityLeafHandles, [leaf]))) fail();
+        inherited.set(recordId, {kind: "record", recordId, observedProcessingGeneration: generation, terminalAuthorityLeafHandles: [leaf]});
+      }
+    }
+  }
+}
 
 /**
  * A Namespace can outlive a Memory attachment or a session owner’s membership.
@@ -59,9 +118,11 @@ export async function assertAuthorityAttachments(
   }
 
   const exposures = payload.modelExposureDependencies ?? [];
-  const sources = [...payload.sourceDependencies.filter(source => source.authorityBearing),
+  const inherited = new Map(exposures.filter(e => e.kind === "record").map(e => [e.recordId, e]));
+  const sources: Observation[] = [...payload.sourceDependencies.filter(source => source.authorityBearing),
     ...exposures.filter(source => source.kind === "source")];
   if (checkOwners) {
+    await expandJournalSources(tx, payload, evidence === "ordinary", sources, inherited);
     const messages = sources.filter(source => source.sourceKind === "message");
     if (messages.length) {
       const rows = await tx.query(
@@ -96,7 +157,6 @@ export async function assertAuthorityAttachments(
 
   // The first projection of a pre-upgrade parent may have no detachment
   // marker. Its inputs must still have passed their own source checks.
-  const inherited = new Map(exposures.filter(e => e.kind === "record").map(e => [e.recordId, e]));
   const dependencies = [...new Set([...payload.childRecordIds, ...inherited.keys()])];
   const derived = new Set(sources.map(source => source.terminalAuthorityLeafHandle));
   if (dependencies.length) {

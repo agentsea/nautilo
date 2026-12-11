@@ -7,6 +7,7 @@ import {
   ProjectedAuthorityEligibility, stenographerMessageObservationFingerprint, type RecordProductPostgresHandle, type RecordRepositoryPort,
 } from "../src/server";
 import { stenographerJournalRollupObservationFingerprint } from "../src/server/postgres-ordinary-stenographer-publisher";
+import { assertAuthorityAttachments, AttachmentAuthorityUnavailable } from "../src/server/postgres-authority-attachments";
 import { buildStenographerRecordPublication } from "../src/server/stenographer-record-publication";
 
 export async function assertJournalProof(handle: RecordProductPostgresHandle, repository: RecordRepositoryPort, kind: "private" | "group" = "private") {
@@ -79,12 +80,15 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
   const proofs = () => new PostgresColdAuthorityProof({ handle, key, commitments, selection,
     sourceFingerprints: { memory: () => assert.fail(), profileSoul: () => assert.fail() } });
   const running = proofs();
+  const project = async ({ recordRef }: DurableRecordEnvelope) => {
+    assert.equal(await authority.installInitialClosure({ recordRef, closureGeneration: 1, terminalAuthorityLeafHandles: [leaf] }), "installed");
+    assert.equal(await authority.applyProjectionCas({ recordRef, expectedProjectionGeneration: 1,
+      sourceChangeGeneration: 1, terminalAuthorityLeafHandles: [leaf], audienceSetCommitment: commitments.commitSet([invocation]),
+      alternatives: [{ accessNamespaceId: accessLeaf, includesPublicBoundary: false,
+        alternativeCommitment: commitments.commitAlternative(invocation) }] }), "applied");
+  };
   const a = await publish([], true);
-  assert.equal(await authority.installInitialClosure({ recordRef: a.recordRef, closureGeneration: 1, terminalAuthorityLeafHandles: [leaf] }), "installed");
-  assert.equal(await authority.applyProjectionCas({ recordRef: a.recordRef, expectedProjectionGeneration: 1,
-    sourceChangeGeneration: 1, terminalAuthorityLeafHandles: [leaf], audienceSetCommitment: commitments.commitSet([invocation]),
-    alternatives: [{ accessNamespaceId: accessLeaf, includesPublicBoundary: false,
-      alternativeCommitment: commitments.commitAlternative(invocation) }] }), "applied");
+  await project(a);
   const compact = async (through: number, deps: DurableModelExposureDependency[]) => {
     const id = randomUUID();
     const content = "synthetic history";
@@ -108,10 +112,30 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
     const current = await claim(consumer);
     const input = { record: consumer, room: origin, invocation };
     assert.equal(await running.verifyJournal(current, input), "fallback");
+    const nestedClaim = await claim(nested);
+    const nestedInput = { record: nested, room: origin, invocation };
+    assert.equal(await running.verifyJournal(nestedClaim, nestedInput), "fallback");
+    const second = await compact(2, [firstRollup, { kind: "record", recordRef: nested.recordRef,
+      observedProcessingGeneration: nested.processingGeneration, terminalAuthorityLeafHandles: [leaf] }]);
+    const mixed = await publish([a], false, undefined, [second]);
+    await project(mixed);
+    const mixedClaim = await claim(mixed);
+    const mixedInput = { record: mixed, room: origin, invocation };
+    assert.equal(await running.verifyJournal(mixedClaim, mixedInput), "fallback", "missing transitive projection");
     assert.equal(await authority.readCurrent(nested.recordRef), null);
+    await project(nested);
+    for (const worker of [running, proofs()]) {
+      assert.equal(await worker.verifyJournal(nestedClaim, nestedInput), "rollups_verified");
+      assert.equal(await worker.verifyJournal(mixedClaim, mixedInput), "rollups_verified");
+      assert.equal(worker.journalDiagnostics().installAttempts, 0);
+    }
     await handle.query("INSERT INTO reflection_record_authority_blocks(block_id,record_id,disposition) VALUES($1,$2,'blocked')",
       [randomUUID(), a.recordRef]);
-    for (const worker of [running, proofs()]) assert.equal(await worker.verifyJournal(current, input), "invalid");
+    for (const worker of [running, proofs()]) {
+      assert.equal(await worker.verifyJournal(current, input), "invalid");
+      assert.equal(await worker.verifyJournal(nestedClaim, nestedInput), "invalid");
+      assert.equal(await worker.verifyJournal(mixedClaim, mixedInput), "invalid");
+    }
     assert.equal(await authority.readCurrent(consumer.recordRef), null);
     return;
   }
@@ -226,6 +250,22 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
   await handle.query("INSERT INTO reflection_record_authority_blocks(block_id,record_id,disposition) VALUES($1,$2,'blocked')",
     [randomUUID(), isolated.recordRef]);
   await assertInvalidAncestry(parent, parentClaim, [child]);
+  // A disabled former session owner activates the owner check. No direct
+  // message on either parent belongs to them. Only the hidden blocked input
+  // distinguishes the two paths through permission-only reconciliation.
+  const former = randomUUID();
+  const [disabled] = await handle.query<{id: string}>(
+    "INSERT INTO users(name,email,handle,disabled_at) VALUES('Former test',$1,$2,now()) RETURNING id",
+    [former + "@integration.test", "test_" + former.replaceAll("-", "").slice(0, 20)]);
+  await handle.query("INSERT INTO sessions(id,thread_id,owner_id,room_id,message_count) VALUES($1,$2,$3,$4,0)",
+    [former, "proof-" + former, disabled!.id, origin]);
+  const attachments = async (subject: DurableRecordEnvelope) => {
+    const projection = await authority.readCurrent(subject.recordRef);
+    return handle.transaction(tx => assertAuthorityAttachments(tx, subject.recordRef, projection!.projectionGeneration, "ordinary"),
+      {isolationLevel: "serializable"});
+  };
+  await attachments(summarized);
+  await assert.rejects(attachments(child), AttachmentAuthorityUnavailable);
   await warm();
   await handle.query("UPDATE session_messages SET content='edited',edit_revision=edit_revision+1 WHERE id=$1", [messages[0]!.id]);
   assert.equal(await running.verifyJournal(summaryClaim, request(summarized)), "invalid", "a rollup hid an edited source");

@@ -1,12 +1,12 @@
 import { REFLECTION_RECORD_BYTE_LIMITS, REFLECTION_RECORD_COLLECTION_LIMITS } from "@nautilo/db";
 import { invocationAudienceIsEligible, type EffectiveAudienceAlternative } from "@nautilo/reflection/authority";
-import type { DurableModelExposureDependency, DurableRecordEnvelope } from "@nautilo/reflection/durable";
+import type { DurableRecordEnvelope } from "@nautilo/reflection/durable";
 import type { AuthorityProjectionCommitmentPort } from "./authority-contracts";
 import type { ColdSource } from "./cold-authority-proof";
 import { assertStenographerRecordPayloadBinding, type StenographerRecordPayloadBinding } from "./stenographer-record-publication";
 import { orderRequiredInputs } from "./required-input-order";
-import { stenographerJournalRollupObservationFingerprint } from "./postgres-ordinary-stenographer-publisher";
-import { JournalProofGraph, journalProofNode, journalEvidenceInputs, rollupPrefix, type JournalProofNode } from "./journal-proof-graph";
+import { rollupNodes } from "./postgres-journal-rollups";
+import { JournalProofGraph, journalProofNode, rollupPrefix, type JournalProofNode } from "./journal-proof-graph";
 import { readColdProofRooms } from "./postgres-cold-proof-evidence";
 import { readColdProofSources, type ColdSourceFingerprints } from "./postgres-cold-proof-sources";
 import { installInitialAuthorityClosureWithinTransaction, PostgresAuthorityProjectionStore } from "./postgres-authority-store";
@@ -82,39 +82,6 @@ async function coordinates(tx: RecordProductPostgresHandle, refs: string[], room
      ORDER BY r.record_id FOR SHARE OF r,h,b,pub,e NOWAIT`, [refs, room, leaf, bodies]);
 }
 
-// Decode only bounded, ordinary, same-Room history. The rollup's own
-// fingerprint must agree with every referring observation, including on
-// warm reads. A changed rollup must never lend its old graph to a new proof.
-async function rollupNodes(tx: RecordProductPostgresHandle, refs: string[], room: string, leaf: string) {
-  const ids = refs.map(ref => ref.slice(rollupPrefix.length));
-  if (!ids.length || !ids.every(id => identifier.test(id) && id === id.toLowerCase())) return [];
-  const rows = await tx.query<{ id: string; through: number; content: string; version: string; inputs: string }>(`
-    SELECT e.id, e.through_event_sequence AS through, e.content, e.compactor_version AS version,
-           e.model_exposure_dependencies::text AS inputs
-      FROM room_event_rollups e JOIN rooms r ON r.id=e.room_id
-     WHERE e.id=ANY($1::uuid[]) AND e.room_id=$2::uuid AND r.namespace_id=$3::uuid
-       AND e.crypto_object_id IS NULL AND e.content IS NOT NULL
-       AND octet_length(e.content)+octet_length(e.model_exposure_dependencies::text)<=$4
-     ORDER BY e.id FOR SHARE OF e NOWAIT`, [ids, room, leaf, REFLECTION_RECORD_BYTE_LIMITS.payload]);
-  const result: JournalProofNode[] = [];
-  for (const row of rows) {
-    const deps = JSON.parse(row.inputs) as DurableModelExposureDependency[];
-    if (!Array.isArray(deps) || !deps.length || !Number.isSafeInteger(row.through)) return [];
-    const edges = journalEvidenceInputs(deps, leaf, []);
-    if (!edges || !edges.inputs.length) return [];
-    const ref = rollupPrefix + row.id;
-    const fingerprint = stenographerJournalRollupObservationFingerprint({
-      rollupId: row.id, throughEventSequence: row.through, content: row.content,
-      compactorVersion: row.version, modelExposureDependencies: deps,
-    });
-    edges.sources.push({ sourceKind: "journal_rollup", logicalSourceRef: ref,
-      observedRevision: `through:${row.through}:version:${row.version}`,
-      observedContentFingerprint: fingerprint, terminalAuthorityLeafHandle: leaf });
-    result.push({ ref, lifecycle: "current", generation: 1, immutableStamp: fingerprint, ...edges });
-  }
-  return result;
-}
-
 function boundNode(record: DurableRecordEnvelope, row: JournalRow, roomId: string, namespaceId: string) {
   try {
     assertStenographerRecordPayloadBinding(record, {
@@ -138,7 +105,7 @@ export class JournalProofConflict extends Error {}
  * worker may always rebuild it. All installs use one serializable claim fence. */
 export class PostgresJournalProof {
   private graph = new JournalProofGraph(pageBytes);
-  private readonly metrics = { bodies: 0, edges: 0, legacyGuards: 0, sourceChecks: 0, installAttempts: 0 };
+  private readonly metrics = { bodies: 0, edges: 0, legacyGuards: 0, sourceChecks: 0, installAttempts: 0, capacityWaits: 0 };
   get diagnostics() { return { ...this.metrics }; }
 
   async advance(tx: RecordProductPostgresHandle, input: JournalProofRequest, selection: RecordRepositorySelection,
@@ -156,16 +123,28 @@ export class PostgresJournalProof {
     if (roots.length !== 1 || !root?.body || root.lifecycle !== "current" || root.generation !== record.processingGeneration
       || root.producer !== record.semantic.producer.policyVersion
       || !Buffer.from(root.body).equals(encodeDurableRecordEnvelope(record))) return "fallback";
-    const graph = this.graph;
+    let graph = this.graph;
     // A stale graph must be rebuilt before deciding whether the current
-    // ancestry is valid. Capacity alone can use the general proof path.
+    // ancestry is valid. Capacity is neither a source failure nor a proof.
     const invalidate = (result: "progress" | "invalid") => {
       if (this.graph === graph) this.graph = new JournalProofGraph(pageBytes);
       return result;
     };
     const owner = boundNode(record, root, room, leaf);
     if (!owner || !owner.inputs.length) return "fallback";
-    if (!graph.add(owner)) return invalidate(graph.get(owner.ref) ? "progress" : "invalid");
+    const include = (node: JournalProofNode) => {
+      const result = graph.include(owner.ref, node);
+      if (this.graph === graph) this.graph = result.graph;
+      graph = result.graph;
+      if (result.status === "stale") return invalidate("progress");
+      if (result.status === "capacity") {
+        this.metrics.capacityWaits++;
+        return "waiting" as const;
+      }
+      return undefined;
+    };
+    const ownerWait = include(owner);
+    if (ownerWait) return ownerWait;
     let plan = graph.plan(owner.ref, pageSize);
     // Limit large body reads independently of the number of index edges.
     // Once the owner has entered native verification a failed descendant
@@ -182,7 +161,8 @@ export class PostgresJournalProof {
         const summaries = await rollupNodes(tx, rollups, room, leaf);
         if (summaries.length !== rollups.length) return invalidate("invalid");
         for (const summary of summaries) {
-          if (!graph.add(summary)) return invalidate("invalid");
+          const wait = include(summary);
+          if (wait) return wait;
         }
         const refs = page.filter(ref => !ref.startsWith(rollupPrefix));
         const rows = refs.length ? await coordinates(tx, refs, room, leaf, true) : [];
@@ -198,7 +178,8 @@ export class PostgresJournalProof {
           if (row.producer !== child.semantic.producer.policyVersion) return invalidate("invalid");
           const node = boundNode(child, row, room, leaf);
           if (!node) return invalidate("invalid");
-          if (!graph.add(node)) return invalidate(graph.get(node.ref) ? "progress" : "invalid");
+          const wait = include(node);
+          if (wait) return wait;
         }
         count += page.length;
       }
@@ -231,7 +212,7 @@ export class PostgresJournalProof {
         const node = graph.get(row.id);
         if (!node || node.immutableStamp !== row.stamp) return invalidate("progress");
         if (row.access) audiences.add(row.access);
-        else if (needed.has(row.id)) pending.push(row.id);
+        else if (origin.kind !== "private" || needed.has(row.id)) pending.push(row.id);
       }
       for (const node of batch) {
         for (const source of node.sources) {
@@ -261,15 +242,19 @@ export class PostgresJournalProof {
       // higher in its ancestry changed. A shallow reopen cannot undo this result.
       if (stamps.some(stamp => stamp === null)) return "invalid";
     }
-    // Group membership still goes through ordinary individual eligibility.
-    // Validate its ancestry before falling back, without installing any grant.
-    if (origin.kind !== "private") return "fallback";
+    // Group proofs never install a grant. Only already-projected ancestry
+    // can establish a direct rollup, and each direct Record still needs
+    // its individual eligibility check in the resolver.
+    if (origin.kind !== "private") {
+      return pending.length === 0 && owner.inputs.some(ref => ref.startsWith(rollupPrefix))
+        ? "rollups_verified" : "fallback";
+    }
     // Only the exact owner and the observations in its authenticated envelope
     // may be installed. Supporting evidence does not confer a separate claim.
     const authority = new PostgresAuthorityProjectionStore(tx, selection);
     const installing = new Set(pending);
     const ordered = orderRequiredInputs(new Map(pending.map(ref => [
-      ref, graph.get(ref)!.inputs.filter(child => installing.has(child)),
+      ref, graph.inputs(ref).filter(child => installing.has(child)),
     ])));
     const candidates = ordered.waves.flat();
     if (candidates.length !== pending.length) return "invalid";
