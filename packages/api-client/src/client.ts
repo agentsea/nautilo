@@ -4723,8 +4723,9 @@ export class NautiloApiClient {
         schema: z.object({count: z.number().int().nonnegative(), commitment: z.string().regex(/^[0-9a-f]{64}$/)}).strict(),
         defaultErrorPrefix: "Review disabled-owner Journal retirement",
       }),
-      latest: async (options?: { signal?: AbortSignal; includeProgress?: boolean }): Promise<{ run: MemoryRecoveryRun | null }> => this.request({
-        path: options?.includeProgress ? "/api/admin/memory-recovery?progress=1" : "/api/admin/memory-recovery", schema: z.object({ run: memoryRecoveryRunSchema.nullable() }),
+      latest: async (options?: { signal?: AbortSignal; includeProgress?: boolean; includeExecution?: boolean }): Promise<{ run: MemoryRecoveryRun | null }> => this.request({
+        path: options?.includeExecution ? "/api/admin/memory-recovery?progress=1&execution=1"
+          : options?.includeProgress ? "/api/admin/memory-recovery?progress=1" : "/api/admin/memory-recovery", schema: z.object({ run: memoryRecoveryRunSchema.nullable() }),
         ...(options?.signal === undefined ? {} : { signal: options.signal }),
         defaultErrorPrefix: "GET /api/admin/memory-recovery",
       }),

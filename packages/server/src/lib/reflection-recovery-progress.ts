@@ -1,0 +1,52 @@
+import {
+  and, eq, sql, reflectionRecordAuthorityDependencies as edge,
+  reflectionRecordAuthorityProjections as projection, reflectionRecordSemanticWork as work,
+  REFLECTION_FRESH_ASSESSMENT_PARKED_AT, type DirectDatabase,
+} from "@nautilo/db";
+import type { MemoryRecoveryRun } from "@nautilo/types";
+
+// These coordinates describe only the last request to admit each exact work
+// generation. They must never be read by spend, audience, or claim admission.
+export async function reflectionExecution(db: Pick<DirectDatabase, "select" | "selectDistinct">, requestId: string, observedThrough: Date,
+  total: number): Promise<MemoryRecoveryRun["reflectionExecution"]> {
+  const own = eq(work.lastRecoveryRequestId, requestId);
+  const exact = eq(work.lastRecoveryGeneration, work.generation);
+  const unknown = sql`${work.state} = 'complete' AND ${work.completionOutcome} = 'provider_outcome_unknown'`;
+  const done = sql`NOT (${unknown}) AND ${work.state} = 'complete' AND ${work.completedGeneration} = ${work.generation}`;
+  const wake = sql`coalesce(${work.nextAttemptAt}, ${work.recoverAfter})`;
+  const held = sql`((${unknown}) OR ${wake} >= ${REFLECTION_FRESH_ASSESSMENT_PARKED_AT}::timestamptz)`;
+  const retry = sql`${work.state} in ('deferred','quarantined') AND ${wake} > statement_timestamp() AND NOT (${held})`;
+  const jobs = db.select({
+    tracked: sql<number>`count(*)::int`.as("tracked"),
+    replaced: sql<number>`count(*) filter (where not (${exact}))::int`.as("replaced"),
+    completed: sql<number>`count(*) filter (where ${exact} and ${done})::int`.as("completed"),
+    lastDone: sql<string | null>`max(${work.completedAt}) filter (where ${exact} and ${done})`.as("last_done"),
+    held: sql<number>`count(*) filter (where ${exact} and ${held})::int`.as("held"),
+    waiting: sql<number>`count(*) filter (where ${exact} and ${work.waitingReason} = 'authority'
+      and ${work.state} in ('due','checkpointed') and not (${held}))::int`.as("waiting"),
+    retryScheduled: sql<number>`count(*) filter (where ${exact} and ${retry})::int`.as("retry_scheduled"),
+    nextRetryAt: sql<string | null>`min(${wake}) filter (where ${exact} and ${retry})`.as("next_retry_at"),
+  }).from(work).where(own).as("jobs");
+  // Deduplicate before checking permission cutoffs. A shared input counts
+  // once, even if every queued summary needs it. No content is opened.
+  const inputs = db.selectDistinct({ id: edge.dependencyRecordId }).from(work)
+    .innerJoin(edge, eq(edge.recordId, work.recordId)).where(and(own, exact)).as("inputs");
+  const ready = sql`${projection.processingState} = 'current' and
+    public.reflection_authority_is_fresh(${projection.recordId}, ${projection.projectionGeneration})`;
+  const evidence = db.select({
+    requiredInputs: sql<number>`count(*)::int`.as("required_inputs"),
+    readyInputs: sql<number>`count(*) filter (where ${ready})::int`.as("ready_inputs"),
+    lastReady: sql<string | null>`max(${projection.computedAt}) filter (where ${ready}
+      and ${projection.computedAt} >= ${observedThrough.toISOString()}::timestamptz)`.as("last_ready"),
+  }).from(inputs).leftJoin(projection, and(eq(projection.recordId, inputs.id), eq(projection.current, true))).as("evidence");
+  const [result] = await db.select().from(jobs).crossJoin(evidence);
+  // A legacy receipt, concurrent admission or missing work is not evidence
+  // of success. Do not present a partial denominator as the full request.
+  if (!result || result.jobs.tracked !== total) return undefined;
+  const { tracked, lastDone, nextRetryAt, ...counts } = result.jobs;
+  const { lastReady, ...support } = result.evidence;
+  const dates = [lastDone, lastReady].flatMap(value => value ? [new Date(value).getTime()] : []);
+  return { total: tracked, ...counts, ...support,
+    nextRetryAt: nextRetryAt ? new Date(nextRetryAt).toISOString() : null,
+    lastProgressAt: dates.length ? new Date(Math.max(...dates)).toISOString() : null };
+}

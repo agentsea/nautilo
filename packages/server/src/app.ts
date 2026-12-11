@@ -2229,7 +2229,7 @@ export async function createApp(options?: CreateAppOptions) {
         commitmentKey: getReflectionCommitmentKey(),
         maintenanceGate,
         resolveStageAdmission: signal => resolveReflectionSemanticStageAdmission(reflectionPolicy, signal, true),
-        bindSemanticDataOperations: ({work, ordinary, embedding, sourceInvalidation, invokePreparedOrganizerBatch}) => {
+        bindSemanticDataOperations: ({work, ordinary, reconcileOrdinaryAuthority, embedding, sourceInvalidation, invokePreparedOrganizerBatch}) => {
           let protectedPromise: Promise<DurableSleepSemanticPort> | undefined;
           const resolveProtected = () => {
             if (protectedPromise !== undefined) return protectedPromise;
@@ -2273,7 +2273,7 @@ export async function createApp(options?: CreateAppOptions) {
             applyProposal: async operation => (await resolveProtected()).applyProposal(operation),
             modelLaneReadiness: signal => ordinary.modelLaneReadiness?.(signal) ?? Promise.resolve({status: "ready"}),
           };
-          return bindReflectionSemanticDataOperationPort({policy: reflectionPolicy, work, ordinary, invokePreparedOrganizerBatch,
+          return bindReflectionSemanticDataOperationPort({policy: reflectionPolicy, work, ordinary, reconcileOrdinaryAuthority, invokePreparedOrganizerBatch,
             protected: {ensureAuthority: (claim, signal) => semantic.ensureAuthority(claim, signal), semantic,
               releaseWaitingSemantic: async (claim, stage, failure) => (await reflectionAuthority()).releaseWaitingSemantic(claim, stage, failure), maintain: async operation => (await reflectionAuthority()).maintain(operation)}});
         },
@@ -2830,7 +2830,7 @@ export async function createApp(options?: CreateAppOptions) {
     },
   });
   memoryStatusRoutes(app, { ...memoryReviewRuntime, recovery: {
-    latest: includeProgress => manualMemoryRecovery.latest(includeProgress),
+    latest: (progress, execution) => manualMemoryRecovery.latest(progress, execution),
     request: input => manualMemoryRecovery.request(input),
   } });
   stenographerStatusRoutes(app, {

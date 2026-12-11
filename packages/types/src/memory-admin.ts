@@ -93,7 +93,14 @@ const admissionProgress = z.object({
   queued: count, held: count, revisiting: z.boolean(),
 }).strict().optional();
 
+const executionCount = z.number().int().nonnegative();
 export const memoryRecoveryRunSchema = z.object({
+  reflectionExecution: z.object({
+    total: executionCount, completed: executionCount, replaced: executionCount,
+    waiting: executionCount, retryScheduled: executionCount, held: executionCount,
+    readyInputs: executionCount, requiredInputs: executionCount,
+    lastProgressAt: timestamp.nullable(), nextRetryAt: timestamp.nullable(),
+  }).strict().optional(),
   requestId: z.string().uuid(),
   progress: z.object({
     stenographer: admissionProgress, reflection: admissionProgress, memory: admissionProgress,

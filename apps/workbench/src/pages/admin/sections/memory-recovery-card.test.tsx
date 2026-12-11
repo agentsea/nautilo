@@ -150,6 +150,21 @@ describe("MemoryRecoveryCard", () => {
     }
   });
 
+  test("separates exact completions from permissions, holds and superseded work on reload", async () => {
+    latest.mockResolvedValueOnce({ run: { ...receipt, reflectionExecution: {
+      total: 8, completed: 2, replaced: 1, waiting: 2, held: 1, retryScheduled: 1, readyInputs: 7, requiredInputs: 10,
+      nextRetryAt: "2025-01-01T00:00:00Z", lastProgressAt: "2024-12-31T23:00:00Z",
+    } } });
+    const view = show();
+    await waitFor(() => expect(view.getByRole("status").textContent).toContain("2 of 8 queued jobs finished"));
+    const text = view.getByRole("status").textContent;
+    expect(text).toContain("7 of 10 shared inputs");
+    expect(text).toContain("2 waiting for permissions");
+    expect(text).toContain("1 scheduled to retry");
+    expect(text).toContain("1 on hold");
+    expect(text).toContain("1 replaced by newer work");
+  });
+
   test("shows partial admissions on the original request while busy candidates wait", async () => {
     latest.mockResolvedValueOnce({ run: { ...receipt, stenographer: null,
       progress: { stenographer: { queued: 100, held: 1, revisiting: true } },

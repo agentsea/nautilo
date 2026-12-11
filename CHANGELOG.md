@@ -7,6 +7,8 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Reflection checks shared Journal history in dependency order and reuses verified evidence. Access changes hide affected memories while permissions are rechecked. Administrators can see how many jobs from the latest recovery finished and which are still waiting.
+
 - Stenographer can publish healthy Journal updates when an unrelated historical event is damaged. Administrators can see how many events were isolated. Reflection parks work that requires a disabled account and rechecks access before resuming.
 
 - Update the vendored OpenMLS WASM to use patched JSON parsing and replace a yanked Rust dependency.

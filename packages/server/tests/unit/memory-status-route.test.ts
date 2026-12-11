@@ -19,7 +19,9 @@ function fixture() {
   >[0]) => "queued" as const);
   const requestId = "11111111-1111-4111-8111-111111111111";
   const report = { requestId, observedThrough: new Date().toISOString(), stenographer: { state: "assessed" as const, queued: 1, held: 0 }, reflection: null, memory: null };
-  const recovery = { latest: mock(async (includeProgress?: boolean) => includeProgress ? { ...report,
+  const recovery = { latest: mock(async (includeProgress?: boolean, execution?: boolean) => includeProgress ? { ...report,
+    ...(execution && { reflectionExecution: { total: 5, completed: 2, replaced: 1, waiting: 2, held: 0,
+      retryScheduled: 0, readyInputs: 3, requiredInputs: 9, nextRetryAt: null, lastProgressAt: report.observedThrough } }),
     progress: { reflection: { queued: 5, held: 1, revisiting: true } } } : report), request: mock(async (_input: { requestId: string; authorizedBy: string; now: Date }) => report) };
   const ownerRetirement = mock(async (_id: string, commitment?: string) => ({count: 2, commitment: commitment ?? memoryCommitment}));
   const journalOwnerRetirement = mock(async (_id:string,commitment?:string) => ({count:2,commitment:commitment ?? journalCommitment}));
@@ -109,6 +111,9 @@ describe("Memory operational routes", () => {
       const read = await app.inject({ url, headers: { "x-user": "reader" } });
       expect(read.json()).toEqual({ run: report });
       const partial = await app.inject({ url: url + "?progress=1", headers: { "x-user": "reader" } });
+      expect(partial.json<{ run: MemoryRecoveryRun }>().run.reflectionExecution).toBeUndefined();
+      const current = await app.inject({ url: url + "?progress=1&execution=1", headers: { "x-user": "reader" } });
+      expect(current.json<{ run: MemoryRecoveryRun }>().run.reflectionExecution).toMatchObject({ completed: 2, total: 5 });
       expect(partial.json<{ run: MemoryRecoveryRun }>().run.progress).toEqual({ reflection: { queued: 5, held: 1, revisiting: true } });
       expect((await app.inject({ method, url, headers, payload })).json()).toEqual(report);
       expect(recovery.request.mock.calls[0]?.[0]).toMatchObject({ requestId: report.requestId, authorizedBy: "operator" });

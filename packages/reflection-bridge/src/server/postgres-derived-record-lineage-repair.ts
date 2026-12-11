@@ -45,6 +45,7 @@ export async function repairBlockedDerivedRecordLineage(input: Readonly<{
   now: Date;
   observedThrough: Date;
   authorizedBy: string;
+  requestId?: string;
   page?: Readonly<{ after: string | null; limit: number; onCandidate?(cursor: string): void }>;
 }>): Promise<DerivedRecordLineageRepairResult> {
   assertVerifiedRecordProductPostgresHandle(input.handle);
@@ -184,6 +185,10 @@ export async function repairBlockedDerivedRecordLineage(input: Readonly<{
       .orderBy(asc(reflectionRecordSemanticWork.recordId)).for("update"));
     const queued = await executeTypedRecordProductQuery(tx,
       recordProductTypedDb.update(reflectionRecordSemanticWork).set({
+        ...(input.requestId && {
+          lastRecoveryRequestId: input.requestId,
+          lastRecoveryGeneration: reflectionRecordSemanticWork.generation,
+        }),
         recoverAfter: now,
         updatedAt: now,
       }).from(reflectionRecords).where(and(
