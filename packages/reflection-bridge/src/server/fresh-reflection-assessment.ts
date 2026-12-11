@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, reflectionRecordSemanticWork as work, sql } from "@nautilo/db";
+import { unsettledReflectionReconciliationsSql, and, eq, inArray, isNull, reflectionRecordSemanticWork as work, sql } from "@nautilo/db";
 import { executeTypedRecordProductQuery, recordProductTypedDb as productDb } from "./product-postgres";
 import { createHash, randomUUID } from "node:crypto";
 import { readFreshReflectionCoverage } from "./fresh-reflection-coverage";
@@ -43,7 +43,7 @@ export async function readFreshReflectionAssessmentFence(
           WHERE other.record_id=r.record_id AND other.representation<>'ordinary')
         AND NOT EXISTS (SELECT 1 FROM reflection_record_authority_blocks b WHERE b.record_id=r.record_id)
         AND NOT EXISTS (SELECT 1 FROM reflection_record_publications q WHERE q.record_id=r.record_id AND q.state<>'complete')
-        AND NOT EXISTS (SELECT 1 FROM reflection_record_authority_reconciliations q WHERE q.record_id=r.record_id AND q.state<>'complete')
+        AND NOT EXISTS (SELECT 1 FROM (${unsettledReflectionReconciliationsSql}) q WHERE q.record_id=r.record_id)
       FOR SHARE OF r,e,room,h,p,a NOWAIT
     ), sources AS MATERIALIZED (
       SELECT m.id,m.session_id,m.edit_revision,m.summary_revision,m.fingerprint,
@@ -251,7 +251,7 @@ export async function closeSettledSunsetQuarantines(
   const pending = await tx.query(
     `SELECT 1 WHERE
     EXISTS (SELECT 1 FROM reflection_record_publications WHERE record_id=ANY($1::text[]) AND state<>'complete')
-    OR EXISTS (SELECT 1 FROM reflection_record_authority_reconciliations WHERE record_id=ANY($1::text[]) AND state<>'complete')`,
+    OR EXISTS (SELECT 1 FROM (${unsettledReflectionReconciliationsSql}) pending WHERE pending.record_id=ANY($1::text[]))`,
     [ids],
   );
   if (pending.length || !(await readFreshReflectionPaidCharge(tx, binding, observedThrough))) return 0;

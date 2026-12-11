@@ -22,6 +22,8 @@ import {
   reflectionRecordDependencies,
   reflectionRecordAuthorityDependencies,
   reflectionRecordAuthorityReconciliations,
+  unsettledReflectionReconciliation,
+  unsettledReflectionReconciliationsSql,
   reflectionRecordDependencyChangeRepairs,
   reflectionRecordPayloadRepresentationHeads,
   reflectionRecordPublications,
@@ -210,8 +212,8 @@ const SETTLE_RETIRED_QUARANTINE = `(
     WHERE publication.record_id = work.record_id AND publication.state <> 'complete'
   )
   AND NOT EXISTS (
-    SELECT 1 FROM reflection_record_authority_reconciliations reconciliation
-    WHERE reconciliation.record_id = work.record_id AND reconciliation.state <> 'complete'
+    SELECT 1 FROM (${unsettledReflectionReconciliationsSql}) reconciliation
+    WHERE reconciliation.record_id = work.record_id
   )
 )`;
 
@@ -1325,7 +1327,7 @@ export class PostgresSemanticWorkStore
           .where(and(
             sql`${reflectionRecordAuthorityReconciliations.recordId}
               = ANY(${sql.param(recordRefs)}::text[])`,
-            ne(reflectionRecordAuthorityReconciliations.state, "complete"),
+            unsettledReflectionReconciliation,
           )));
       const unsafeRecords = new Set([
         ...held.filter(row => row.prior_assessment).map(row => row.record_id),
@@ -1770,7 +1772,7 @@ export class PostgresSemanticWorkStore
               reflectionRecordAuthorityReconciliations.recordId,
               input.childRecordRef,
             ),
-            ne(reflectionRecordAuthorityReconciliations.state, "complete"),
+            unsettledReflectionReconciliation,
           ))
           .limit(1));
       if (
@@ -1827,7 +1829,7 @@ export class PostgresSemanticWorkStore
           reflectionRecordAuthorityReconciliations.recordId,
           reflectionRecords.recordId,
         ),
-        ne(reflectionRecordAuthorityReconciliations.state, "complete"),
+        unsettledReflectionReconciliation,
       ));
       const eligibleParent = await executeTypedRecordProductQuery(tx,
         recordProductTypedDb.select({

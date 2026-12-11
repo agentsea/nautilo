@@ -1079,6 +1079,7 @@ export {
   readReflectionRecoveryDiagnostics,
   type ReflectionRecoveryDiagnostics,
 } from "./queries/reflection-recovery-diagnostics";
+export { unsettledReflectionReconciliation, unsettledReflectionReconciliationsSql } from "./queries/reflection-reconciliation";
 export * from "./queries/codex";
 export * from "./queries/claude-connections";
 export * from "./queries/memory-review";

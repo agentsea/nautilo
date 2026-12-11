@@ -1,3 +1,4 @@
+import { unsettledReflectionReconciliationsSql } from "@nautilo/db";
 import { createHash } from "node:crypto";
 import { invocationAudienceIsEligible } from "@nautilo/reflection/authority";
 import type { RecordProductPostgresExecutor } from "./product-postgres";
@@ -47,7 +48,7 @@ export async function readFreshReflectionCoverage(
          AND published.state='complete' AND published.representation='ordinary' AND published.representation_generation=h.current_representation_generation
          LIMIT 2) head_receipts)=1
        AND NOT EXISTS (SELECT 1 FROM reflection_record_publications pending WHERE pending.record_id=p.record_id AND pending.state<>'complete')
-       AND NOT EXISTS (SELECT 1 FROM reflection_record_authority_reconciliations pending WHERE pending.record_id=p.record_id AND pending.state<>'complete')
+       AND NOT EXISTS (SELECT 1 FROM (${unsettledReflectionReconciliationsSql}) pending WHERE pending.record_id=p.record_id)
      FOR SHARE OF p,child,h,payload,a,e,room NOWAIT`, [target,parent,observedThrough]);
   if (!row || row.leaves.length !== 1 || row.leaves[0] !== row.namespace || row.children.length > 256) return { status: "invalid" };
   const publicationOrigin = await readImmutableRecordPublicationOrigin(tx, parent);

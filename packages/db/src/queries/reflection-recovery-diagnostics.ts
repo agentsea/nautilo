@@ -2,6 +2,7 @@ import { and, asc, count, eq, gt, gte, isNull, lte, ne, not, notExists, exists, 
 import { QueryBuilder } from "drizzle-orm/pg-core";
 import { parseMemoryOperationBinding, type MemoryOperationBinding } from "@nautilo/types";
 import { getSharedDirectDb, type DirectDatabase } from "../config/direct-database";
+import { unsettledReflectionReconciliation } from "./reflection-reconciliation";
 import { llmUsageEvents } from "../schema/llm-usage";
 import {
   reflectionRecordAuthorityReconciliations, reflectionRecordPublications, reflectionRecords, reflectionRecordSemanticWork,
@@ -46,7 +47,7 @@ export function retiredReflectionProviderOutcomeSql() {
       eq(publication.recordId, work.recordId), ne(publication.state, "complete"),
     ))),
     notExists(qb.select({ id: reconciliation.recordId }).from(reconciliation).where(and(
-      eq(reconciliation.recordId, work.recordId), ne(reconciliation.state, "complete"),
+      eq(reconciliation.recordId, work.recordId), unsettledReflectionReconciliation,
     ))),
   )}) is true`;
 }

@@ -678,7 +678,7 @@ test("a recovery click wakes only observed unpaid native Journal leaves for sour
       extractorVersion: "test", status: "completed",
     });
     const kinds = ["eligible", "organizer", "missingEvent", "resolved", "changed", "diagnosed",
-      "bound", "reserved", "pendingAuthority", "afterCutoff"] as const;
+      "bound", "reserved", "pendingAuthority", "afterCutoff", "workerConflict", "savedCrypto"] as const;
     await tx.execute(sql`SELECT set_config('nautilo.stenographer_writer_version', '2', true)`);
     const byKind = new Map<typeof kinds[number], string>();
     for (const [index, kind] of kinds.entries()) {
@@ -718,8 +718,50 @@ test("a recovery click wakes only observed unpaid native Journal leaves for sour
     const request = () => requestManualReflectionRecovery({
       requestId, db: tx, executor, modelId, now: clicked, observedThrough: observed, authorizedBy: owner.id,
     });
+    // Two overlapping permission changes share the same projection. Only the
+    // automatically cancelled ordinary receipt can become harmless history.
+    const checked = [byKind.get("eligible")!, byKind.get("workerConflict")!, byKind.get("savedCrypto")!];
+    const receipts = reflectionRecordAuthorityReconciliations;
+    const projections = reflectionRecordAuthorityProjections;
+    for (const recordId of checked) {
+      await tx.insert(reflectionRecordPayloadRepresentations).values({
+        recordId, representation: "ordinary", representationGeneration: 1, plaintextPayloadBytes: randomBytes(1),
+      });
+      await tx.insert(reflectionRecordPayloadRepresentationHeads).values({
+        recordId, representation: "ordinary", currentRepresentationGeneration: 1,
+      });
+      await tx.insert(projections).values({
+        recordId, projectionGeneration: 1, sourceChangeGeneration: 1, processingState: "current", current: true,
+      });
+      await tx.insert(reflectionRecordAuthorityClosure).values({
+        recordId, closureGeneration: 1, terminalLeafHandle: namespace.id,
+      });
+    }
+    await tx.execute(sql`SELECT public.invalidate_reflection_authority(${namespace.id}, 3, 2)`);
+    await tx.update(receipts).set({
+      state: "quarantined", failureCode: "mapping_conflict", nextAttemptAt: deadline,
+    }).where(eq(receipts.recordId, byKind.get("workerConflict")!));
+    await tx.update(receipts).set({
+      state: "crypto_complete", targetCryptoObjectId: randomUUID(), targetRepresentationGeneration: 2,
+    }).where(eq(receipts.recordId, byKind.get("savedCrypto")!));
+    await tx.execute(sql`SELECT public.invalidate_reflection_authority(${namespace.id}, 3, 3)`);
+    expect((await request()).queued).toBe(0);
+    await tx.update(projections).set({ current: false }).where(inArray(projections.recordId, checked));
+    for (const recordId of checked) {
+      await tx.insert(projections).values({
+        recordId, projectionGeneration: 2, sourceChangeGeneration: 3, processingState: "current", current: true,
+      });
+      await tx.insert(reflectionRecordAuthorityClosure).values({
+        recordId, closureGeneration: 2, terminalLeafHandle: namespace.id,
+      });
+    }
+    await tx.update(receipts).set({ state: "complete", completedAt: clicked })
+      .where(and(inArray(receipts.recordId, checked), eq(receipts.sourceChangeGeneration, 3)));
     expect((await request()).queued).toBe(1);
     expect((await request()).queued).toBe(0);
+    expect(await tx.select({ state: receipts.state }).from(receipts)
+      .where(and(inArray(receipts.recordId, checked), eq(receipts.sourceChangeGeneration, 2))))
+      .toEqual(checked.map(() => ({ state: "quarantined" })));
     expect(await reflectionExecution(tx, requestId, observed, 1)).toMatchObject({
       total: 1, completed: 0, replaced: 0, held: 0, lastProgressAt: null,
     });

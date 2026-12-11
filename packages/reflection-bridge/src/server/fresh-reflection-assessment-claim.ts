@@ -1,3 +1,4 @@
+import { unsettledReflectionReconciliationsSql } from "@nautilo/db";
 import { DurableSleepOrganizationUnavailableError, type DurableSleepClaim } from "@nautilo/reflection";
 import { parseMemoryOperationBinding } from "@nautilo/types";
 import { readFreshReflectionAssessmentFence, readFreshReflectionPaidCharge } from "./fresh-reflection-assessment";
@@ -29,7 +30,7 @@ export async function checkFreshReflectionClaim(
        AND work.stage = $5 AND work.change_reason = $6
        AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(assessment.observed_family) member
          WHERE EXISTS (SELECT 1 FROM reflection_record_publications p WHERE p.record_id = member->>'recordRef' AND p.state <> 'complete')
-            OR EXISTS (SELECT 1 FROM reflection_record_authority_reconciliations a WHERE a.record_id = member->>'recordRef' AND a.state <> 'complete'))) IS TRUE AS current_grant
+            OR EXISTS (SELECT 1 FROM (${unsettledReflectionReconciliationsSql}) a WHERE a.record_id = member->>'recordRef'))) IS TRUE AS current_grant
     FROM reflection_record_fresh_assessments assessment
     JOIN reflection_record_semantic_work work ON work.record_id = assessment.record_id
     WHERE assessment.record_id = $1 AND assessment.fresh_generation = $2`, [

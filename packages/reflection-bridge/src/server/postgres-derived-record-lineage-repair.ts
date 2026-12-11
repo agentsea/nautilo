@@ -13,6 +13,7 @@ import {
   notExists,
   or,
   reflectionRecordAuthorityReconciliations,
+  unsettledReflectionReconciliation,
   reflectionRecordPayloadRepresentationHeads,
   reflectionRecordPublications,
   reflectionRecords,
@@ -118,7 +119,7 @@ export async function repairBlockedDerivedRecordLineage(input: Readonly<{
         reflectionRecordAuthorityReconciliations.recordId,
         reflectionRecords.recordId,
       ),
-      ne(reflectionRecordAuthorityReconciliations.state, "complete"),
+      unsettledReflectionReconciliation,
     ));
     const eligibility = and(
       eq(reflectionRecords.recordId, reflectionRecordSemanticWork.recordId),

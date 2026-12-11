@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, eq, isNull, users } from "@nautilo/db";
+import { unsettledReflectionReconciliationsSql, and, eq, isNull, users } from "@nautilo/db";
 import type { DurableModelExposureDependency } from "@nautilo/reflection/durable";
 import { parseMemoryOperationBinding } from "@nautilo/types";
 import {
@@ -116,7 +116,7 @@ export async function prepareSingleSummaryRecovery(
 async function familyClear(tx: RecordProductPostgresExecutor, refs: string[]) {
   const pending = await tx.query(
     `SELECT 1 WHERE EXISTS (SELECT 1 FROM reflection_record_publications WHERE record_id=ANY($1::text[]) AND state<>'complete')
-    OR EXISTS (SELECT 1 FROM reflection_record_authority_reconciliations WHERE record_id=ANY($1::text[]) AND state<>'complete')
+    OR EXISTS (SELECT 1 FROM (${unsettledReflectionReconciliationsSql}) pending WHERE pending.record_id=ANY($1::text[]))
     OR EXISTS (SELECT 1 FROM reflection_record_authority_blocks WHERE record_id=ANY($1::text[]))`,
     [refs],
   );
