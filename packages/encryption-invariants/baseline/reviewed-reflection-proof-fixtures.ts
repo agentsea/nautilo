@@ -52,6 +52,8 @@ export const REVIEWED_PROOF_FIXTURE_WRITERS = new Map([
     ["assertJournalProof:raw_sql:insert:public.session_messages:1", "public"],
     ["assertJournalProof:raw_sql:insert:public.sessions:1", ["id", "thread_id", "owner_id", "room_id", "message_count"]],
     ["assertJournalProof:raw_sql:insert:public.users:1", "public"],
+    ["assertJournalProof:raw_sql:insert:public.users:2", ["name", "email", "handle", "disabled_at"]],
+    ["assertJournalProof:raw_sql:insert:public.sessions:2", ["id", "thread_id", "owner_id", "room_id", "message_count"]],
     ["assertJournalProof:raw_sql:update:public.rooms:1", ["human_actor_ids"]],
     ["assertJournalProof:raw_sql:update:public.session_messages:1", "public"],
     ["claim:raw_sql:insert:public.reflection_record_semantic_work:1", claimed],

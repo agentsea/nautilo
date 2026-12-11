@@ -127,12 +127,12 @@ export const MIGRATION_TREE_BASELINE = {
 // deadline. Verified Journal work deletes its own superseded proof cells
 // by root and generation. The other 74 additions are disposable fixtures.
 export const DATABASE_WRITER_BASELINE = {
-  "count": 1879,
-  "insert": 592,
+  "count": 1881,
+  "insert": 594,
   "update": 1052,
   "delete": 216,
   "unresolved": 19,
-  "sha256": "460e09c351f2e6aa547b3b7deaede3d9e7abf6700a05eaab7afb850e3b4fab6d"
+  "sha256": "6f520a81bd6e3446b13f2691beff0ba7060f3fd6681e3725400e39bde2aba46c"
 } as const;
 
 /**
