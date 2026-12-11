@@ -12,7 +12,7 @@ export interface ColdSourceFingerprints {
   profileSoul(row: { agentId: string; profileId: string; userId: string; soulRevision: number; soulFile: string }): string;
 }
 
-export type ColdProofSourceReadOptions = Readonly<{ lockSourceRows?: true; reportDisabledOwner?: true }>;
+export type ColdProofSourceReadOptions = Readonly<{ lockSourceRows?: true; originRoomId?: string; reportDisabledOwner?: true }>;
 
 const uuid = /^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu;
 const prefixes = new Map([["message","message:"], ["memory","memory:"], ["profile_soul","agent-soul:"],
@@ -37,7 +37,7 @@ export async function readColdProofSources(
   const result: (string | null)[] = Array.from({ length: requests.length }, () => null);
   const coords = requests.map(coordinate).filter(c => c !== null);
   if (!coords.length) return result;
-  const lock = (tables: "m, u" | "m, e" | "p, u" | "e") => options?.lockSourceRows ? `FOR SHARE OF ${tables}` : "";
+  const lock = (tables: "m, s, u" | "m, e" | "p, u" | "e") => options?.lockSourceRows ? `FOR SHARE OF ${tables}` : "";
   const rows = await tx.query<{idx: number; stamp: string | null; revision: string; payload: string | null}>(`
     WITH requested AS MATERIALIZED (SELECT * FROM jsonb_to_recordset($1::text::jsonb)
       AS q(idx integer,k text,msg bigint,obj uuid,ns uuid))
@@ -46,7 +46,7 @@ export async function readColdProofSources(
       CASE WHEN $2::boolean AND u.disabled_at IS NULL THEN jsonb_build_array(m.id,m.edit_revision,m.content)::text END AS payload
       FROM requested q JOIN session_messages m ON m.id=q.msg JOIN sessions s ON s.id=m.session_id
       JOIN rooms r ON r.id=s.room_id AND r.namespace_id=q.ns JOIN users u ON u.id=s.owner_id
-      WHERE q.k='message' AND m.content IS NOT NULL ${lock("m, u")}
+      WHERE q.k='message' AND ($3::uuid IS NULL OR s.room_id=$3::uuid) AND m.content IS NOT NULL ${lock("m, s, u")}
     ) messages
     UNION ALL SELECT * FROM (
     SELECT q.idx,jsonb_build_array(m.xmin::text,e.xmin::text)::text,m.content_revision::text,
@@ -73,7 +73,7 @@ export async function readColdProofSources(
       CASE WHEN $2 THEN jsonb_build_array(e.id,e.through_event_sequence,e.content,e.compactor_version,e.model_exposure_dependencies)::text END
       FROM requested q JOIN room_event_rollups e ON e.id=q.obj JOIN rooms r ON r.id=e.room_id AND r.namespace_id=q.ns
       WHERE q.k='journal_rollup' AND e.content IS NOT NULL ${lock("e")}
-    ) journal_rollups`, [JSON.stringify(coords), fingerprints !== undefined]);
+    ) journal_rollups`, [JSON.stringify(coords), fingerprints !== undefined, options?.originRoomId ?? null]);
   const seen = new Set<number>();
   for (const row of rows) {
     const request = requests[row.idx]!;

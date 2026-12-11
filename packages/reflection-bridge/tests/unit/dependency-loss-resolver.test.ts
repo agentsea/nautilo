@@ -2052,3 +2052,47 @@ describe("exact grounded dependency loss", () => {
     expect(reads).toBe(0);
   });
 });
+
+test("native joint verification is limited to unchanged messages and the fenced owner", async () => {
+  const message = { ...dependency, sourceKind: "message", logicalSourceRef: "message:1" };
+  const { authorityBearing, ...uncited } = { ...message, logicalSourceRef: "message:2" };
+  const native = { ...input.record, structuralHeight: 0, semantic: {
+    ...input.record.semantic, childRecordRefs: [], sourceDependencies: [message],
+    producer: { producerRef: "stenographer", policyVersion: "v1" },
+    sourceOwnedKind: "journal_event:decision", observedLogicalObjectRef: input.record.recordRef,
+    modelExposureDependencies: [
+      { kind: "record" as const, recordRef: "prior", observedProcessingGeneration: 1,
+        terminalAuthorityLeafHandles: ["namespace:one"] },
+      { kind: "source" as const, ...uncited },
+    ],
+  } };
+  const calls: string[] = [];
+  let changed = false;
+  const resolver = new ExactGroundedDependencyLossResolver({
+    repository: { async read() { calls.push("cold"); return { status: "unavailable" }; } } as never,
+    eligibility: {} as never,
+    source: { async readExact({ dependency }) {
+      calls.push(dependency.logicalSourceRef);
+      if (changed && dependency.logicalSourceRef === "message:2") return { status: "changed" };
+      return { status: "verified", kind: "message" };
+    } },
+    replacementAuthority: {
+      async verifyJournal() { calls.push("joint"); return "verified"; },
+      async ensureCurrentAuthority() { throw new Error("unexpected individual repair"); },
+    },
+    invalidation: { async admit() { calls.push("invalidated"); } },
+    statements: { async rewrite() { throw new Error("unexpected model request"); } },
+  });
+  const request = { ...input, record: native, assertCurrent: async () => { calls.push("fence"); } };
+  expect(await resolver.resolve(request)).toEqual({ status: "stable" });
+  expect(calls).toEqual(["message:1", "message:2", "fence", "joint"]);
+  calls.length = 0;
+  changed = true;
+  expect((await resolver.resolve(request)).status).not.toBe("stable");
+  expect(calls).not.toContain("joint");
+  expect(calls.filter(s => s === "invalidated")).toHaveLength(1);
+  calls.length = 0;
+  changed = false;
+  await resolver.resolve({ ...request, claim: { ...input.claim, recordRef: "other" } });
+  expect(calls).not.toContain("joint");
+});

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { actors, and, asc, eq, inArray, moderationEffectiveHumanActorIdsSql, reflectionRecordSuccessors, rooms, sql, users } from "@nautilo/db";
+import { actors, and, asc, eq, inArray, moderationEffectiveHumanActorIdsSql, reflectionRoomAuthorityAvailableSql, reflectionRecordSuccessors, rooms, sql, users } from "@nautilo/db";
 import { DurableSleepSourceOwnerDisabledError } from "@nautilo/reflection";
 import type { DurableRecordEnvelope, SuccessorEdge } from "@nautilo/reflection/durable";
 
@@ -70,6 +70,8 @@ export async function readColdProofRooms(
   const roomQuery = recordProductTypedDb.select({
     id: rooms.id, namespace: rooms.namespaceId, kind: rooms.kind,
     external: rooms.externalContext, humans: rooms.humanActorIds, revision: rooms.namespaceAccessRevision,
+    available: reflectionRoomAuthorityAvailableSql(sql`${rooms.id}`, sql`${rooms.humanActorIds}`).as("available"),
+    archived: rooms.archivedAt,
     effective: moderationEffectiveHumanActorIdsSql(sql`${rooms.humanActorIds}`, sql`${rooms.id}`).as("effective"),
     disabled: sql<boolean>`exists(select 1 from actors a join users u on u.id=a.owner_id
       where a.id=any(${rooms.humanActorIds}) and a.kind='user' and u.disabled_at is not null)`.as("disabled"),
@@ -94,14 +96,18 @@ export async function readColdProofRooms(
     else shared.set(row.namespace_id, [row]);
   }
   for (const [namespace, siblings] of shared) {
-    const room = siblings.find(r => r.kind !== "subthread") ?? siblings[0]!;
+    const canonical = siblings.filter(r => r.kind !== "subthread");
+    if (canonical.length !== 1) continue;
+    const room = canonical[0]!;
     const humans = [...new Set(room.human_actor_ids ?? [])].sort();
     const audience = { humanRefs: [...new Set(room.effective)].sort(), includesPublicBoundary: siblings.some(r => r.kind === "open") };
-    if (options?.reportDisabledOwner && siblings.some(sibling => sibling.disabled)) {
+    if (options?.reportDisabledOwner && room.disabled) {
       throw new DurableSleepSourceOwnerDisabledError();
     }
-    const external = siblings.some(r => r.external_context || r.blocked || r.disabled
-      || JSON.stringify([...new Set(r.effective)].sort()) !== JSON.stringify(audience.humanRefs));
+    // A subthread can have a smaller roster. The namespace belongs to its
+    // canonical Room. A block or external boundary still covers the group.
+    const external = room.disabled || !room.available || room.archived_at !== null
+      || siblings.some(r => r.external_context || r.blocked);
     const stamp = createHash("sha256").update(JSON.stringify([siblings.map(r => [r.id, r.kind, r.namespace_access_revision]), external, humans, audience])).digest("hex");
     result.set(namespace, { handle: room.namespace_id, id: room.id, kind: room.kind, external, humans, audience, stamp });
   }
@@ -116,7 +122,8 @@ export async function readColdProofRooms(
  */
 export async function readColdProofRecordStamps(tx: RecordProductPostgresExecutor, refs: readonly string[]) {
   const rows = await tx.query<{record_id: string; immutable_stamp: string; stamp: string; protected_present: boolean; initial_stamp: string; projection_current: boolean}>(`
-    SELECT r.record_id, f.immutable_stamp, coalesce(p.processing_state='current',false) AS projection_current,
+    SELECT r.record_id, f.immutable_stamp, coalesce(p.processing_state='current'
+      AND public.reflection_authority_is_fresh(p.record_id,p.projection_generation),false) AS projection_current,
       encode(sha256(convert_to(jsonb_build_array(
         f.immutable_stamp, NULL, NULL, NULL, NULL, NULL
       )::text,'UTF8')),'hex') AS initial_stamp,
@@ -166,7 +173,7 @@ export class ColdProofEvidence {
   async observe(ref: string): Promise<ColdProofObservation | null> {
     const identity = (await readColdProofRecordStamps(this.tx, [ref])).get(ref);
     if (!identity || (this.requiresAbsentProtectedHead && identity.protectedPresent)) return null;
-    const binding = await this.publications.read(ref);
+    const binding = await this.publications.readForAuthorityProof(ref);
     if (!binding || binding.currentAccessBindingRefs.length !== 1) return null;
     const origin = namespaceOf(binding.originPublicationBindingRef);
     const currentBinding = binding.currentAccessBindingRefs[0]!;

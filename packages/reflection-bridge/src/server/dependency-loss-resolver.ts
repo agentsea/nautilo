@@ -86,6 +86,9 @@ export interface DeclaredInheritedMemorySourceReadPort {
  * that projection; an unavailable result never grants read authority.
  */
 export interface ExactReplacementAuthorityReadinessPort {
+  /** A verified result authenticates every Record exposure of this exact
+   * native origin. It grants no text for a replacement or a provider call. */
+  verifyJournal?(): Promise<"verified" | "fallback" | Extract<DurableSleepReadinessResult, { status: "waiting" }>>;
   /** Prove an exact retired exposure only by traversing the current Journal owner. */
   ensureHistoricalJournalInput?(input: Readonly<{
     ownerProcessingGeneration: number;
@@ -852,12 +855,36 @@ implements GroundedDependencyLossPort {
       if (current === "lost") lost += 1;
     }
 
+    // First verify the origin's own messages, including uncited ones. Only
+    // a no-change decision can omit opening every individual Record body.
+    const verifier = this.ports.replacementAuthority;
+    let verifiedJournal = false;
+    const checkedSources = new Set<string>();
+    if (currentNativeEvent && !lost && verifier?.verifyJournal && input.claim.recordRef === input.record.recordRef
+      && input.record.semantic.modelExposureDependencies?.some(dep => dep.kind === "record")) {
+      for (const exposure of input.record.semantic.modelExposureDependencies) {
+        if (exposure.kind !== "source" || exposureIdentities.has(`source\0${exposure.sourceKind}\0${exposure.logicalSourceRef}`)) continue;
+        const current = await retainSource({ ...exposure, authorityBearing: true }, false);
+        checkedSources.add(exposure.logicalSourceRef);
+        if (current === "unavailable") return { status: "unavailable" };
+        if (current === "lost") lost++;
+      }
+      if (!lost) {
+        input.signal?.throwIfAborted();
+        await input.assertCurrent?.();
+        const proof = await verifier.verifyJournal();
+        if (typeof proof !== "string") return proof;
+        verifiedJournal = proof === "verified";
+      }
+    }
+
     for (const exposure of input.record.semantic.modelExposureDependencies ?? []) {
       const identity = exposure.kind === "record"
         ? `record\0${exposure.recordRef}`
         : `source\0${exposure.sourceKind}\0${exposure.logicalSourceRef}`;
       if (exposureIdentities.has(identity)) continue;
       if (exposure.kind === "record") {
+        if (verifiedJournal) continue;
         const current = await retainExactRecordExposure(exposure);
         if (typeof current !== "string") return current;
         if (current === "unavailable") return { status: "unavailable" };
@@ -865,6 +892,7 @@ implements GroundedDependencyLossPort {
         if (current === "excluded") recomputeWithoutHistoricalExposure = true;
         continue;
       }
+      if (checkedSources.has(exposure.logicalSourceRef)) continue;
       const current = await retainSource({ ...exposure, authorityBearing: true }, false);
       if (current === "unavailable") return { status: "unavailable" };
       if (current === "lost") lost += 1;

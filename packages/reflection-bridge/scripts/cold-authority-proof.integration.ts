@@ -8,6 +8,7 @@ import {
   type RecordRepositoryPort, verifyRecordProductPostgresHandle, type RecordProductPostgresExecutor,
   type RecordProductPostgresRow, type RecordProductPostgresScalar,
 } from "../src/server";
+import { assertJournalProof } from "./journal-proof.integration";
 import { assertSelfProofScheduling } from "./self-proof-scheduling.integration";
 import { assertSharedProofContinuity } from "./shared-proof-continuity.integration";
 import { assertSharedProofScheduling } from "./shared-proof-scheduling.integration";
@@ -16,6 +17,7 @@ export async function assertColdAuthorityProof(input: {
   handle: RecordProductPostgresHandle; repository: RecordRepositoryPort;
 }) {
   const { handle } = input;
+  await assertJournalProof(handle, input.repository);
   const run = randomUUID();
   // Create an admitted synthetic Human so the real moderation resolver
   // participates. No existing disposable fixture principal is modified.
@@ -32,6 +34,7 @@ export async function assertColdAuthorityProof(input: {
     await tx.query("INSERT INTO namespaces(id,scope,label) VALUES($1,'integration',$2)", [ns, `cold:${run}`]);
     await tx.query(`INSERT INTO rooms(id,owner_id,type,label,graph_thread_id,namespace_id,human_actor_ids,kind)
       VALUES($1,$2,'shared',$3,$3,$4,$5::uuid[],'access')`, [accessRoomId,owner.id,`cold:${run}`,ns,[actor.id]]);
+    await tx.query("INSERT INTO room_members(room_id,actor_id) VALUES ($1,$2)", [accessRoomId,actor.id]);
     // The author can be disabled without changing the current Room audience.
     const [author] = await tx.query<{id: string}>(`INSERT INTO users(name,email,handle)
       VALUES ('Synthetic message author',$1,$2) RETURNING id`, [`source-${run}@integration.test`, `author_${run.replaceAll("-", "").slice(0,20)}`]);
@@ -101,7 +104,7 @@ export async function assertColdAuthorityProof(input: {
       [ref, token, generation, createdAt, stage]);
     return { recordRef: ref, logicalObjectRef: ref, stage, generation, changeReason: "created", leaseToken: token };
   };
-  await assertSharedProofScheduling(handle, name => publish(name, []));
+  await assertSharedProofScheduling(handle, name => publish(name, []), ns);
   await assertSharedProofContinuity({
     handle, publish, proof: new PostgresColdAuthorityProof({
       handle, selection, commitments, key, sourceFingerprints: { memory: () => assert.fail(), profileSoul: () => assert.fail() },

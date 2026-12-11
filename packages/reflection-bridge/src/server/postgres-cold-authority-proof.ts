@@ -12,6 +12,7 @@ import type { AuthorityProjectionCommitmentPort } from "./authority-contracts";
 import { sharedProofOwnerIsLive, sharedProofOwnerWithinGrace } from "./postgres-shared-proof-owner";
 import type { ColdCellKind, ColdProofCells, ColdProofObservation, ColdProofResult, ColdProofStore, ColdSource } from "./cold-authority-proof";
 import type { RecordRepositorySelection } from "./contracts";
+import { JournalProofConflict, PostgresJournalProof, type JournalProofRequest } from "./postgres-journal-proof";
 import { installInitialAuthorityClosureWithinTransaction } from "./postgres-authority-store";
 import { readColdProofSources, type ColdSourceFingerprints } from "./postgres-cold-proof-sources";
 import { ColdProofEvidence, ColdProofPayloadCache, readColdProofRecordStamps, readColdProofRooms, roomStampsMatch } from "./postgres-cold-proof-evidence";
@@ -42,6 +43,58 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
     commitments: AuthorityProjectionCommitmentPort;
     selection: RecordRepositorySelection;
   }>) {}
+
+  private readonly journal = new PostgresJournalProof();
+
+  journalDiagnostics() { return this.journal.diagnostics; }
+
+  /** A native no-change repair may verify its exact exposure set as a unit.
+   * This path can neither dispatch a model nor modify another work lease. */
+  async verifyJournal(claim: DurableSleepClaim, input: JournalProofRequest): Promise<"verified" | "progress" | "waiting" | "fallback"> {
+    const { handle, selection, commitments, sourceFingerprints } = this.options;
+    if (selection.selectedRepresentation !== "ordinary" || claim.changeReason !== "dependency_lost"
+      || claim.stage !== "organization" || claim.recordRef !== input.record.recordRef
+      || claim.recordRef !== claim.logicalObjectRef || claim.freshAssessmentId) return "fallback";
+    const live = and(eq(work.recordId, claim.recordRef), eq(work.generation, claim.generation),
+      eq(work.claimGeneration, claim.generation), eq(work.changeReason, claim.changeReason), eq(work.stage, claim.stage),
+      eq(work.state, "claimed"), eq(work.leaseToken, claim.leaseToken), gt(work.leaseExpiresAt, sql`clock_timestamp()`));
+    try {
+      return await handle.transaction(async tx => {
+        const fence = db.select({ id: work.recordId }).from(work).where(live);
+        const [owner] = await executeTypedRecordProductQuery(tx, fence.for("update", { skipLocked: true }));
+        if (!owner) return "waiting";
+        const [policy] = await executeTypedRecordProductQuery(tx, db.select({
+          mode: encryptionTransitionPolicy.mode, shadowBehavior: encryptionTransitionPolicy.shadowBehavior,
+        }).from(encryptionTransitionPolicy).where(eq(encryptionTransitionPolicy.id, "server")).for("share", {noWait:true}));
+        if (!policy || selectLiveEncryptionRepresentationPolicy({
+          mode: policy.mode, shadowBehavior: policy.shadow_behavior,
+        }).read !== "ordinary_only") return "fallback";
+        const snapshot = await verifyRecordProductPostgresHandle({
+          query: tx.query.bind(tx),
+          async transaction(callback) {
+            try { return await callback(tx); }
+            catch (error) {
+              if (transactionConflict(error)) throw new JournalProofConflict();
+              throw error;
+            }
+          },
+        });
+        const result = await this.journal.advance(snapshot, input, selection, commitments, sourceFingerprints);
+        input.signal?.throwIfAborted();
+        if (!(await executeTypedRecordProductQuery(tx, fence)).length) throw new JournalProofConflict();
+        if (result === "verified") {
+          // This owner has a fresh complete proof. Superseded scratch cannot
+          // continue reserving a prerequisite after the work completes.
+          await executeTypedRecordProductQuery(tx, db.delete(table).where(and(
+            eq(table.rootRecordId, claim.recordRef), eq(table.generation, claim.generation))));
+        }
+        return result;
+      }, { isolationLevel: "serializable" });
+    } catch (error) {
+      if (error instanceof JournalProofConflict || transactionConflict(error)) return "waiting";
+      throw error;
+    }
+  }
 
   /** A live manifest owns every constituent cell, including older chunks.
    * The last deletion removes the manifest itself. Work-row deletion cascades.
@@ -167,7 +220,8 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
           ) : undefined;
           const [holder] = await executeTypedRecordProductQuery(tx, db.select({
             rootRecordId: table.rootRecordId, generation: table.generation,
-            live: sharedProofOwnerIsLive(sql`clock_timestamp()`).as("live"),
+            live: sharedProofOwnerIsLive(sql`clock_timestamp()`,
+              admission.read === "ordinary_only" ? sql`'any'` : sql`'without_protected_head'`).as("live"),
           }).from(table).innerJoin(work, eq(work.recordId, table.rootRecordId))
             .innerJoin(reflectionRecords, eq(reflectionRecords.recordId, work.recordId))
             .where(and(eq(table.proofTargetKey, waitingKey), selfWaitLimit)));
@@ -453,6 +507,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
             const prior = await evidence.authority.readCurrent(input.recordRef);
             let expectedProjectionGeneration = 1;
             let sourceChangeGeneration = 1;
+            let leaseToken: string | undefined;
             if (prior) {
               if ((prior.processingState !== "dirty" && prior.processingState !== "reconciling")
                 || JSON.stringify([...prior.terminalAuthorityLeafHandles].sort()) !== JSON.stringify([...input.handles].sort())) return "changed";
@@ -465,6 +520,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
               }
               expectedProjectionGeneration = lease.expectedProjectionGeneration;
               sourceChangeGeneration = lease.sourceChangeGeneration;
+              leaseToken = lease.leaseToken;
             } else {
               const installed = await installInitialAuthorityClosureWithinTransaction(tx, {recordRef: input.recordRef,
                 closureGeneration: 1, terminalAuthorityLeafHandles: input.handles});
@@ -472,6 +528,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
             }
             const applied = await evidence.authority.applyProjectionCas({ recordRef: input.recordRef,
               expectedProjectionGeneration, sourceChangeGeneration, terminalAuthorityLeafHandles: input.handles,
+              ...(leaseToken === undefined ? {} : { leaseToken }),
               audienceSetCommitment: commitments.commitSet([input.audience]),
               alternatives: [{ accessNamespaceId: access.handle, includesPublicBoundary: input.audience.includesPublicBoundary,
                 alternativeCommitment: commitments.commitAlternative(input.audience) }] });
