@@ -17,17 +17,29 @@ const payload: RecordPayloadV1 = {
   terminalAuthorityLeafHandles: [leaf],
 };
 
-function fixture(options: { unmarked?: boolean; attached?: boolean; dependency?: "waiting" | "current" | "unavailable" } = {}) {
-  const bytes = encodeRecordPayloadV1(payload);
+function fixture(options: {
+  unmarked?: boolean; attached?: boolean; dependency?: "waiting" | "current" | "unavailable";
+  disabledOwner?: boolean; native?: boolean; messageAllowed?: boolean; ordinary?: RecordPayloadV1;
+} = {}) {
+  const bytes = encodeRecordPayloadV1(options.ordinary ?? payload);
   const queries: string[] = [];
   const tx: RecordProductPostgresExecutor = {
     query<Row extends RecordProductPostgresRow>(sql: string, parameters?: readonly RecordProductPostgresScalar[]) {
       queries.push(sql);
       let rows: RecordProductPostgresRow[];
-      if (sql.includes("requires_attachment_check")) {
-        rows = [{terminal_leaf_handle: leaf, requires_attachment_check: !options.unmarked}];
+      if (sql.includes("reflection_authority_cutoffs")) {
+        expect(sql).toContain("reflection_has_disabled_session_owner");
+        expect(sql).toContain("reflection_is_native_journal");
+        rows = [{terminal_leaf_handle: leaf, requires_attachment_check: !options.unmarked,
+          disabled_owner: !!options.disabledOwner, native_journal: !!options.native}];
       } else if (sql.includes("plaintext_payload_bytes")) rows = [{plaintext_payload_bytes: bytes}];
-      else if (sql.includes("JOIN memory_namespaces")) {
+      else if (sql.includes("JOIN session_messages")) {
+        expect(parameters).toEqual([["message:42"], [leaf]]);
+        expect(sql).toContain("u.id = s.owner_id AND u.disabled_at IS NULL");
+        expect(sql).toContain("r.namespace_id::text = q.leaf");
+        expect(sql).toContain("FOR SHARE OF m, s, u");
+        rows = options.messageAllowed ? [{ordinal: 1}] : [];
+      } else if (sql.includes("JOIN memory_namespaces")) {
         expect(parameters).toEqual([[memory.logicalObjectRef], [leaf], ["4"]]);
         expect(sql).toContain("e.namespace_id::text = q.leaf");
         expect(sql).toContain("FOR SHARE OF m, e");
@@ -45,10 +57,49 @@ function fixture(options: { unmarked?: boolean; attached?: boolean; dependency?:
 }
 
 describe("authority repair after Memory attachment changes", () => {
-  test("leaves ordinary payloads closed on unrelated mutations", async () => {
-    const {tx, queries} = fixture({unmarked: true});
+  test("leaves verified native Journals closed even on a shared Memory leaf", async () => {
+    const {tx, queries} = fixture({native: true});
     await assertAuthorityAttachments(tx, "record", 1, "ordinary");
     expect(queries).toHaveLength(1);
+  });
+
+  test("a missing pre-upgrade edge cannot pass a first projection on an unmarked leaf", async () => {
+    await rejects(assertAuthorityAttachments(fixture({unmarked: true}).tx, "record", 1, "ordinary"), AttachmentAuthorityUnavailable);
+    await rejects(assertAuthorityAttachments(fixture({unmarked: true}).tx, "record", 1, payload), AttachmentAuthorityUnavailable);
+  });
+
+  test("checks direct and exposure-only messages against the session owner even for native Journals", async () => {
+    const message = {...memory, logicalObjectRef: "message:42", sourceKind: "message"};
+    for (const ordinary of [
+      {...payload, modelExposureDependencies: [], sourceDependencies: [{...message, authorityBearing: true}]},
+      {...payload, modelExposureDependencies: [{...message, kind: "source" as const}]},
+    ]) {
+      const options = {disabledOwner: true, native: true, unmarked: true, ordinary};
+      const {tx, bytes} = fixture(options);
+      await rejects(assertAuthorityAttachments(tx, "record", 1, "ordinary"), AttachmentAuthorityUnavailable);
+      expect(bytes.every(byte => byte === 0)).toBe(true);
+      const protectedCheck = fixture(options);
+      await rejects(assertAuthorityAttachments(protectedCheck.tx, "record", 1, ordinary), AttachmentAuthorityUnavailable);
+      expect(protectedCheck.queries.some(q => q.includes("plaintext_payload_bytes"))).toBe(false);
+      await assertAuthorityAttachments(fixture({...options, messageAllowed: true}).tx, "record", 1, ordinary);
+    }
+  });
+
+  test("unprojected legacy ancestors cannot bypass an unavailable child on an unmarked leaf", async () => {
+    const {tx} = fixture({unmarked: true, dependency: "unavailable"});
+    await rejects(assertAuthorityAttachments(tx, "record", 1, {
+      ...payload, childRecordIds: ["child"], modelExposureDependencies: [],
+    }), AttachmentAuthorityUnavailable);
+  });
+
+  test("a message-dependent ancestor waits for its own input even without a Memory cutoff", async () => {
+    const record = {...payload, childRecordIds: ["child"], modelExposureDependencies: []};
+    for (const dependency of ["waiting", "unavailable"] as const) {
+      const {tx} = fixture({disabledOwner: true, unmarked: true, dependency});
+      const result = await assertAuthorityAttachments(tx, "record", 1, record).catch((e: unknown) => e);
+      expect(result).toBeInstanceOf(AttachmentAuthorityUnavailable);
+      expect(result instanceof AttachmentAuthorityUnavailable && result.waitingForDependency).toBe(dependency === "waiting");
+    }
   });
 
   test("rejects an exposure-only detached source and clears the ordinary payload", async () => {

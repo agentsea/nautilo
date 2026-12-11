@@ -90,6 +90,21 @@ test("membership cutoff, overlapping causes, bounded fan-out and rollback withou
       })).rejects.toBe(rollback));
       expect(await states()).toEqual(ids.map(() => available));
 
+      // Simulate pre-cutoff rows with no recorded detach history. Run the
+      // same migration/restore function inside a rollback-only savepoint.
+      await Promise.resolve(expect(tx.transaction(async savepoint => {
+        await savepoint.execute(sql`SELECT public.seed_reflection_source_checks()`);
+        expect(await states()).toEqual(ids.map(() => withheld));
+        const obligations = await savepoint.select({ required: reflectionAuthorityCutoffs.requiresAttachmentCheck })
+          .from(reflectionAuthorityCutoffs).where(eq(reflectionAuthorityCutoffs.terminalLeafHandle, leaf));
+        expect(obligations).toEqual([{ required: true }]);
+        const queued = await savepoint.select({state: receipts.state, generation: receipts.sourceChangeGeneration})
+          .from(receipts).where(inArray(receipts.recordId, ids));
+        expect(queued).toEqual(ids.map(() => ({state: "pending", generation: 2})));
+        throw rollback;
+      })).rejects.toBe(rollback));
+      expect(await states()).toEqual(ids.map(() => available));
+
       await tx.execute(sql`SELECT public.invalidate_reflection_authority(${leaf}, 1, 2)`);
       expect(await states()).toEqual([withheld, { state: "current", fresh: false }, { state: "current", fresh: false }, available]);
       await tx.update(receipts).set({

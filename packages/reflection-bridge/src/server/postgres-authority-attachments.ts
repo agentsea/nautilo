@@ -1,5 +1,5 @@
 import {
-  and, eq, reflectionAuthorityCutoffs as cutoffs, reflectionRecordAuthorityClosure as closureRows,
+  and, eq, sql, reflectionAuthorityCutoffs as cutoffs, reflectionRecordAuthorityClosure as closureRows,
   reflectionRecordPayloadRepresentationHeads as heads, reflectionRecordPayloadRepresentations as representations,
 } from "@nautilo/db";
 import { decodeRecordPayloadV1, type RecordPayloadV1 } from "../record-payload-v1";
@@ -18,8 +18,10 @@ const same = (first: readonly string[], second: readonly string[]) =>
   JSON.stringify([...first].sort()) === JSON.stringify([...second].sort());
 
 /**
- * A Namespace still exists after a Memory loses its edge to it. Only inspect
- * payload coordinates for leaves with an attachment change. Each ancestor
+ * A Namespace can outlive a Memory attachment or a session owner’s membership.
+ * Native Journals have no Memory inputs, but can still depend on messages
+ * from disabled former members. Other producers need exact edge checks even
+ * when their first projection follows a pre-migration detach. Each ancestor
  * waits for its immediate inputs to finish their own check on the same leaf.
  * The cutoff fences every generation in that closure, including unpaged work.
  */
@@ -31,12 +33,14 @@ export async function assertAuthorityAttachments(
 ): Promise<void> {
   const closure = await executeTypedRecordProductQuery(tx, db.select({
     terminalLeafHandle: closureRows.terminalLeafHandle,
-    requiresAttachmentCheck: cutoffs.requiresAttachmentCheck,
+    disabled_owner: sql<boolean>`public.reflection_has_disabled_session_owner(${closureRows.terminalLeafHandle})`.as("disabled_owner"),
+    native_journal: sql<boolean>`public.reflection_is_native_journal(${closureRows.recordId}, ${closureRows.closureGeneration})`.as("native_journal"),
   }).from(closureRows)
     .innerJoin(cutoffs, eq(cutoffs.terminalLeafHandle, closureRows.terminalLeafHandle))
     .where(and(eq(closureRows.recordId, recordRef), eq(closureRows.closureGeneration, generation))));
   if (!closure.length) throw new AttachmentAuthorityUnavailable(false);
-  if (!closure.some(row => row.requires_attachment_check)) return;
+  const checkOwners = closure.some(row => row.disabled_owner);
+  if (!checkOwners && closure.length === 1 && closure[0]?.native_journal === true) return;
   let payload: AttachmentEvidence;
   if (evidence === "ordinary") {
     const [row] = await executeTypedRecordProductQuery(tx, db.select({
@@ -57,7 +61,24 @@ export async function assertAuthorityAttachments(
   const exposures = payload.modelExposureDependencies ?? [];
   const sources = [...payload.sourceDependencies.filter(source => source.authorityBearing),
     ...exposures.filter(source => source.kind === "source")];
-  const memories = sources.filter(source => source.sourceKind === "memory");
+  if (checkOwners) {
+    const messages = sources.filter(source => source.sourceKind === "message");
+    if (messages.length) {
+      const rows = await tx.query(
+        `SELECT q.ordinal
+           FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS q(ref, leaf, ordinal)
+           JOIN session_messages m ON m.id = CASE WHEN q.ref ~ '^message:[1-9][0-9]{0,9}$'
+             THEN substr(q.ref, 9)::bigint END
+           JOIN sessions s ON s.id = m.session_id
+           JOIN rooms r ON r.id = s.room_id AND r.namespace_id::text = q.leaf
+           JOIN users u ON u.id = s.owner_id AND u.disabled_at IS NULL
+          FOR SHARE OF m, s, u`,
+        [messages.map(m => m.logicalObjectRef), messages.map(m => m.terminalAuthorityLeafHandle)],
+      );
+      if (rows.length !== messages.length) throw new AttachmentAuthorityUnavailable(false);
+    }
+  }
+  const memories = sources.filter(source => source.sourceKind === "memory" || source.sourceKind === "memory/v1");
   if (memories.length) {
     const rows = await tx.query(
       `SELECT q.ordinal
@@ -73,6 +94,8 @@ export async function assertAuthorityAttachments(
     if (rows.length !== memories.length) throw new AttachmentAuthorityUnavailable(false);
   }
 
+  // The first projection of a pre-upgrade parent may have no detachment
+  // marker. Its inputs must still have passed their own source checks.
   const inherited = new Map(exposures.filter(e => e.kind === "record").map(e => [e.recordId, e]));
   const dependencies = [...new Set([...payload.childRecordIds, ...inherited.keys()])];
   const derived = new Set(sources.map(source => source.terminalAuthorityLeafHandle));
@@ -104,7 +127,7 @@ export async function assertAuthorityAttachments(
         throw new AttachmentAuthorityUnavailable(false);
       }
       for (const handle of row.handles) derived.add(handle);
-      if (!row.ready && row.handles.some(handle => closure.some(c => c.requires_attachment_check && c.terminal_leaf_handle === handle))) {
+      if (!row.ready) {
         if (!row.pending) throw new AttachmentAuthorityUnavailable(false);
         waiting = true;
       }

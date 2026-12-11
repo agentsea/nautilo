@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { getTableConfig } from "drizzle-orm/pg-core";
+import { finalizeReflectionSourceChecks } from "../../scripts/finalize-reflection-source-checks";
 import { finalizeReflectionAttachmentCheck } from "../../scripts/finalize-reflection-attachment-check";
 import { finalizeReflectionAuthorityCutoffs } from "../../scripts/finalize-reflection-authority-cutoffs";
 import { reflectionAuthorityCutoffs, REFLECTION_RECORD_COLLECTION_LIMITS } from "../../src/schema/reflection-records";
@@ -50,6 +51,22 @@ describe("Reflection authority cutoff migration", () => {
     expect(attachment).toContain("cutoff.terminal_leaf_handle = NEW.namespace_id::text AND cutoff.requires_attachment_check");
     expect(attachment).not.toContain("VALUES (OLD.memory_id");
     expect(migration).not.toContain("requires_attachment_check = false");
+  });
+
+  test("legacy source checks preserve only positively identified native Journals and fence outstanding work", () => {
+    const sql = readFileSync(new URL("../../src/migrations/0429_reflection_source_checks.sql", import.meta.url), "utf8");
+    expect(finalizeReflectionSourceChecks("-- Custom SQL migration file, put your code below! --")).toBe(sql);
+    expect(finalizeReflectionSourceChecks(sql)).toBe(sql);
+    expect(sql).toContain("JOIN public.sessions s ON s.room_id = r.id");
+    expect(sql).toContain("e.record_id = target AND e.projection_kind = 'native'");
+    expect(sql).toContain("pub.publication_id = 'journal:' || e.source_batch_id::text");
+    expect(sql).toContain("SET requires_attachment_check = true");
+    expect(sql).toContain("NOT public.reflection_is_native_journal");
+    expect(sql).toContain("old.check_memory OR EXISTS");
+    expect(sql).toContain("1 + greatest(m.source_change_generation");
+    expect(sql).toContain("lease_token = NULL");
+    expect(sql).not.toContain("SECURITY DEFINER");
+    expect(sql.trimEnd().endsWith("SELECT public.seed_reflection_source_checks();")).toBe(true);
   });
 
   test("publication and expansion share the same lock and both reverse indexes", () => {

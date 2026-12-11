@@ -34,7 +34,9 @@ describe("Reflection authority backup continuity", () => {
     const source = readFileSync(new URL("../../src/lib/docker-db.ts", import.meta.url), "utf8");
     const seed = source.indexOf('psqlExec("SELECT public.seed_reflection_authority_cutoffs();")');
     expect(seed).toBeGreaterThan(source.indexOf("rule.postRestore({"));
-    expect(seed).toBeLessThan(source.indexOf("psqlExec(CHATGPT_RESTORE_FENCE_SQL)"));
+    const sources = source.indexOf('psqlExec("SELECT public.seed_reflection_source_checks();")');
+    expect(sources).toBeGreaterThan(seed);
+    expect(sources).toBeLessThan(source.indexOf("psqlExec(CHATGPT_RESTORE_FENCE_SQL)"));
   });
 
   test("refuses damaged or duplicated authority blocks without exposing row contents", async () => {

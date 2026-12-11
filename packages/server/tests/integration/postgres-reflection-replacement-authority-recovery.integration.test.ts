@@ -825,6 +825,39 @@ test("E358 shared replacement proof survives worker takeover and rejects revoked
     expect(invalidProviderCalls).toBe(0);
     expect(await projections.readCurrent(invalidReplacementRef)).toBeNull();
 
+    // A session survives its owner's departure. Its messages and their
+    // exposure-only parents must remain withheld after permission repair.
+    const formerOwner = randomUUID();
+    const messageRef = prefix + ":former-owner";
+    const messageParent = messageRef + ":parent";
+    await db.insert(users).values({id: formerOwner, name: "Former session owner"});
+    try {
+      await db.update(sessions).set({ownerId: formerOwner}).where(eq(sessions.id, identity.sessionId));
+      await publish(envelope(messageRef, {directSource: true}));
+      await publish(envelope(messageParent, {exposures: [messageRef]}));
+      const refs = [messageRef, messageParent];
+      for (const recordRef of refs) {
+        expect(await projections.installInitialClosure({
+          recordRef, closureGeneration: 1, terminalAuthorityLeafHandles: [identity.namespaceId],
+        })).toBe("installed");
+        expect(await repairAuthority(recordRef)).toMatchObject({status: "applied"});
+      }
+      await db.update(users).set({disabledAt: new Date()}).where(eq(users.id, formerOwner));
+      for (const recordRef of refs) {
+        expect(await publications.read(recordRef)).toBeNull();
+        expect(await repairAuthority(recordRef)).toEqual({status: "unavailable", reason: "source_unavailable"});
+        expect(await publications.read(recordRef)).toBeNull();
+      }
+      await db.update(users).set({disabledAt: null}).where(eq(users.id, formerOwner));
+      for (const recordRef of refs) {
+        expect(await repairAuthority(recordRef)).toMatchObject({status: "applied"});
+        expect(await publications.read(recordRef)).not.toBeNull();
+      }
+    } finally {
+      await db.update(sessions).set({ownerId: identity.ownerId}).where(eq(sessions.id, identity.sessionId));
+      await db.delete(users).where(eq(users.id, formerOwner));
+    }
+
     // Losing the original Memory edge must withhold a direct Record and its
     // exposure-only ancestor, even if an equally broad attachment survives.
     const memoryId = randomUUID();

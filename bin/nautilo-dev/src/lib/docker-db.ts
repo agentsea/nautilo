@@ -860,6 +860,7 @@ export async function restoreFromGzip(
   // Older data-only dumps predate the cursor. Recheck their legacy
   // audiences after all identity, membership and moderation rows exist.
   psqlExec("SELECT public.seed_reflection_authority_cutoffs();");
+  psqlExec("SELECT public.seed_reflection_source_checks();");
   psqlExec(CHATGPT_RESTORE_FENCE_SQL);
 
   // Reset serial sequences so INSERT doesn't collide with existing row IDs.
