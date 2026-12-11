@@ -1125,6 +1125,79 @@ describe("exact grounded dependency loss", () => {
     expect(rewrites).toBe(0);
   });
 
+  test.each([
+    "verified", "unrelated exposure", "ambiguous", "redirected", "revoked", "changed", "wrong payload",
+    "blocked predecessor", "changed generation",
+  ] as const)("revalidates structural replacement without opening retired exposure (%s)", async scenario => {
+    let dispatching = false;
+    let calls = 0;
+    const reads: string[] = [];
+    const exposure = (recordRef: string) => ({
+      kind: "record" as const, recordRef, observedProcessingGeneration: 1,
+      terminalAuthorityLeafHandles: ["namespace:one"],
+    });
+    const resolver = new ExactGroundedDependencyLossResolver({
+      recordState: {
+        async readState(recordRef) {
+          return { status: "available",
+            disposition: dispatching && scenario === "blocked predecessor" && recordRef === "old"
+              ? "blocked" : "available",
+            lifecycle: recordRef === "old" ? "superseded" : "current",
+            processingGeneration: dispatching && scenario === "changed generation" && recordRef === "new" ? 3 : 2 };
+        },
+        async readSuccessors() {
+          return { status: "available", complete: true,
+            successorRecordRefs: scenario === "ambiguous" ? ["new", "other"]
+              : dispatching && scenario === "redirected" ? ["other"] : ["new"] };
+        },
+      },
+      eligibility: {
+        async check() {
+          return { status: dispatching && scenario === "revoked" ? "unavailable" : "eligible" };
+        },
+      } as never,
+      repository: {
+        async read({ recordRef }: { recordRef: string }) {
+          reads.push(recordRef);
+          if (recordRef !== "new") return { status: "unavailable" };
+          return { status: "available", record: {
+            ...input.record, recordRef: scenario === "wrong payload" ? "other" : recordRef,
+            processingGeneration: 2, structuralHeight: 0,
+            semantic: { ...input.record.semantic, sourceDependencies: [], childRecordRefs: [],
+              statement: dispatching && scenario === "changed" ? "Edited" : "Current support" },
+          } };
+        },
+      } as never,
+      source: { async readExact() { throw new Error("unexpected source"); } },
+      invalidation: { async admit() { throw new Error("unexpected invalidation"); } },
+      statements: {
+        async rewrite(request) {
+          dispatching = true;
+          if (!await request.assertEvidenceCurrent(input.binding.invocationAudience)) {
+            return { status: "unavailable" };
+          }
+          expect(request.remainingSupportStatements).toEqual(["Current support"]);
+          expect(request.modelExposureDependencies).toEqual([
+            { ...exposure("new"), observedProcessingGeneration: 2 },
+          ]);
+          calls++;
+          return { status: "available", statement: "Rewritten from current support.", modelCalls: 1 };
+        },
+      },
+    });
+    const decision = await resolver.resolve({ ...input, record: { ...input.record, semantic: {
+      ...input.record.semantic, childRecordRefs: ["old"], sourceDependencies: [],
+      modelExposureDependencies: [exposure("old"), ...(scenario === "unrelated exposure" ? [exposure("sibling")] : [])],
+    } } });
+    expect(reads).not.toContain("old");
+    if (scenario === "unrelated exposure") expect(reads).toContain("sibling");
+    if (["revoked", "changed", "redirected", "blocked predecessor", "changed generation"].includes(scenario)) {
+      expect(dispatching).toBe(true);
+    }
+    expect(calls).toBe(scenario === "verified" ? 1 : 0);
+    expect(decision.status).toBe(scenario === "verified" ? "partial_loss" : "unavailable");
+  });
+
   test("replaces terminal child support through a unique obsolete successor chain", async () => {
     let rewriteInput: unknown;
     const reads: unknown[] = [];

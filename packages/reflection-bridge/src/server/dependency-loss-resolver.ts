@@ -486,7 +486,9 @@ implements GroundedDependencyLossPort {
       );
       if (readBindingRef === null) return { status: "unavailable" };
       const opened = await this.ports.repository.read({ recordRef: currentRecordRef, readBindingRef });
-      if (opened.status !== "available") return { status: "unavailable" };
+      if (opened.status !== "available" || opened.record.recordRef !== currentRecordRef) {
+        return { status: "unavailable" };
+      }
       if (
         currentProcessingGeneration !== undefined
         && (
@@ -839,6 +841,22 @@ implements GroundedDependencyLossPort {
       if (current.status === "lost") { lost += 1; continue; }
       if (current.replaced) lost += 1;
       retainRecord(current.record, true);
+      const recordState = this.ports.recordState;
+      if (recordState && priorExposure?.kind === "record" && current.record.recordRef !== childRecordRef) {
+        // The structural child and its prior exposure identify the same input.
+        // The retired body is outside the new grant. Retain only the verified
+        // successor, and fence its lineage as well as its body before dispatch.
+        const priorIdentity = `record\0${childRecordRef}`;
+        exposureIdentities.add(priorIdentity);
+        evidenceRevalidations.set(priorIdentity, async () => {
+          const resolved = await resolveCurrentDependencyInputRef({
+            recordState, recordRef: childRecordRef, maxVisitedRecords: input.maxVisitedRecords,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+          });
+          return resolved.status === "current" && resolved.recordRef === current.record.recordRef
+            && resolved.processingGeneration === current.record.processingGeneration;
+        });
+      }
     }
 
     for (const dependency of input.record.semantic.sourceDependencies) {

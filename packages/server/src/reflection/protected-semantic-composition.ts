@@ -739,7 +739,10 @@ export function createProductionProtectedReflectionSemantics(input: ProductionPr
               source: sources, invalidation: input.sourceInvalidation, statements: {async rewrite(rewrite) {
                 const result = await runDependencyLossRewrite({
                   remainingSupportStatements: rewrite.remainingSupportStatements,
-                  invoke: async (prompt, modelSignal) => {if (checkQuestionCurrent === undefined) throw unavailable(); await checkQuestionCurrent();
+                  invoke: async (prompt, modelSignal) => {
+                    if (checkQuestionCurrent === undefined
+                      || !await rewrite.assertEvidenceCurrent(loss.binding.invocationAudience)) throw unavailable();
+                    await checkQuestionCurrent();
                     return input.model.invoke(claim, prompt, modelSignal);}, signal: executionSignal});
                 return result.ok ? {status: "available", statement: result.statement, modelCalls: result.attempts} : {status: "unavailable"};
               }}}).resolve(loss)}});
