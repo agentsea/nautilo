@@ -504,6 +504,14 @@ export type DurableOrganizerProposalCheckpoint = Readonly<
     "proposal" | "applicationPlanToken" | "modelExposureDependencies" | "applicationPlanTokens">
 >;
 
+/** Keep the prepared questions' permission checks alive across provider routing. */
+export type InvokePreparedOrganizerBatch = (
+  ...args: [
+    ...Parameters<NonNullable<DurableSleepSemanticPort["invokeOrganizerBatch"]>>,
+    assertPreparedCurrent?: () => Promise<void>,
+  ]
+) => Promise<string>;
+
 export interface DurableSleepSemanticPort {
   /** Optional recovery for a validated, already-produced Organizer result. */
   organizerCheckpoints?: Readonly<{

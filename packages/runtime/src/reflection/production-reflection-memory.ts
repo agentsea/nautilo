@@ -1,5 +1,4 @@
 import { readSummaryRecoveryFingerprint, type SummaryRecoveryCheck, type SummaryRecoveryPreview } from "@nautilo/reflection-bridge/server";
-import type { InvokePreparedOrganizerBatch } from "@nautilo/lattice-bridge/server";
 import { getExternalRoomPolicy } from "@nautilo/trust";
 import { log } from "@nautilo/logger";
 import { createHmac } from "node:crypto";
@@ -33,6 +32,7 @@ import {
   type DurableSleepRunBudget,
   type DurableSleepClaim,
   type DurableSleepSemanticPort,
+  type InvokePreparedOrganizerBatch,
   type DurableSleepStageAdmission,
   type DurableSleepWorkPort,
   type DurableOrganizerProposalCheckpoint,

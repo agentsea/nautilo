@@ -1,8 +1,7 @@
 /** Exercise the Journal and Reflection model adapters with a local wire fixture. */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import type { DirectDatabase } from "@nautilo/db";
-import type { InvokePreparedOrganizerBatch } from "@nautilo/lattice-bridge/server";
-import { DurableSleepOrganizationUnavailableError, type DurableSleepClaim } from "@nautilo/reflection";
+import { DurableSleepOrganizationUnavailableError, type DurableSleepClaim, type InvokePreparedOrganizerBatch } from "@nautilo/reflection";
 import { installPersonalLlmAttemptOwner } from "../../../agent/src/usage/personal-llm-attempt-owner";
 import { installSurplusCatalogFixture } from "../../../agent/tests/helpers/surplus-catalog-fixture";
 import { resetSurplusModelCatalog } from "../../../agent/src/providers/surplus-catalog";

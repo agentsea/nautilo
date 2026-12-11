@@ -6,6 +6,7 @@ import type {
   DurableSleepSemanticPort,
   DurableSleepStage,
   DurableSleepWorkPort,
+  InvokePreparedOrganizerBatch,
 } from "@nautilo/reflection/durable";
 
 import {
@@ -135,14 +136,6 @@ export interface ReflectionSemanticDataOperationPorts {
   readonly semantic: DurableSleepSemanticPort;
   readonly maintain?: (input: Readonly<{limit: number; signal?: AbortSignal}>) => Promise<void>;
 }
-
-/** Keep the prepared questions' permission checks alive across provider routing. */
-export type InvokePreparedOrganizerBatch = (
-  ...args: [
-    ...Parameters<NonNullable<DurableSleepSemanticPort["invokeOrganizerBatch"]>>,
-    assertPreparedCurrent?: () => Promise<void>,
-  ]
-) => Promise<string>;
 
 /**
  * Selects one complete operation representation and keeps its policy token

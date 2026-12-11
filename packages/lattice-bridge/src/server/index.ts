@@ -969,7 +969,7 @@ export {
   type TaskRuntimeDomainAuthorityRequirement,
   type TaskRuntimeNamespaceAuthorityRequirement,
 } from "./task/current-task-runtime-authority.ts";
-export { bindReflectionSemanticDataOperationPort, type InvokePreparedOrganizerBatch,
+export { bindReflectionSemanticDataOperationPort,
   type ReflectionSemanticDataOperationPorts } from "./reflection/semantic-data-operation-port.ts";
 
 export {createPostgresCurrentProcessorTransformObjectPort, type WithCurrentProcessorPublicationAuthority, type CurrentProcessorHeldAuthority, type CurrentProcessorReconciliationAttachment} from "./storage/postgres-current-processor-transform-object-port.ts";
