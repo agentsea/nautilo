@@ -112,9 +112,9 @@ describe("manual Memory recovery encryption review", () => {
   });
 
   test("classifies only the exact new operational metadata surfaces", () => {
-    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(240);
-    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(240);
-    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(244);
+    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(247);
+    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(247);
+    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(251);
 
     for (const entry of REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE) {
       expect(validateCoverageEntry(entry)).toEqual({ ok: true });
@@ -157,13 +157,13 @@ describe("manual Memory recovery encryption review", () => {
         "db.manual-memory-recovery.synthetic-integration-writer.",
       ),
     );
-    expect(syntheticIntegrationWriters).toHaveLength(96);
+    expect(syntheticIntegrationWriters).toHaveLength(103);
     expect(syntheticIntegrationWriters.filter(
       (entry) => entry.classification === "public",
-    )).toHaveLength(26);
+    )).toHaveLength(31);
     expect(syntheticIntegrationWriters.filter(
       (entry) => entry.classification === "bounded_metadata",
-    )).toHaveLength(70);
+    )).toHaveLength(72);
     expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE.filter((entry) =>
       entry !== checkpoint
       && entry !== coldCell
@@ -307,6 +307,10 @@ describe("manual Memory recovery encryption review", () => {
     expect(journal).toContain('origin + "@integration.test"');
     expect(journal).toContain("VALUES ($1,'user','first',$2,$2),($1,'user','other',$3,$3)");
     expect(journal).toContain("SET content='edited'");
+    expect(journal).toContain('const content = "synthetic history"');
+    expect(journal).toContain("model_exposure_dependencies='[{}]'::jsonb");
+    expect(journal).toContain("jsonb_build_array(repeat('x',300000))");
+    expect(journal).toContain("JSON.stringify(originalInputs)");
     const schedule = await source("packages/reflection-bridge/scripts/shared-proof-scheduling.integration.ts");
     expect(schedule).toContain("new Uint8Array([1])");
     expect(schedule).toContain("reflection_record_authority_blocks(block_id,terminal_leaf_handle,disposition)");

@@ -32,6 +32,13 @@ export const REVIEWED_PROOF_FIXTURE_WRITERS = new Map([
     ["assertColdAuthorityProof:raw_sql:update:public.users:4", disabled],
   ]),
   ...fixture("journal-proof.integration", [
+    ["assertJournalProof:raw_sql:insert:public.reflection_record_authority_blocks:1", ["block_id", "record_id", "disposition"]],
+    ["assertJournalProof:raw_sql:insert:public.reflection_record_authority_blocks:2", ["block_id", "record_id", "disposition"]],
+    ["compact:raw_sql:insert:public.room_event_rollups:1", "public"],
+    ["assertJournalProof:raw_sql:update:public.room_event_rollups:1", "public"],
+    ["assertJournalProof:raw_sql:update:public.room_event_rollups:2", "public"],
+    ["assertJournalProof:raw_sql:update:public.room_event_rollups:3", "public"],
+    ["assertJournalProof:raw_sql:update:public.room_event_rollups:4", "public"],
     ["assertJournalProof:raw_sql:delete:public.session_messages:1", remove],
     ["assertJournalProof:raw_sql:insert:public.actors:1", "public"],
     ["assertJournalProof:raw_sql:insert:public.namespaces:1", "public"],
