@@ -193,7 +193,7 @@ export const reflectionAdminStatusSchema = z.object({
     embeddingUnavailable: nonNegativeInteger.optional(),
     invalidSelection: nonNegativeInteger, missingAuthority: nonNegativeInteger,
     stalePlan: nonNegativeInteger.optional(), unavailableSource: nonNegativeInteger.optional(),
-    capacity: nonNegativeInteger.optional(), unknown: nonNegativeInteger.optional(),
+    capacity: nonNegativeInteger.optional(), journalCapacity: nonNegativeInteger.optional(), unknown: nonNegativeInteger.optional(),
   }).strict().optional(),
   unresolvedProviderOutcomes: nonNegativeInteger.optional(),
   /** Terminal provider history on sunset Records with no pending publication or reconciliation. */

@@ -315,6 +315,18 @@ describe("MemoryRecoveryCard", () => {
     expect(summary.detail).not.toContain("one fresh model attempt");
   });
 
+  test("explains why a large Journal proof is held separately from failed publication", () => {
+    const summary = summarizeReflection({
+      ...reflectionFixture(), current: { ...reflectionFixture().current, quarantined: 1 },
+      quarantinedByReason: { invalidSelection: 0, missingAuthority: 0, journalCapacity: 1 },
+    });
+    expect(summary.state).toBe("needs_attention");
+    expect(summary.detail).toContain("1 with Journal history too large to verify");
+    expect(summary.detail).toContain("on hold without a model call");
+    expect(summary.detail).not.toContain("publication");
+    expect(summary.detail).not.toContain("invalid source");
+  });
+
   test("shows disabled-owner holds as waiting while independent Reflection work can catch up", () => {
     const base = reflectionFixture();
     const held = {

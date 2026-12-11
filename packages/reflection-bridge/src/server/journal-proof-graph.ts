@@ -91,6 +91,7 @@ export class JournalProofGraph {
   private readonly ids = new Map<string, number>();
   private readonly refs: string[] = [];
   private used = 0;
+  private memoizeCoverage = true;
   constructor(private readonly byteBudget: number) {}
 
   get(ref: string) { return this.entries.get(ref)?.node; }
@@ -110,7 +111,13 @@ export class JournalProofGraph {
     const size = this.entries.size + 1;
     const bytes = Buffer.byteLength(JSON.stringify([node.immutableStamp, node.sources, ...added]))
       + node.generations.byteLength + inputs.length * Uint32Array.BYTES_PER_ELEMENT;
-    if (this.used + bytes + size * Math.ceil(size / 8) > this.byteBudget) return false;
+    if (this.used + bytes > this.byteBudget) return false;
+    // A sparse chain can fit all its exact coordinates while its transitive
+    // bitsets alone would exhaust the budget. Drop only that optimization.
+    if (this.memoizeCoverage && this.used + bytes + size * Math.ceil(size / 8) > this.byteBudget) {
+      this.memoizeCoverage = false;
+      for (const entry of this.entries.values()) delete entry.coverage;
+    }
     this.used += bytes;
     for (const ref of added) {
       this.ids.set(ref, this.refs.length);
@@ -181,23 +188,25 @@ export class JournalProofGraph {
     const first = this.entries.get(root)!;
     const stack: { entry: Entry; next: number; coverage: bigint }[] = [];
     const active = new Set<Entry>();
+    const complete = this.memoizeCoverage ? undefined : new Set<Entry>();
     const enter = (entry: Entry) => {
       active.add(entry);
-      stack.push({ entry, next: 0, coverage: 1n << BigInt(entry.ordinal) });
+      stack.push({ entry, next: 0, coverage: complete ? 0n : 1n << BigInt(entry.ordinal) });
     };
     if (first.coverage === undefined) enter(first);
     while (stack.length) {
       const frame = stack.at(-1)!;
       const { entry, next } = frame;
       if (next === entry.inputIds.length) {
-        entry.coverage = frame.coverage;
+        if (complete) complete.add(entry);
+        else entry.coverage = frame.coverage;
         active.delete(entry);
         stack.pop();
         continue;
       }
       const dependency = this.entries.get(this.refs[entry.inputIds[next]!]!)!;
       if (active.has(dependency)) return { status: "invalid" } as const;
-      if (dependency.coverage === undefined) {
+      if (dependency.coverage === undefined && !complete?.has(dependency)) {
         enter(dependency);
         continue;
       }
@@ -205,9 +214,10 @@ export class JournalProofGraph {
       if (dependency.node.generation !== entry.node.generations[next]! + (dependency.node.lifecycle === "current" ? 0 : 1)) {
         return { status: "invalid" } as const;
       }
-      frame.coverage |= dependency.coverage;
+      if (dependency.coverage !== undefined) frame.coverage |= dependency.coverage;
       frame.next++;
     }
+    if (complete) return { status: "complete", required: Array.from(complete, entry => entry.node), checks } as const;
     const mask = first.coverage!;
     const required: Entry["node"][] = [];
     for (const { node, ordinal } of this.entries.values()) {

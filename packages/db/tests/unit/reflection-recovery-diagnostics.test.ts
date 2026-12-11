@@ -125,6 +125,13 @@ describe("Reflection recovery diagnostics", () => {
         const kind = keys.includes("binding") ? "held"
           : keys.includes("exactSettledSuccesses") ? "evidence"
           : keys.includes("invalidSelection") ? "reasons" : "resume";
+        if (kind === "reasons") {
+          const capacity = new PgDialect().sqlToQuery(fields["journalCapacity"] as SQL);
+          expect(capacity.params).toEqual([
+            "organization", "dependency_lost", "candidate_unavailable", "candidate_topology_capacity_exceeded",
+          ]);
+          expect(capacity.sql).toContain("'infinity'::timestamptz");
+        }
         let predicate: SQL | undefined;
         let joined: SQL | undefined;
         const chain = {
@@ -155,7 +162,7 @@ describe("Reflection recovery diagnostics", () => {
               }
               if (kind === "reasons") return Promise.resolve([{
                 embeddingUnavailable: 391, invalidSelection: 7, missingAuthority: 8, stalePlan: 9,
-                unavailableSource: 10, capacity: 12, unknown: 13,
+                unavailableSource: 10, capacity: 12, unknown: 13, journalCapacity: 14,
               }]).then(resolve, reject);
               return Promise.resolve([{ count: 11 }]).then(resolve, reject);
             } catch (error) {
@@ -184,7 +191,7 @@ describe("Reflection recovery diagnostics", () => {
       resumedFromSavedProposal: 11,
       quarantinedByReason: {
         embeddingUnavailable: 391, invalidSelection: 7, missingAuthority: 8, stalePlan: 9, unavailableSource: 10,
-        capacity: 12, unknown: 13,
+        capacity: 12, unknown: 13, journalCapacity: 14,
       },
     });
     expect(limits).toEqual([100, 100]);

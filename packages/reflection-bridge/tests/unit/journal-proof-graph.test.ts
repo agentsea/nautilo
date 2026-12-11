@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
 import { JournalProofGraph, type JournalProofNode } from "../../src/server/journal-proof-graph";
+import { PostgresJournalProof } from "../../src/server/postgres-journal-proof";
+import { buildStenographerRecordPublication } from "../../src/server/stenographer-record-publication";
+import { encodeDurableRecordEnvelope } from "../../src/server/record-mapping";
+import { verifyRecordProductPostgresHandle, type RecordProductPostgresRow, type RecordProductPostgresScalar } from "../../src/server/product-postgres";
 
 const node = (ref: string, inputs: string[], overrides?: Partial<JournalProofNode>): JournalProofNode => ({
   ref, generation: 1, lifecycle: "current", sources: [], inputs,
@@ -79,7 +83,28 @@ test("an unrelated full cache can admit a valid proof without forgetting a requi
   expect(fresh.graph.include(owner.ref, node("first", [], { immutableStamp: "different" })).status).toBe("stale");
 });
 
-test("an oversized active proof waits on the same missing input and cannot lend partial coverage", () => {
+test("sparse chains discard quadratic coverage before refusing exact coordinates", () => {
+  const graph = new JournalProofGraph(32 * 1024);
+  // 1,000 closure masks alone would cost 125,000 bytes. The chain fits
+  // without them, including shared edges and an unrelated cached leaf.
+  expect(graph.add(node("elsewhere", []))).toBe(true);
+  for (let i = 0; i < 1_000; i++) {
+    expect(graph.add(node(String(i), i ? [String(i - 1)] : []))).toBe(true);
+    if (i === 50) expect(graph.plan(String(i), 1)).toMatchObject({ status: "complete", checks: 50 });
+  }
+  expect(graph.add(node("owner", ["999", "900"]))).toBe(true);
+  const proof = graph.plan("owner", 1);
+  if (proof.status !== "complete") throw new Error("sparse proof did not complete");
+  expect(proof.checks).toBe(1001);
+  expect(proof.required).toHaveLength(1001);
+  expect(proof.required.some(input => input.ref === "elsewhere")).toBe(false);
+  expect(graph.add(node("stale", ["owner"], { generations: Uint32Array.of(2) }))).toBe(true);
+  expect(graph.plan("stale", 1).status).toBe("invalid");
+  expect(graph.add(node("loop", ["loop"]))).toBe(true);
+  expect(graph.plan("loop", 1).status).toBe("invalid");
+});
+
+test("an oversized active proof reports capacity and cannot lend partial coverage", () => {
   let graph = new JournalProofGraph(128);
   const owner = node("owner", ["a"]);
   expect(graph.add(owner)).toBe(true);
@@ -98,6 +123,45 @@ test("an oversized active proof waits on the same missing input and cannot lend 
   graph = admitted.graph;
   expect(graph.add(node("child", []))).toBe(true);
   expect(graph.plan(other.ref, 1)).toMatchObject({ status: "complete", checks: 1 });
+});
+
+test("native verification returns a capacity hold before installing anything when the active inputs cannot fit", async () => {
+  const room = crypto.randomUUID();
+  const leaf = crypto.randomUUID();
+  const human = crypto.randomUUID();
+  const child = crypto.randomUUID();
+  const journal = (eventId: string) => buildStenographerRecordPublication({
+    eventId, roomId: room, namespaceId: leaf, kind: "decision", statement: "Synthetic history",
+    sources: [{ messageId: 1, editRevision: 0, observedContentFingerprint: "digest" }],
+    sourceBatchId: crypto.randomUUID(), batchLocalOrdinal: 0, extractorVersion: "test", rebuildGeneration: 0,
+    transition: { operation: "append" }, publicationBindingRef: `journal:namespace:${leaf}:ordinary:v1`,
+    modelExposureDependencies: eventId === child ? [] : [
+      { kind: "record", recordRef: child, observedProcessingGeneration: 1, terminalAuthorityLeafHandles: [leaf] },
+    ],
+  }).record;
+  const record = journal(crypto.randomUUID());
+  const tx = await verifyRecordProductPostgresHandle({
+    query<Row extends RecordProductPostgresRow>(sql: string, params?: readonly RecordProductPostgresScalar[]) {
+      let rows: RecordProductPostgresRow[];
+      if (sql.includes("current_user")) rows = [{current_role: "nautilo", session_role: "nautilo"}];
+      else if (sql.includes("wanted(id)")) {
+        const id = (params?.[0] as string[])[0]!;
+        rows = [{ id, stamp: id, kind: "decision", status: "active", sources: [1], extractor: "test",
+          generation: 1, lifecycle: "current", producer: "test", access: null,
+          body: encodeDurableRecordEnvelope(id === child ? journal(child) : record) }];
+      } else if (sql.includes('from "rooms"')) rows = [{ id: room, namespace_id: leaf, kind: "private",
+        available: true, human_actor_ids: [human], effective: [human], archived_at: null, namespace_access_revision: 1 }];
+      else if (sql.includes('from "users"')) rows = [{ id: human }];
+      else throw new Error("unexpected work after reaching capacity");
+      return Promise.resolve(rows as Row[]);
+    },
+    transaction: () => { throw new Error("unexpected installation"); },
+  });
+  const proof = new PostgresJournalProof(400);
+  const result = await proof.advance(tx, {record, room, invocation: { humanRefs: [human], includesPublicBoundary: false }},
+    { selectedRepresentation: "ordinary", migrationGeneration: 1 }, {} as never, {} as never);
+  expect(result).toBe("capacity");
+  expect(proof.diagnostics).toMatchObject({ bodies: 1, capacityHolds: 1, installAttempts: 0 });
 });
 
 test("dense UUID edges fit as compact indexes while retaining each exact generation", () => {

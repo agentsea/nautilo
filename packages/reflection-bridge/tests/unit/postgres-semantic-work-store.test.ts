@@ -2064,7 +2064,10 @@ describe("PostgreSQL semantic work leases", () => {
       .toBeTrue();
   });
 
-  test("holds an over-capacity saved publication until its generation changes", async () => {
+  test.each([
+    { changeReason: "revised", failureCode: "publication_unavailable", failureDetail: "publication_budget_exhausted" },
+    { changeReason: "dependency_lost", failureCode: "candidate_unavailable", failureDetail: "candidate_topology_capacity_exceeded" },
+  ] as const)("holds $failureDetail until the generation changes", async ({ changeReason, failureCode, failureDetail }) => {
     const value = await verifiedConnection(async <Row extends RecordProductPostgresRow>(
       statement: string,
     ) => {
@@ -2085,12 +2088,12 @@ describe("PostgreSQL semantic work leases", () => {
         logicalObjectRef: "record:over-capacity",
         generation: 5,
         recordRef: "record:over-capacity",
-        changeReason: "revised",
+        changeReason,
         stage: "organization",
         leaseToken: "11111111-1111-4111-8111-111111111111",
       },
-      failureCode: "publication_unavailable",
-      failureDetail: "publication_budget_exhausted",
+      failureCode,
+      failureDetail,
       stableCapacityHold: true,
     })).toEqual({ status: "quarantined" });
     const query = value.queries.find((candidate) =>
@@ -2099,6 +2102,7 @@ describe("PostgreSQL semantic work leases", () => {
     const statement = normalizedSql(query?.statement ?? "");
     expect(statement).toContain("state = case when true then 'quarantined'");
     expect(statement).toContain("recover_after = 'infinity'::timestamptz");
+    expect(query?.parameters).toContain(failureDetail);
     expect(statement).toContain("recovery_policy_version =");
     expect(statement).not.toContain("organizer_proposal_checkpoint =");
     expect(statement).not.toContain("organizer_proposal_resumed_at =");

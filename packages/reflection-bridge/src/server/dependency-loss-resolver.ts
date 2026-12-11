@@ -88,7 +88,7 @@ export interface DeclaredInheritedMemorySourceReadPort {
 export interface ExactReplacementAuthorityReadinessPort {
   /** Only "verified" covers direct Records. "rollups_verified" covers
    * rollup sources alone. Neither grants text for a rewrite or provider call. */
-  verifyJournal?(): Promise<"verified" | "rollups_verified" | "fallback" | "invalid" | Extract<DurableSleepReadinessResult, { status: "waiting" }>>;
+  verifyJournal?(): Promise<"verified" | "rollups_verified" | "fallback" | "invalid" | "capacity" | Extract<DurableSleepReadinessResult, { status: "waiting" }>>;
   /** Prove an exact retired exposure only by traversing the current Journal owner. */
   ensureHistoricalJournalInput?(input: Readonly<{
     ownerProcessingGeneration: number;
@@ -874,6 +874,7 @@ implements GroundedDependencyLossPort {
         await input.assertCurrent?.();
         const proof = await verifier.verifyJournal();
         if (typeof proof !== "string") return proof;
+        if (proof === "capacity") return { status: "journal_capacity_exceeded" };
         if (proof === "invalid") return { status: "journal_repair_required" };
         journalProof = proof;
       }

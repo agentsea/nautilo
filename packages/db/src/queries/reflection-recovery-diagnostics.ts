@@ -24,6 +24,7 @@ export type ReflectionRecoveryDiagnostics = Readonly<{
     stalePlan: number;
     unavailableSource: number;
     capacity: number;
+    journalCapacity: number;
     unknown: number;
   };
 }>;
@@ -234,6 +235,11 @@ export async function readReflectionRecoveryDiagnostics(
       work.failureDetail,
       "publication_budget_exhausted",
     )})`.mapWith(Number),
+    journalCapacity: sql<number>`count(*) filter (where ${and(
+      eq(work.stage, "organization"), eq(work.changeReason, "dependency_lost"),
+      eq(work.failureCode, "candidate_unavailable"), eq(work.failureDetail, "candidate_topology_capacity_exceeded"),
+      sql`${work.recoverAfter} = 'infinity'::timestamptz`,
+    )})`.mapWith(Number),
     unknown: sql<number>`count(*) filter (where ${eq(
       work.failureCode,
       "unexpected_failure",
@@ -246,6 +252,7 @@ export async function readReflectionRecoveryDiagnostics(
     stalePlan: diagnosticCount(reasons?.stalePlan),
     unavailableSource: diagnosticCount(reasons?.unavailableSource),
     capacity: diagnosticCount(reasons?.capacity),
+    journalCapacity: diagnosticCount(reasons?.journalCapacity),
     unknown: diagnosticCount(reasons?.unknown),
   };
   return {

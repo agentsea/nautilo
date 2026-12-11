@@ -311,6 +311,7 @@ export interface CrossRoomOrganizerPartitionPort {
 }
 
 export type GroundedDependencyLossDecision =
+  | { readonly status: "journal_capacity_exceeded" }
   | { readonly status: "journal_repair_required" }
   | { readonly status: "stable" }
   | { readonly status: "invalid_model_output" }
@@ -862,6 +863,9 @@ implements DurableSleepSemanticPort {
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
     if (loss.status === "stable") return { status: "not_applicable" };
+    if (loss.status === "journal_capacity_exceeded") {
+      return { status: "unavailable", failureCode: "candidate_unavailable", failureDetail: "candidate_topology_capacity_exceeded" };
+    }
     if (loss.status === "journal_repair_required") {
       return {
         status: "unavailable",

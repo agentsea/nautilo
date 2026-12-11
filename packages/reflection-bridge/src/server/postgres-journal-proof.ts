@@ -30,8 +30,11 @@ export class JournalProofConflict extends Error {}
 /** The cache contains neither plaintext statements nor permissions. A new
  * worker may always rebuild it. All installs use one serializable claim fence. */
 export class PostgresJournalProof {
-  private graph = new JournalProofGraph(pageBytes);
-  private readonly metrics = { bodies: 0, edges: 0, legacyGuards: 0, sourceChecks: 0, installAttempts: 0, capacityWaits: 0 };
+  private graph: JournalProofGraph;
+  constructor(private readonly byteBudget = pageBytes) {
+    this.graph = new JournalProofGraph(byteBudget);
+  }
+  private readonly metrics = { bodies: 0, edges: 0, legacyGuards: 0, sourceChecks: 0, installAttempts: 0, capacityHolds: 0 };
   get diagnostics() { return { ...this.metrics }; }
 
   async advance(tx: RecordProductPostgresHandle, input: JournalProofRequest, selection: RecordRepositorySelection,
@@ -53,7 +56,7 @@ export class PostgresJournalProof {
     // A stale graph must be rebuilt before deciding whether the current
     // ancestry is valid. Capacity is neither a source failure nor a proof.
     const invalidate = (result: "progress" | "invalid") => {
-      if (this.graph === graph) this.graph = new JournalProofGraph(pageBytes);
+      if (this.graph === graph) this.graph = new JournalProofGraph(this.byteBudget);
       return result;
     };
     const owner = boundNode(record, root, room, leaf);
@@ -64,8 +67,10 @@ export class PostgresJournalProof {
       graph = result.graph;
       if (result.status === "stale") return invalidate("progress");
       if (result.status === "capacity") {
-        this.metrics.capacityWaits++;
-        return "waiting" as const;
+        // The active coordinates alone exceed capacity after eviction. A
+        // retry of this generation would encounter the same missing input.
+        this.metrics.capacityHolds++;
+        return "capacity" as const;
       }
       return undefined;
     };

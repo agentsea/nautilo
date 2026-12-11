@@ -64,7 +64,7 @@ export function reflectionStatusRoutes(
   });
   const now = deps.now ?? (() => new Date());
 
-  app.get<{ Querystring: { recovery?: string; retired?: string; assessment?: string; embeddings?: string; ownerHolds?: string } }>("/api/admin/reflection-status", async (request, reply) => {
+  app.get<{ Querystring: { recovery?: string; retired?: string; assessment?: string; embeddings?: string; ownerHolds?: string; journalCapacity?: string } }>("/api/admin/reflection-status", async (request, reply) => {
     if (!(await requireServerSettingsRead(request, reply, hasCapability))) return;
     const includeRecovery = request.query.recovery === "1";
     const until = now();
@@ -84,6 +84,9 @@ export function reflectionStatusRoutes(
       const { retiredProviderOutcomes, assessmentReasons: _unused, ...compatibleStatus } = ordinaryStatus;
       if (recoveryStatus?.quarantinedByReason && request.query.embeddings !== "1") {
         delete recoveryStatus.quarantinedByReason.embeddingUnavailable;
+      }
+      if (recoveryStatus?.quarantinedByReason && request.query.journalCapacity !== "1") {
+        delete recoveryStatus.quarantinedByReason.journalCapacity;
       }
       const { disabledOwnerHolds: _held, ...current } = ordinaryStatus.current;
       const { pendingDisabledOwner: _heldProjection, ...projections } = ordinaryStatus.projections;
