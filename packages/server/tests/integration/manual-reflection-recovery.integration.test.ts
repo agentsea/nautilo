@@ -158,11 +158,34 @@ test("a replacement generation, unknown provider outcome and repeated lease cann
     expect(await reflectionExecution(tx, requestId, observed, 4)).toMatchObject({
       held: 2, waiting: 0, retryScheduled: 0, nextRetryAt: null,
     });
+    const nextRetryAt = new Date(now.getTime() + 60_000);
+    await tx.update(reflectionRecordSemanticWork).set({
+      waitingReason: "provider", nextAttemptAt: nextRetryAt,
+    }).where(eq(reflectionRecordSemanticWork.recordId, recordId));
+    expect(await reflectionExecution(tx, requestId, observed, 4)).toMatchObject({
+      held: 1, waiting: 0, retryScheduled: 1, nextRetryAt: nextRetryAt.toISOString(),
+    });
+    await tx.update(reflectionRecordSemanticWork).set({
+      waitingReason: "provider", nextAttemptAt: new Date(0),
+    }).where(eq(reflectionRecordSemanticWork.recordId, recordId));
+    expect(await reflectionExecution(tx, requestId, observed, 4)).toMatchObject({ retryScheduled: 0, nextRetryAt: null });
     // A compatibility date alone does not prove a runnable grant.
     await tx.update(reflectionRecordSemanticWork).set({
       waitingReason: null, nextAttemptAt: new Date(REFLECTION_FRESH_ASSESSMENT_PARKED_AT),
     }).where(eq(reflectionRecordSemanticWork.recordId, recordId));
     expect(await reflectionExecution(tx, requestId, observed, 4)).toMatchObject({ held: 2, retryScheduled: 0 });
+    const paused = randomUUID();
+    await tx.insert(reflectionRecords).values({
+      recordId: paused, lifecycle: "current", structuralHeight: 0, producerPolicyVersion: "test", processingGeneration: 1,
+    });
+    await tx.insert(reflectionRecordSemanticWork).values({
+      recordId: paused, generation: 1, stage: "organization", changeReason: "created",
+      lastRecoveryRequestId: requestId, lastRecoveryGeneration: 1, state: "checkpointed", dueSince: now,
+      waitingReason: "provider", nextAttemptAt: nextRetryAt,
+    });
+    expect(await reflectionExecution(tx, requestId, observed, 5)).toMatchObject({
+      held: 2, waiting: 0, retryScheduled: 1, nextRetryAt: nextRetryAt.toISOString(),
+    });
     throw rollback;
   }).catch((error: unknown) => error);
   expect(result).toBe(rollback);

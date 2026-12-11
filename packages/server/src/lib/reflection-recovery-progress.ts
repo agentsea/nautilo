@@ -22,7 +22,10 @@ export async function reflectionExecution(db: Pick<DirectDatabase, "select" | "s
     (${assessment.recoveryId} IS NOT NULL OR ${work.narrowedOrganizerQuestion} IS NOT NULL))`;
   const held = sql`((${unknown}) OR ${work.waitingReason} IS NOT DISTINCT FROM 'source_owner_disabled'
     OR (${wake} >= ${parkedAt} AND NOT ${runnablePark}))`;
-  const retry = sql`${work.state} in ('deferred','quarantined') AND ${wake} > statement_timestamp()
+  // The scheduler pauses model and embedding waits without consuming an attempt.
+  const retry = sql`(${work.state} in ('deferred','quarantined')
+    OR (${work.state} in ('due','checkpointed') AND ${work.waitingReason} = 'provider'))
+    AND ${wake} > statement_timestamp()
     AND ${wake} < ${parkedAt} AND NOT (${held})`;
   const jobs = db.select({
     tracked: sql<number>`count(*)::int`.as("tracked"),
