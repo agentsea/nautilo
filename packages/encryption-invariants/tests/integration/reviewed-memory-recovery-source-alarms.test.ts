@@ -20,6 +20,7 @@ describe("reviewed Memory recovery source alarms", () => {
       "packages/db/scripts/finalize-narrowed-organizer-question.ts#filesystem_write:81e26de15ec35440:1",
       "packages/db/scripts/finalize-reflection-attachment-check.ts#filesystem_write:78b4caa4f1e18b16:1",
       "packages/db/scripts/finalize-reflection-authority-cutoffs.ts#filesystem_write:78b4caa4f1e18b16:1",
+      "packages/db/scripts/finalize-reflection-source-checks.ts#filesystem_write:78b4caa4f1e18b16:1",
       "packages/runtime/src/stenographer/repository.ts#log_emitter:dd9ce09822966263:1",
       "packages/server/src/app.ts#log_emitter:792992874340ea2f:1",
       "packages/server/src/app.ts#log_emitter:4653f2598ab1da64:1",
@@ -30,7 +31,7 @@ describe("reviewed Memory recovery source alarms", () => {
       "packages/server/src/routes/reflection-status.ts#log_emitter:a90c23f4818770fe:3",
       "packages/server/src/routes/reflection-status.ts#log_emitter:a90c23f4818770fe:4",
     ]);
-    expect(new Set(locators).size).toBe(13);
+    expect(new Set(locators).size).toBe(14);
 
     const scan = await scanSourceAlarms({
       repoRoot,
@@ -40,6 +41,7 @@ describe("reviewed Memory recovery source alarms", () => {
     const owned = scan.alarms.filter((alarm) => locators.includes(alarm.locator));
     expect(owned.map((alarm) => alarm.locator)).toEqual(locators);
     expect(owned.map((alarm) => alarm.evidence)).toEqual([
+      "writeFileSync(",
       "writeFileSync(",
       "writeFileSync(",
       "writeFileSync(",
@@ -59,7 +61,7 @@ describe("reviewed Memory recovery source alarms", () => {
       REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS,
     )).toMatchObject({
       errors: [],
-      counts: { declaration: 0, baselineDebt: 0, reviewedExclusion: 13, unmapped: 0 },
+      counts: { declaration: 0, baselineDebt: 0, reviewedExclusion: 14, unmapped: 0 },
     });
 
     for (const review of REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS) {
@@ -78,6 +80,7 @@ describe("reviewed Memory recovery source alarms", () => {
     for (const [suffix, finalize] of [
       ["attachment-check", "finalizeReflectionAttachmentCheck"],
       ["authority-cutoffs", "finalizeReflectionAuthorityCutoffs"],
+      ["source-checks", "finalizeReflectionSourceChecks"],
     ] as const) {
       const script = await Bun.file(resolve(repoRoot, `packages/db/scripts/finalize-reflection-${suffix}.ts`)).text();
       expect(script).toContain('const root = resolve(import.meta.dir, "../src/migrations")');

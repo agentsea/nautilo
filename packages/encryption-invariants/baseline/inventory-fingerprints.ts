@@ -3,10 +3,10 @@
 // and OfficeCLI scratch payloads remain explicit release-blocking alarm debt
 // in the review manifest.
 // Enrollment resume and optional Reflection diagnostics emit fixed-string warnings.
-// Journal extraction logs the Room UUID and unreadable-event count. The four offline migration finalizers write only generated migration SQL.
+// Journal extraction logs the Room UUID and unreadable-event count. The five offline migration finalizers write only generated migration SQL.
 export const SOURCE_ALARM_BASELINE = {
-  "count": 3378,
-  "sha256": "a2f237f22830074874773d2f00dd1abc0782fa664b20ad1873d440dcff942dcc"
+  "count": 3379,
+  "sha256": "6815c04a0d81bdc7a809ddee1070028291ba67fe45c7d51ebdff95881ee034d4"
 } as const;
 
 // The complete immutable migration tree includes the reviewed protected-Task
@@ -32,11 +32,12 @@ export const SOURCE_ALARM_BASELINE = {
 // Migrations 0422–0425 add the disabled-owner wait, Journal repair markers and access policy, and a generation-scoped organizer commitment.
 // Migrations 0426–0428 fence authority changes by leaf, track detachment and
 // associate work with the last recovery request and its exact generation.
+// Migration 0429 holds legacy projections for source and ownership checks.
 export const MIGRATION_TREE_BASELINE = {
-  "migrations": 429,
-  "snapshots": 400,
-  "tip": 428,
-  "sha256": "8547c0a4a238958abf05de25f5c589bbeb3b084ac9fae38204eb83cdb35d26b2"
+  "migrations": 430,
+  "snapshots": 401,
+  "tip": 429,
+  "sha256": "fd310c927752b2fe00aa840651360751584633b9a76ed24f677024f883964e35"
 } as const;
 
 /**

@@ -34,20 +34,20 @@ Baseline debt blocks applicable release claims.
 | Scanner | Metric | Value |
 |---|---|---:|
 | source | Semantic declarations | 67 |
-| source | Alarms | 3378 |
-| source | Alarm fingerprint | `a2f237f22830074874773d2f00dd1abc0782fa664b20ad1873d440dcff942dcc` |
+| source | Alarms | 3379 |
+| source | Alarm fingerprint | `6815c04a0d81bdc7a809ddee1070028291ba67fe45c7d51ebdff95881ee034d4` |
 | source | Alarm baseline debt | 2041 |
-| source | Reviewed alarm exclusions | 502 |
+| source | Reviewed alarm exclusions | 503 |
 | source | Unmapped alarms | 0 |
 | source | Scan exclusions | 16 |
 | schema | Objects | 254 |
 | schema | Tables | 253 |
 | schema | Views | 1 |
 | schema | Columns | 3455 |
-| migrations | Files | 429 |
-| migrations | Snapshots | 400 |
-| migrations | Tail index | 428 |
-| migrations | Tree fingerprint | `8547c0a4a238958abf05de25f5c589bbeb3b084ac9fae38204eb83cdb35d26b2` |
+| migrations | Files | 430 |
+| migrations | Snapshots | 401 |
+| migrations | Tail index | 429 |
+| migrations | Tree fingerprint | `fd310c927752b2fe00aa840651360751584633b9a76ed24f677024f883964e35` |
 | migrations | Current tables | 253 |
 | migrations | Current columns | 3449 |
 | migrations | Historical created tables | 269 |

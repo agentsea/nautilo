@@ -31,6 +31,13 @@ export const REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS:
     reason: "The offline finalizer writes the generated cutoff migration and schema-derived SQL definitions selected by the migration journal. It reads no authority rows, Record payloads or runtime secrets.",
   },
   {
+    locator: "packages/db/scripts/finalize-reflection-source-checks.ts#filesystem_write:78b4caa4f1e18b16:1",
+    owner: "packages/db",
+    closure: "reviewed_exclusion",
+    exclusionId: "exclusion.memory-recovery.reflection-source-checks-migration",
+    reason: "The offline finalizer writes only fixed SQL to the generated source-check migration selected by an exact journal tag. It opens no database connections and reads no stored messages, credentials or Record payloads.",
+  },
+  {
     locator: "packages/runtime/src/stenographer/repository.ts#log_emitter:dd9ce09822966263:1",
     owner: "packages/runtime",
     closure: "reviewed_exclusion",
