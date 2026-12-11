@@ -38,6 +38,7 @@ import {
   journalSourceOutsideOwnerRetirement,
   stenographerDisabledSourceAuthorityReady,
   type DirectDatabase,
+  type SQL,
   type StenographerExtractionLaneScanProgress,
   type StenographerExtractionScanProgress,
   type StenographerCompactionAcceptedPlan,
@@ -613,6 +614,7 @@ async function holdUnavailableExtractionAuthority(
   lane: "live" | "historical" | "rebuild",
   sources: readonly Readonly<{ messageId: number; sourceOwnerId: string }>[],
   now: Date,
+  phase: "before_claim" | "after_failure",
 ): Promise<void> {
   const authorityHold = JSON.stringify({
     lane,
@@ -655,11 +657,20 @@ async function holdUnavailableExtractionAuthority(
       END`,
       updatedAt: now,
     })
-    .where(eq(roomJournalState.roomId, roomId));
+    .where(and(
+      eq(roomJournalState.roomId, roomId),
+      // A failed evidence check may be waiting for a Journal projection,
+      // even with every owner enabled. Clear the retry deadline only when
+      // the scheduler would actually park these exact inputs.
+      phase === "after_failure" ? sql`NOT (${extractionAuthorityReady(
+        lane, sql`jsonb_build_object('authorityHold', ${authorityHold}::jsonb)`,
+      )})` : undefined,
+    ));
 }
 
 function extractionAuthorityReady(
   lane: "live" | "historical" | "rebuild",
+  progress?: SQL,
 ) {
   return stenographerDisabledSourceAuthorityReady({
     lane,
@@ -667,7 +678,7 @@ function extractionAuthorityReady(
     cursorMessageId: lane === "historical"
       ? roomJournalState.historicalBackfillCursorMessageId
       : roomJournalState.lastProcessedMessageId,
-    extractionScanProgress: roomJournalState.extractionScanProgress,
+    extractionScanProgress: progress ?? roomJournalState.extractionScanProgress,
     lastExtractionErrorCode: roomJournalState.lastExtractionErrorCode,
     extractionAuthorizationWaitLane:
       roomJournalState.extractionAuthorizationWaitLane,
@@ -1803,6 +1814,7 @@ export async function tryClaimRoom(
             authorityWaitLane,
             error.sources,
             now,
+            "before_claim",
           );
           return null;
         }
@@ -1837,6 +1849,7 @@ export async function tryClaimRoom(
               ...error.sources,
             ],
             now,
+            "before_claim",
           );
           return null;
         }
@@ -3085,6 +3098,7 @@ export async function failExtraction(input: {
           authorityLane,
           authoritySources,
           now,
+          "after_failure",
         );
       }
       return;
@@ -3140,6 +3154,7 @@ export async function failExtraction(input: {
         authorityLane,
         authoritySources,
         now,
+        "after_failure",
       );
     }
   });

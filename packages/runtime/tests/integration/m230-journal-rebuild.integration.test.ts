@@ -1572,6 +1572,37 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
     }
   });
 
+  test("an unavailable proof with enabled owners backs off without bypassing the retry deadline", async () => {
+    const fixture = await makeFixture("unavailable-journal-evidence");
+    const now = new Date("2001-01-01T00:00:00.000Z");
+    try {
+      await initializeFixtureJournal(fixture);
+      const original = await tryClaimRoom(db, fixture.roomId, now);
+      if (!original) throw new Error("expected a live extraction claim");
+      expect(original.sourceRows.some(row => row.sourceOwnerId === fixture.userId)).toBeTrue();
+      await failExtraction({ claim: original, errorCode: "input_authority_unavailable", modelId: null, db, now });
+      const retryAt = new Date(+now + 15_000);
+      const failed = await readState(fixture.roomId);
+      expect(failed?.extractionRetryAfter).toEqual(retryAt);
+      expect(failed?.extractionAuthorizationWaitLane).toBeNull();
+      expect(failed?.extractionScanProgress?.authorityHold).toBeUndefined();
+      const tooSoon = new Date(+retryAt - 1);
+      expect(await candidateRoomIds(db, tooSoon)).not.toContain(fixture.roomId);
+      expect(await tryClaimRoom(db, fixture.roomId, tooSoon)).toBeNull();
+      expect(await candidateRoomIds(db, retryAt)).toContain(fixture.roomId);
+      const retry = await tryClaimRoom(db, fixture.roomId, retryAt);
+      if (!retry) throw new Error("expected recheck at the retry deadline");
+      expect(retry.batchId).toBe(original.batchId);
+      expect(retry.attemptCount).toBe(2);
+      await failExtraction({ claim: retry, errorCode: "input_authority_unavailable", modelId: null, db, now: retryAt });
+      expect((await readState(fixture.roomId))?.extractionRetryAfter).toEqual(new Date(+retryAt + 30_000));
+      expect(await db.select({ id: llmUsageEvents.id }).from(llmUsageEvents)
+        .where(eq(llmUsageEvents.roomId, fixture.roomId))).toEqual([]);
+    } finally {
+      await cleanupFixture(fixture);
+    }
+  });
+
   test("parks legacy high-attempt disabled-source windows without starving another Room", async () => {
     const held = await makeFixture("disabled-source-high-attempt");
     const healthy = await makeFixture("disabled-source-independent");
