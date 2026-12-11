@@ -1253,6 +1253,47 @@ describe("Reflection semantic data operation port", () => {
     expect(calls).not.toContain("paid");
   });
 
+  for (const revoked of ["policy", "second attempt"] as const) {
+    test(`prepared ordinary batch checks the original ${revoked} again at dispatch`, async () => {
+      const calls: string[] = [];
+      const policy = policyBinding({ policy: POLICIES.plain });
+      const batch = [claim("first", "organization"), claim("second", "organization")];
+      const queue = [...batch];
+      const ordinary = semanticPort({ calls, label: "ordinary", includeBatch: true });
+      let routed = false;
+      ordinary.openOrganizationAttempt = async current => ({
+        async assertCurrent() {
+          if (routed && revoked === "second attempt" && current === batch[1]) throw new Error("permission changed");
+        },
+        publish: publish => publish(),
+        close: async () => {},
+      });
+      ordinary.loadOrganizerView = async current => organizerView(current);
+      const ports = bindReflectionSemanticDataOperationPort({
+        policy,
+        work: workPort({ next: async () => ({ status: "claimed", claim: queue.shift()!,
+          executionRepresentation: "ordinary", maximumStage: "organization" }) }),
+        ordinary, protected: { ensureAuthority: ordinary.ensureAuthority },
+        invokePreparedOrganizerBatch: async (_batch, _prompt, _signal, _dependencies, assertCurrent) => {
+          routed = true;
+          if (revoked === "policy") policy.token++;
+          await assertCurrent!();
+          calls.push("sent");
+          return "answers";
+        },
+      });
+      for (const current of batch) {
+        await ports.work.claimNext();
+        await ports.semantic.openOrganizationAttempt!(current);
+        await ports.semantic.loadOrganizerView(current);
+      }
+      const error = await ports.semantic.invokeOrganizerBatch!(batch, "prompt").catch((cause: unknown) => cause);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe(revoked === "policy" ? "policy changed" : "permission changed");
+      expect(calls).not.toContain("sent");
+    });
+  }
+
   test("production-shaped protected prepared batches enter the live semantic wrapper", async () => {
     const calls: string[] = [];
     const a = claim("private-a", "organization"), b = claim("private-b", "organization");

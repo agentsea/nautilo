@@ -1,4 +1,5 @@
 import { readSummaryRecoveryFingerprint, type SummaryRecoveryCheck, type SummaryRecoveryPreview } from "@nautilo/reflection-bridge/server";
+import type { InvokePreparedOrganizerBatch } from "@nautilo/lattice-bridge/server";
 import { getExternalRoomPolicy } from "@nautilo/trust";
 import { log } from "@nautilo/logger";
 import { createHmac } from "node:crypto";
@@ -241,9 +242,7 @@ export interface ProductionReflectionMemoryInput {
     }>): Promise<void>;
     embedding: RecordEmbeddingPort;
     sourceInvalidation: RecordSourceInvalidationPort;
-    invokePreparedOrganizerBatch: NonNullable<
-      DurableSleepSemanticPort["invokeOrganizerBatch"]
-    >;
+    invokePreparedOrganizerBatch: InvokePreparedOrganizerBatch;
   }>) => Readonly<{
     work: DurableSleepWorkPort;
     semantic: DurableSleepSemanticPort;
@@ -853,7 +852,10 @@ export async function createProductionReflectionMemoryRuntime(
     resolveContexts: () => Promise<readonly (ModelInvocationContext | null)[]>,
     signal?: AbortSignal,
     dependencies?: readonly DurableModelExposureDependency[],
-    assertAdditionalCurrent?: () => Promise<void>,
+    { assertAdditionalCurrent, assertPreparedCurrent }: {
+      assertAdditionalCurrent?: () => Promise<void>;
+      assertPreparedCurrent?: () => Promise<void>;
+    } = {},
   ): Promise<string> => {
     if (claims.length < 1) throw new TypeError("Record model batch cannot be empty");
     if (claims.some(claim => claim.freshAssessmentId !== undefined)) throw new DurableSleepOrganizationUnavailableError();
@@ -984,13 +986,12 @@ export async function createProductionReflectionMemoryRuntime(
           ? {}
           : { fundingSession: admitted.fundingSession }),
         assertCurrent: assertInvocationCurrent,
-        ...(singleSummaryClaim || assertAdditionalCurrent ? {
-          beforeProviderDispatch: async () => {
-            // The provider lane can queue after the initial access check.
-            await assertInvocationCurrent();
-            if (singleSummaryClaim) await semanticWork.assertSummaryDispatchCurrent(singleSummaryClaim, dependencies);
-          },
-        } : {}),
+        beforeProviderDispatch: async () => {
+          // Direct and marketplace routing can outlive any question's authority.
+          await assertInvocationCurrent();
+          await assertPreparedCurrent?.();
+          if (singleSummaryClaim) await semanticWork.assertSummaryDispatchCurrent(singleSummaryClaim, dependencies);
+        },
       })(prompt, signal);
       try {
         await assertInvocationCurrent();
@@ -1032,9 +1033,9 @@ export async function createProductionReflectionMemoryRuntime(
     signal,
     dependencies,
   );
-  const invokePreparedOrganizerBatch: NonNullable<
-    DurableSleepSemanticPort["invokeOrganizerBatch"]
-  > = async (claims, prompt, signal, dependencies) => dispatchForRecords(
+  const invokePreparedOrganizerBatch: InvokePreparedOrganizerBatch = async (
+    claims, prompt, signal, dependencies, assertPreparedCurrent,
+  ) => dispatchForRecords(
     claims,
     prompt,
     async () => Promise.all(claims.map(async (claim) => {
@@ -1045,6 +1046,7 @@ export async function createProductionReflectionMemoryRuntime(
     })),
     signal,
     dependencies,
+    assertPreparedCurrent && { assertPreparedCurrent },
   );
   const invokeForRecord = (
     claim: DurableSleepClaim,
@@ -1374,7 +1376,7 @@ export async function createProductionReflectionMemoryRuntime(
                   return dispatchForRecords(
                     [lossInput.claim], prompt, async () => [await currentPredecessor()],
                     signal, rewriteInput.modelExposureDependencies,
-                    async () => { await currentPredecessor(); },
+                    { assertAdditionalCurrent: async () => { await currentPredecessor(); } },
                   );
                 },
                 ...(rewriteInput.signal === undefined

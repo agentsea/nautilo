@@ -136,6 +136,14 @@ export interface ReflectionSemanticDataOperationPorts {
   readonly maintain?: (input: Readonly<{limit: number; signal?: AbortSignal}>) => Promise<void>;
 }
 
+/** Keep the prepared questions' permission checks alive across provider routing. */
+export type InvokePreparedOrganizerBatch = (
+  ...args: [
+    ...Parameters<NonNullable<DurableSleepSemanticPort["invokeOrganizerBatch"]>>,
+    assertPreparedCurrent?: () => Promise<void>,
+  ]
+) => Promise<string>;
+
 /**
  * Selects one complete operation representation and keeps its policy token
  * attached to the process-local claim. A verified unused protected wait may
@@ -154,7 +162,7 @@ export function bindReflectionSemanticDataOperationPort(input: Readonly<{
   }>): Promise<void>;
   /** Shared provider dispatch consumes already prepared independent questions.
    * Installed with the complete protected path; it must not reopen content. */
-  invokePreparedOrganizerBatch?: NonNullable<DurableSleepSemanticPort["invokeOrganizerBatch"]>;
+  invokePreparedOrganizerBatch?: InvokePreparedOrganizerBatch;
   protected: Pick<DurableSleepSemanticPort, "ensureAuthority"> & Readonly<{
     /** Present only when the complete protected semantic path is installed. */
     semantic?: DurableSleepSemanticPort;
@@ -511,19 +519,27 @@ export function bindReflectionSemanticDataOperationPort(input: Readonly<{
     }
     const selections = batch.map(selectionFor);
     const token = selections[0]!.snapshot.revalidationToken;
-    for (const [index, selection] of selections.entries()) {
-      if (!readyQuestions.has(batch[index]!) || selection.maximumStage !== "organization"
-        || selection.snapshot.revalidationToken !== token) {
-        throw invalidClaimResult("Organizer question is not ready under the current policy");
+    const preparedAttempts = batch.map(claim => attempts.get(claim));
+    const assertPreparedCurrent = async () => {
+      for (const [index, selection] of selections.entries()) {
+        const claim = batch[index]!;
+        const attempt = preparedAttempts[index];
+        if (!readyQuestions.has(claim) || selectionFor(claim) !== selection
+          || attempts.get(claim) !== attempt || selection.maximumStage !== "organization"
+          || selection.snapshot.revalidationToken !== token) {
+          throw invalidClaimResult("Organizer question is not ready under the current policy");
+        }
+        if (selection.executionRepresentation === "protected" && attempt === undefined) {
+          throw invalidClaimResult("Protected Organizer question has no live grant lifetime");
+        }
+        await revalidate(selection, signal);
+        await attempt?.assertCurrent();
       }
-      await revalidate(selection, signal);
-      const attempt = attempts.get(batch[index]!);
-      if (selection.executionRepresentation === "protected" && attempt === undefined) {
-        throw invalidClaimResult("Protected Organizer question has no live grant lifetime");
-      }
-      await attempt?.assertCurrent();
-    }
-    const result = await input.invokePreparedOrganizerBatch!(batch, prompt, signal, modelExposureDependencies);
+    };
+    await assertPreparedCurrent();
+    const result = await input.invokePreparedOrganizerBatch!(
+      batch, prompt, signal, modelExposureDependencies, assertPreparedCurrent,
+    );
     for (const selection of selections) await revalidate(selection, signal);
     return result;
   }
