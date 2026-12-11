@@ -93,6 +93,7 @@ export const REVIEWED_PROOF_FIXTURE_WRITERS = new Map([
     ["assertSharedProofScheduling:raw_sql:delete:public.reflection_record_semantic_work:4", remove],
     ["assertSharedProofScheduling:raw_sql:delete:public.reflection_record_semantic_work:5", remove],
     ["assertSharedProofScheduling:raw_sql:insert:public.reflection_record_authority_blocks:1", ["block_id", "record_id", "disposition"]],
+    ["assertSharedProofScheduling:raw_sql:insert:public.reflection_record_authority_blocks:2", ["block_id", "terminal_leaf_handle", "disposition"]],
     ["assertSharedProofScheduling:raw_sql:insert:public.reflection_record_authority_closure:1", closure],
     ["assertSharedProofScheduling:raw_sql:insert:public.reflection_record_authority_closure:2", closure],
     ["assertSharedProofScheduling:raw_sql:insert:public.reflection_record_authority_projections:1", projection],

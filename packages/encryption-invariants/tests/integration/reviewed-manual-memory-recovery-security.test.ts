@@ -112,9 +112,9 @@ describe("manual Memory recovery encryption review", () => {
   });
 
   test("classifies only the exact new operational metadata surfaces", () => {
-    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(239);
-    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(239);
-    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(243);
+    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(240);
+    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(240);
+    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(244);
 
     for (const entry of REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE) {
       expect(validateCoverageEntry(entry)).toEqual({ ok: true });
@@ -157,13 +157,13 @@ describe("manual Memory recovery encryption review", () => {
         "db.manual-memory-recovery.synthetic-integration-writer.",
       ),
     );
-    expect(syntheticIntegrationWriters).toHaveLength(95);
+    expect(syntheticIntegrationWriters).toHaveLength(96);
     expect(syntheticIntegrationWriters.filter(
       (entry) => entry.classification === "public",
     )).toHaveLength(26);
     expect(syntheticIntegrationWriters.filter(
       (entry) => entry.classification === "bounded_metadata",
-    )).toHaveLength(69);
+    )).toHaveLength(70);
     expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE.filter((entry) =>
       entry !== checkpoint
       && entry !== coldCell
@@ -309,6 +309,7 @@ describe("manual Memory recovery encryption review", () => {
     expect(journal).toContain("SET content='edited'");
     const schedule = await source("packages/reflection-bridge/scripts/shared-proof-scheduling.integration.ts");
     expect(schedule).toContain("new Uint8Array([1])");
+    expect(schedule).toContain("reflection_record_authority_blocks(block_id,terminal_leaf_handle,disposition)");
     const bridgeSourceRoot = resolve(repoRoot, "packages/reflection-bridge/src");
     const bridgeSourceFiles = (await readdir(bridgeSourceRoot, {
       recursive: true,

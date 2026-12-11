@@ -125,14 +125,14 @@ export const MIGRATION_TREE_BASELINE = {
 // Authority invalidation moves three projection/reconciliation mutations
 // into the reviewed SQL page function. The claim extends one manifest owner
 // deadline. Verified Journal work deletes its own superseded proof cells
-// by root and generation. The other 66 additions are disposable fixtures.
+// by root and generation. The other 67 additions are disposable fixtures.
 export const DATABASE_WRITER_BASELINE = {
-  "count": 1871,
-  "insert": 588,
+  "count": 1872,
+  "insert": 589,
   "update": 1048,
   "delete": 216,
   "unresolved": 19,
-  "sha256": "118df4b00bc45813f95793b9940458e65062088bd882f4a083a6e620de75e302"
+  "sha256": "f54a41a68047e74cbb83c6bdd67a302bef850c46a495ef673ec2480dbab861c9"
 } as const;
 
 /**
