@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import postgres from "postgres";
+import { assertJournalProof } from "./journal-proof.integration";
 import { assertColdAuthorityProof } from "./cold-authority-proof.integration";
 import { invocationAudienceIsEligible } from "@nautilo/reflection/authority";
 import type { DurableRecordEnvelope } from "@nautilo/reflection/durable";
@@ -2011,6 +2012,10 @@ try {
   );
   const humanActorId: string = humanActorIdValue;
   const ownerId: string = ownerIdValue;
+  // A true legacy fixture must precede the irreversible native writer cutover.
+  if (!(await handle.query("SELECT 1 FROM room_journal_record_cutover")).length) {
+    await assertJournalProof(handle, repository, "group", true);
+  }
   await assertOrdinaryStenographerPublication({
     handle,
     semanticWork,

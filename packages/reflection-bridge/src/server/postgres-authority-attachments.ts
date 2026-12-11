@@ -2,6 +2,7 @@ import {
   and, eq, sql, REFLECTION_RECORD_COLLECTION_LIMITS, reflectionAuthorityCutoffs as cutoffs, reflectionRecordAuthorityClosure as closureRows,
   reflectionRecordPayloadRepresentationHeads as heads, reflectionRecordPayloadRepresentations as representations,
 } from "@nautilo/db";
+import { validateLegacyJournalEvents } from "./postgres-cold-proof-sources";
 import { journalIdentifier } from "./postgres-journal-evidence";
 import { verifyJournalAttachments } from "./postgres-journal-attachments";
 import { rollupNodes } from "./postgres-journal-rollups";
@@ -129,8 +130,18 @@ export async function assertAuthorityAttachments(
   // An individual Record block is independent of session ownership. Native
   // Journal payloads can carry these inputs solely through a rollup.
   await expandJournalSources(tx, payload, evidence === "ordinary", sources, inherited);
+  const legacy = sources.filter(source => source.sourceKind === "journal_event");
+  if (legacy.length) {
+    const origins = payload.anchors.filter(a => a.kind === "room" && a.role === "origin");
+    const origin = origins[0]?.anchorRef;
+    if (evidence !== "ordinary" || origins.length !== 1 || !origin || !journalIdentifier.test(origin)
+      || closure.length !== 1 || !await validateLegacyJournalEvents(tx, legacy.map(s => ({
+        sourceKind: s.sourceKind, logicalSourceRef: s.logicalObjectRef, terminalAuthorityLeafHandle: s.terminalAuthorityLeafHandle,
+        ...(s.observedRevision === null ? {} : {observedRevision: s.observedRevision}),
+        ...(s.observedContentFingerprint === null ? {} : {observedContentFingerprint: s.observedContentFingerprint}),
+      })), origin, closure[0]!.terminal_leaf_handle)) throw new AttachmentAuthorityUnavailable(false);
+  }
   if (checkOwners) {
-    if (sources.some(source => source.sourceKind === "journal_event")) throw new AttachmentAuthorityUnavailable(false);
     const messages = sources.filter(source => source.sourceKind === "message");
     if (messages.length) {
       const rows = await tx.query(

@@ -8,7 +8,7 @@ import { orderRequiredInputs } from "./required-input-order";
 import { rollupNodes } from "./postgres-journal-rollups";
 import { JournalProofGraph, rollupPrefix, type JournalProofNode } from "./journal-proof-graph";
 import { readColdProofRooms } from "./postgres-cold-proof-evidence";
-import { readColdProofSources, type ColdSourceFingerprints } from "./postgres-cold-proof-sources";
+import { validateLegacyJournalEvents, readColdProofSources, type ColdSourceFingerprints } from "./postgres-cold-proof-sources";
 import { installInitialAuthorityClosureWithinTransaction, PostgresAuthorityProjectionStore } from "./postgres-authority-store";
 import type { RecordProductPostgresHandle } from "./product-postgres";
 import { encodeDurableRecordEnvelope } from "./record-mapping";
@@ -155,6 +155,7 @@ export class PostgresJournalProof {
       || JSON.stringify(access.humans) !== JSON.stringify(origin.audience.humanRefs)) return includesRollup ? "invalid" : "fallback";
     // Rollup fingerprints were checked under their row locks above, including
     // the equality check against each use in the immutable parent payload.
+    if (!await validateLegacyJournalEvents(tx, [...sources.values()], room, leaf)) return invalidate("invalid");
     const requests = [...sources.values()].filter(source => source.sourceKind === "message");
     for (let i = 0; i < requests.length; i += pageSize) {
       signal?.throwIfAborted();

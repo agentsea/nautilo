@@ -233,7 +233,7 @@ export class ColdProofEvidence {
       ...exposures.filter(d => d.kind === "source")];
     const origins = record.semantic.anchors.filter(a => a.kind === "room" && a.role === "origin");
     const room = origins[0]?.anchorRef;
-    if (sources.some(d => d.sourceKind === "journal_rollup")
+    if (sources.some(d => d.sourceKind === "journal_rollup" || d.sourceKind === "journal_event")
       && (origins.length !== 1 || !room || !namespacePattern.test(room))) return null;
     const coordinates: PayloadCoordinates = {
       lifecycle: record.lifecycle, generation: record.processingGeneration,
@@ -242,7 +242,7 @@ export class ColdProofEvidence {
       direct: sources.map(d => d.terminalAuthorityLeafHandle),
       sources: sources.map(d => ({sourceKind: d.sourceKind,
           logicalSourceRef: d.logicalSourceRef, terminalAuthorityLeafHandle: d.terminalAuthorityLeafHandle,
-          ...(d.sourceKind === "journal_rollup" ? { originRoomId: room! } : {}),
+          ...(d.sourceKind === "journal_rollup" || d.sourceKind === "journal_event" ? { originRoomId: room! } : {}),
           ...(d.observedRevision === undefined ? {} : { observedRevision: d.observedRevision }),
           ...(d.observedContentFingerprint === undefined ? {} : { observedContentFingerprint: d.observedContentFingerprint }),
         })),

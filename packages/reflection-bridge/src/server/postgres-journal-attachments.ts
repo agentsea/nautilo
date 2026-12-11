@@ -2,7 +2,7 @@ import { REFLECTION_RECORD_BYTE_LIMITS, REFLECTION_RECORD_COLLECTION_LIMITS } fr
 import type { ColdSource } from "./cold-authority-proof";
 import { JournalProofGraph, rollupPrefix, type JournalProofNode } from "./journal-proof-graph";
 import { readColdProofRooms } from "./postgres-cold-proof-evidence";
-import { readColdProofSources } from "./postgres-cold-proof-sources";
+import { validateLegacyJournalEvents, readColdProofSources } from "./postgres-cold-proof-sources";
 import { coordinates, decodeJournalNode } from "./postgres-journal-evidence";
 import { rollupNodes } from "./postgres-journal-rollups";
 import type { RecordProductPostgresExecutor } from "./product-postgres";
@@ -66,6 +66,7 @@ export async function verifyJournalAttachments(tx: RecordProductPostgresExecutor
       sources.set(source.logicalSourceRef, source);
     }
   }
+  if (!await validateLegacyJournalEvents(tx, [...sources.values()], room, leaf)) return "invalid";
   const messages = [...sources.values()].filter(source => source.sourceKind === "message");
   for (let i = 0; i < messages.length; i += pageSize) {
     const stamps = await readColdProofSources(tx, messages.slice(i, i + pageSize), "messages",

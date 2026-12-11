@@ -6,12 +6,12 @@ import {
   PostgresCurrentRecordPublicationBinding,
   ProjectedAuthorityEligibility, stenographerMessageObservationFingerprint, type RecordProductPostgresHandle, type RecordRepositoryPort,
 } from "../src/server";
-import { stenographerJournalRollupObservationFingerprint } from "../src/server/postgres-ordinary-stenographer-publisher";
+import { stenographerJournalEventObservationFingerprint, stenographerJournalRollupObservationFingerprint } from "../src/server/postgres-ordinary-stenographer-publisher";
 import { assertAuthorityAttachments, AttachmentAuthorityUnavailable } from "../src/server/postgres-authority-attachments";
 import { encodeDurableRecordEnvelope } from "../src/server/record-mapping";
 import { buildStenographerRecordPublication } from "../src/server/stenographer-record-publication";
 
-export async function assertJournalProof(handle: RecordProductPostgresHandle, repository: RecordRepositoryPort, kind: "private" | "group" = "private") {
+export async function assertJournalProof(handle: RecordProductPostgresHandle, repository: RecordRepositoryPort, kind: "private" | "group" = "private", legacy = false) {
   const origin = randomUUID();
   const leaf = randomUUID();
   const session = randomUUID();
@@ -94,6 +94,14 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
       {isolationLevel: "serializable"});
   };
   const denied = (error: unknown) => error instanceof AttachmentAuthorityUnavailable && !error.waitingForDependency;
+  const legacyId = randomUUID();
+  if (legacy) {
+    await handle.query(`INSERT INTO room_events(id,room_id,sequence,kind,status,statement,source_message_ids,source_batch_id,
+      batch_local_ordinal,extractor_version,projection_kind)
+      VALUES($1,$2,1,'decision','active','earlier decision',$3::int[],$4,0,'proof-test','legacy')`,
+      [legacyId, origin, [messages[0]!.id], batch]);
+    ordinal++;
+  }
   const a = await publish([], true);
   await project(a);
   const compact = async (through: number, deps: DurableModelExposureDependency[]) => {
@@ -113,6 +121,28 @@ export async function assertJournalProof(handle: RecordProductPostgresHandle, re
   };
   const firstRollup = await compact(1, [{ kind: "record", recordRef: a.recordRef,
     observedProcessingGeneration: a.processingGeneration, terminalAuthorityLeafHandles: [leaf] }]);
+  if (legacy) {
+    const earlier = {kind: "source", sourceKind: "journal_event", logicalSourceRef: "journal-event:" + legacyId,
+      observedRevision: "sequence:1:status:active", terminalAuthorityLeafHandle: leaf,
+      observedContentFingerprint: stenographerJournalEventObservationFingerprint({
+        eventId: legacyId, sequence: 1, kind: "decision", statement: "earlier decision", status: "active",
+      })} as const;
+    const legacyOnly = await compact(2, [earlier]);
+    const mixed = await compact(3, [legacyOnly, earlier, {kind: "record", recordRef: a.recordRef,
+      observedProcessingGeneration: a.processingGeneration, terminalAuthorityLeafHandles: [leaf]}]);
+    const owner = await publish([a], false, undefined, [mixed]);
+    await project(owner);
+    const work = await claim(owner);
+    const input = {record: owner, room: origin, invocation};
+    await attachments(owner);
+    assert.equal(await running.verifyJournal(work, input), "rollups_verified");
+    await handle.query("UPDATE room_events SET statement='edited without a sequence change' WHERE id=$1", [legacyId]);
+    await assert.rejects(attachments(owner), denied);
+    for (const worker of [running, proofs()]) assert.equal(await worker.verifyJournal(work, input), "invalid");
+    await handle.query("DELETE FROM reflection_record_semantic_work WHERE record_id=$1", [owner.recordRef]);
+    process.stdout.write("Legacy-only and mixed Journal history, cold and warm edit fences: PASS\n");
+    return;
+  }
   if (kind === "group") {
     const nested = await publish([], false, undefined, [firstRollup]);
     const consumer = await publish([nested]);

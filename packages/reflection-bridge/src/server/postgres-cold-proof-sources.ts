@@ -1,3 +1,4 @@
+import { REFLECTION_RECORD_COLLECTION_LIMITS } from "@nautilo/db";
 import type { DurableModelExposureDependency } from "@nautilo/reflection/durable";
 import { DurableSleepSourceOwnerDisabledError, type RoomEventKind } from "@nautilo/reflection";
 import type { RecordProductPostgresExecutor } from "./product-postgres";
@@ -27,7 +28,25 @@ function coordinate(input: ColdSource, idx: number) {
     if (!/^[1-9][0-9]*$/.test(id) || !Number.isSafeInteger(Number(id))) return null;
     return {idx, k: input.sourceKind, msg: Number(id), ns: input.terminalAuthorityLeafHandle};
   }
-  return uuid.test(id) ? {idx, k: input.sourceKind, obj: id, ns: input.terminalAuthorityLeafHandle} : null;
+  if (input.sourceKind === "journal_event" && (!input.originRoomId || !uuid.test(input.originRoomId)
+    || input.observedRevision?.endsWith(":status:active") !== true || id !== id.toLowerCase())) return null;
+  return uuid.test(id) ? {idx, k: input.sourceKind, obj: id, ns: input.terminalAuthorityLeafHandle,
+    origin: input.originRoomId } : null;
+}
+
+/** Legacy statements have no Record projection. Authenticate their producer
+ * coordinate and live sources under the same locks as the referring proof. */
+export async function validateLegacyJournalEvents(tx: RecordProductPostgresExecutor, sources: readonly ColdSource[],
+  room: string, leaf: string): Promise<boolean> {
+  const events = sources.filter(s => s.sourceKind === "journal_event");
+  const page = REFLECTION_RECORD_COLLECTION_LIMITS.repairPageMaximum;
+  for (let start = 0; start < events.length; start += page) {
+    const batch = events.slice(start, start + page).map(s => ({...s, originRoomId: room}));
+    if (batch.some(s => s.terminalAuthorityLeafHandle !== leaf)) return false;
+    const stamps = await readColdProofSources(tx, batch, "events", {lockSourceRows: true, originRoomId: room});
+    if (stamps.some(stamp => stamp === null)) return false;
+  }
+  return true;
 }
 
 /** Authenticate a single ordinary rollup, then let the checkpointed traversal
@@ -57,16 +76,17 @@ export async function readColdRollup(tx: RecordProductPostgresExecutor, source: 
 /** Payloads are used once to compare the producing observation's canonical fingerprint.
  * Final validation requests only MVCC identities, exact source revision and access edges. */
 export async function readColdProofSources(
-  tx: RecordProductPostgresExecutor, requests: readonly ColdSource[], fingerprints?: ColdSourceFingerprints | "messages",
+  tx: RecordProductPostgresExecutor, requests: readonly ColdSource[], fingerprints?: ColdSourceFingerprints | "messages" | "events",
   options?: ColdProofSourceReadOptions,
 ): Promise<(string | null)[]> {
   const result: (string | null)[] = Array.from({ length: requests.length }, () => null);
-  const coords = requests.map(coordinate).filter(c => c !== null && (fingerprints !== "messages" || c.k === "message"));
+  const coords = requests.map(coordinate).filter(c => c !== null && (fingerprints !== "messages" || c.k === "message")
+    && (fingerprints !== "events" || c.k === "journal_event"));
   if (!coords.length) return result;
   const lock = (tables: "m, s, u" | "m, e" | "p, u" | "e") => options?.lockSourceRows ? `FOR SHARE OF ${tables}` : "";
   const rows = await tx.query<{idx: number; stamp: string | null; revision: string; payload: string | null}>(`
     WITH requested AS MATERIALIZED (SELECT * FROM jsonb_to_recordset($1::text::jsonb)
-      AS q(idx integer,k text,msg bigint,obj uuid,ns uuid))
+      AS q(idx integer,k text,msg bigint,obj uuid,ns uuid,origin uuid))
     SELECT * FROM (
     SELECT q.idx,CASE WHEN u.disabled_at IS NULL THEN jsonb_build_array(m.xmin::text,s.room_id,s.owner_id)::text END AS stamp,m.edit_revision::text AS revision,
       CASE WHEN $2::boolean AND u.disabled_at IS NULL THEN jsonb_build_array(m.id,m.edit_revision,m.content)::text END AS payload
@@ -92,7 +112,16 @@ export async function readColdProofSources(
     SELECT q.idx,jsonb_build_array(e.xmin::text,r.id)::text,'sequence:'||e.sequence||':status:'||e.status,
       CASE WHEN $2 THEN jsonb_build_array(e.id,e.sequence,e.kind,e.statement,e.status)::text END
       FROM requested q JOIN room_events e ON e.id=q.obj JOIN rooms r ON r.id=e.room_id AND r.namespace_id=q.ns
-      WHERE q.k='journal_event' AND e.projection_kind='legacy' AND e.statement IS NOT NULL ${lock("e")}
+      WHERE q.k='journal_event' AND e.projection_kind='legacy' AND e.statement IS NOT NULL
+        AND e.room_id=q.origin AND ($3::uuid IS NULL OR e.room_id=$3::uuid) AND e.status='active'
+        AND e.crypto_object_id IS NULL AND cardinality(e.source_message_ids)>0
+        AND cardinality(e.source_message_ids) = (SELECT count(*) FROM (
+          SELECT m.id FROM unnest(e.source_message_ids) ids(id)
+          JOIN session_messages m ON m.id=ids.id
+          JOIN sessions s ON s.id=m.session_id AND s.room_id=e.room_id
+          JOIN users u ON u.id=s.owner_id AND u.disabled_at IS NULL
+          WHERE m.content IS NOT NULL ${lock("m, s, u")}
+        ) verified) ${lock("e")}
     ) journal_events
     UNION ALL SELECT * FROM (
     SELECT q.idx,jsonb_build_array(e.xmin::text,r.id)::text,'through:'||e.through_event_sequence||':version:'||e.compactor_version,
@@ -119,10 +148,10 @@ export async function readColdProofSources(
         case "message":
           fingerprint = stenographerMessageObservationFingerprint({messageId: Number(v[0]), editRevision: Number(v[1]), content: v[2]}); break;
         case "memory":
-          if (fingerprints === "messages") continue;
+          if (typeof fingerprints === "string") continue;
           fingerprint = fingerprints.memory({id: v[0], type: v[1], content: v[2], contentRevision: Number(v[3])}); break;
         case "profile_soul":
-          if (fingerprints === "messages") continue;
+          if (typeof fingerprints === "string") continue;
           fingerprint = fingerprints.profileSoul({agentId: v[0], profileId: v[1], userId: v[2], soulRevision: Number(v[3]), soulFile: String(v[4])}); break;
         case "journal_event":
           fingerprint = stenographerJournalEventObservationFingerprint({ eventId: v[0], sequence: Number(v[1]),

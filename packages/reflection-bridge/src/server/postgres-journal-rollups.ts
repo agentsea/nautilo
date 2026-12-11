@@ -25,7 +25,7 @@ export async function rollupNodes(tx: RecordProductPostgresExecutor, refs: strin
     const deps = JSON.parse(row.inputs) as DurableModelExposureDependency[];
     if (!Array.isArray(deps) || !deps.length || !Number.isSafeInteger(row.through)) return [];
     const edges = journalEvidenceInputs(deps, leaf, []);
-    if (!edges || !edges.inputs.length) return [];
+    if (!edges || (!edges.inputs.length && !edges.sources.some(s => s.sourceKind === "journal_event"))) return [];
     const ref = rollupPrefix + row.id;
     const fingerprint = stenographerJournalRollupObservationFingerprint({
       rollupId: row.id, throughEventSequence: row.through, content: row.content,

@@ -53,6 +53,9 @@ export function journalEvidenceInputs(exposures: readonly DurableModelExposureDe
         if (!exposure.logicalSourceRef.startsWith(rollupPrefix)) return null;
         inputs.push(exposure.logicalSourceRef);
         generations.push(1);
+      } else if (exposure.sourceKind === "journal_event") {
+        if (!exposure.logicalSourceRef.startsWith("journal-event:")
+          || !/^sequence:[1-9][0-9]*:status:active$/.test(exposure.observedRevision ?? "")) return null;
       } else if (exposure.sourceKind !== "message") return null;
       sources.push(exposure);
     } else {
