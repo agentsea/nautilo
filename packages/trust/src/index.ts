@@ -421,6 +421,7 @@ export {
   // M044 — Room-derived Namespace access (REL-NSP-RMS, REL-HUM-NSP)
   getRoomWithAccess,
   getRoomWithAccessWith,
+  getReflectionRoomWithAccess,
   findAuthorizedRoomNameCandidates,
   type AuthorizedRoomNameCandidateRow,
   type FindAuthorizedRoomNameCandidatesInput,

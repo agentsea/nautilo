@@ -221,7 +221,7 @@ export function buildPersonalEncryptionCoverageQuery(input: Readonly<{
                   authority.projection_generation
               WHERE authority.record_id = record.record_id
                 AND authority.current = true
-                AND authority.processing_state = 'current'
+                AND authority.cutoff_processing_state = 'current'
                 AND alternative.access_namespace_id = ANY(${readable})
            )`;
     case "journal_event":

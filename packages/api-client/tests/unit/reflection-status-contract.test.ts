@@ -76,6 +76,6 @@ describe("admin.reflectionStatus HTTP contract", () => {
     expect(url).toBe("http://127.0.0.1:9/api/admin/reflection-status");
     // Older servers return the original shape even when new clients request history.
     expect(await client.admin.reflectionStatus.get({ includeRecovery: true })).toEqual(status);
-    expect(url).toBe("http://127.0.0.1:9/api/admin/reflection-status?recovery=1&retired=1&assessment=1&embeddings=1&ownerHolds=1");
+    expect(url).toBe("http://127.0.0.1:9/api/admin/reflection-status?recovery=1&retired=1&assessment=1&embeddings=1&ownerHolds=1&journalCapacity=1");
   });
 });

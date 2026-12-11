@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import postgres from "postgres";
+import { assertJournalProof } from "./journal-proof.integration";
 import { assertColdAuthorityProof } from "./cold-authority-proof.integration";
 import { invocationAudienceIsEligible } from "@nautilo/reflection/authority";
 import type { DurableRecordEnvelope } from "@nautilo/reflection/durable";
@@ -2011,6 +2012,10 @@ try {
   );
   const humanActorId: string = humanActorIdValue;
   const ownerId: string = ownerIdValue;
+  // A true legacy fixture must precede the irreversible native writer cutover.
+  if (!(await handle.query("SELECT 1 FROM room_journal_record_cutover")).length) {
+    await assertJournalProof(handle, repository, "group", true);
+  }
   await assertOrdinaryStenographerPublication({
     handle,
     semanticWork,
@@ -2035,6 +2040,10 @@ try {
         accessNamespaceId,
         `{${humanActorId}}`,
       ],
+    );
+    await transaction.query(
+      `INSERT INTO room_members (room_id, actor_id, room_role) VALUES ($1, $2, 'owner')`,
+      [accessRoomId, humanActorId],
     );
   }, { isolationLevel: "serializable" });
   await assertHistoricalAuthorityRecovery({
@@ -2391,6 +2400,12 @@ try {
           shape === "wrong-kind" ? "private" : "access",
         ],
       );
+      if (shape === "valid") {
+        await handle.query(
+          `INSERT INTO room_members (room_id, actor_id, room_role) VALUES ($1, $2, 'owner')`,
+          [roomId, humanActorId],
+        );
+      }
     }
     return namespaceId;
   }
@@ -2413,7 +2428,7 @@ try {
       includesPublicBoundary: boolean;
     }>[];
     logicalAlternatives: readonly LogicalAlternative[] | null;
-    state?: "current" | "dirty" | "unavailable" | "blocked" | "purged";
+    state?: "current" | "dirty" | "reconciling" | "unavailable" | "blocked" | "purged";
   }>): Promise<void> {
     const fixtureRecordId = `integration:search:${input.name}:${randomUUID()}`;
     const fixtureRecord: DurableRecordEnvelope = {
@@ -2448,9 +2463,6 @@ try {
         ...alternative,
         alternativeCommitment: randomBytes(32),
       })),
-      ...(input.state === "unavailable"
-        ? { unavailableReason: "source_unavailable" as const }
-        : {}),
     }) === "applied", `${input.name}: authority projection failed`);
     assert(await searchProjection.publish({
       recordRef: fixtureRecordId,
@@ -2482,13 +2494,23 @@ try {
         [fixtureRecordId],
       );
     }, { isolationLevel: "serializable" });
-    if (input.state === "dirty") {
+    if (input.state === "dirty" || input.state === "reconciling") {
       await handle.query(
         `UPDATE reflection_record_authority_projections
-            SET processing_state = 'dirty', dirty_since = now(), updated_at = now()
+            SET cutoff_processing_state = $2, dirty_since = now(), updated_at = now()
           WHERE record_id = $1 AND current = true`,
-        [fixtureRecordId],
+        [fixtureRecordId, input.state],
       );
+    } else if (input.state === "unavailable") {
+      assert(await authority.applyProjectionCas({
+        recordRef: fixtureRecordId,
+        expectedProjectionGeneration: 2,
+        sourceChangeGeneration: 3,
+        terminalAuthorityLeafHandles: [leaf],
+        audienceSetCommitment: randomBytes(32),
+        alternatives: [],
+        unavailableReason: "source_unavailable",
+      }) === "applied", "unavailable fixture must retain its old vector");
     } else if (input.state === "blocked" || input.state === "purged") {
       assert(await authority.block({
         blockRef: `record-block:${randomUUID()}`,
@@ -2499,9 +2521,7 @@ try {
     conformanceFixtures.push({
       recordRef: fixtureRecordId,
       logicalAlternatives: input.logicalAlternatives,
-      stateEligible: input.state !== "unavailable"
-        && input.state !== "blocked"
-        && input.state !== "purged",
+      stateEligible: input.state === undefined || input.state === "current",
     });
   }
 
@@ -2750,7 +2770,7 @@ try {
     accessNamespaces: [{ accessNamespaceId: validPublicNamespace, includesPublicBoundary: true }],
     logicalAlternatives: validPublic,
   });
-  for (const state of ["dirty", "unavailable", "blocked", "purged"] as const) {
+  for (const state of ["dirty", "reconciling", "unavailable", "blocked", "purged"] as const) {
     const namespaceId = await createAccessMapping("valid");
     await publishConformanceFixture({
       name: state,
@@ -2847,17 +2867,43 @@ try {
     assert(plan.includes("idx_reflection_record_search_projections_provenance"), "search provenance query missed its B-tree index");
   }, { isolationLevel: "read committed" });
 
+  assert(await authority.installInitialClosure({
+    recordRef: promotionRecordId,
+    closureGeneration: 1,
+    terminalAuthorityLeafHandles: [terminalLeafHandle],
+  }) === "installed", "parent authority closure was not installed");
   const change = {
     changeRef: `change:${randomUUID()}`,
     terminalAuthorityLeafHandle: terminalLeafHandle,
     sourceChangeGeneration: 3,
   };
   const admitted = await authority.admitSourceChange(change);
-  assert(admitted.dirtyRecordCount === 1 && !admitted.replayed, "authority change admission failed");
+  assert(admitted.dirtyRecordCount === 2 && !admitted.replayed, "authority change missed the parent or child");
   const replayedChange = await authority.admitSourceChange(change);
   assert(replayedChange.replayed, "authority change replay failed");
-  const [claimed] = await authority.claimDueReconciliations(1);
-  assert(claimed?.attemptCount === 1, "authority reconciliation lease failed");
+  // Simulate an idle worker whose whole page pauses and is due again by
+  // the next poll. The other receipt must still get a turn after a restart.
+  const [paused] = await authority.claimDueReconciliations(1, undefined, "ordinary");
+  assert(paused?.attemptCount === 1, "authority reconciliation lease failed");
+  const checkpoint = randomBytes(32);
+  assert(await authority.deferReconciliation({
+    ...paused, sealedCheckpoint: checkpoint, nextAttemptAt: new Date(0), terminal: false,
+  }) === "deferred", "authority reconciliation checkpoint failed");
+  const restarted = new PostgresAuthorityProjectionStore(handle);
+  const [other] = await restarted.claimDueReconciliations(1, undefined, "ordinary");
+  assert(other?.attemptCount === 1 && other.recordRef !== paused.recordRef,
+    "a due checkpoint starved another permission check");
+  const [resumed] = await restarted.claimDueReconciliations(1, undefined, "ordinary");
+  assert(resumed?.recordRef === paused.recordRef && resumed.attemptCount === 1
+    && resumed.sealedCheckpoint && checkpoint.equals(resumed.sealedCheckpoint),
+    "rotating the permission queue lost a checkpoint or consumed a retry");
+  const claimed = other.recordRef === recordId ? other : resumed;
+  const parentClaim = other.recordRef === promotionRecordId ? other : resumed;
+  assert(claimed.recordRef === recordId && parentClaim.recordRef === promotionRecordId,
+    "authority reconciliation did not serve both parent and child");
+  assert(await authority.deferReconciliation({
+    ...parentClaim, failureCode: "mapping_conflict", nextAttemptAt: new Date(0), terminal: true,
+  }) === "quarantined", "parent authority reconciliation quarantine failed");
   assert(await authority.deferReconciliation({
     recordRef: recordId,
     sourceChangeGeneration: 3,
@@ -2882,6 +2928,26 @@ try {
   await assertAuthorityQueryPlans(handle, { recordId, terminalLeafHandle, accessNamespaceId });
   const health = await authority.readContentFreeHealth("ordinary");
   assert(health.dirtyCount >= 1 && health.maximumAttemptCount >= 2, "authority health is incomplete");
+
+  // The second mutation has already withheld the leaf, but has no foreground
+  // expansion budget left. The previous worker still owns an unexpired lease.
+  await handle.query("SELECT public.invalidate_reflection_authority($1, 256)", [terminalLeafHandle]);
+  const [racing] = await authority.claimDueReconciliations(1, undefined, "ordinary");
+  assert(racing && [recordId, promotionRecordId].includes(racing.recordRef), "expected a leased permission check");
+  await handle.query("SELECT public.invalidate_reflection_authority($1, 0)", [terminalLeafHandle]);
+  assert(await authority.deferReconciliation({
+    ...racing, failureCode: "mapping_conflict", nextAttemptAt: new Date(0), terminal: true, staleProjection: true,
+  }) === "conflict", "stale worker terminally vetoed pending cutoff expansion");
+  await handle.query("SELECT public.expand_reflection_authority_page($1, 256)", [terminalLeafHandle]);
+  const [cancelled] = await handle.query(
+    `SELECT state, next_attempt_at, lease_token FROM reflection_record_authority_reconciliations
+      WHERE record_id = $1 AND source_change_generation = $2`, [racing.recordRef, racing.sourceChangeGeneration]);
+  assert(cancelled?.["state"] === "quarantined" && cancelled["next_attempt_at"] === null && cancelled["lease_token"] === null,
+    "pending cutoff failed to cancel its predecessor cleanly");
+  const [cutoffSuccessor] = await authority.claimDueReconciliations(1, {
+    recordRef: racing.recordRef, sourceChangeGeneration: racing.sourceChangeGeneration + 1,
+  });
+  assert(cutoffSuccessor?.recordRef === racing.recordRef, "next permission check cannot resume");
 
   const cascadeChangedRecordIds = [recordId, ...cascadeRecordIds.slice(0, 2)];
   for (const [offset, changedRecordId] of cascadeChangedRecordIds.entries()) {

@@ -211,6 +211,11 @@ describe("same-Room durable semantic composition", () => {
       expected: { failureCode: "candidate_unavailable", failureDetail: "candidate_selection_invalid" },
     },
     {
+      failure: "Journal proof exceeds capacity",
+      decision: { status: "journal_capacity_exceeded" },
+      expected: { failureCode: "candidate_unavailable", failureDetail: "candidate_topology_capacity_exceeded" },
+    },
+    {
       failure: "Journal-owned leaf needs repair",
       decision: { status: "journal_repair_required" },
       expected: { failureCode: "publication_unavailable", failureDetail: "publication_invalid_record_shape" },

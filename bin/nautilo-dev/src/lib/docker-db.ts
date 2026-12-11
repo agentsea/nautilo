@@ -24,8 +24,9 @@ import {
 import type { DumpRow } from "./restore-migrations";
 import { resolveInstanceServiceSecrets } from "./compose-infra";
 import { importPostgresDatabaseGzip, queryPostgresContainer } from "./postgres-archive";
-import { parseDatabaseMigrationLedger, type MigrationLineageEntry } from "./migration-lineage";
+import { parseDatabaseMigrationLedger, type MigrationLineageEntry, type DatabaseMigrationEntry } from "./migration-lineage";
 import { assertImportedRestoreLineage } from "./full-dev-restore";
+import { parsePgDumpIdentifier } from "./snapshots";
 
 function legacyPostgresContainer(): string {
   return resolveInstance().compose.containers.legacyPostgres;
@@ -141,6 +142,156 @@ export function dropAndCreateDb(): void {
     maxBuffer: 512 * 1024 * 1024,
     stdio: ["pipe", "pipe", "pipe"],
   });
+}
+
+/** COPY identities used to verify the selective database restore. */
+export const migrationLedgerTable = "drizzle.__drizzle_migrations";
+export const cutoffTable = "public.reflection_authority_cutoffs";
+export const authorityProjectionTable = "public.reflection_record_authority_projections";
+const closureTable = "public.reflection_record_authority_closure";
+const alternativesTable = "public.reflection_record_authority_alternatives";
+
+// Require the durable authority state and the inputs to the legacy seed checks.
+// A normal pg_dump writes COPY headers even for empty tables.
+export const reflectionRestoreEvidenceTables = new Set([
+  migrationLedgerTable,
+  cutoffTable,
+  authorityProjectionTable,
+  closureTable,
+  alternativesTable,
+  "public.reflection_record_authority_reconciliations",
+  "public.reflection_record_authority_blocks",
+  "public.reflection_record_authority_changes",
+  "public.users",
+  "public.actors",
+  "public.rooms",
+  "public.room_members",
+  "public.sessions",
+  "public.memory_namespaces",
+  "public.namespace_crypto_heads",
+  "public.human_crypto_devices",
+  "public.server_admission",
+  "public.moderation_subjects",
+  "public.moderation_restrictions",
+  "public.room_events",
+  "public.room_journal_batches",
+  "public.reflection_records",
+  "public.reflection_record_publications",
+  "public.reflection_record_dependencies",
+]);
+
+export const REFLECTION_RESTORE_EVIDENCE_COLUMNS_SQL = `
+SELECT n.nspname || '.' || c.relname || '|' || string_agg(a.attname, ',' ORDER BY a.attname COLLATE "C")
+FROM pg_catalog.pg_attribute a
+JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname || '.' || c.relname IN (${[...reflectionRestoreEvidenceTables].map(table => `'${table}'`).join(", ")})
+  AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = ''
+GROUP BY n.nspname, c.relname;
+`;
+
+function copyColumns(block: string): string[] {
+  return /^COPY \S+ \(([^)]+)\) FROM stdin;\n/u.exec(block)?.[1]
+    ?.split(",").map(parsePgDumpIdentifier) ?? [];
+}
+
+function copyColumn(block: string, name: string): string[] {
+  const index = copyColumns(block).indexOf(name);
+  if (index === -1) return [];
+  return block.split("\n").slice(1, -2).map(row => row.split("\t")[index] ?? "");
+}
+
+export function hasCurrentReflectionRestoreEvidence(
+  blocks: ReadonlyMap<string, string>,
+  targetColumns: string,
+  targetLedger: readonly DatabaseMigrationEntry[],
+): boolean {
+  const columnsByTable = new Map(targetColumns.trim().split("\n").map(line => {
+    const [table, columns] = line.split("|");
+    return [table, columns];
+  }));
+  for (const table of reflectionRestoreEvidenceTables) {
+    const block = blocks.get(table);
+    if (!block || !block.endsWith("\n\\.\n") || copyColumns(block).sort().join(",") !== columnsByTable.get(table)) {
+      return false;
+    }
+  }
+
+  const ledger = blocks.get(migrationLedgerTable)!;
+  const ids = copyColumn(ledger, "id");
+  const timestamps = copyColumn(ledger, "created_at");
+  const hashes = copyColumn(ledger, "hash");
+  if (!targetLedger.length || ids.length !== targetLedger.length
+    || ids.some(id => !/^[1-9][0-9]*$/u.test(id))
+    || new Set(ids).size !== ids.length) return false;
+  const ordered = ids.map((id, index) => ({ id: Number(id), timestamp: timestamps[index], hash: hashes[index] }))
+    .sort((left, right) => left.id - right.id);
+  if (!ordered.every((entry, index) => entry.timestamp === String(targetLedger[index]!.createdAt)
+    && entry.hash === targetLedger[index]!.sha256)) return false;
+
+  // A complete header alone cannot prove the cutoff rows were all captured.
+  // Leaf handles and UUIDs are portable unescaped identifiers in COPY.
+  const savedLeaves = new Set(copyColumn(blocks.get(cutoffTable)!, "terminal_leaf_handle"));
+  return copyColumn(blocks.get(closureTable)!, "terminal_leaf_handle").every(leaf => savedLeaves.has(leaf))
+    && copyColumn(blocks.get(alternativesTable)!, "access_namespace_id").every(leaf => savedLeaves.has(leaf));
+}
+
+// The cutoff protocol renamed one column in place. Change only the header,
+// preserving the exact COPY data, including the original projection state.
+export function restoreAuthorityProjectionHeader(block: string): string {
+  const end = block.indexOf("\n");
+  const header = block.slice(0, end);
+  if (end < 0 || !header.startsWith(`COPY ${authorityProjectionTable} (`)
+    || !header.endsWith(") FROM stdin;")
+    || header.match(/\b(?:cutoff_)?processing_state\b/gu)?.length !== 1) {
+    throw new Error("Malformed Reflection projection backup");
+  }
+  return header.replace(/\bprocessing_state\b/u, "cutoff_processing_state") + block.slice(end);
+}
+
+/**
+ * Room and closure COPY already created rows under live triggers. Merge
+ * restrictions without replacing a newer cause, delaying a time boundary
+ * or advancing either pending cursor. Transaction IDs are instance-local.
+ */
+export function buildReflectionCutoffRestoreSql(block: string, preserveSavedState = false): string {
+  const header = /^COPY public\.reflection_authority_cutoffs \(([a-z_, ]+)\) FROM stdin;\n/u;
+  const match = header.exec(block);
+  const names = match?.[1]?.split(",").map(name => name.trim()).sort();
+  const fields = ["change_transaction", "expanded_through", "next_boundary_at",
+    "pending_since", "requested_generation", "terminal_leaf_handle"];
+  const legacy = names?.join(",") === fields.join(",");
+  const current = names?.join(",") === [...fields, "requires_attachment_check"].sort().join(",");
+  if (!match || (!legacy && !current) || (preserveSavedState && !current)
+      || !block.endsWith("\\.\n") || block.indexOf("\n\\.\n") !== block.length - 4) {
+    throw new Error("Malformed Reflection cutoff backup");
+  }
+  const staged = block.replace(header, "COPY pg_temp.saved_cutoffs ($1) FROM stdin;\n");
+  const merge = preserveSavedState ? `
+  pending_since = excluded.pending_since,
+  expanded_through = excluded.expanded_through,
+  requested_generation = excluded.requested_generation,
+  next_boundary_at = excluded.next_boundary_at,
+  requires_attachment_check = excluded.requires_attachment_check,` : `
+  pending_since = least(live.pending_since, excluded.pending_since),
+  expanded_through = CASE
+    WHEN live.pending_since IS NULL THEN excluded.expanded_through
+    WHEN excluded.pending_since IS NULL THEN live.expanded_through
+    WHEN live.expanded_through IS NOT NULL AND excluded.expanded_through IS NOT NULL
+      THEN least(live.expanded_through, excluded.expanded_through) END,
+  requested_generation = greatest(live.requested_generation, excluded.requested_generation),
+  next_boundary_at = least(live.next_boundary_at, excluded.next_boundary_at),
+  requires_attachment_check = live.requires_attachment_check OR excluded.requires_attachment_check,`;
+  return `BEGIN;
+CREATE TEMP TABLE saved_cutoffs (LIKE public.reflection_authority_cutoffs INCLUDING ALL) ON COMMIT DROP;
+${staged}INSERT INTO public.reflection_authority_cutoffs AS live
+  (terminal_leaf_handle, pending_since, expanded_through, requested_generation, next_boundary_at, requires_attachment_check)
+SELECT terminal_leaf_handle, pending_since, expanded_through, requested_generation, next_boundary_at,
+  ${legacy ? "true" : "requires_attachment_check"}
+  FROM pg_temp.saved_cutoffs
+ON CONFLICT (terminal_leaf_handle) DO UPDATE SET${merge}
+  change_transaction = NULL;
+COMMIT;\n`;
 }
 
 /**
@@ -375,14 +526,6 @@ export const DATA_TABLES = [
   // to Rooms, whose rows are restored earlier.
   "public.room_journal_record_cutover",
   "public.room_journal_record_rebuild_retirements",
-  // rebuildable authority closure/projection and content-free work.
-  // Alternatives follow their projection parent; no row stores semantic data.
-  "public.reflection_record_authority_closure",
-  "public.reflection_record_authority_projections",
-  "public.reflection_record_authority_alternatives",
-  "public.reflection_record_authority_changes",
-  "public.reflection_record_authority_reconciliations",
-  "public.reflection_record_authority_blocks",
   // rebuildable plaintext semantic-search projection. It references
   // only the canonical Record parent and remains safe to restore verbatim;
   // compatibility is checked by its explicit embedding provenance.
@@ -562,6 +705,18 @@ export const DATA_TABLES = [
   "public.crypto_delivery_messages",
   "public.crypto_delivery_acknowledgements",
   "public.crypto_operation_outbox",
+  // Import after all authority-source triggers (including Namespace crypto
+  // heads and Human crypto Devices). Those triggers can write cutoffs, but
+  // must never see and supersede already-restored projections or receipts.
+  // rebuildable authority closure/projection and content-free work.
+  // Alternatives follow their projection parent; no row stores semantic data.
+  "public.reflection_record_authority_closure",
+  "public.reflection_record_authority_projections",
+  "public.reflection_record_authority_alternatives",
+  "public.reflection_record_authority_changes",
+  "public.reflection_authority_cutoffs",
+  "public.reflection_record_authority_reconciliations",
+  "public.reflection_record_authority_blocks",
 ];
 
 /**
@@ -709,11 +864,22 @@ export async function restoreFromGzip(
   // string length. We only need the allowlisted `public.*` data tables
   // (tens of MB total), so we capture only those line-anchored blocks
   // and stream past everything else.
-  const wantedTables = new Set<string>(DATA_TABLES);
+  const wantedTables = new Set<string>([...DATA_TABLES, migrationLedgerTable]);
   // postRestore hooks read their own table's rows via dumpRowsFor; those
   // tables are all in DATA_TABLES, so wantedTables already covers them.
   const copyBlocks = await extractCopyBlocksStreaming(gzipPath, wantedTables, log);
   const pgContainer = legacyPostgresContainer();
+  const queryTarget = (sql: string) => queryPostgresContainer({ container: pgContainer, database: DB_NAME, sql });
+  // Inspect the source ledger as evidence only. The target retains its own
+  // migrated ledger. Current COPY data can replace synthetic cutoffs from the
+  // restore itself, while legacy or incomplete dumps retain those denials.
+  const preserveReflectionState = copyBlocks.has(migrationLedgerTable) && hasCurrentReflectionRestoreEvidence(
+    copyBlocks,
+    queryTarget(REFLECTION_RESTORE_EVIDENCE_COLUMNS_SQL),
+    parseDatabaseMigrationLedger(queryTarget(
+      "SELECT created_at::text || '|' || hash FROM drizzle.__drizzle_migrations ORDER BY id ASC;",
+    )),
+  );
 
   log("  Importing data from snapshot...");
   let totalRows = 0;
@@ -733,6 +899,8 @@ export async function restoreFromGzip(
         // Dump simply has no data for this table — not an error.
         continue;
       }
+
+      if (table === authorityProjectionTable) copyBlock = restoreAuthorityProjectionHeader(copyBlock);
 
       // Apply a registered header rewrite (e.g. strip a dropped column)
       // so the COPY matches today's schema. Value-preserving — only the
@@ -754,9 +922,11 @@ export async function restoreFromGzip(
       // triggers/FKs here: the restore table order must be dependency-safe,
       // and seeded tables must be skipped coherently. A FK failure is a
       // restore bug, not something to bypass.
-      const restoreInput = table === "public.memory_review_owner_retirements"
-        ? `SET nautilo.restore_memory_owner_retirements = 'v1';\n${copyBlock}`
-        : copyBlock;
+      const restoreInput = table === cutoffTable
+        ? buildReflectionCutoffRestoreSql(copyBlock, preserveReflectionState)
+        : table === "public.memory_review_owner_retirements"
+          ? `SET nautilo.restore_memory_owner_retirements = 'v1';\n${copyBlock}`
+          : copyBlock;
       const out = execSync(
         `docker exec -i ${pgContainer} psql -U ${DB_USER} -v ON_ERROR_STOP=1 ${DB_NAME}`,
         {
@@ -784,6 +954,7 @@ export async function restoreFromGzip(
       // ON_ERROR_STOP makes psql exit non-zero on a real failure, which
       // throws here. Surface psql's stderr (the actual SQL error) and
       // abort restore — never a silently-empty table again.
+      if (table === cutoffTable) throw new Error("Failed to restore Reflection authority cutoffs");
       const e = err as { stderr?: Buffer | string; message?: string };
       const stderr = e.stderr ? e.stderr.toString() : "";
       const msg = (stderr || e.message || String(err)).replace(/\s+/g, " ").trim();
@@ -812,6 +983,12 @@ export async function restoreFromGzip(
     }
   }
 
+  // Older data-only dumps predate the cursor. Recheck their legacy
+  // audiences after all identity, membership and moderation rows exist.
+  if (!preserveReflectionState) {
+    psqlExec("SELECT public.seed_reflection_authority_cutoffs();");
+    psqlExec("SELECT public.seed_reflection_source_checks();");
+  }
   psqlExec(CHATGPT_RESTORE_FENCE_SQL);
 
   // Reset serial sequences so INSERT doesn't collide with existing row IDs.
@@ -1048,10 +1225,8 @@ function assertRestoreIntegrity(
  * decompression stream, buffer just the wanted blocks, and skip past
  * everything else without holding it in memory.
  *
- * Header detection is LINE-ANCHORED (the readline boundary guarantees we
- * only inspect line starts), so a literal "COPY public.foo (" embedded
- * in another table's row data can never be mistaken for a real header —
- * pg_dump escapes real newlines in TEXT data as the two chars `\n`.
+ * Track unselected COPY blocks as well so their data rows cannot be
+ * mistaken for headers or evidence from another table.
  */
 export async function extractCopyBlocksStreaming(
   gzipPath: string,
@@ -1059,39 +1234,45 @@ export async function extractCopyBlocksStreaming(
   log: (msg: string) => void = () => {},
 ): Promise<Map<string, string>> {
   const blocks = new Map<string, string>();
-  const headerRe = /^COPY (public\.[A-Za-z0-9_]+) \(/;
+  const headerRe = /^COPY (\S+) \(.*\) FROM stdin;$/u;
 
-  const rl = createInterface({
-    input: createReadStream(gzipPath).pipe(createGunzip()),
-    crlfDelay: Infinity,
-  });
+  const stream = createReadStream(gzipPath);
+  const gunzip = createGunzip();
+  stream.on("error", err => gunzip.destroy(err));
+  const rl = createInterface({ input: stream.pipe(gunzip), crlfDelay: Infinity });
 
   let current: string | null = null;
-  let buf: string[] = [];
+  let buf: string[] | null = null;
 
-  for await (const line of rl) {
-    if (current === null) {
-      const m = headerRe.exec(line);
-      if (m && tables.has(m[1]!) && !blocks.has(m[1]!)) {
-        current = m[1]!;
-        buf = [line];
+  try {
+    for await (const line of rl) {
+      if (current === null) {
+        const table = headerRe.exec(line)?.[1];
+        if (!table) continue;
+        current = table;
+        if (blocks.has(table) && reflectionRestoreEvidenceTables.has(table)) {
+          throw new Error(table === cutoffTable
+            ? "Duplicate Reflection authority cutoff backup"
+            : `Duplicate COPY block in Reflection restore evidence: ${table}`);
+        }
+        buf = tables.has(table) && !blocks.has(table) ? [line] : null;
+        continue;
       }
-      // else: not a wanted header — stream past it (no buffering).
-      continue;
-    }
 
-    buf.push(line);
-    if (line === "\\.") {
-      // psql wants header + rows + "\\." + trailing newline.
-      blocks.set(current, buf.join("\n") + "\n");
-      current = null;
-      buf = [];
+      buf?.push(line);
+      if (line === "\\.") {
+        if (buf) blocks.set(current, buf.join("\n") + "\n");
+        current = null;
+        buf = null;
+      }
     }
+  } finally {
+    stream.destroy();
+    gunzip.destroy();
   }
 
-  if (current !== null) {
-    // Truncated dump — a COPY block never terminated. Surface it rather
-    // than importing a partial table.
+  if (current === cutoffTable) throw new Error("Truncated Reflection authority cutoff backup");
+  if (current !== null && buf) {
     log(`    WARNING: COPY block for ${current} had no "\\." terminator; dropped.`);
   }
 

@@ -1,4 +1,5 @@
 import { prepareSingleSummaryRecovery, verifySingleSummarySpend, type SummaryRecoveryCheck, type SummaryRecoveryPreview } from "./single-summary-recovery";
+import { PostgresProofSchedule } from "./postgres-proof-schedule";
 import { liveSharedProofOwnersSql } from "./postgres-shared-proof-owner";
 import { checkFreshReflectionClaim } from "./fresh-reflection-assessment-claim";
 import { createHmac, randomUUID } from "node:crypto";
@@ -21,6 +22,8 @@ import {
   reflectionRecordDependencies,
   reflectionRecordAuthorityDependencies,
   reflectionRecordAuthorityReconciliations,
+  unsettledReflectionReconciliation,
+  unsettledReflectionReconciliationsSql,
   reflectionRecordDependencyChangeRepairs,
   reflectionRecordPayloadRepresentationHeads,
   reflectionRecordPublications,
@@ -209,8 +212,8 @@ const SETTLE_RETIRED_QUARANTINE = `(
     WHERE publication.record_id = work.record_id AND publication.state <> 'complete'
   )
   AND NOT EXISTS (
-    SELECT 1 FROM reflection_record_authority_reconciliations reconciliation
-    WHERE reconciliation.record_id = work.record_id AND reconciliation.state <> 'complete'
+    SELECT 1 FROM (${unsettledReflectionReconciliationsSql}) reconciliation
+    WHERE reconciliation.record_id = work.record_id
   )
 )`;
 
@@ -780,6 +783,8 @@ async function admitSerializedSemanticWorkWithinTransaction(
         failureCode: null,
         failureDetail: null,
         waitingReason: null,
+        waitingProofTarget: null,
+        waitingProofGeneration: null,
         completionOutcome: null,
         projectionRefreshOnly: false,
         ordinaryFallbackReason: null,
@@ -976,6 +981,7 @@ export class PostgresSemanticWorkStore
   readonly #clock: () => Date;
   readonly #leaseMilliseconds: number;
   #proofSchedulingTurn = 0;
+  readonly #proofSchedule = new PostgresProofSchedule();
   readonly #retryMilliseconds: number;
 
   constructor(
@@ -1022,6 +1028,8 @@ export class PostgresSemanticWorkStore
    * server-operations authority cannot spend a Human's provider account.
    */
   requestManualProviderRecovery(input: Readonly<{
+    /** Operator progress identity only. It never authorizes a provider attempt. */
+    requestId?: string;
     now: Date;
     observedThrough: Date;
     authorizedBy: string;
@@ -1321,7 +1329,7 @@ export class PostgresSemanticWorkStore
           .where(and(
             sql`${reflectionRecordAuthorityReconciliations.recordId}
               = ANY(${sql.param(recordRefs)}::text[])`,
-            ne(reflectionRecordAuthorityReconciliations.state, "complete"),
+            unsettledReflectionReconciliation,
           )));
       const unsafeRecords = new Set([
         ...held.filter(row => row.prior_assessment).map(row => row.record_id),
@@ -1444,7 +1452,9 @@ export class PostgresSemanticWorkStore
           frozen += family.filter(row => row.completion_outcome !== "provider_outcome_unknown").length;
           continue;
         }
-        const closed = await closeSettledSunsetQuarantines(tx, family, unsafeRecords, input.observedThrough, input.now);
+        const closed = await closeSettledSunsetQuarantines(
+          tx, family, unsafeRecords, input.observedThrough, input.now, input.requestId,
+        );
         if (closed) {
           queued += closed;
           frozen += family.length - closed;
@@ -1467,6 +1477,10 @@ export class PostgresSemanticWorkStore
             const retried = await executeTypedRecordProductQuery(tx,
               recordProductTypedDb.update(work).set({
                 recoverAfter: input.now,
+                ...(input.requestId === undefined ? {} : {
+                  lastRecoveryRequestId: input.requestId,
+                  lastRecoveryGeneration: row.generation,
+                }),
                 ...(conditionalRecoveryId === null
                   ? {}
                   : {
@@ -1543,6 +1557,10 @@ export class PostgresSemanticWorkStore
           const marked = await executeTypedRecordProductQuery(tx,
             recordProductTypedDb.update(work).set({
               ...(assessment && { nextAttemptAt: new Date(REFLECTION_FRESH_ASSESSMENT_PARKED_AT) }),
+              ...(input.requestId === undefined ? {} : {
+                lastRecoveryRequestId: input.requestId,
+                lastRecoveryGeneration: admitted.generation,
+              }),
               manualRecoveryId: recoveryId,
               manualRecoverySourceGeneration: sourceGeneration,
               manualRecoveryAuthorizedBy: input.authorizedBy,
@@ -1756,7 +1774,7 @@ export class PostgresSemanticWorkStore
               reflectionRecordAuthorityReconciliations.recordId,
               input.childRecordRef,
             ),
-            ne(reflectionRecordAuthorityReconciliations.state, "complete"),
+            unsettledReflectionReconciliation,
           ))
           .limit(1));
       if (
@@ -1813,7 +1831,7 @@ export class PostgresSemanticWorkStore
           reflectionRecordAuthorityReconciliations.recordId,
           reflectionRecords.recordId,
         ),
-        ne(reflectionRecordAuthorityReconciliations.state, "complete"),
+        unsettledReflectionReconciliation,
       ));
       const eligibleParent = await executeTypedRecordProductQuery(tx,
         recordProductTypedDb.select({
@@ -2105,6 +2123,11 @@ export class PostgresSemanticWorkStore
     }));
   }
 
+  /** Cumulative local planning observations, independent of durable work totals. */
+  proofSchedulingDiagnostics() {
+    return this.#proofSchedule.diagnostics();
+  }
+
   async claimNext(
     signal?: AbortSignal,
     options: Parameters<DurableSleepWorkPort["claimNext"]>[1] = {},
@@ -2120,12 +2143,10 @@ export class PostgresSemanticWorkStore
     if (representationAdmission !== undefined) {
       assertRepresentationAdmission(representationAdmission);
     }
-    // Rotate through independent work, normal queue order, and shared proof
-    // owners. A wave of aged followers can recheck without monopolizing the
-    // queue while their proof remains live.
+    // Reserve FIFO and owner turns even under continuous dependency load.
     this.#proofSchedulingTurn = (this.#proofSchedulingTurn + 1) % 3;
     const preferProofOwner = this.#proofSchedulingTurn === 0;
-    const preferIndependent = this.#proofSchedulingTurn === 1;
+    const preferPrerequisite = this.#proofSchedulingTurn === 1;
     const mutationStartedAt = performance.now();
     const result: DurableSleepClaimResult = await this.options.handle.transaction(async (tx) => {
       const now = this.#clock();
@@ -2176,10 +2197,19 @@ export class PostgresSemanticWorkStore
             ),
           ),
         )));
+      const frontier = preferPrerequisite && representationAdmission?.ordinary !== "none"
+        ? await this.#proofSchedule.advance(tx, now, maximumStageRank, MAXIMUM_ATTEMPTS, MAXIMUM_REPAIR_PAGE,
+          new Date(now.getTime() + this.#retryMilliseconds))
+        : [];
       const rows = await tx.query(
         `WITH candidate AS (
-            WITH live_proof_owners AS MATERIALIZED (${liveSharedProofOwnersSql})
-            SELECT work.record_id,
+            WITH live_proof_owners AS MATERIALIZED (${liveSharedProofOwnersSql}),
+            ready_prerequisite AS (
+              SELECT * FROM unnest($10::text[], $11::integer[], $12::text[], $13::bigint[])
+                AS hints(record_id, generation, work_version, cold_inputs)
+            )
+            SELECT work.record_id, work.generation,
+                  retained.proof_target_key AS retained_target, retained.parked_at,
                   work.projection_refresh_only,
                   work.state = 'quarantined' AS recovered_from_quarantine,
                   work.failure_code = 'authority_unavailable'
@@ -2210,11 +2240,23 @@ export class PostgresSemanticWorkStore
              LEFT JOIN reflection_record_payload_representation_heads AS protected_head
                ON protected_head.record_id = work.record_id
               AND protected_head.representation = 'protected'
+             LEFT JOIN ready_prerequisite ready
+               ON ready.record_id = work.record_id AND ready.generation = work.generation AND ready.work_version = work.xmin::text
+             LEFT JOIN live_proof_owners AS retained
+               -- The row lock can observe a concurrently replaced work row.
+               -- Only reserve from the exact park observed in this statement.
+               ON retained.root_record_id = work.record_id AND retained.work_version = work.xmin
+              AND retained.parked_at IS NOT NULL
              LEFT JOIN live_proof_owners AS leader
-               ON work.state = 'checkpointed' AND work.waiting_reason = 'authority'
+               ON work.state IN ('due','checkpointed') AND work.waiting_reason = 'authority'
               AND work.waiting_proof_generation = work.generation
               AND leader.proof_target_key = work.waiting_proof_target
               AND leader.root_record_id <> work.record_id
+              -- Once ordinary grace expires, a stage excluded by this poll
+              -- cannot keep an admitted follower out of the runnable queue.
+              AND (leader.within_grace OR CASE leader.owner_stage
+                WHEN 'authority_projection' THEN 0 WHEN 'search_projection' THEN 1
+                WHEN 'organization' THEN 2 ELSE 3 END <= $5::integer)
             WHERE record.disposition = 'available'
               AND (
                 ($6::text IS NULL AND CASE work.stage
@@ -2258,17 +2300,24 @@ export class PostgresSemanticWorkStore
                   OR work.recovery_policy_version < ${DURABLE_SLEEP_QUARANTINE_RECOVERY_POLICY_VERSION}
                 ))
               )
-              AND (leader.root_record_id IS NULL OR work.updated_at <= $1::timestamptz - interval '2 minutes')
-            ORDER BY CASE WHEN $9::boolean AND leader.root_record_id IS NOT NULL THEN 1 ELSE 0 END,
+              -- Re-evaluating the live manifest on each poll also recovers a
+              -- missed wake. Age alone cannot release an owned prerequisite.
+              AND leader.root_record_id IS NULL
+            ORDER BY ready.cold_inputs ASC NULLS LAST,
+                     CASE WHEN $9::boolean AND work.waiting_reason = 'authority'
+                       AND work.waiting_proof_generation = work.generation
+                       AND work.waiting_proof_target IS NOT NULL
+                       AND work.waiting_proof_target NOT IN ('cycle_member', 'waiting_on_cycle') THEN 0 ELSE 1 END,
                      CASE WHEN $8::boolean THEN (
-                       SELECT ARRAY[
-                         greatest(0, floor(extract(epoch FROM ($1::timestamptz - work.updated_at)) / 30)::bigint),
-                         (
-                         SELECT count(*) FROM reflection_record_semantic_work waiter
+                       -- Accumulate priority for time spent waiting by the
+                       -- owner and its dependents. Servicing the owner resets
+                       -- its age. Independent and ordinary turns are unchanged.
+                       SELECT greatest(0, extract(epoch FROM ($1::timestamptz - work.updated_at))) * (
+                         SELECT 1 + count(*) FROM reflection_record_semantic_work waiter
                          WHERE waiter.waiting_proof_target = proof.proof_target_key
                            AND waiter.waiting_proof_generation = waiter.generation
-                           AND waiter.state = 'checkpointed' AND waiter.waiting_reason = 'authority'
-                       )]
+                           AND waiter.state IN ('due','checkpointed') AND waiter.waiting_reason = 'authority'
+                       )
                        FROM live_proof_owners AS proof
                        WHERE proof.root_record_id = work.record_id
                      ) END DESC NULLS LAST,
@@ -2305,6 +2354,19 @@ export class PostgresSemanticWorkStore
                      work.record_id
             FOR UPDATE OF work SKIP LOCKED
             LIMIT 1
+         ), reserve_dispatch AS (
+           -- The claim and its one scheduling grace commit together. Only the
+           -- retained manifest can be extended; its sealed evidence is untouched.
+           UPDATE reflection_record_cold_proof_cells AS proof
+              SET proof_owner_until = $1::timestamptz
+             FROM candidate
+            WHERE proof.root_record_id = candidate.record_id
+              AND proof.generation = candidate.generation
+              AND proof.kind = 'state' AND proof.cell_key = 'manifest'
+              AND proof.proof_target_key = candidate.retained_target
+              AND proof.expires_at > $1
+              AND candidate.parked_at < proof.proof_owner_until
+              AND proof.proof_owner_until < $1
          )
          UPDATE reflection_record_semantic_work AS work
             SET state = 'claimed',
@@ -2370,7 +2432,11 @@ export class PostgresSemanticWorkStore
           representationAdmission?.ordinary ?? null,
           representationAdmission?.protected ?? null,
           preferProofOwner,
-          preferIndependent,
+          preferPrerequisite,
+          frontier.map(job => job.id),
+          frontier.map(job => job.generation),
+          frontier.map(job => job.version),
+          frontier.map(job => job.cold),
         ],
       );
       const row = rows[0];

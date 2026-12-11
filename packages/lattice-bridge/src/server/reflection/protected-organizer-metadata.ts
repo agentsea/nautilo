@@ -166,6 +166,7 @@ export class PostgresProtectedOrganizerMetadata {
               reflectionRecords.recordId,
             ),
             eq(reflectionRecordAuthorityProjections.current, true),
+            sql`public.reflection_authority_is_fresh(${reflectionRecordAuthorityProjections.recordId}, ${reflectionRecordAuthorityProjections.projectionGeneration})`,
           ),
         )
         .innerJoin(
@@ -193,7 +194,7 @@ export class PostgresProtectedOrganizerMetadata {
       || (row.lifecycle !== "current"
         && (input.allowStale !== true || row.lifecycle !== "stale"))
       || row.disposition !== "available"
-      || row.processing_state !== "current"
+      || row.cutoff_processing_state !== "current"
       || typeof row.producer_policy_version !== "string"
       || row.producer_policy_version.length === 0
       || row.access_namespace_id !== input.namespaceId

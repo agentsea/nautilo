@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { actors, and, asc, eq, inArray, moderationEffectiveHumanActorIdsSql, reflectionRecordSuccessors, rooms, sql, users } from "@nautilo/db";
+import { actors, and, asc, eq, inArray, moderationEffectiveHumanActorIdsSql, reflectionRoomAuthorityAvailableSql, reflectionRecordSuccessors, rooms, sql, users } from "@nautilo/db";
 import { DurableSleepSourceOwnerDisabledError } from "@nautilo/reflection";
 import type { DurableRecordEnvelope, SuccessorEdge } from "@nautilo/reflection/durable";
 
@@ -14,6 +14,42 @@ import { decodeDurableRecordEnvelope } from "./record-mapping";
 const namespacePattern = /^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu;
 const namespaceOf = (binding: string) => binding.split(":")[2]?.toLowerCase();
 const absent = "absent" as const;
+
+type PayloadCoordinates = Pick<ColdProofObservation, "lifecycle" | "generation" | "children" | "declared" | "exposures" | "direct" | "sources">;
+
+/** Reuse decoded payload coordinates without caching bindings, audiences or proof results. */
+export class ColdProofPayloadCache {
+  private readonly entries = new Map<string, { stamp: string; value: string; bytes: number }>();
+  private bytes = 0;
+
+  constructor(private readonly byteLimit: number) {}
+
+  read(ref: string, stamp: string): PayloadCoordinates | null {
+    const entry = this.entries.get(ref);
+    if (!entry || entry.stamp !== stamp) return null;
+    this.entries.delete(ref);
+    this.entries.set(ref, entry);
+    return JSON.parse(entry.value) as PayloadCoordinates;
+  }
+
+  write(ref: string, stamp: string, coordinates: PayloadCoordinates): void {
+    const value = JSON.stringify(coordinates);
+    const bytes = Buffer.byteLength(value);
+    if (bytes > this.byteLimit) return;
+    const old = this.entries.get(ref);
+    if (old) {
+      this.bytes -= old.bytes;
+      this.entries.delete(ref);
+    }
+    for (const [key, entry] of this.entries) {
+      if (this.bytes + bytes <= this.byteLimit) break;
+      this.bytes -= entry.bytes;
+      this.entries.delete(key);
+    }
+    this.entries.set(ref, { stamp, value, bytes });
+    this.bytes += bytes;
+  }
+}
 
 export async function readColdProofRooms(
   tx: RecordProductPostgresExecutor,
@@ -34,6 +70,8 @@ export async function readColdProofRooms(
   const roomQuery = recordProductTypedDb.select({
     id: rooms.id, namespace: rooms.namespaceId, kind: rooms.kind,
     external: rooms.externalContext, humans: rooms.humanActorIds, revision: rooms.namespaceAccessRevision,
+    available: reflectionRoomAuthorityAvailableSql(sql`${rooms.id}`, sql`${rooms.humanActorIds}`).as("available"),
+    archived: rooms.archivedAt,
     effective: moderationEffectiveHumanActorIdsSql(sql`${rooms.humanActorIds}`, sql`${rooms.id}`).as("effective"),
     disabled: sql<boolean>`exists(select 1 from actors a join users u on u.id=a.owner_id
       where a.id=any(${rooms.humanActorIds}) and a.kind='user' and u.disabled_at is not null)`.as("disabled"),
@@ -58,14 +96,18 @@ export async function readColdProofRooms(
     else shared.set(row.namespace_id, [row]);
   }
   for (const [namespace, siblings] of shared) {
-    const room = siblings.find(r => r.kind !== "subthread") ?? siblings[0]!;
+    const canonical = siblings.filter(r => r.kind !== "subthread");
+    if (canonical.length !== 1) continue;
+    const room = canonical[0]!;
     const humans = [...new Set(room.human_actor_ids ?? [])].sort();
     const audience = { humanRefs: [...new Set(room.effective)].sort(), includesPublicBoundary: siblings.some(r => r.kind === "open") };
-    if (options?.reportDisabledOwner && siblings.some(sibling => sibling.disabled)) {
+    if (options?.reportDisabledOwner && room.disabled) {
       throw new DurableSleepSourceOwnerDisabledError();
     }
-    const external = siblings.some(r => r.external_context || r.blocked || r.disabled
-      || JSON.stringify([...new Set(r.effective)].sort()) !== JSON.stringify(audience.humanRefs));
+    // A subthread can have a smaller roster. The namespace belongs to its
+    // canonical Room. A block or external boundary still covers the group.
+    const external = room.disabled || !room.available || room.archived_at !== null
+      || siblings.some(r => r.external_context || r.blocked);
     const stamp = createHash("sha256").update(JSON.stringify([siblings.map(r => [r.id, r.kind, r.namespace_access_revision]), external, humans, audience])).digest("hex");
     result.set(namespace, { handle: room.namespace_id, id: room.id, kind: room.kind, external, humans, audience, stamp });
   }
@@ -80,7 +122,8 @@ export async function readColdProofRooms(
  */
 export async function readColdProofRecordStamps(tx: RecordProductPostgresExecutor, refs: readonly string[]) {
   const rows = await tx.query<{record_id: string; immutable_stamp: string; stamp: string; protected_present: boolean; initial_stamp: string; projection_current: boolean}>(`
-    SELECT r.record_id, f.immutable_stamp, coalesce(p.processing_state='current',false) AS projection_current,
+    SELECT r.record_id, f.immutable_stamp, coalesce(p.cutoff_processing_state='current'
+      AND public.reflection_authority_is_fresh(p.record_id,p.projection_generation),false) AS projection_current,
       encode(sha256(convert_to(jsonb_build_array(
         f.immutable_stamp, NULL, NULL, NULL, NULL, NULL
       )::text,'UTF8')),'hex') AS initial_stamp,
@@ -120,7 +163,8 @@ export class ColdProofEvidence {
   private readonly publications: PostgresCurrentRecordPublicationBinding;
   readonly authority: PostgresAuthorityProjectionStore;
 
-  constructor(private readonly tx: RecordProductPostgresHandle, selection: RecordRepositorySelection, private readonly requiresAbsentProtectedHead: boolean) {
+  constructor(private readonly tx: RecordProductPostgresHandle, selection: RecordRepositorySelection,
+    private readonly requiresAbsentProtectedHead: boolean, private readonly payloads?: ColdProofPayloadCache) {
     this.product = new PostgresRecordProductStore(tx);
     this.publications = new PostgresCurrentRecordPublicationBinding(tx, selection);
     this.authority = new PostgresAuthorityProjectionStore(tx, selection);
@@ -129,7 +173,7 @@ export class ColdProofEvidence {
   async observe(ref: string): Promise<ColdProofObservation | null> {
     const identity = (await readColdProofRecordStamps(this.tx, [ref])).get(ref);
     if (!identity || (this.requiresAbsentProtectedHead && identity.protectedPresent)) return null;
-    const binding = await this.publications.read(ref);
+    const binding = await this.publications.readForAuthorityProof(ref);
     if (!binding || binding.currentAccessBindingRefs.length !== 1) return null;
     const origin = namespaceOf(binding.originPublicationBindingRef);
     const currentBinding = binding.currentAccessBindingRefs[0]!;
@@ -139,18 +183,10 @@ export class ColdProofEvidence {
     const scopeRooms = await readColdProofRooms(this.tx, [namespace, origin], { reportDisabledOwner: true });
     const access = scopeRooms.get(namespace);
     if (!access || access.external || !access.audience.humanRefs.length || scopeRooms.get(origin)?.external) return null;
-    const selected = await this.product.readVisible({ recordId: ref, representation: "ordinary" });
-    if (selected.status !== "available" || !selected.row.payloadBytes) return null;
-    const row = selected.row;
-    let record: DurableRecordEnvelope;
-    try {
-      record = decodeDurableRecordEnvelope({ recordRef: ref, lifecycle: row.lifecycle,
-        structuralHeight: row.structuralHeight, processingGeneration: row.processingGeneration, payloadBytes: selected.row.payloadBytes });
-    } catch {
-      return null;
-    }
-    if (record.semantic.producer.policyVersion !== row.producerPolicyVersion) return null;
-    const projection = record.lifecycle === "current" ? null : await this.authority.readCurrent(ref);
+    const coordinates = this.payloads?.read(ref, identity.immutableStamp)
+      ?? await this.readPayloadCoordinates(ref, identity.immutableStamp);
+    if (!coordinates) return null;
+    const projection = coordinates.lifecycle === "current" ? null : await this.authority.readCurrent(ref);
     const alternativeIds = projection?.alternatives.map(a => a.accessNamespaceId) ?? [];
     const extra = alternativeIds.filter(n => !scopeRooms.has(n));
     const roomMap = new Map([...scopeRooms, ...await readColdProofRooms(this.tx, extra, { reportDisabledOwner: true })]);
@@ -162,7 +198,7 @@ export class ColdProofEvidence {
       alternatives.push({ humanRefs: room.humans, includesPublicBoundary: alternative.includesPublicBoundary });
     }
     let successor: SuccessorEdge | null = null;
-    if (record.lifecycle !== "current") {
+    if (coordinates.lifecycle !== "current") {
       const edges = await executeTypedRecordProductQuery(this.tx, recordProductTypedDb.select({
         predecessor: reflectionRecordSuccessors.predecessorRecordId, successor: reflectionRecordSuccessors.successorRecordId,
         relation: reflectionRecordSuccessors.relation,
@@ -171,24 +207,48 @@ export class ColdProofEvidence {
       const edge = edges[0];
       if (edge) successor = { predecessorRecordRef: edge.predecessor_record_id, successorRecordRef: edge.successor_record_id, relation: edge.relation };
     }
-    const exposures = record.semantic.modelExposureDependencies ?? [];
     const { initialStamp, projectionCurrent, ...observedIdentity } = identity;
     return {
-      ...observedIdentity, recordRef: ref, lifecycle: record.lifecycle, generation: record.processingGeneration,
-      children: record.semantic.childRecordRefs, declared: record.semantic.terminalAuthorityLeafHandles,
-      exposures: exposures.filter(dep => dep.kind === "record"),
-      direct: [...record.semantic.sourceDependencies.filter(d => d.authorityBearing).map(d => d.terminalAuthorityLeafHandle),
-        ...exposures.flatMap(d => d.kind === "source" ? [d.terminalAuthorityLeafHandle] : [])],
-      sources: [...record.semantic.sourceDependencies.filter(d => d.authorityBearing),
-        ...exposures.filter(d => d.kind === "source")].map(d => ({sourceKind: d.sourceKind,
-          logicalSourceRef: d.logicalSourceRef, terminalAuthorityLeafHandle: d.terminalAuthorityLeafHandle,
-          ...(d.observedRevision === undefined ? {} : { observedRevision: d.observedRevision }),
-          ...(d.observedContentFingerprint === undefined ? {} : { observedContentFingerprint: d.observedContentFingerprint }),
-        })),
+      ...observedIdentity, recordRef: ref, ...coordinates,
       successor, invocation: access.audience,
       historical: projection && { state: projection.processingState, handles: projection.terminalAuthorityLeafHandles, alternatives },
       rooms: namespaces.map(handle => ({ handle, stamp: roomMap.get(handle)?.stamp ?? absent })),
     };
+  }
+
+  private async readPayloadCoordinates(ref: string, stamp: string): Promise<PayloadCoordinates | null> {
+    const selected = await this.product.readVisible({ recordId: ref, representation: "ordinary" });
+    if (selected.status !== "available" || !selected.row.payloadBytes) return null;
+    const row = selected.row;
+    let record: DurableRecordEnvelope;
+    try {
+      record = decodeDurableRecordEnvelope({ recordRef: ref, lifecycle: row.lifecycle,
+        structuralHeight: row.structuralHeight, processingGeneration: row.processingGeneration, payloadBytes: selected.row.payloadBytes });
+    } catch {
+      return null;
+    }
+    if (record.semantic.producer.policyVersion !== row.producerPolicyVersion) return null;
+    const exposures = record.semantic.modelExposureDependencies ?? [];
+    const sources = [...record.semantic.sourceDependencies.filter(d => d.authorityBearing),
+      ...exposures.filter(d => d.kind === "source")];
+    const origins = record.semantic.anchors.filter(a => a.kind === "room" && a.role === "origin");
+    const room = origins[0]?.anchorRef;
+    if (sources.some(d => d.sourceKind === "journal_rollup" || d.sourceKind === "journal_event")
+      && (origins.length !== 1 || !room || !namespacePattern.test(room))) return null;
+    const coordinates: PayloadCoordinates = {
+      lifecycle: record.lifecycle, generation: record.processingGeneration,
+      children: record.semantic.childRecordRefs, declared: record.semantic.terminalAuthorityLeafHandles,
+      exposures: exposures.filter(dep => dep.kind === "record"),
+      direct: sources.map(d => d.terminalAuthorityLeafHandle),
+      sources: sources.map(d => ({sourceKind: d.sourceKind,
+          logicalSourceRef: d.logicalSourceRef, terminalAuthorityLeafHandle: d.terminalAuthorityLeafHandle,
+          ...(d.sourceKind === "journal_rollup" || d.sourceKind === "journal_event" ? { originRoomId: room! } : {}),
+          ...(d.observedRevision === undefined ? {} : { observedRevision: d.observedRevision }),
+          ...(d.observedContentFingerprint === undefined ? {} : { observedContentFingerprint: d.observedContentFingerprint }),
+        })),
+    };
+    this.payloads?.write(ref, stamp, coordinates);
+    return coordinates;
   }
 }
 

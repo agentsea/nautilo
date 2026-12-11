@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import {
   and, asc, encryptionTransitionPolicy, eq, gt, inArray, ne, or, reflectionRecordColdProofCells as table,
+  reflectionRecordAuthorityBlocks as blocks, reflectionRecordPayloadRepresentationHeads as heads, REFLECTION_RECORD_SEMANTIC_WORK_STAGES,
   reflectionRecordSemanticWork as work, reflectionRecordAuthorityProjections as projections, reflectionRecords, REFLECTION_RECORD_BYTE_LIMITS, sql,
 } from "@nautilo/db";
 import { selectLiveEncryptionRepresentationPolicy } from "@nautilo/lattice-bridge";
@@ -8,12 +9,13 @@ import type { DurableSleepClaim } from "@nautilo/reflection/durable";
 
 import { InvalidColdProofCell, openColdProofCell, sealColdProofCell } from "./cold-proof-cell-codec";
 import type { AuthorityProjectionCommitmentPort } from "./authority-contracts";
-import { sharedProofOwnerIsLive } from "./postgres-shared-proof-owner";
+import { sharedProofOwnerIsLive, sharedProofOwnerWithinGrace } from "./postgres-shared-proof-owner";
 import type { ColdCellKind, ColdProofCells, ColdProofObservation, ColdProofResult, ColdProofStore, ColdSource } from "./cold-authority-proof";
 import type { RecordRepositorySelection } from "./contracts";
+import { JournalProofConflict, PostgresJournalProof, type JournalProofRequest } from "./postgres-journal-proof";
 import { installInitialAuthorityClosureWithinTransaction } from "./postgres-authority-store";
-import { readColdProofSources, type ColdSourceFingerprints } from "./postgres-cold-proof-sources";
-import { ColdProofEvidence, readColdProofRecordStamps, readColdProofRooms, roomStampsMatch } from "./postgres-cold-proof-evidence";
+import { readColdProofSources, readColdRollup, type ColdSourceFingerprints } from "./postgres-cold-proof-sources";
+import { ColdProofEvidence, ColdProofPayloadCache, readColdProofRecordStamps, readColdProofRooms, roomStampsMatch } from "./postgres-cold-proof-evidence";
 import { executeTypedRecordProductQuery, recordProductTypedDb as db, verifyRecordProductPostgresHandle, type RecordProductPostgresHandle } from "./product-postgres";
 
 const PAGE = 256;
@@ -31,6 +33,9 @@ function transactionConflict(error: unknown): boolean {
 class NeedsSerializableInstallation extends Error {}
 
 export class PostgresColdAuthorityProof implements ColdProofStore {
+  // Bound the process-local cache by the existing resume read-set page budget.
+  private readonly payloads = new ColdProofPayloadCache(RESUME_READSET_SAMPLE * REFLECTION_RECORD_BYTE_LIMITS.sealedCheckpoint);
+
   constructor(private readonly options: Readonly<{
     handle: RecordProductPostgresHandle;
     key: Uint8Array;
@@ -38,6 +43,58 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
     commitments: AuthorityProjectionCommitmentPort;
     selection: RecordRepositorySelection;
   }>) {}
+
+  private readonly journal = new PostgresJournalProof();
+
+  journalDiagnostics() { return this.journal.diagnostics; }
+
+  /** A native no-change repair may verify its exact exposure set as a unit.
+   * This path can neither dispatch a model nor modify another work lease. */
+  async verifyJournal(claim: DurableSleepClaim, input: JournalProofRequest): Promise<"verified" | "rollups_verified" | "progress" | "waiting" | "fallback" | "invalid" | "capacity"> {
+    const { handle, selection, commitments } = this.options;
+    if (selection.selectedRepresentation !== "ordinary" || claim.changeReason !== "dependency_lost"
+      || claim.stage !== "organization" || claim.recordRef !== input.record.recordRef
+      || claim.recordRef !== claim.logicalObjectRef || claim.freshAssessmentId) return "fallback";
+    const live = and(eq(work.recordId, claim.recordRef), eq(work.generation, claim.generation),
+      eq(work.claimGeneration, claim.generation), eq(work.changeReason, claim.changeReason), eq(work.stage, claim.stage),
+      eq(work.state, "claimed"), eq(work.leaseToken, claim.leaseToken), gt(work.leaseExpiresAt, sql`clock_timestamp()`));
+    try {
+      return await handle.transaction(async tx => {
+        const fence = db.select({ id: work.recordId }).from(work).where(live);
+        const [owner] = await executeTypedRecordProductQuery(tx, fence.for("update", { skipLocked: true }));
+        if (!owner) return "waiting";
+        const [policy] = await executeTypedRecordProductQuery(tx, db.select({
+          mode: encryptionTransitionPolicy.mode, shadowBehavior: encryptionTransitionPolicy.shadowBehavior,
+        }).from(encryptionTransitionPolicy).where(eq(encryptionTransitionPolicy.id, "server")).for("share", {noWait:true}));
+        if (!policy || selectLiveEncryptionRepresentationPolicy({
+          mode: policy.mode, shadowBehavior: policy.shadow_behavior,
+        }).read !== "ordinary_only") return "fallback";
+        const snapshot = await verifyRecordProductPostgresHandle({
+          query: tx.query.bind(tx),
+          async transaction(callback) {
+            try { return await callback(tx); }
+            catch (error) {
+              if (transactionConflict(error)) throw new JournalProofConflict();
+              throw error;
+            }
+          },
+        });
+        const result = await this.journal.advance(snapshot, input, selection, commitments);
+        input.signal?.throwIfAborted();
+        if (!(await executeTypedRecordProductQuery(tx, fence)).length) throw new JournalProofConflict();
+        if (result === "verified") {
+          // This owner has a fresh complete proof. Superseded scratch cannot
+          // continue reserving a prerequisite after the work completes.
+          await executeTypedRecordProductQuery(tx, db.delete(table).where(and(
+            eq(table.rootRecordId, claim.recordRef), eq(table.generation, claim.generation))));
+        }
+        return result;
+      }, { isolationLevel: "serializable" });
+    } catch (error) {
+      if (error instanceof JournalProofConflict || transactionConflict(error)) return "waiting";
+      throw error;
+    }
+  }
 
   /** A live manifest owns every constituent cell, including older chunks.
    * The last deletion removes the manifest itself. Work-row deletion cascades.
@@ -96,7 +153,21 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
       eq(work.state, "claimed"), eq(work.leaseToken, claim.leaseToken), gt(work.leaseExpiresAt, sql`clock_timestamp()`));
     try {
       return await handle.transaction(async tx => {
-        const query = db.select({ id: work.recordId, grant: sql<string>`encode(sha256(convert_to(jsonb_build_array(
+        // Ordinary self proofs only follow an existing, committed exact owner. An
+        // empty ownership index short-circuits the per-record probes on small servers.
+        const selfGeneration = delegated ? sql<null>`null::integer` : sql<number | null>`CASE WHEN EXISTS (
+          SELECT 1 FROM ${table} WHERE ${table.proofTargetKey} IS NOT NULL
+        ) THEN (
+          SELECT ${reflectionRecords.processingGeneration} FROM ${reflectionRecords}
+          WHERE ${reflectionRecords.recordId} = ${claim.recordRef} AND ${reflectionRecords.lifecycle} = 'current'
+            AND ${reflectionRecords.disposition} = 'available'
+            AND NOT EXISTS (SELECT 1 FROM ${blocks} WHERE ${blocks.recordId} = ${claim.recordRef})
+            AND NOT EXISTS (SELECT 1 FROM ${heads} WHERE ${heads.recordId} = ${claim.recordRef} AND ${heads.representation} = 'protected')
+            AND NOT EXISTS (
+              SELECT 1 FROM ${projections} WHERE ${projections.recordId} = ${claim.recordRef} AND ${projections.current}
+            )
+        ) END`;
+        const query = db.select({ id: work.recordId, self_generation: selfGeneration.as("self_generation"), grant: sql<string>`encode(sha256(convert_to(jsonb_build_array(
           ${work.acceptedModelBinding},${work.acceptedModelBindingGeneration},
           ${work.manualRecoveryId},${work.manualRecoverySourceGeneration},${work.manualRecoveryAuthorizedBy},
           ${work.manualRecoveryAuthorizedAt},${work.manualRecoveryObservedThrough},${work.manualRecoveryServiceModelId},
@@ -114,43 +185,59 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
         const manifest = and(scope, eq(table.kind, "state"), eq(table.cellKey, "manifest"));
         // Coordinate scheduling only. Each parent keeps its own authenticated
         // evidence. Completion still requires fresh admission by the caller.
-        const targetKey = delegated && claim.recordRef !== target.recordRef
-          ? createHmac("sha256", key).update(JSON.stringify([
-            "ordinary-exact-proof-owner-v1", target.recordRef, target.processingGeneration,
-          ])).digest("hex")
-          : null;
-        if (targetKey !== null) {
+        const exactKey = (generation: number) => createHmac("sha256", key).update(JSON.stringify([
+          "ordinary-exact-proof-owner-v1", target.recordRef, generation,
+        ])).digest("hex");
+        const targetKey = delegated && claim.recordRef !== target.recordRef ? exactKey(target.processingGeneration) : null;
+        // The semantic work generation scopes checkpoints, but need not be the
+        // record's processing generation. Self proofs never reserve this key.
+        const waitingKey = targetKey ?? (owner.self_generation == null ? null : exactKey(owner.self_generation));
+        if (waitingKey !== null) {
           const waitForOwner = async () => {
             // A different prerequisite can become the first missing input.
             // Release this parent's old scheduling priority in the same commit.
             await executeTypedRecordProductQuery(tx, db.update(table)
-              .set({ proofTargetKey: null, proofOwnerUntil: null }).where(and(manifest, ne(table.proofTargetKey, targetKey))));
-            await executeTypedRecordProductQuery(tx, db.update(work)
-              .set({waitingProofTarget: targetKey, waitingProofGeneration: claim.generation}).where(live));
+              .set({ proofTargetKey: null, proofOwnerUntil: null }).where(and(manifest, ne(table.proofTargetKey, waitingKey))));
+            const parked = await executeTypedRecordProductQuery(tx, db.update(work)
+              .set({waitingProofTarget: waitingKey, waitingProofGeneration: claim.generation}).where(live).returning({ id: work.recordId }));
+            if (parked.length !== 1) throw new LostClaim();
             return "waiting" as const;
           };
-          const [lock] = await tx.query<{acquired: boolean}>(
-            "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 1)) AS acquired", [targetKey]);
-          // A concurrent first slice may not have committed a manifest yet.
-          // Leave its serializable election free to commit before recording a waiter.
-          if (!lock?.acquired) return "waiting";
+          if (targetKey !== null) {
+            const [lock] = await tx.query<{acquired: boolean}>(
+              "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 1)) AS acquired", [targetKey]);
+            // A concurrent first slice may not have committed a manifest yet.
+            // Leave its serializable election free to commit before recording a waiter.
+            if (!lock?.acquired) return "waiting";
+          }
+          // A lower-stage self claim proves its own stage is admitted. An
+          // organization owner may be parked while the model is unavailable.
+          // Without the executor's current ceiling, follow higher-stage owners
+          // only through the normal progress grace, even if their scratch lives on.
+          const selfWaitLimit = !delegated && claim.stage !== "organization" ? or(
+            inArray(work.stage, REFLECTION_RECORD_SEMANTIC_WORK_STAGES.slice(0, REFLECTION_RECORD_SEMANTIC_WORK_STAGES.indexOf(claim.stage) + 1)),
+            sharedProofOwnerWithinGrace(sql`clock_timestamp()`),
+          ) : undefined;
           const [holder] = await executeTypedRecordProductQuery(tx, db.select({
             rootRecordId: table.rootRecordId, generation: table.generation,
-            live: sharedProofOwnerIsLive(sql`clock_timestamp()`).as("live"),
+            live: sharedProofOwnerIsLive(sql`clock_timestamp()`,
+              admission.read === "ordinary_only" ? sql`'any'` : sql`'without_protected_head'`).as("live"),
           }).from(table).innerJoin(work, eq(work.recordId, table.rootRecordId))
             .innerJoin(reflectionRecords, eq(reflectionRecords.recordId, work.recordId))
-            .where(eq(table.proofTargetKey, targetKey)));
+            .where(and(eq(table.proofTargetKey, waitingKey), selfWaitLimit)));
           if (holder && (holder.root_record_id !== claim.recordRef || holder.generation !== claim.generation)) {
             if (holder.live) return waitForOwner();
             // Relinquish scheduling priority only. A successor worker cannot
             // open another parent's cells or publish from its partial proof.
-            await executeTypedRecordProductQuery(tx, db.update(table)
+            if (targetKey !== null) await executeTypedRecordProductQuery(tx, db.update(table)
               .set({ proofTargetKey: null, proofOwnerUntil: null }).where(eq(table.proofTargetKey, targetKey)));
           }
-          const installed = await executeTypedRecordProductQuery(tx, db.select({ id: projections.recordId })
-            .from(projections).where(and(eq(projections.recordId, target.recordRef),
-              eq(projections.current, true), eq(projections.processingState, "current"))));
-          if (installed.length) return "changed";
+          if (targetKey !== null) {
+            const installed = await executeTypedRecordProductQuery(tx, db.select({ id: projections.recordId })
+              .from(projections).where(and(eq(projections.recordId, target.recordRef),
+                eq(projections.current, true), eq(projections.processingState, "current"))));
+            if (installed.length) return "changed";
+          }
         }
         const [prior] = await executeTypedRecordProductQuery(tx, db.select({
           value: table.sealedValue, expires: sql<number>`extract(epoch from ${table.expiresAt}) * 1000`.as("expires"),
@@ -258,7 +345,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
             }
           },
         });
-        const evidence = new ColdProofEvidence(snapshot, selection, admission.read !== "ordinary_only");
+        const evidence = new ColdProofEvidence(snapshot, selection, admission.read !== "ordinary_only", this.payloads);
         // This transaction owns one bounded traversal slice. Repeated visits to
         // a hot parent frame need one database write at the end of that slice.
         const cache = new Map<string, unknown>();
@@ -365,7 +452,10 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
             // opening its body, even if a prior slice sealed the same leaf.
             const access = (await readColdProofRooms(tx, [source.terminalAuthorityLeafHandle], { reportDisabledOwner: true })).get(source.terminalAuthorityLeafHandle);
             if (!access || access.external || !access.audience.humanRefs.length) return null;
-            return (await readColdProofSources(tx, [source], sourceFingerprints, { reportDisabledOwner: true }))[0] ?? null;
+            if (source.sourceKind === "journal_rollup") return readColdRollup(tx, source);
+            return (await readColdProofSources(tx, [source], sourceFingerprints, {
+              reportDisabledOwner: true, ...(source.originRoomId ? { originRoomId: source.originRoomId } : {}),
+            }))[0] ?? null;
           },
           async leaf(handle) {
             const current = (await readColdProofRooms(tx, [handle], { reportDisabledOwner: true })).get(handle);
@@ -400,6 +490,9 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
                   rooms.push(...observed.flatMap(o => o.rooms));
                 } else if (kind === "source") {
                   const observed = (await Promise.all(page.map(row => decode(kind, row.cell_key, row.sealed_value)))) as { source: ColdSource; stamp: string }[];
+                  // Earlier proofs recorded only the outer fingerprint. Restart
+                  // those proofs without dropping unrelated valid checkpoints.
+                  if (observed.some(o => o.source.sourceKind === "journal_rollup" && !o.source.originRoomId)) return "changed";
                   const stamps = await readColdProofSources(tx, observed.map(o => o.source), undefined, { reportDisabledOwner: true });
                   if (observed.some((o, i) => stamps[i] !== o.stamp)) return "changed";
                 } else {
@@ -420,6 +513,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
             const prior = await evidence.authority.readCurrent(input.recordRef);
             let expectedProjectionGeneration = 1;
             let sourceChangeGeneration = 1;
+            let leaseToken: string | undefined;
             if (prior) {
               if ((prior.processingState !== "dirty" && prior.processingState !== "reconciling")
                 || JSON.stringify([...prior.terminalAuthorityLeafHandles].sort()) !== JSON.stringify([...input.handles].sort())) return "changed";
@@ -432,6 +526,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
               }
               expectedProjectionGeneration = lease.expectedProjectionGeneration;
               sourceChangeGeneration = lease.sourceChangeGeneration;
+              leaseToken = lease.leaseToken;
             } else {
               const installed = await installInitialAuthorityClosureWithinTransaction(tx, {recordRef: input.recordRef,
                 closureGeneration: 1, terminalAuthorityLeafHandles: input.handles});
@@ -439,6 +534,7 @@ export class PostgresColdAuthorityProof implements ColdProofStore {
             }
             const applied = await evidence.authority.applyProjectionCas({ recordRef: input.recordRef,
               expectedProjectionGeneration, sourceChangeGeneration, terminalAuthorityLeafHandles: input.handles,
+              ...(leaseToken === undefined ? {} : { leaseToken }),
               audienceSetCommitment: commitments.commitSet([input.audience]),
               alternatives: [{ accessNamespaceId: access.handle, includesPublicBoundary: input.audience.includesPublicBoundary,
                 alternativeCommitment: commitments.commitAlternative(input.audience) }] });

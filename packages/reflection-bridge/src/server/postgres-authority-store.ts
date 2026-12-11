@@ -1,4 +1,6 @@
+import { JournalAttachmentCache } from "./postgres-journal-attachments";
 import {
+  REFLECTION_RECORD_COLLECTION_LIMITS,
   alias,
   and,
   asc,
@@ -8,6 +10,7 @@ import {
   isNull,
   ne,
   or,
+  memories, memoryNamespaces,
   reflectionRecordAuthorityAlternatives,
   reflectionRecordAuthorityBlocks,
   reflectionRecordAuthorityChanges,
@@ -41,6 +44,9 @@ import {
   type RecordProductPostgresHandle,
   type RecordProductPostgresRow,
 } from "./product-postgres";
+
+import { AttachmentAuthorityUnavailable, assertAuthorityAttachments } from "./postgres-authority-attachments";
+import { decodeRecordPayloadV1 } from "../record-payload-v1";
 
 const MAX_TRANSACTION_ATTEMPTS = 3;
 const DEFAULT_AUTHORITY_REPOSITORY_SELECTION: RecordRepositorySelection =
@@ -150,9 +156,10 @@ export async function installInitialAuthorityClosureWithinTransaction(tx: Record
   return "installed";
 }
 
-/** Dormant product-role authority projection persistence. */
+/** Product-role authority projection persistence. */
 export class PostgresAuthorityProjectionStore implements AuthorityProjectionStorePort {
   private readonly selection: RecordRepositorySelection;
+  private readonly journalCache = new JournalAttachmentCache();
 
   constructor(
     private readonly handle: RecordProductPostgresHandle,
@@ -176,9 +183,17 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
         disposition: reflectionRecords.disposition,
         projection_generation:
           reflectionRecordAuthorityProjections.projectionGeneration,
-        source_change_generation:
-          reflectionRecordAuthorityProjections.sourceChangeGeneration,
-        processing_state: reflectionRecordAuthorityProjections.processingState,
+        // A dirty projection retains its immutable publication generation.
+        // The newest receipt, including a deferred one, owns the repair.
+        source_change_generation: sql<number>`case when ${reflectionRecordAuthorityProjections.processingState}
+          in ('dirty','reconciling') then greatest(${reflectionRecordAuthorityProjections.sourceChangeGeneration},
+            (select max(receipt.source_change_generation) from ${reflectionRecordAuthorityReconciliations} receipt
+              where receipt.record_id = ${reflectionRecordAuthorityProjections.recordId}))
+          else ${reflectionRecordAuthorityProjections.sourceChangeGeneration} end`.as("source_change_generation"),
+        cutoff_processing_state: sql<string>`case when ${reflectionRecordAuthorityProjections.processingState} <> 'current'
+          or public.reflection_authority_is_fresh(${reflectionRecordAuthorityProjections.recordId},
+            ${reflectionRecordAuthorityProjections.projectionGeneration})
+          then ${reflectionRecordAuthorityProjections.processingState} else 'dirty' end`.as("cutoff_processing_state"),
         audience_set_commitment: reflectionRecordAuthorityProjections.audienceSetCommitment,
         unavailable_reason:
           reflectionRecordAuthorityProjections.unavailableReason,
@@ -271,7 +286,7 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
       includesPublicBoundary: entry["includes_public_boundary"] === true,
       alternativeCommitment: rowBytes(entry, "alternative_commitment"),
     }));
-    const state = processingState(rowString(row, "processing_state"));
+    const state = processingState(rowString(row, "cutoff_processing_state"));
     const unavailableReason = typeof row["unavailable_reason"] === "string"
       ? row["unavailable_reason"] as CurrentAuthorityProjection["unavailableReason"]
       : undefined;
@@ -345,10 +360,12 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
   async #readProjection(tx: RecordProductPostgresExecutor, recordRef: string) {
     const rows = await executeTypedRecordProductQuery(tx, recordProductTypedDb.select().from(reflectionRecordAuthorityProjections).where(and(
       eq(reflectionRecordAuthorityProjections.recordId, recordRef), eq(reflectionRecordAuthorityProjections.current, true),
+      sql`public.reflection_authority_is_fresh(${reflectionRecordAuthorityProjections.recordId},
+        ${reflectionRecordAuthorityProjections.projectionGeneration})`,
     )).for("update"));
     const row = rows[0];
     return row === undefined ? null : {projectionGeneration: row.projection_generation, sourceChangeGeneration: row.source_change_generation,
-      processingState: row.processing_state, audienceSetCommitment: row.audience_set_commitment};
+      processingState: row.cutoff_processing_state, audienceSetCommitment: row.audience_set_commitment};
   }
 
   async #newerSource(tx: RecordProductPostgresExecutor, input: Readonly<{recordRef: string; sourceChangeGeneration: number}>) {
@@ -368,6 +385,27 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
       )`,
     )).limit(1));
     return rows.length > 0;
+  }
+
+  async canDisclose(generations: ReadonlyMap<string, number>): Promise<boolean> {
+    if (generations.size === 0) return true;
+    const p = reflectionRecordAuthorityProjections;
+    const r = reflectionRecords;
+    const block = reflectionRecordAuthorityBlocks;
+    const closure = reflectionRecordAuthorityClosure;
+    const rows = await executeTypedRecordProductQuery(this.handle, recordProductTypedDb
+      .select({ id: p.recordId }).from(p).innerJoin(r, eq(r.recordId, p.recordId))
+      .where(and(eq(p.current, true), eq(p.processingState, "current"),
+        eq(r.disposition, "available"), ne(r.lifecycle, "sunset"),
+        sql`(${p.recordId}, ${p.projectionGeneration}) IN (
+          SELECT * FROM unnest(${sql.param([...generations.keys()])}::text[], ${sql.param([...generations.values()])}::integer[]))`,
+        sql`public.reflection_authority_is_fresh(${p.recordId}, ${p.projectionGeneration})`,
+        sql`NOT EXISTS (SELECT 1 FROM ${block}
+          WHERE ${block.recordId} = ${p.recordId} OR ${block.terminalLeafHandle} IN (
+            SELECT ${closure.terminalLeafHandle} FROM ${closure}
+            WHERE ${closure.recordId} = ${p.recordId} AND ${closure.closureGeneration} = ${p.projectionGeneration}))`,
+      )));
+    return rows.length === generations.size;
   }
 
   async isImmediatelyBlocked(input: Readonly<{
@@ -464,49 +502,45 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
           terminalLeafHandle: input.terminalAuthorityLeafHandle,
           sourceChangeGeneration: input.sourceChangeGeneration,
         }));
-      const dirtyRows = await tx.query(
-        `WITH affected AS (
-           SELECT DISTINCT closure.record_id
-             FROM reflection_record_authority_closure AS closure
-             JOIN reflection_record_authority_projections AS projection
-               ON projection.record_id = closure.record_id
-              AND projection.projection_generation = closure.closure_generation
-              AND projection.current = true
-            WHERE closure.terminal_leaf_handle = $1
-         ), updated AS (
-          UPDATE reflection_record_authority_projections AS projection
-              SET processing_state = 'dirty',
-                  unavailable_reason = NULL,
-                  dirty_since = COALESCE(projection.dirty_since, now()),
-                  updated_at = now()
-             FROM affected
-            WHERE projection.record_id = affected.record_id
-              AND projection.current = true
-              AND projection.processing_state <> 'purged'
-           RETURNING projection.record_id, projection.projection_generation
-         ), superseded AS (
-           UPDATE reflection_record_authority_reconciliations AS receipt
-              SET state = 'quarantined', failure_code = 'mapping_conflict',
-                  next_attempt_at = NULL, updated_at = now()
-             FROM updated
-            WHERE receipt.record_id = updated.record_id
-              AND receipt.source_change_generation < $2::integer
-              AND receipt.state = 'pending'
-           RETURNING receipt.reconciliation_id
-         )
-         INSERT INTO reflection_record_authority_reconciliations (
-           reconciliation_id, record_id, expected_projection_generation,
-           source_change_generation, state
-         )
-         SELECT 'authority-work:' || md5(updated.record_id || ':' || ($2::integer)::text),
-                updated.record_id, updated.projection_generation, $2::integer, 'pending'
-           FROM updated
-         ON CONFLICT (record_id, source_change_generation) DO NOTHING
-         RETURNING record_id`,
-        [input.terminalAuthorityLeafHandle, input.sourceChangeGeneration],
+      const [row] = await tx.query(
+        `SELECT public.invalidate_reflection_authority($1::text, $2::integer, $3::integer) AS dirty_count`,
+        [input.terminalAuthorityLeafHandle, REFLECTION_RECORD_COLLECTION_LIMITS.repairPageMaximum, input.sourceChangeGeneration],
       );
-      return { dirtyRecordCount: dirtyRows.length, replayed: false };
+      if (row === undefined) throw new Error("Authority invalidation was not recorded");
+      return { dirtyRecordCount: rowInteger(row, "dirty_count"), replayed: false };
     });
+  }
+
+  async expandSourceChanges(): Promise<number> {
+    const [row] = await this.handle.query(
+      `SELECT public.expand_reflection_authority_changes($1::integer) AS expanded_count`,
+      [REFLECTION_RECORD_COLLECTION_LIMITS.repairPageMaximum],
+    );
+    if (row === undefined) throw new Error("Authority expansion was not recorded");
+    return rowInteger(row, "expanded_count");
+  }
+
+  async #holdsLease(
+    tx: RecordProductPostgresExecutor,
+    input: Readonly<{recordRef: string; sourceChangeGeneration: number; leaseToken?: string}>,
+  ): Promise<boolean> {
+    if (input.leaseToken === undefined) return false;
+    const receipt = reflectionRecordAuthorityReconciliations;
+    const rows = await executeTypedRecordProductQuery(tx, recordProductTypedDb
+      .select({id: receipt.reconciliationId}).from(receipt).where(and(
+        eq(receipt.recordId, input.recordRef),
+        eq(receipt.sourceChangeGeneration, input.sourceChangeGeneration),
+        eq(receipt.state, "leased"),
+        eq(receipt.leaseToken, input.leaseToken),
+        gt(receipt.leaseExpiresAt, sql`clock_timestamp()`),
+      )).for("update"));
+    return rows.length === 1;
+  }
+
+  /** The live crypto gate lends these bytes for this check only. */
+  async assertProtectedAttachments(recordRef: string, generation: number, payload: Uint8Array): Promise<void> {
+    if (this.selection.selectedRepresentation !== "protected") throw new TypeError("Protected authority required");
+    await assertAuthorityAttachments(this.handle, recordRef, generation, decodeRecordPayloadV1(payload));
   }
 
   applyProjectionCas(input: AuthorityProjectionCasInput): Promise<"applied" | "stale" | "blocked"> {
@@ -520,6 +554,12 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
       if (current === null) return "stale";
       const receipt = await this.#readReceipt(tx, input);
       const transition = input.protectedTransition;
+      if (current.sourceChangeGeneration > input.sourceChangeGeneration) return "stale";
+      if (transition === undefined && (
+        receipt?.state === "quarantined" || receipt?.state === "pending"
+        || ((receipt?.state === "leased" || input.leaseToken !== undefined)
+          && !await this.#holdsLease(tx, input))
+      )) return "stale";
       const head = transition === undefined ? null : await this.#readHead(tx, input.recordRef);
       const attachOnly = current.projectionGeneration === input.expectedProjectionGeneration + 1
         && current.sourceChangeGeneration === input.sourceChangeGeneration && current.processingState === "current"
@@ -559,16 +599,35 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
             || !equalBytes(entry.alternative_commitment, expected.alternativeCommitment);
         }) || JSON.stringify(closure.map(entry => entry.terminal_leaf_handle)) !== JSON.stringify([...input.terminalAuthorityLeafHandles].sort())) return "stale";
       }
+      if (input.fromTerminalClosure && transition === undefined && input.unavailableReason === undefined) {
+        if (input.requireAbsentProtectedHead && await this.#readHead(tx, input.recordRef) !== null) return "stale";
+        await assertAuthorityAttachments(tx, input.recordRef, current.projectionGeneration, "ordinary", this.journalCache);
+      }
       if (transition !== undefined) {
         const checkedAt = await transition.authorizeCommit();
         if (!Number.isSafeInteger(checkedAt) || checkedAt < 0) throw new TypeError("Protected commit fence returned an invalid time");
       }
+      await input.assertCurrent?.();
       const nextGeneration = attachOnly ? current.projectionGeneration : input.expectedProjectionGeneration + 1;
       if (!attachOnly) {
+        const edge = input.missingEdge;
+        let missingAttachmentKey;
+        if (edge && input.unavailableReason === "source_unavailable" && input.terminalAuthorityLeafHandles.includes(edge.namespaceId)) {
+          const [attached] = await executeTypedRecordProductQuery(tx, recordProductTypedDb.select({
+            id: memoryNamespaces.memoryId,
+          }).from(memoryNamespaces).innerJoin(memories, eq(memories.id, memoryNamespaces.memoryId))
+            .where(and(sql`${memories.tier} <= 2 and ${memories.contentRevision}::text = ${edge.revision}`, eq(memoryNamespaces.memoryId, edge.memoryId),
+            eq(memoryNamespaces.namespaceId, edge.namespaceId))).for("share"));
+          // A reattachment can commit between validation and this denial. The
+          // closure write below serializes later insertions on the same leaf.
+          if (attached) throw new AttachmentAuthorityUnavailable(true);
+          missingAttachmentKey = sql`sha256(uuid_send(${edge.memoryId}::uuid) || uuid_send(${edge.namespaceId}::uuid))`;
+        }
         await executeTypedRecordProductQuery(tx, recordProductTypedDb.update(reflectionRecordAuthorityProjections).set({current: false, updatedAt: sql`now()`})
           .where(and(eq(reflectionRecordAuthorityProjections.recordId, input.recordRef), eq(reflectionRecordAuthorityProjections.current, true))));
         await executeTypedRecordProductQuery(tx, recordProductTypedDb.insert(reflectionRecordAuthorityProjections).values({recordId: input.recordRef,
           projectionGeneration: nextGeneration, sourceChangeGeneration: input.sourceChangeGeneration,
+          ...(missingAttachmentKey && {missingAttachmentKey}),
           processingState: input.unavailableReason === undefined ? "current" : "unavailable", unavailableReason: input.unavailableReason ?? null,
           audienceSetCommitment: input.audienceSetCommitment, current: true, computedAt: sql`now()`, updatedAt: sql`now()`}));
         if (input.terminalAuthorityLeafHandles.length > 0) await executeTypedRecordProductQuery(tx, recordProductTypedDb.insert(reflectionRecordAuthorityClosure)
@@ -609,6 +668,9 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
       const current = await this.#readProjection(tx, input.recordRef);
       const receipt = await this.#readReceipt(tx, input);
       const head = await this.#readHead(tx, input.recordRef);
+      if (receipt?.state === "pending" || ((receipt?.state === "leased"
+        || (input.leaseToken !== undefined && receipt?.state !== "crypto_complete" && receipt?.state !== "complete"))
+        && !await this.#holdsLease(tx, input))) return "stale";
       if (receipt !== null && (receipt.expectedProjectionGeneration !== input.expectedProjectionGeneration
         || (receipt.targetCryptoObjectId !== null && (receipt.targetCryptoObjectId !== input.targetCryptoObjectId
           || receipt.targetRepresentationGeneration !== input.targetRepresentationGeneration)))) return "stale";
@@ -642,6 +704,7 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
   claimDueReconciliations(
     limit: number,
     exact?: Parameters<AuthorityProjectionStorePort["claimDueReconciliations"]>[1],
+    representation?: Parameters<AuthorityProjectionStorePort["claimDueReconciliations"]>[2],
   ) {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 256) {
       throw new RangeError("Authority reconciliation claim limit must be 1..256");
@@ -684,6 +747,7 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
             completedAt: sql<null>`null`.as("completed_at"),
           }).from(projection).where(and(eq(projection.recordId, exact.recordRef), eq(projection.current, true),
             eq(projection.sourceChangeGeneration, exact.sourceChangeGeneration),
+            sql`public.reflection_authority_is_fresh(${projection.recordId}, ${projection.projectionGeneration})`,
             or(eq(projection.processingState, "dirty"), eq(projection.processingState, "reconciling"))))
         ).onConflictDoNothing({target: [reflectionRecordAuthorityReconciliations.recordId, reflectionRecordAuthorityReconciliations.sourceChangeGeneration]}));
       }
@@ -696,20 +760,39 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
               AND projection.current = true
               AND projection.projection_generation = receipt.expected_projection_generation
             WHERE receipt.state IN ('pending', 'leased')
+              AND projection.cutoff_processing_state IN ('dirty', 'reconciling')
+              AND public.reflection_authority_is_fresh(projection.record_id, projection.projection_generation)
+              AND NOT EXISTS (
+                SELECT 1 FROM reflection_record_authority_reconciliations newer
+                 WHERE newer.record_id = receipt.record_id
+                   AND newer.source_change_generation > receipt.source_change_generation
+              )
+              AND ($4::text IS NULL OR (
+                EXISTS (SELECT 1 FROM reflection_record_payload_representation_heads h
+                  WHERE h.record_id = receipt.record_id
+                    AND h.representation = CASE WHEN $4 = 'protected' THEN 'protected' ELSE 'ordinary' END)
+                AND ($4 <> 'without_protected_head' OR NOT EXISTS (
+                  SELECT 1 FROM reflection_record_payload_representation_heads h
+                    WHERE h.record_id = receipt.record_id AND h.representation = 'protected'
+                ))
+              ))
               AND ($2::text IS NULL OR (
                 receipt.record_id = $2
                 AND receipt.source_change_generation = $3
               ))
-              AND receipt.attempt_count < 8
+              AND (receipt.attempt_count < 8 OR receipt.state = 'leased')
               AND (receipt.next_attempt_at IS NULL OR receipt.next_attempt_at <= now())
               AND (receipt.lease_expires_at IS NULL OR receipt.lease_expires_at <= now())
-            ORDER BY receipt.created_at, receipt.reconciliation_id
+            -- A paused parent can be due again on every idle poll. Rotate it
+            -- behind unserved inputs even when checkpointing costs no attempt.
+            ORDER BY receipt.updated_at, receipt.created_at, receipt.reconciliation_id
             FOR UPDATE SKIP LOCKED
             LIMIT $1
          )
          UPDATE reflection_record_authority_reconciliations AS receipt
             SET state = 'leased',
-                attempt_count = receipt.attempt_count + 1,
+                attempt_count = CASE WHEN receipt.state = 'leased' THEN receipt.attempt_count
+                  ELSE receipt.attempt_count + 1 END,
                 lease_token = gen_random_uuid(),
                 lease_expires_at = now() + interval '2 minutes',
                 updated_at = now()
@@ -722,14 +805,15 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
           limit,
           exact?.recordRef ?? null,
           exact?.sourceChangeGeneration ?? null,
+          representation ?? null,
         ],
       );
       if (rows.length > 0) {
         await tx.query(
           `UPDATE reflection_record_authority_projections
-              SET processing_state = 'reconciling', updated_at = now()
+              SET cutoff_processing_state = 'reconciling', updated_at = now()
             WHERE current = true
-              AND processing_state = 'dirty'
+              AND cutoff_processing_state = 'dirty'
               AND record_id = ANY($1::text[])`,
           [[...new Set(rows.map((row) => rowString(row, "record_id")))]],
         );
@@ -758,6 +842,8 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
     failureCode?: AuthorityReconciliationFailureCode;
     nextAttemptAt: Date;
     terminal: boolean;
+    /** A failed projection CAS can lose to a pending cutoff before its receipt is superseded. */
+    staleProjection?: true;
   }>): Promise<"deferred" | "retry_exhausted" | "quarantined" | "conflict"> {
     return this.#serializable(async (tx) => {
       if (!Number.isFinite(input.nextAttemptAt.getTime())) return "conflict";
@@ -765,10 +851,16 @@ export class PostgresAuthorityProjectionStore implements AuthorityProjectionStor
         && input.failureCode === undefined
         && !input.terminal;
       await this.#lock(tx, [input.recordRef, input.leaseToken]);
+      // A cutoff can already hide this row while its page is still queued.
+      // Leave the lease for expansion to cancel with the original cause. A
+      // worker conflict on a fresh projection still retains its deadline.
+      if (input.staleProjection && input.terminal && input.failureCode === "mapping_conflict"
+        && await this.#readProjection(tx, input.recordRef) === null) return "conflict";
       const rows = await tx.query(
         `SELECT state, attempt_count, lease_token
            FROM reflection_record_authority_reconciliations
           WHERE record_id = $1 AND source_change_generation = $2
+            AND lease_expires_at > clock_timestamp()
           FOR UPDATE`,
         [input.recordRef, input.sourceChangeGeneration],
       );

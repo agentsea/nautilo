@@ -32,7 +32,7 @@ function harness() {
       if (sql.includes("from reflection_record_semantic_work")) rows = [{generation: state.generation, completed_generation: state.completedGeneration, state: state.workState, stage: state.stage, change_reason: state.changeReason}];
       else if (sql.includes("from reflection_record_payload_representations")) rows = [{record_id: String(parameters.find(value => typeof value === "string" && value.startsWith("object-"))).replace("object-", "record-"),
         processing_generation: state.recordGeneration, structural_height: 0, lifecycle: state.lifecycle, disposition: "available", representation_generation: 1,
-        projection_generation: 1, source_change_generation: 1, processing_state: "current"}];
+        projection_generation: 1, source_change_generation: 1, cutoff_processing_state: "current"}];
       else if (sql.includes("from reflection_record_authority_closure")) rows = [{terminal_leaf_handle: "namespace-leaf"}];
       else if (sql.includes("from reflection_record_authority_blocks")) rows = state.blocked ? [{block_id: "blocked"}] : [];
       else if (sql.includes("from reflection_record_authority_alternatives")) rows = Array.from({length: state.alternatives}, () => ({access_namespace_id: state.alternativeNamespace, includes_public_boundary: state.publicBoundary, alternative_commitment: digest(7)}));

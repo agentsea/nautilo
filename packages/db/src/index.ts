@@ -1,6 +1,6 @@
 export * from "./schema/index";
 export { inviteTokenCondition } from "./utils/invite-token-condition";
-export { moderationAccessAllowedSql, moderationBanAbsentSql, moderationEffectiveHumanActorIdsSql } from "./queries/moderation-admission";
+export { moderationAccessAllowedSql, moderationBanAbsentSql, moderationEffectiveHumanActorIdsSql, reflectionRoomAuthorityAvailableSql } from "./queries/moderation-admission";
 export * from "./queries/owned-photo-library";
 export * from "./queries/push-notifications";
 export * from "./queries/invocation-origin-access";
@@ -1079,6 +1079,7 @@ export {
   readReflectionRecoveryDiagnostics,
   type ReflectionRecoveryDiagnostics,
 } from "./queries/reflection-recovery-diagnostics";
+export { unsettledReflectionReconciliation, unsettledReflectionReconciliationsSql } from "./queries/reflection-reconciliation";
 export * from "./queries/codex";
 export * from "./queries/claude-connections";
 export * from "./queries/memory-review";

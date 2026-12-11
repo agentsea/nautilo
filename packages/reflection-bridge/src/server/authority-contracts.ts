@@ -107,6 +107,11 @@ export interface AuthorityProjectionCommitmentPort {
 }
 
 export interface AuthorityProjectionCasInput {
+  /** Terminal-only repair has not just completed a full source proof. */
+  readonly fromTerminalClosure?: true;
+  readonly requireAbsentProtectedHead?: true;
+  readonly assertCurrent?: () => Promise<void>;
+  readonly leaseToken?: string;
   readonly recordRef: string;
   readonly expectedProjectionGeneration: number;
   readonly sourceChangeGeneration: number;
@@ -114,6 +119,7 @@ export interface AuthorityProjectionCasInput {
   readonly audienceSetCommitment: Uint8Array;
   readonly alternatives: readonly MaterializedAuthorityAlternative[];
   readonly unavailableReason?: AuthorityProjectionUnavailableReason;
+  readonly missingEdge?: Readonly<{memoryId: string; namespaceId: string; revision: string}>;
   readonly sealedRepairState?: Uint8Array;
   readonly protectedTransition?: Readonly<{
     representationGeneration: number;
@@ -125,6 +131,8 @@ export interface AuthorityProjectionCasInput {
 
 export interface AuthorityProjectionStorePort {
   readCurrent(recordRef: string): Promise<CurrentAuthorityProjection | null>;
+  /** Recheck the entire hydrated result against one snapshot before disclosure. */
+  canDisclose(generations: ReadonlyMap<string, number>): Promise<boolean>;
   readProtectedReconciliation(input: Readonly<{recordRef: string; sourceChangeGeneration: number}>): Promise<AuthorityProtectedReconciliationReceipt | null>;
   isImmediatelyBlocked(input: Readonly<{
     recordRef: string;
@@ -142,6 +150,7 @@ export interface AuthorityProjectionStorePort {
   }>): Promise<Readonly<{ dirtyRecordCount: number; replayed: boolean }>>;
   applyProjectionCas(input: AuthorityProjectionCasInput): Promise<"applied" | "stale" | "blocked">;
   recordProtectedCryptoComplete(input: Readonly<{
+    readonly leaseToken?: string;
     recordRef: string;
     expectedProjectionGeneration: number;
     sourceChangeGeneration: number;
@@ -153,6 +162,7 @@ export interface AuthorityProjectionStorePort {
   claimDueReconciliations(
     limit: number,
     exact?: AuthorityReconciliationClaimCoordinates,
+    representation?: AuthorityReconciliationRepresentation,
   ): Promise<readonly ClaimedAuthorityReconciliation[]>;
   deferReconciliation(input: Readonly<{
     recordRef: string;
@@ -162,6 +172,8 @@ export interface AuthorityProjectionStorePort {
     failureCode?: AuthorityReconciliationFailureCode;
     nextAttemptAt: Date;
     terminal: boolean;
+    /** A failed projection CAS can lose to a pending cutoff before its receipt is superseded. */
+    staleProjection?: true;
   }>): Promise<"deferred" | "retry_exhausted" | "quarantined" | "conflict">;
   withProtectedRetirementFence(input: Readonly<{recordRef: string; sourceChangeGeneration: number; cryptoObjectId: string; kind: "former" | "target"}>, retire: () => Promise<void>): Promise<"completed" | "replayed" | "conflict">;
   listDueProtectedTargetRetirements(limit: number): Promise<readonly AuthorityProtectedTargetRetirement[]>;
@@ -187,6 +199,9 @@ export type AuthorityReconciliationFailureCode =
   | "mapping_conflict"
   | "source_unavailable"
   | "storage_transient";
+
+/** Selected by the live data-operation policy, never by a queued receipt. */
+export type AuthorityReconciliationRepresentation = "ordinary" | "without_protected_head" | "protected";
 
 export interface AuthorityReconciliationClaimCoordinates {
   readonly recordRef: string;
@@ -280,6 +295,9 @@ export interface AuthorityReconciliationPorts {
 }
 
 export interface AuthorityReconciliationRequest {
+  readonly requireAbsentProtectedHead?: true;
+  readonly assertCurrent?: () => Promise<void>;
+  readonly leaseToken?: string;
   readonly recordRef: string;
   readonly sourceChangeGeneration: number;
   readonly workBindingRef: string;

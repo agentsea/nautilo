@@ -1574,6 +1574,7 @@ export { resolveSurplusImageRoute } from "./image-gen/surplus";
 
 export { readBoundedMediaJson, readBoundedMediaBytes, MediaResponseReadError, MAX_MEDIA_METADATA_JSON_BYTES, MAX_IMAGE_RESPONSE_JSON_BYTES } from "./providers/media-response";
 
+export { ROOM_JOURNAL_CONTEXT_HEADER, checkJournalRollup, foregroundJournalMetadata, foregroundJournalDispatchGuard, reopenJournalRecord, setForegroundJournalResolver } from "./memory/foreground-journal";
 export { MODEL_INPUT_EXPOSURE_METADATA_KEY, bindModelInputExposure, readModelInputExposure, copyModelInputExposure, unionModelInputExposures, encodeModelInputExposureForMetadata, modelInputExposureMetadataForPersistence, bindModelInputExposureFromAuthorizedPersistedPayload, runWithAuthoredModelInputExposure, iterateWithAuthoredModelInputExposure, getAuthoredModelInputExposure, getAuthoredMemoryBriefExposure, type AuthoredMemoryBriefExposure, type ModelInputExposure } from "./memory/model-input-exposure";
 export { readCurrentOrdinaryTranscriptExposureRows, projectCurrentOrdinaryTranscriptExposureRows, type CurrentOrdinaryTranscriptExposureRow } from "./store/session-store";
 

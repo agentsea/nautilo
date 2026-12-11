@@ -86,6 +86,7 @@ async function verifiedConnection(
         }] as unknown as Row[];
       }
       queries.push({ statement, ...(parameters === undefined ? {} : { parameters }) });
+      if (normalizedSql(statement).includes(" as proof_demand")) return [];
       return query<Row>(statement, parameters);
     },
     async transaction<Result>(callback: (tx: RecordProductPostgresExecutor) => Promise<Result>) {
@@ -325,6 +326,68 @@ describe("PostgreSQL semantic work commitments and admission", () => {
     }
   });
 
+  test.each([
+    ["quarantined", true, 8],
+    ["complete", true, 9],
+    ["quarantined", false, undefined],
+    ["complete", false, undefined],
+  ] as const)("tracks exactly the admitted generation for a %s family with request identity %s", async (state, tracked, expected) => {
+    const now = new Date("2026-11-27T10:06:00.000Z");
+    const observedThrough = new Date(now.getTime() - 1000);
+    const requestId = "587ef2fb-6312-441f-97ba-6282fdf6e220";
+    const fresh = state === "complete";
+    const row = {
+      record_id: "record:progress", state, generation: 8, completed_generation: fresh ? 8 : 0,
+      stage: "organization", change_reason: "created", updated_at: observedThrough,
+      lifecycle: "current", disposition: "available", lease_token: null,
+      completion_outcome: fresh ? "provider_outcome_unknown" : null,
+      failure_code: fresh ? null : "authority_unavailable", failure_detail: null,
+      manual_recovery_id: null, organizer_proposal_checkpoint: null,
+      accepted_model_binding: fresh ? {
+        version: 1, kind: "service", role: "memoryReflection", modelId: "surplus:synthetic-model",
+        inputCommitment: `hmac-sha256:${"P".repeat(43)}`,
+      } : null,
+      accepted_model_binding_generation: fresh ? 8 : null, eligible: true,
+      family_key: "record:progress", binding_key: null,
+    };
+    const value = await verifiedConnection(async <Row extends RecordProductPostgresRow>(statement: string) => {
+      const normalized = normalizedSql(statement);
+      if (normalized.includes("from reflection_record_semantic_work inner join reflection_records")
+        || normalized.startsWith("select generation, change_reason, state from reflection_record_semantic_work")) {
+        return [row] as unknown as Row[];
+      }
+      if (normalized.startsWith("update reflection_record_semantic_work set")) {
+        return [{ record_id: row.record_id }] as unknown as Row[];
+      }
+      if (normalized.includes("from reflection_record_publications")
+        || normalized.includes("from reflection_record_authority_reconciliations")
+        || normalized.includes("reflection_record_semantic_work_admissions")) return [] as Row[];
+      throw new Error(`unexpected SQL: ${statement}`);
+    });
+    const store = new PostgresSemanticWorkStore({ handle: value.handle,
+      commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(28)), clock: () => now });
+    expect(await store.requestManualProviderRecovery({
+      now, observedThrough, authorizedBy: "operator:one", modelId: "surplus:synthetic-model",
+      ...(tracked ? { requestId } : {}),
+    })).toEqual({ queued: 1, held: 0 });
+    const mutation = value.queries.at(-1)!;
+    const query = normalizedSql(mutation.statement);
+    const assigned = (field: string) => {
+      const parameter = query.match(new RegExp(field + " = \\$(\\d+)"));
+      return parameter ? mutation.parameters?.[Number(parameter[1]) - 1] : undefined;
+    };
+    expect(assigned("last_recovery_request_id")).toBe(tracked ? requestId : undefined);
+    expect(assigned("last_recovery_generation")).toBe(expected);
+    expect(assigned("manual_recovery_id")).not.toBe(requestId);
+    if (fresh) {
+      expect(assigned("manual_recovery_source_generation")).toBe(8);
+      expect(assigned("manual_recovery_id")).toBeString();
+    } else {
+      expect(query).not.toContain("manual_recovery_id =");
+      expect(query).toContain("recover_after =");
+    }
+  });
+
   test("cohorts exact service operations but isolates legacy service rows", () => {
     const binding = {
       version: 1 as const,
@@ -546,6 +609,8 @@ describe("PostgreSQL semantic work commitments and admission", () => {
     })).toEqual({ admitted: true, generation: 3 });
     expect(reason).toBe("dependency_lost");
     expect(lastWorkMutationStatement).toContain("ordinary_fallback_reason =");
+    expect(lastWorkMutationStatement).toContain("waiting_proof_target =");
+    expect(lastWorkMutationStatement).toContain("waiting_proof_generation =");
     expect(lastWorkMutationStatement).toContain("accepted_model_binding =");
     expect(lastWorkMutationStatement).toContain(
       "accepted_model_binding_generation =",
@@ -1717,6 +1782,19 @@ describe("PostgreSQL semantic work leases", () => {
     expect(claims.map(query => query.parameters?.[8])).toEqual([true, false, false, true, false, false]);
   });
 
+  test("limits a parked ordinary reservation to eligible owners once handoff grace ends", async () => {
+    const value = await verifiedConnection(async <Row extends RecordProductPostgresRow>() => [] as Row[]);
+    const store = new PostgresSemanticWorkStore({ handle: value.handle,
+      commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(3)) });
+    await store.claimNext(undefined, { representationAdmission: { ordinary: "without_protected_head", protected: "organization" } });
+    const query = normalizedSql(value.queries.find(q => q.statement.includes("WITH candidate AS"))!.statement);
+    expect(query).toContain("$6::text is null or $6::text = 'any'");
+    expect(query).toContain("$6::text = 'without_protected_head' and not exists ( select 1 from reflection_record_payload_representation_heads");
+    expect(query).toContain("reflection_record_payload_representation_heads.record_id = reflection_record_semantic_work.record_id");
+    expect(query).toContain("and leader.root_record_id is null");
+    expect(query).not.toContain("interval '2 minutes'");
+  });
+
   test("admits protected organization only when explicitly requested", async () => {
     const value = await verifiedConnection(async <Row extends RecordProductPostgresRow>() =>
       [] as Row[]);
@@ -1986,7 +2064,10 @@ describe("PostgreSQL semantic work leases", () => {
       .toBeTrue();
   });
 
-  test("holds an over-capacity saved publication until its generation changes", async () => {
+  test.each([
+    { changeReason: "revised", failureCode: "publication_unavailable", failureDetail: "publication_budget_exhausted" },
+    { changeReason: "dependency_lost", failureCode: "candidate_unavailable", failureDetail: "candidate_topology_capacity_exceeded" },
+  ] as const)("holds $failureDetail until the generation changes", async ({ changeReason, failureCode, failureDetail }) => {
     const value = await verifiedConnection(async <Row extends RecordProductPostgresRow>(
       statement: string,
     ) => {
@@ -2007,12 +2088,12 @@ describe("PostgreSQL semantic work leases", () => {
         logicalObjectRef: "record:over-capacity",
         generation: 5,
         recordRef: "record:over-capacity",
-        changeReason: "revised",
+        changeReason,
         stage: "organization",
         leaseToken: "11111111-1111-4111-8111-111111111111",
       },
-      failureCode: "publication_unavailable",
-      failureDetail: "publication_budget_exhausted",
+      failureCode,
+      failureDetail,
       stableCapacityHold: true,
     })).toEqual({ status: "quarantined" });
     const query = value.queries.find((candidate) =>
@@ -2021,6 +2102,7 @@ describe("PostgreSQL semantic work leases", () => {
     const statement = normalizedSql(query?.statement ?? "");
     expect(statement).toContain("state = case when true then 'quarantined'");
     expect(statement).toContain("recover_after = 'infinity'::timestamptz");
+    expect(query?.parameters).toContain(failureDetail);
     expect(statement).toContain("recovery_policy_version =");
     expect(statement).not.toContain("organizer_proposal_checkpoint =");
     expect(statement).not.toContain("organizer_proposal_resumed_at =");

@@ -130,7 +130,7 @@ function databaseHarness(state = initialState()) {
         return [{
           projection_generation: state.projectionGeneration,
           source_change_generation: state.sourceChangeGeneration,
-          processing_state: state.projectionState,
+          cutoff_processing_state: state.projectionState,
           disposition: state.disposition,
         }] as unknown as readonly Row[];
       }

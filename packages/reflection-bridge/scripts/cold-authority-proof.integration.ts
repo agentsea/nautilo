@@ -1,18 +1,27 @@
+import { assertJournalMessageGuards } from "./journal-message-guards.integration";
 import { strict as assert } from "node:assert";
 import { DurableSleepSourceOwnerDisabledError } from "@nautilo/reflection";
 import { randomBytes, randomUUID } from "node:crypto";
-import type { DurableRecordEnvelope, DurableSleepClaim } from "@nautilo/reflection/durable";
+import type { DurableModelExposureDependency, DurableRecordEnvelope, DurableSleepClaim } from "@nautilo/reflection/durable";
 import {
   createHmacAuthorityProjectionCheckpointPort, DurableRecordSemanticReadiness,
   stenographerMessageObservationFingerprint, PostgresAuthorityProjectionStore, PostgresColdAuthorityProof, type RecordProductPostgresHandle,
   type RecordRepositoryPort, verifyRecordProductPostgresHandle, type RecordProductPostgresExecutor,
   type RecordProductPostgresRow, type RecordProductPostgresScalar,
 } from "../src/server";
+import { assertJournalProof } from "./journal-proof.integration";
+import { advanceColdAuthorityProof } from "../src/server/cold-authority-proof";
+import { stenographerJournalRollupObservationFingerprint } from "../src/server/postgres-ordinary-stenographer-publisher";
+import { assertSelfProofScheduling } from "./self-proof-scheduling.integration";
+import { assertSharedProofContinuity } from "./shared-proof-continuity.integration";
+import { assertSharedProofScheduling } from "./shared-proof-scheduling.integration";
 
 export async function assertColdAuthorityProof(input: {
   handle: RecordProductPostgresHandle; repository: RecordRepositoryPort;
 }) {
   const { handle } = input;
+  await assertJournalProof(handle, input.repository);
+  await assertJournalProof(handle, input.repository, "group");
   const run = randomUUID();
   // Create an admitted synthetic Human so the real moderation resolver
   // participates. No existing disposable fixture principal is modified.
@@ -29,6 +38,7 @@ export async function assertColdAuthorityProof(input: {
     await tx.query("INSERT INTO namespaces(id,scope,label) VALUES($1,'integration',$2)", [ns, `cold:${run}`]);
     await tx.query(`INSERT INTO rooms(id,owner_id,type,label,graph_thread_id,namespace_id,human_actor_ids,kind)
       VALUES($1,$2,'shared',$3,$3,$4,$5::uuid[],'access')`, [accessRoomId,owner.id,`cold:${run}`,ns,[actor.id]]);
+    await tx.query("INSERT INTO room_members(room_id,actor_id) VALUES ($1,$2)", [accessRoomId,actor.id]);
     // The author can be disabled without changing the current Room audience.
     const [author] = await tx.query<{id: string}>(`INSERT INTO users(name,email,handle)
       VALUES ('Synthetic message author',$1,$2) RETURNING id`, [`source-${run}@integration.test`, `author_${run.replaceAll("-", "").slice(0,20)}`]);
@@ -76,27 +86,43 @@ export async function assertColdAuthorityProof(input: {
     repository: input.repository, historicalRepairRetryAt: () => Date.now() + 1,
     searchProjections: {} as never, commitments: {} as never, embedding: {} as never, eligibility: {} as never, bindings: {} as never,
   });
-  const publish = async (id: string, exposures: string[], direct = exposures.length === 0, predecessor?: string) => {
+  const publish = async (id: string, exposures: (string | DurableModelExposureDependency)[], direct = exposures.length === 0,
+    predecessor?: string, processingGeneration = 1) => {
     const ref = `integration:cold:${run}:${id}`;
-    const record: DurableRecordEnvelope = { recordRef: ref, lifecycle: "current", structuralHeight: 0, processingGeneration: 1,
+    const record: DurableRecordEnvelope = { recordRef: ref, lifecycle: "current", structuralHeight: 0, processingGeneration,
       semantic: { posture: "derived", statement: `Synthetic cold authority input ${id}`, observedContentFingerprint: `fixture:${ref}`,
-        anchors: [], producer: { policyVersion: "integration-cold-proof", producerRef: "integration" }, childRecordRefs: [],
+        anchors: exposures.some(e => typeof e !== "string") ? [{ kind: "room", role: "origin", anchorRef: accessRoomId }] : [],
+        producer: { policyVersion: "integration-cold-proof", producerRef: "integration" }, childRecordRefs: [],
         sourceDependencies: !direct ? [] : [{ sourceKind: "message", logicalSourceRef: `message:${messageId}`, observedRevision: "0",
           observedContentFingerprint: stenographerMessageObservationFingerprint({messageId,editRevision:0,content:"source evidence"}),
           authorityBearing: true, terminalAuthorityLeafHandle: ns }],
-        modelExposureDependencies: exposures.map(recordRef => ({kind:"record", recordRef, observedProcessingGeneration:1, terminalAuthorityLeafHandles:[ns]})),
+        modelExposureDependencies: exposures.map(e => typeof e === "string"
+          ? {kind:"record", recordRef:e, observedProcessingGeneration:1, terminalAuthorityLeafHandles:[ns]} : e),
         terminalAuthorityLeafHandles: [ns] } };
     const published = await input.repository.publish({record, idempotencyKey: `pub:${ref}`, publicationBindingRef: binding, ...(predecessor ? {predecessor: {recordRef:predecessor,relation:"supersedes" as const}} : {})});
     assert.equal(published.status, "published");
     return ref;
   };
-  const lease = async (ref: string): Promise<DurableSleepClaim> => {
+  const lease = async (ref: string, generation = 1, createdAt = new Date(), stage: DurableSleepClaim["stage"] = "authority_projection"): Promise<DurableSleepClaim> => {
     const token = randomUUID();
     await handle.query(`INSERT INTO reflection_record_semantic_work(record_id,generation,completed_generation,change_reason,stage,state,
-      claim_generation,attempt_count,lease_token,lease_expires_at) VALUES ($1,1,0,'created','authority_projection','claimed',1,1,$2,now()+interval '10 minutes')`,
-      [ref, token]);
-    return { recordRef: ref, logicalObjectRef: ref, stage: "authority_projection", generation: 1, changeReason: "created", leaseToken: token };
+      claim_generation,attempt_count,lease_token,lease_expires_at,created_at,updated_at,due_since)
+      VALUES ($1,$3,0,'created',$5,'claimed',$3,1,$2,now()+interval '10 minutes',$4,$4,$4)`,
+      [ref, token, generation, createdAt, stage]);
+    return { recordRef: ref, logicalObjectRef: ref, stage, generation, changeReason: "created", leaseToken: token };
   };
+  await assertSharedProofScheduling(handle, name => publish(name, []), ns);
+  await assertSharedProofContinuity({
+    handle, publish, proof: new PostgresColdAuthorityProof({
+      handle, selection, commitments, key, sourceFingerprints: { memory: () => assert.fail(), profileSoul: () => assert.fail() },
+    }),
+  });
+  await assertSelfProofScheduling({
+    handle, sourceOwnerId, lease,
+    proof: new PostgresColdAuthorityProof({ handle, selection, commitments, key, sourceFingerprints: { memory: () => assert.fail(), profileSoul: () => assert.fail() } }),
+    publish: (id, generation) => publish(id, [], true, undefined, generation),
+    ensureAuthority: claim => readiness().ensureAuthority(claim),
+  });
   const authorClaim = await lease(await publish("disabled-message-owner", []));
   await handle.query("UPDATE users SET disabled_at=now() WHERE id=$1", [sourceOwnerId]);
   await assert.rejects(() => readiness().ensureAuthority(authorClaim), DurableSleepSourceOwnerDisabledError);
@@ -107,6 +133,41 @@ export async function assertColdAuthorityProof(input: {
     resumed = await readiness().ensureAuthority(authorClaim);
   }
   assert.equal(resumed.status, "ready");
+  // Two independently fenced proofs share read-only payload coordinates, but
+  // a warm cache must still check source content and live owners.
+  const reused = readiness();
+  const shared = await publish("shared-cached-observation", []);
+  const firstRoot = await lease(await publish("cached-observation-first-root", [shared]));
+  const secondRoot = await lease(await publish("cached-observation-second-root", [shared]));
+  const finish = async (claim: DurableSleepClaim) => {
+    let result = await reused.ensureAuthority(claim);
+    for (let i = 0; result.status === "waiting" && i < 8; i++) result = await reused.ensureAuthority(claim);
+    return result;
+  };
+  let before = bodyReads;
+  assert.equal((await finish(firstRoot)).status, "ready");
+  assert.equal(bodyReads - before, 2);
+  assert.equal((await finish(await lease(shared))).status, "ready");
+  assert.equal(bodyReads - before, 2, "a decoded payload can be reused after its access projection changes");
+  before = bodyReads;
+  assert.equal((await finish(secondRoot)).status, "ready");
+  assert.equal(bodyReads - before, 1, "a distinct proof can reuse upstream payload coordinates");
+  const disabledRoot = await lease(await publish("cached-observation-disabled-owner", [shared]));
+  await handle.query("UPDATE users SET disabled_at = now() WHERE id = $1", [sourceOwnerId]);
+  try {
+    await assert.rejects(() => finish(disabledRoot), DurableSleepSourceOwnerDisabledError);
+    assert.equal(await projections.readCurrent(disabledRoot.recordRef), null);
+  } finally {
+    await handle.query("UPDATE users SET disabled_at = NULL WHERE id = $1", [sourceOwnerId]);
+  }
+  const revokedRoot = await lease(await publish("cached-observation-revoked-room", [shared]));
+  await handle.query("UPDATE server_admission SET admitted=false WHERE user_id=(SELECT owner_id FROM actors WHERE id=$1)", [humanActorId]);
+  try {
+    assert.equal((await finish(revokedRoot)).status, "unavailable");
+    assert.equal(await projections.readCurrent(revokedRoot.recordRef), null);
+  } finally {
+    await handle.query("UPDATE server_admission SET admitted=true WHERE user_id=(SELECT owner_id FROM actors WHERE id=$1)", [humanActorId]);
+  }
   const refs: string[] = [];
   for (let i=0; i<299; i++) refs.push(await publish(String(i), i === 0 ? [] : [refs[i-1]!]));
   for (const size of [255, 256, 257, 300]) {
@@ -310,10 +371,64 @@ export async function assertColdAuthorityProof(input: {
   assert.equal(result?.status, "unavailable");
   assert.equal(await projections.readCurrent(root), null);
 
+  // Only the nested Record names this message. Its session owner is absent
+  // from the Room roster, and neither rollup changes when the source changes.
+  const compact = async (through: number, deps: DurableModelExposureDependency[]) => {
+    const id = randomUUID();
+    const content = "synthetic cold proof history";
+    await handle.query(`INSERT INTO room_event_rollups(id,room_id,through_event_sequence,content,
+      model_exposure_dependencies,source_event_count,model_id,compactor_version)
+      VALUES($1,$2,$3,$4,$5::text::jsonb,1,'test','cold')`, [id, accessRoomId, through, content, JSON.stringify(deps)]);
+    return {
+      kind: "source", sourceKind: "journal_rollup", logicalSourceRef: "journal-rollup:" + id,
+      terminalAuthorityLeafHandle: ns, observedRevision: `through:${through}:version:cold`,
+      observedContentFingerprint: stenographerJournalRollupObservationFingerprint({
+        rollupId: id, throughEventSequence: through, content, compactorVersion: "cold", modelExposureDependencies: deps,
+      }),
+    } as const;
+  };
+  const hidden = await publish("hidden-record", []);
+  const inner = await compact(1, [{ kind: "record", recordRef: hidden, observedProcessingGeneration: 1, terminalAuthorityLeafHandles: [ns] }]);
+  const outer = await compact(2, [inner]);
+  const rollupClaim = async (name: string, rollup = outer) => lease(await publish("rollup-" + name, [rollup]));
+  const healthyRollup = await rollupClaim("healthy");
+  assert.equal((await finish(healthyRollup)).status, "ready");
+  assert.equal(await projections.readCurrent(hidden), null);
+  const pendingRollup = async (name: string, rollup = outer) => {
+    const owner = await rollupClaim(name, rollup);
+    const advance = (ready: boolean) => store.run(owner, cells => advanceColdAuthorityProof(owner.recordRef, cells,
+      { materialize: () => Promise.resolve(ready ? access : null) }, 256));
+    assert.equal(await advance(false), "waiting");
+    return { owner, install: () => advance(true) };
+  };
+  const disabled = await pendingRollup("disabled");
+  const disabledFresh = await rollupClaim("disabled-fresh");
+  await handle.query("UPDATE users SET disabled_at=now() WHERE id=$1", [sourceOwnerId]);
+  try {
+    await assert.rejects(disabled.install, DurableSleepSourceOwnerDisabledError);
+    await assert.rejects(() => finish(disabledFresh), DurableSleepSourceOwnerDisabledError);
+    assert.equal(await projections.readCurrent(disabled.owner.recordRef), null);
+    assert.equal(await projections.readCurrent(disabledFresh.recordRef), null);
+  } finally {
+    await handle.query("UPDATE users SET disabled_at=NULL WHERE id=$1", [sourceOwnerId]);
+  }
+  const isolated = await publish("blocked-rollup-child", []);
+  const blocked = await pendingRollup("blocked", await compact(3, [
+    { kind: "record", recordRef: isolated, observedProcessingGeneration: 1, terminalAuthorityLeafHandles: [ns] },
+  ]));
+  await handle.query("INSERT INTO reflection_record_authority_blocks(block_id,record_id,disposition) VALUES($1,$2,'blocked')",
+    [randomUUID(), isolated]);
+  assert.equal(await blocked.install(), "changed");
+  assert.equal((await finish(blocked.owner)).status, "unavailable");
+  assert.equal(await projections.readCurrent(blocked.owner.recordRef), null);
+  const edited = await pendingRollup("edited");
   const sourceRace = await publish("source-race", [refs[253]!], true);
   const sourceClaim = await lease(sourceRace);
   assert.equal((await readiness().ensureAuthority(sourceClaim)).status, "waiting");
   await handle.query("UPDATE session_messages SET content='updated synthetic input',edit_revision=edit_revision+1 WHERE id=$1", [messageId]);
+  assert.equal(await edited.install(), "changed");
+  assert.equal((await finish(edited.owner)).status, "unavailable");
+  assert.equal(await projections.readCurrent(edited.owner.recordRef), null);
   for (let i=0; i<16; i++) {
     result = await readiness().ensureAuthority(sourceClaim);
     assert.notEqual(result.status, "ready");
@@ -321,8 +436,12 @@ export async function assertColdAuthorityProof(input: {
   }
   assert.equal(result?.status, "unavailable");
   assert.equal(await projections.readCurrent(sourceRace), null);
+  const changedRoot = await lease(await publish("cached-observation-changed-source", [shared]));
+  assert.equal((await finish(changedRoot)).status, "unavailable");
+  assert.equal(await projections.readCurrent(changedRoot.recordRef), null);
   const staleHistory = await publish("previously-current-history", [retired]);
   const staleClaim = await lease(staleHistory);
   assert.equal((await readiness().ensureAuthority(staleClaim)).status,"unavailable");
   assert.equal(await projections.readCurrent(staleHistory),null);
+  await assertJournalMessageGuards(handle, accessRoomId, ns, messageId);
 }

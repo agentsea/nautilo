@@ -213,6 +213,7 @@ export const rooms = pgTable(
   },
   (table) => [
     check("rooms_thread_anchor_shape", sql`(${table.kind} = 'subthread') = (${table.parentRoomId} IS NOT NULL AND (${table.threadRootMessageId} IS NOT NULL OR ${table.deletedThreadRootMessageId} IS NOT NULL)) AND (${table.deletedThreadRootMessageId} IS NULL OR (${table.kind} = 'subthread' AND (${table.threadRootMessageId} IS NULL OR ${table.threadRootMessageId} = ${table.deletedThreadRootMessageId})))`),
+    index("idx_rooms_namespace_id").on(table.namespaceId),
     index("idx_rooms_owner_type").on(table.ownerId, table.type),
     // M044 — backs the `human_actor_ids @> ARRAY[...]` containment
     // lookup in findReadableNamespacesForSubset. GIN on uuid[] is

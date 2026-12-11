@@ -34,6 +34,7 @@ const TABLES_ADDED_SINCE_THE_PRIOR_MIGRATION_ASSERTION = [
   "public.foreground_memory_crypto_publication_receipts",
   "public.group_moderation_scopes",
   "public.message_deletion_receipts",
+  "public.reflection_authority_cutoffs",
   "public.reflection_record_cold_proof_cells",
   "public.reflection_record_fresh_assessments",
   "public.reflection_summary_recoveries",
@@ -324,11 +325,11 @@ describe("migration inventory", () => {
     expect(inventory.missingSnapshotIndices).toContain(6);
     expect(inventory.missingSnapshotIndices).toContain(118);
     expect(inventory.latestSnapshotIndex).toBe(MIGRATION_TREE_BASELINE.tip);
-    expect(inventory.currentTables).toHaveLength(252);
+    expect(inventory.currentTables).toHaveLength(253);
     const currentTableLocators = new Set(
       inventory.currentTables.map((table) => table.locator),
     );
-    expect(TABLES_ADDED_SINCE_THE_PRIOR_MIGRATION_ASSERTION).toHaveLength(40);
+    expect(TABLES_ADDED_SINCE_THE_PRIOR_MIGRATION_ASSERTION).toHaveLength(41);
     for (const locator of TABLES_ADDED_SINCE_THE_PRIOR_MIGRATION_ASSERTION) {
       expect(currentTableLocators).toContain(locator);
     }
@@ -339,8 +340,8 @@ describe("migration inventory", () => {
       schema: "public",
       name: "session_messages",
     });
-    expect(inventory.currentColumns).toHaveLength(3440);
-    expect(inventory.currentConstraints).toHaveLength(962);
+    expect(inventory.currentColumns).toHaveLength(3450);
+    expect(inventory.currentConstraints).toHaveLength(963);
     expect(inventory.currentConstraints).toContainEqual({
       locator: "public.actors#foreign_key:actors_owner_id_users_id_fk",
       tableLocator: "public.actors",
@@ -352,7 +353,7 @@ describe("migration inventory", () => {
       onDelete: "cascade",
       onUpdate: "no action",
     });
-    expect(inventory.historicalCreatedTables).toHaveLength(268);
+    expect(inventory.historicalCreatedTables).toHaveLength(269);
     expect(inventory.historicalDroppedTables).toEqual([
       "public.collaboration_sessions",
       "public.grant_domain_envelope_acknowledgements",
@@ -577,6 +578,13 @@ describe("migration inventory", () => {
       { path: "0423_journal_isolated_events.sql", sha256: "dc9f43c6c3b25ec830d2f6d1487d5b9fd43444c50076b54bcc06514dff18c1f3" },
       { path: "0424_journal_isolation_access.sql", sha256: "ffa209fbfc394c6adf11c9617a3987bd89357667f6a171be9198fa92c6ec9003" },
       { path: "0425_narrowed_organizer_question.sql", sha256: "b794310bcc05b9b34aed5a2fa84e8f98364140e0bb0ce9649f4df09f0e510596" },
+      { path: "0426_reflection_authority_cutoffs.sql", sha256: "f70b6cd046bc9f6146a7cceb3f31642839416a18e87ca05838a11257f2fae911" },
+      { path: "0427_reflection_attachment_check.sql", sha256: "2b2e85a1be74834b48c3535220bddee8eae9eabf42879a618efc71d4970ebf3e" },
+      { path: "0428_reflection_recovery_progress.sql", sha256: "8faf623f474003f77f1a96185833182cb676d77a4e4b0529c9ecfab31209e97f" },
+      { path: "0429_reflection_source_checks.sql", sha256: "c48703ab1d68470a0025b5fb90f3a3ecc350b13b70a4dcc2be3f908605c95f57" },
+      { path: "0430_reflection_attachment_wake.sql", sha256: "c8dbb25f900b517d608ea2d4a0e6ed045ac76ba355bc0543537586f0036667fb" },
+      { path: "0431_reflection_cutoff_protocol.sql", sha256: "1085cba11c185cc852393411a9edb620f0959d5af01993d6c936453d096680f3" },
+      { path: "0432_reflection_journal_audiences.sql", sha256: "bb9a3a6266a1d75a1583cd67ae3fb95eb88ae494db1a8338be8abcea1c140324" },
     ]);
 
     const comparison = compareSchemaAndMigrationInventory(

@@ -164,7 +164,7 @@ describe("bounded cross-Room Organizer PostgreSQL store", () => {
     expect(recordProvenance).not.toContain("<=>");
     expect(recordAuthority).toContain("record.disposition = 'available'");
     expect(recordAuthority).toContain("record.lifecycle = 'current'");
-    expect(recordAuthority).toContain("authority.processing_state = 'current'");
+    expect(recordAuthority).toContain("authority.cutoff_processing_state = 'current'");
     expect(recordAuthority).toContain("publication.state = 'complete'");
     expect(recordAuthority).toContain("publication.publication_binding_ref <> $10");
     expect(recordAuthority).toContain("reflection_record_authority_blocks");

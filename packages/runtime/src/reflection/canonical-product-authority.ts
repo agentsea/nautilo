@@ -1,5 +1,5 @@
 import type { DirectDatabase } from "@nautilo/db";
-import { and, eq, inArray, rooms, privateNamespaceBoundarySql } from "@nautilo/db";
+import { and, eq, inArray, isNull, rooms, sql, privateNamespaceBoundarySql, reflectionRoomAuthorityAvailableSql } from "@nautilo/db";
 import type { DurableRecordEnvelope } from "@nautilo/reflection/durable";
 import type {
   CanonicalSourceAuthorityPort,
@@ -18,6 +18,7 @@ import {
   findOrCreateRecordAccessNamespace,
   findRoomByNamespaceId,
   getRoomWithAccess,
+  getReflectionRoomWithAccess,
 } from "@nautilo/trust";
 
 type CurrentRoomAccess = Readonly<{
@@ -376,6 +377,9 @@ export function createCanonicalRecordAccessAudience(input: Readonly<{
         .from(rooms)
         .where(and(
           eq(rooms.kind, "access"),
+          isNull(rooms.archivedAt),
+          isNull(rooms.parentRoomId),
+          reflectionRoomAuthorityAvailableSql(sql`${rooms.id}`, sql`${rooms.humanActorIds}`),
           privateNamespaceBoundarySql(rooms.namespaceId),
           inArray(rooms.namespaceId, [...namespaceIds]),
         ))
@@ -397,7 +401,7 @@ export function createCanonicalRecordAccessAudience(input: Readonly<{
 export class CanonicalRoomNamespaceSourceAuthority
 implements CanonicalSourceAuthorityPort {
   constructor(private readonly rooms: CanonicalRoomAuthorityQueries = {
-    getRoomWithAccess,
+    getRoomWithAccess: getReflectionRoomWithAccess,
     findRoomByNamespaceId,
   }) {}
 

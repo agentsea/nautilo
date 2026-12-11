@@ -37,8 +37,8 @@ describe("actual repository coverage inventory", () => {
   test("has no new or stale observation, declaration, migration, or alarm drift", async () => {
     const inventory = actualInventory;
     expect(inventory.observations.length).toBeGreaterThan(1_000);
-    expect(inventory.schema.objects.filter((item) => item.kind === "table")).toHaveLength(252);
-    expect(inventory.schema.columns).toHaveLength(3_446);
+    expect(inventory.schema.objects.filter((item) => item.kind === "table")).toHaveLength(253);
+    expect(inventory.schema.columns).toHaveLength(3_456);
     expect(inventory.observations.filter((item) =>
       item.surface === "db" && item.locator === "public.session_messages"
     ).map(({ id, surface, locator }) => ({ id, surface, locator }))).toEqual([{

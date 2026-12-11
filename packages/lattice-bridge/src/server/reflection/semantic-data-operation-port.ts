@@ -6,6 +6,7 @@ import type {
   DurableSleepSemanticPort,
   DurableSleepStage,
   DurableSleepWorkPort,
+  InvokePreparedOrganizerBatch,
 } from "@nautilo/reflection/durable";
 
 import {
@@ -146,16 +147,22 @@ export function bindReflectionSemanticDataOperationPort(input: Readonly<{
   policy: DataOperationPolicyBinding;
   work: DurableSleepWorkPort;
   ordinary: DurableSleepSemanticPort;
+  reconcileOrdinaryAuthority?(input: Readonly<{
+    limit: number;
+    representation: "ordinary" | "without_protected_head";
+    assertCurrent: () => Promise<void>;
+    signal?: AbortSignal;
+  }>): Promise<void>;
   /** Shared provider dispatch consumes already prepared independent questions.
    * Installed with the complete protected path; it must not reopen content. */
-  invokePreparedOrganizerBatch?: NonNullable<DurableSleepSemanticPort["invokeOrganizerBatch"]>;
+  invokePreparedOrganizerBatch?: InvokePreparedOrganizerBatch;
   protected: Pick<DurableSleepSemanticPort, "ensureAuthority"> & Readonly<{
     /** Present only when the complete protected semantic path is installed. */
     semantic?: DurableSleepSemanticPort;
     /** Proves no semantic execution began and atomically cancels pending grant attempts. */
     releaseWaitingSemantic?(claim: DurableSleepClaim, stage: "search_projection" | "organization",
       failure?: DataOperationFailureClass): Promise<boolean>;
-    maintain?: (input: Readonly<{limit: number; signal?: AbortSignal}>) => Promise<void>;
+    maintain?: (input: Readonly<{limit: number; signal?: AbortSignal; assertCurrent?: () => Promise<void>}>) => Promise<void>;
   }>;
 }>): ReflectionSemanticDataOperationPorts {
   const claims = new WeakMap<DurableSleepClaim, ClaimSelection>();
@@ -403,7 +410,7 @@ export function bindReflectionSemanticDataOperationPort(input: Readonly<{
     },
     async invokeOrganizer(claim, prompt, signal, modelExposureDependencies) {
       if (input.invokePreparedOrganizerBatch !== undefined) {
-        return invokePrepared([claim], prompt, signal, modelExposureDependencies);
+        return invokePrepared([claim], prompt, signal, modelExposureDependencies, true);
       }
       return useSemantic(claim, "organization", signal, port =>
         port.invokeOrganizer(claim, prompt, signal, modelExposureDependencies));
@@ -499,25 +506,42 @@ export function bindReflectionSemanticDataOperationPort(input: Readonly<{
   }
 
   async function invokePrepared(batch: readonly DurableSleepClaim[], prompt: string, signal?: AbortSignal,
-    modelExposureDependencies?: Parameters<DurableSleepSemanticPort["invokeOrganizer"]>[3]): Promise<string> {
+    modelExposureDependencies?: Parameters<DurableSleepSemanticPort["invokeOrganizer"]>[3], single = false): Promise<string> {
     if (batch.length === 0 || new Set(batch).size !== batch.length) {
       throw invalidClaimResult("Prepared Organizer batch is empty or duplicated");
     }
     const selections = batch.map(selectionFor);
     const token = selections[0]!.snapshot.revalidationToken;
-    for (const [index, selection] of selections.entries()) {
-      if (!readyQuestions.has(batch[index]!) || selection.maximumStage !== "organization"
-        || selection.snapshot.revalidationToken !== token) {
-        throw invalidClaimResult("Organizer question is not ready under the current policy");
+    const preparedAttempts = batch.map(claim => attempts.get(claim));
+    const assertPreparedCurrent = async () => {
+      for (const [index, selection] of selections.entries()) {
+        const claim = batch[index]!;
+        const attempt = preparedAttempts[index];
+        if (!readyQuestions.has(claim) || selectionFor(claim) !== selection
+          || attempts.get(claim) !== attempt || selection.maximumStage !== "organization"
+          || selection.snapshot.revalidationToken !== token) {
+          throw invalidClaimResult("Organizer question is not ready under the current policy");
+        }
+        if (selection.executionRepresentation === "protected" && attempt === undefined) {
+          throw invalidClaimResult("Protected Organizer question has no live grant lifetime");
+        }
+        await revalidate(selection, signal);
+        await attempt?.assertCurrent();
       }
-      await revalidate(selection, signal);
-      const attempt = attempts.get(batch[index]!);
-      if (selection.executionRepresentation === "protected" && attempt === undefined) {
-        throw invalidClaimResult("Protected Organizer question has no live grant lifetime");
-      }
-      await attempt?.assertCurrent();
+    };
+    await assertPreparedCurrent();
+    if (selections[0]!.executionRepresentation === "protected") {
+      const port = input.protected.semantic;
+      if (port === undefined || (!single && port.invokeOrganizerBatch === undefined)) unsupportedProtectedOperation();
+      const value = single
+        ? await port.invokeOrganizer(batch[0]!, prompt, signal, modelExposureDependencies, assertPreparedCurrent)
+        : await port.invokeOrganizerBatch!(batch, prompt, signal, modelExposureDependencies, assertPreparedCurrent);
+      await assertPreparedCurrent();
+      return value;
     }
-    const result = await input.invokePreparedOrganizerBatch!(batch, prompt, signal, modelExposureDependencies);
+    const result = await input.invokePreparedOrganizerBatch!(
+      batch, prompt, signal, modelExposureDependencies, assertPreparedCurrent,
+    );
     for (const selection of selections) await revalidate(selection, signal);
     return result;
   }
@@ -542,25 +566,6 @@ export function bindReflectionSemanticDataOperationPort(input: Readonly<{
         throw invalidClaimResult("Organizer batch mixes policy or representation");
       }
       if (input.invokePreparedOrganizerBatch !== undefined) {
-        // Protected questions must enter their live grant owner before the
-        // shared provider callback. Mixed representations cannot share one
-        // disclosure scope and were rejected above.
-        if (representation === "protected") {
-          if (port?.invokeOrganizerBatch === undefined) unsupportedProtectedOperation();
-          for (const [index, selection] of selections.entries()) {
-            if (!readyQuestions.has(batch[index]!) || selection.maximumStage !== "organization") {
-              throw invalidClaimResult("Organizer question is not ready under the current policy");
-            }
-            await revalidate(selection, signal);
-            await attempts.get(batch[index]!)?.assertCurrent();
-          }
-          const value = await port.invokeOrganizerBatch(batch, prompt, signal, modelExposureDependencies);
-          for (const [index, selection] of selections.entries()) {
-            await attempts.get(batch[index]!)?.assertCurrent();
-            await revalidate(selection, signal);
-          }
-          return value;
-        }
         return invokePrepared(batch, prompt, signal, modelExposureDependencies);
       }
       for (const selection of selections) await revalidate(selection, signal);
@@ -580,8 +585,16 @@ export function bindReflectionSemanticDataOperationPort(input: Readonly<{
       throwIfAborted(operation.signal);
       const snapshot = snapshotCopy(await input.policy.resolve());
       await revalidate({snapshot, executionRepresentation: "protected", maximumStage: "authority_projection"}, operation.signal);
-      if (admissionFor(snapshot, input.protected.semantic !== undefined).protected === "none") return;
-      await input.protected.maintain?.(operation);
+      const admission = admissionFor(snapshot, input.protected.semantic !== undefined);
+      const assertCurrent = () => input.policy.revalidate(snapshot.revalidationToken);
+      if (admission.ordinary !== "none") {
+        await input.reconcileOrdinaryAuthority?.({
+          ...operation,
+          representation: admission.ordinary === "any" ? "ordinary" : "without_protected_head",
+          assertCurrent,
+        });
+      }
+      if (admission.protected !== "none") await input.protected.maintain?.({...operation, assertCurrent});
       await input.policy.revalidate(snapshot.revalidationToken);
       throwIfAborted(operation.signal);
     },

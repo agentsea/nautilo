@@ -150,6 +150,21 @@ describe("MemoryRecoveryCard", () => {
     }
   });
 
+  test("separates exact completions from permissions, holds and superseded work on reload", async () => {
+    latest.mockResolvedValueOnce({ run: { ...receipt, reflectionExecution: {
+      total: 8, completed: 2, replaced: 1, waiting: 2, held: 1, retryScheduled: 1, readyInputs: 7, requiredInputs: 10,
+      nextRetryAt: "2025-01-01T00:00:00Z", lastProgressAt: "2024-12-31T23:00:00Z",
+    } } });
+    const view = show();
+    await waitFor(() => expect(view.getByRole("status").textContent).toContain("2 of 8 queued jobs finished"));
+    const text = view.getByRole("status").textContent;
+    expect(text).toContain("7 of 10 shared inputs");
+    expect(text).toContain("2 waiting for permissions");
+    expect(text).toContain("1 scheduled to retry");
+    expect(text).toContain("1 on hold");
+    expect(text).toContain("1 replaced by newer work");
+  });
+
   test("shows partial admissions on the original request while busy candidates wait", async () => {
     latest.mockResolvedValueOnce({ run: { ...receipt, stenographer: null,
       progress: { stenographer: { queued: 100, held: 1, revisiting: true } },
@@ -298,6 +313,18 @@ describe("MemoryRecoveryCard", () => {
     expect(summary.detail).toContain("held without another model call");
     expect(summary.detail).toContain("1 with an unknown failure cause");
     expect(summary.detail).not.toContain("one fresh model attempt");
+  });
+
+  test("explains why a large Journal proof is held separately from failed publication", () => {
+    const summary = summarizeReflection({
+      ...reflectionFixture(), current: { ...reflectionFixture().current, quarantined: 1 },
+      quarantinedByReason: { invalidSelection: 0, missingAuthority: 0, journalCapacity: 1 },
+    });
+    expect(summary.state).toBe("needs_attention");
+    expect(summary.detail).toContain("1 with Journal history too large to verify");
+    expect(summary.detail).toContain("on hold without a model call");
+    expect(summary.detail).not.toContain("publication");
+    expect(summary.detail).not.toContain("invalid source");
   });
 
   test("shows disabled-owner holds as waiting while independent Reflection work can catch up", () => {

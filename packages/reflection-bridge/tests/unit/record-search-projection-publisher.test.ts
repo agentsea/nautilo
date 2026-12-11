@@ -38,6 +38,7 @@ for (const representation of ["ordinary", "protected"] as const) {
       const calls: string[] = [];
       let published: unknown;
       const publisher = new DualModeRecordSearchProjectionPublisher({
+        eligibility: {check: async () => ({status: "eligible" as const})},
         commitments: {roomAnchor: () => `h1.${"a".repeat(43)}`},
         bindings: {resolve: async () => ({status: "available", binding: {roomAnchorRef: "room:one"}})} as never,
         repository: {
@@ -79,9 +80,30 @@ for (const representation of ["ordinary", "protected"] as const) {
       });
     });
 
+    test("withholds a vector when authority changes during the embedding call", async () => {
+      let eligible = true;
+      const publisher = new DualModeRecordSearchProjectionPublisher({
+        commitments: {roomAnchor: () => `h1.${"a".repeat(43)}`},
+        eligibility: {check: async () => eligible
+          ? {status: "eligible"} : {status: "unavailable", reason: "not_eligible"}},
+        bindings: {resolve: async () => ({status: "available", binding: {roomAnchorRef: "room:one"}})} as never,
+        repository: {read: async () => ({status: "available", record: record()})} as never,
+        embedding: {embed: async () => {
+          eligible = false;
+          return {status: "available", embedding};
+        }},
+        projections: {publish: async () => {throw new Error("published obsolete embedding");}} as never,
+      });
+      expect(await publisher.publish({
+        recordRef: "record:publisher", recordProcessingGeneration: 3, projectionVersion: 1,
+        projectionGeneration: 1, projectionBindingRef: "binding:projection",
+      })).toEqual({status: "rejected", reason: "record_unavailable"});
+    });
+
     test("fails closed on generation drift and never calls the provider", async () => {
       let embedded = false;
       const publisher = new DualModeRecordSearchProjectionPublisher({
+        eligibility: {check: async () => ({status: "eligible" as const})},
         commitments: {roomAnchor: () => `h1.${"a".repeat(43)}`},
         bindings: {resolve: async () => ({status: "available", binding: {roomAnchorRef: "room:one"}})} as never,
         repository: { read: async () => ({ status: "available", record: record(4) }) } as never,

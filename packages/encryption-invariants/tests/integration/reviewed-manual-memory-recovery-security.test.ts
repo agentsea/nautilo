@@ -112,9 +112,9 @@ describe("manual Memory recovery encryption review", () => {
   });
 
   test("classifies only the exact new operational metadata surfaces", () => {
-    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(162);
-    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(162);
-    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(166);
+    expect(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).toHaveLength(271);
+    expect(new Set(MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS).size).toBe(271);
+    expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE).toHaveLength(275);
 
     for (const entry of REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE) {
       expect(validateCoverageEntry(entry)).toEqual({ ok: true });
@@ -157,13 +157,13 @@ describe("manual Memory recovery encryption review", () => {
         "db.manual-memory-recovery.synthetic-integration-writer.",
       ),
     );
-    expect(syntheticIntegrationWriters).toHaveLength(29);
+    expect(syntheticIntegrationWriters).toHaveLength(126);
     expect(syntheticIntegrationWriters.filter(
       (entry) => entry.classification === "public",
-    )).toHaveLength(19);
+    )).toHaveLength(38);
     expect(syntheticIntegrationWriters.filter(
       (entry) => entry.classification === "bounded_metadata",
-    )).toHaveLength(10);
+    )).toHaveLength(88);
     expect(REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE.filter((entry) =>
       entry !== checkpoint
       && entry !== coldCell
@@ -220,8 +220,9 @@ describe("manual Memory recovery encryption review", () => {
       }
       if (declaration.locator.endsWith("reflection-status")) {
         expect(declaration.structuralSignatures?.join("\n")).toContain("disabledOwnerHolds?:number");
+        expect(declaration.structuralSignatures?.join("\n")).toContain("journalCapacity?:number");
         expect(declaration.structuralSignatures?.join("\n")).toContain("pendingDisabledOwner?:number");
-        expect(declaration.structuralSignatures).toContain("request.query:{assessment?:string;embeddings?:string;ownerHolds?:string;recovery?:string;retired?:string}");
+        expect(declaration.structuralSignatures).toContain("request.query:{assessment?:string;embeddings?:string;journalCapacity?:string;ownerHolds?:string;recovery?:string;retired?:string}");
         expect(declaration.structuralSignatures?.join("\n")).toContain(
           "assessmentReasons?:{disabledSourceOwner:number;incompleteSourceExposure:number;limited:boolean;requiresOrganizer:number;staleAfterDependencyLoss?:number}",
         );
@@ -263,7 +264,11 @@ describe("manual Memory recovery encryption review", () => {
       expect(declaration.structuralSignatures?.join("\n")).toContain(
         "revisiting:boolean",
       );
+      expect(declaration.structuralSignatures?.join("\n")).toContain(
+        "reflectionExecution?:{completed:number;held:number;lastProgressAt?:string;nextRetryAt?:string;readyInputs:number;replaced:number;requiredInputs:number;retryScheduled:number;total:number;waiting:number}",
+      );
       if (declaration.locator.endsWith("GET /api/admin/memory-recovery")) {
+        expect(declaration.structuralSignatures).toContain("request.query:{execution?:string}");
         expect(declaration.structuralSignatures).toContain(
           "request.query:{progress?:string}",
         );
@@ -294,6 +299,22 @@ describe("manual Memory recovery encryption review", () => {
     expect(coldAuthorityScript).toContain("cold-${run}@integration.test");
     expect(coldAuthorityScript).toContain("Synthetic cold authority input ${id}");
 
+    const modules = [
+      "journal-proof.integration", "self-proof-scheduling.integration",
+      "shared-proof-scheduling.integration", "shared-proof-continuity.integration",
+    ];
+    for (const name of modules) expect(coldAuthorityScript).toContain(`from "./${name}"`);
+    const journal = await source("packages/reflection-bridge/scripts/journal-proof.integration.ts");
+    expect(journal).toContain('origin + "@integration.test"');
+    expect(journal).toContain("VALUES ($1,'user','first',$2,$2),($1,'user','other',$3,$3)");
+    expect(journal).toContain("SET content='edited'");
+    expect(journal).toContain('const content = "synthetic history"');
+    expect(journal).toContain("model_exposure_dependencies='[{}]'::jsonb");
+    expect(journal).toContain("jsonb_build_array(repeat('x',300000))");
+    expect(journal).toContain("JSON.stringify(originalInputs)");
+    const schedule = await source("packages/reflection-bridge/scripts/shared-proof-scheduling.integration.ts");
+    expect(schedule).toContain("new Uint8Array([1])");
+    expect(schedule).toContain("reflection_record_authority_blocks(block_id,terminal_leaf_handle,disposition)");
     const bridgeSourceRoot = resolve(repoRoot, "packages/reflection-bridge/src");
     const bridgeSourceFiles = (await readdir(bridgeSourceRoot, {
       recursive: true,
@@ -302,14 +323,49 @@ describe("manual Memory recovery encryption review", () => {
       (path) => Bun.file(resolve(bridgeSourceRoot, path)).text(),
     ));
     expect(productSources.some((text) =>
-      text.includes("cold-authority-proof.integration")
+      ["cold-authority-proof.integration", ...modules].some(name => text.includes(name))
     )).toBe(false);
   });
 
-  test("keeps recovery writers limited to claims and expiry deletion", async () => {
+  test("limits authority cutoff expansion to product-owned routing and reconciliation state", async () => {
+    const cutoff = REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE.find(entry =>
+      entry.locator === "public.reflection_authority_cutoffs");
+    expect(cutoff).toMatchObject({
+      classification: "bounded_metadata",
+      metadataAllowlist: [
+        "terminal_leaf_handle", "pending_since", "expanded_through", "requested_generation",
+        "next_boundary_at", "change_transaction", "requires_attachment_check",
+      ],
+    });
+    const sql = await source("packages/db/src/migrations/0426_reflection_authority_cutoffs.sql");
+    expect(sql).toContain("ALTER TABLE public.reflection_authority_cutoffs FORCE ROW LEVEL SECURITY");
+    expect(sql).toContain("REVOKE ALL ON TABLE public.reflection_authority_cutoffs FROM PUBLIC, nautilo_agent, nautilo_crypto, nautilo_feed_reader");
+    const expand = sql.split("CREATE FUNCTION public.expand_reflection_authority_page(")[1]?.split("$$;")[0];
+    expect(expand).toContain("UPDATE public.reflection_record_authority_projections");
+    expect(expand).toContain("UPDATE public.reflection_record_authority_reconciliations");
+    expect(expand).toContain("INSERT INTO public.reflection_record_authority_reconciliations");
+    expect(expand).not.toMatch(/sealed_checkpoint|payload_representations|sealed_value|content|prompt/iu);
+    const attachment = await source("packages/db/src/migrations/0427_reflection_attachment_check.sql");
+    expect(attachment).toContain("VALUES (OLD.namespace_id::text, true)");
+    expect(attachment).toContain("DO UPDATE SET requires_attachment_check = true");
+  });
+
+  test("keeps recovery writers limited to claims and scoped scratch deletion", async () => {
     const coldProofStore = await source(
       "packages/reflection-bridge/src/server/postgres-cold-authority-proof.ts",
     );
+    const claimStore = await source("packages/reflection-bridge/src/server/postgres-semantic-work-store.ts");
+    const reserve = claimStore.split("reserve_dispatch AS (")[1]?.split("UPDATE reflection_record_semantic_work AS work")[0];
+    expect(reserve).toMatch(/UPDATE reflection_record_cold_proof_cells AS proof\s+SET proof_owner_until = \$1::timestamptz\s+FROM candidate/u);
+    expect(reserve).toContain("proof.root_record_id = candidate.record_id");
+    expect(reserve).toContain("proof.generation = candidate.generation");
+    expect(reserve).toContain("proof.kind = 'state' AND proof.cell_key = 'manifest'");
+    expect(reserve).toContain("proof.proof_target_key = candidate.retained_target");
+    expect(reserve).not.toContain("sealed_value");
+    const verify = coldProofStore.split("async verifyJournal(")[1]?.split("async sweepExpired")[0];
+    expect(verify).toContain('read !== "ordinary_only"');
+    expect(verify).toContain("eq(work.leaseToken, claim.leaseToken)");
+    expect(verify).toMatch(/if \(result === "verified"\) [^}]*db[.]delete\(table\)[.]where\(and\(\s*eq\(table.rootRecordId, claim.recordRef\), eq\(table.generation, claim.generation\)/u);
     const sweep = coldProofStore.slice(
       coldProofStore.indexOf("async sweepExpired"),
       coldProofStore.indexOf("async run(", coldProofStore.indexOf("async sweepExpired")),
@@ -345,6 +401,12 @@ describe("manual Memory recovery encryption review", () => {
       route.indexOf('app.post("/api/admin/memory-review-recovery"'),
     );
     expect(getRoute).toContain('authorize(request, reply, "read_server_settings")');
+    expect(getRoute).toContain('.execution === "1"');
+    const progress = await source("packages/server/src/lib/reflection-recovery-progress.ts");
+    expect(progress).toContain("eq(work.lastRecoveryRequestId, requestId)");
+    expect(progress).toContain("eq(work.lastRecoveryGeneration, work.generation)");
+    expect(progress).toContain("result.jobs.tracked !== total");
+    expect(progress).not.toMatch(/sealedValue|organizerProposalCheckpoint|acceptedModelBinding|sourceFingerprint/u);
     expect(postRoute).toContain('authorize(request, reply, "manage_server_operations")');
     expect(postRoute).toContain("confirmBillableRerun: z.literal(true)");
   });

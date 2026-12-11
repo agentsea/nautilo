@@ -171,14 +171,17 @@ function reflectionHealth(status: ReflectionAdminStatus): RecoverySummary {
     holds?.stalePlan ? `${holds.stalePlan.toLocaleString()} with outdated publication plans` : null,
     holds?.unavailableSource ? `${holds.unavailableSource.toLocaleString()} missing a publication source` : null,
     holds?.capacity ? `${holds.capacity.toLocaleString()} over the publication capacity` : null,
+    holds?.journalCapacity ? `${holds.journalCapacity.toLocaleString()} with Journal history too large to verify` : null,
     holds?.unknown ? `${holds.unknown.toLocaleString()} with an unknown failure cause` : null,
   ].filter(Boolean).join(" · ");
   const planAction = holds?.stalePlan
     ? " Recover all memory can request one fresh model attempt per eligible job using the current records."
     : "";
-  const capacityAction = holds?.capacity
+  const capacityAction = (holds?.capacity
     ? " Over-capacity proposals stay held without another model call until their qualifying records change."
-    : "";
+    : "") + (holds?.journalCapacity
+    ? " Journal checks stay on hold without a model call until the source records or recovery policy change."
+    : "");
   const recovery = status.resumedFromSavedProposal === undefined
     ? undefined
     : `${status.resumedFromSavedProposal.toLocaleString()} resumed from a saved proposal. Completed in the past 24 hours: ${status.last24h.completedWork.toLocaleString()}. Held work is excluded.`;
@@ -269,6 +272,21 @@ function ProcessorRow({ name, href, summary }: { name: string; href: string; sum
       <Link to={href} className="mt-2 inline-flex text-xs font-medium text-primary hover:underline">View {name} details</Link>
     </li>
   );
+}
+
+function ReflectionExecution({ progress }: { progress: NonNullable<MemoryRecoveryRun["reflectionExecution"]> }) {
+  const { completed, total, replaced, waiting, retryScheduled, held, requiredInputs, readyInputs, lastProgressAt, nextRetryAt } = progress;
+  return <div className="mt-2 space-y-1">
+    <p className="font-medium">Reflection · {completed.toLocaleString()} of {total.toLocaleString()} queued jobs finished</p>
+    {requiredInputs > 0 && <p>{readyInputs.toLocaleString()} of {requiredInputs.toLocaleString()} shared inputs have current permissions.</p>}
+    {waiting > 0 && <p>{waiting.toLocaleString()} waiting for permissions. Affected memories stay hidden while checks run.</p>}
+    {retryScheduled > 0 && nextRetryAt && <p>{retryScheduled.toLocaleString()} scheduled to retry. Next retry {new Date(nextRetryAt).toLocaleString()}.</p>}
+    {held > 0 && <p>{held.toLocaleString()} on hold. Check Reflection details before authorizing more work.</p>}
+    {replaced > 0 && <p>{replaced.toLocaleString()} replaced by newer work. These jobs are excluded from the finished count.</p>}
+    <p className="text-foreground-muted">{lastProgressAt
+      ? `Last completion or permission check · ${new Date(lastProgressAt).toLocaleString()}`
+      : "No completed jobs or new permission checks recorded yet."}</p>
+  </div>;
 }
 
 function admissionText(lane: MemoryRecoveryLaneResult | null, progress?: { queued: number; held: number; revisiting: boolean }): string {
@@ -389,10 +407,12 @@ function OperatorMemoryRecoveryCard({ operatorId }: { operatorId: string | null 
       } }));
       return memoryActiveWork(value) > 0;
     });
-    void read("receipt", signal => apiClient.admin.memoryRecovery.latest({ signal, includeProgress: true }), value => {
+    void read("receipt", signal => apiClient.admin.memoryRecovery.latest({ signal, includeProgress: true, includeExecution: true }), value => {
       setRun(value.run);
       setReceiptKnown(true);
-      return value.run !== null && [value.run.stenographer, value.run.reflection, value.run.memory].some(lane => lane === null);
+      const execution = value.run?.reflectionExecution;
+      const active = execution && execution.completed + execution.replaced + execution.held < execution.total;
+      return Boolean(active) || (value.run !== null && [value.run.stenographer, value.run.reflection, value.run.memory].some(lane => lane === null));
     });
   }, [canRead]);
   useEffect(() => {
@@ -510,6 +530,7 @@ function OperatorMemoryRecoveryCard({ operatorId }: { operatorId: string | null 
         <ul className="mt-1 text-foreground-muted">
           {(["stenographer", "reflection", "memory"] as const).map(lane => <li key={lane}><span className="capitalize">{lane}</span> — {admissionText(run[lane], run.progress?.[lane])}</li>)}
         </ul>
+        {run.reflectionExecution && <ReflectionExecution progress={run.reflectionExecution} />}
         <p className="mt-1 text-foreground-muted">The counts below show activity across the server, including work started outside this request.</p>
       </div> : null}
       {loading && Object.values(summaries).every(value => value === null) ? <p className="mt-3 text-sm text-foreground-muted">Loading recovery status…</p> : (

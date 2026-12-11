@@ -43,6 +43,7 @@ import {
   encodeDurableRecordEnvelope,
   readOrdinaryStenographerExtractionHistory,
   readOrdinaryStenographerPromptHistory,
+  stenographerJournalEventObservationFingerprint,
   type PersonalMemoryEvidence,
 } from "@nautilo/reflection-bridge/server";
 import {
@@ -51,8 +52,11 @@ import {
   findRoomByNamespaceIdWith,
   getRoomWithAccessWith,
 } from "@nautilo/trust";
+import { createSubthreadRoom } from "../../../trust/src/queries";
 import {
+  buildTranscriptContext,
   candidateRoomIds,
+  defaultBuildTranscriptContextDeps,
   compactionCandidateRooms,
   compactionModelExposureDependencies,
   createOrdinaryStenographerIntentAdapter,
@@ -841,6 +845,102 @@ async function authorizeCompactionRecovery(
 }
 
 describe("manual Journal recovery on PostgreSQL", () => {
+  test("renders an ordinary subthread's saved Journal without borrowing its parent's or sibling's history", async () => {
+    const parent = await fixture("foreground-subthread-journal");
+    const [secondAnchor] = await db.insert(sessionMessages).values({
+      sessionId: parent.sessionId, role: "user", content: "Sibling anchor",
+      fingerprint: `fp:v1:human:${randomUUID()}`, createdAt: BASE,
+    }).returning({ id: sessionMessages.id });
+    const makeSubthread = (anchorMessageId: number) => createSubthreadRoom({
+      parentRoomId: parent.roomId, requesterActorId: parent.userActorId, anchorMessageId,
+    });
+    const subthreads: string[] = [];
+    try {
+      const { subthreadRoomId: child } = await makeSubthread(parent.messageId);
+      subthreads.push(child);
+      const { subthreadRoomId: sibling } = await makeSubthread(secondAnchor!.id);
+      subthreads.push(sibling);
+      const seedRollup = async (roomId: string, content: string) => {
+        let messageId = parent.messageId;
+        if (roomId !== parent.roomId) {
+          const [session] = await db.insert(sessions).values({
+            threadId: `foreground-journal:${roomId}`, ownerId: parent.userId, personaId: "owner",
+            agentId: parent.agentId, roomId, channel: "electron",
+          }).returning({ id: sessions.id });
+          const [message] = await db.insert(sessionMessages).values({
+            sessionId: session!.id, role: "user", content: "Synthetic input",
+            fingerprint: `fp:v1:human:${randomUUID()}`, createdAt: BASE,
+          }).returning({ id: sessionMessages.id });
+          messageId = message!.id;
+        }
+        const [batch] = await db.insert(roomJournalBatches).values({
+          roomId, lane: "historical", fromMessageIdExclusive: 0, throughMessageIdInclusive: messageId,
+          extractorVersion: TEST_EXTRACTOR_VERSION, observationPublicationVersion: 2,
+          status: "completed", completedAt: BASE,
+        }).returning({ id: roomJournalBatches.id });
+        await addNativeCompactionEvents({ ...parent, roomId, messageId }, batch!.id, 1, 1);
+        const eventId = parent.recordIds.at(-1)!;
+        const statement = "Earlier event";
+        await db.transaction(async tx => {
+          await tx.execute(sql`select set_config('nautilo.stenographer_writer_version','2',true)`);
+          // Reconstruct the legacy input that an existing rollup can still reference.
+          await tx.update(roomEvents).set({
+            projectionKind: "legacy", recordId: null, nativeAttachedAt: null, statement,
+          }).where(eq(roomEvents.id, eventId));
+        });
+        const input: DurableModelExposureDependency = {
+          kind: "source", sourceKind: "journal_event", logicalSourceRef: `journal-event:${eventId}`,
+          observedRevision: "sequence:1:status:active", terminalAuthorityLeafHandle: parent.namespaceId,
+          observedContentFingerprint: stenographerJournalEventObservationFingerprint({
+            eventId, sequence: 1, kind: "fact", statement, status: "active",
+          }),
+        };
+        await db.insert(roomEventRollups).values({
+          roomId, throughEventSequence: 1, content, modelExposureDependencies: [input],
+          sourceEventCount: 1, modelId: MODEL, compactorVersion: TEST_EXTRACTOR_VERSION, createdAt: BASE,
+        });
+        return input;
+      };
+      const childInput = await seedRollup(child, "Decision from the child Journal");
+      await seedRollup(sibling, "Decision from the sibling Journal");
+      await seedRollup(parent.roomId, "Decision from the parent Journal");
+      const evidence = createPersonalMemoryEvidencePort({
+        db, selected: () => ({ selectedRepresentation: "ordinary", migrationGeneration: 1 }),
+        fingerprintProfileSoul: () => { throw new Error("Unexpected profile source"); },
+        readRecord: async () => null,
+      });
+      const deps = defaultBuildTranscriptContextDeps(db);
+      const messages = await buildTranscriptContext({
+        scope: { kind: "room", roomId: child, ownerId: parent.userId,
+          subthread: { parentRoomId: parent.roomId, anchorMessageId: parent.messageId } },
+        recordContext: {
+          representation: "ordinary",
+          select: async () => { throw new Error("Unexpected passive recall"); },
+          readOrdinaryJournalSource: (source) => evidence.readForegroundJournalSource(child, source),
+        },
+      }, deps);
+      const rendered = messages.map(message =>
+        typeof message.content === "string" ? message.content : JSON.stringify(message.content),
+      ).join("\n");
+      expect(rendered).toContain("Decision from the child Journal");
+      expect(rendered).not.toContain("Decision from the sibling Journal");
+      expect(rendered).not.toContain("Decision from the parent Journal");
+      expect(await evidence.readForegroundJournalSource(parent.roomId, childInput)).toBeNull();
+      expect(await evidence.readForegroundJournalSource(sibling, childInput)).toBeNull();
+      const siblingJournal = await deps.readRoomJournal!({
+        kind: "room", roomId: sibling, ownerId: parent.userId,
+      });
+      const siblingSource = siblingJournal.rollup?.modelExposureDependency;
+      if (siblingSource?.kind !== "source") throw new Error("Missing sibling observation");
+      expect(await evidence.readForegroundJournalSource(child, siblingSource)).toBeNull();
+    } finally {
+      await db.delete(sessionMessages).where(inArray(sessionMessages.sessionId,
+        db.select({ id: sessions.id }).from(sessions).where(inArray(sessions.roomId, subthreads))));
+      await db.delete(sessions).where(inArray(sessions.roomId, subthreads));
+      await db.delete(rooms).where(inArray(rooms.id, subthreads));
+    }
+  });
+
   test("isolates competing legacy successors even when only one disputed branch is selected", async () => {
     const f = await fixture("legacy-successor-fork");
     const [batch] = await db.insert(roomJournalBatches).values({

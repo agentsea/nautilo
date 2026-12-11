@@ -96,7 +96,7 @@ describe("production Reflection authority composition", () => {
       if (role === "nautilo" && statement.includes('from "reflection_record_authority_projections"') && statement.includes('inner join "reflection_records"')) {
         return [{ record_id: RECORD, lifecycle: "current", disposition: "available",
           projection_generation: PROJECTION_GENERATION, source_change_generation: SOURCE_GENERATION,
-          processing_state: "current", audience_set_commitment: new Uint8Array(32).fill(1),
+          cutoff_processing_state: "current", audience_set_commitment: new Uint8Array(32).fill(1),
           unavailable_reason: null,
           selected_representation_generation: REPRESENTATION_GENERATION,
           current_representation_generation: REPRESENTATION_GENERATION,

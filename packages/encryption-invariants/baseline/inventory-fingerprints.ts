@@ -3,11 +3,11 @@
 // and OfficeCLI scratch payloads remain explicit release-blocking alarm debt
 // in the review manifest.
 // Enrollment resume and optional Reflection diagnostics emit fixed-string warnings.
-// Journal extraction logs the Room UUID and unreadable-event count. The two offline migration finalizers write fixed SQL.
+// Journal extraction logs the Room UUID and unreadable-event count. The seven offline migration finalizers write only generated migration SQL.
 // Retiring the legacy artifact script runner removes its audit log write and warning.
 export const SOURCE_ALARM_BASELINE = {
-  "count": 3374,
-  "sha256": "3042c5eb4034e8e7183cbca169ca600061899d925e05a7008b3c2cdb412380c8"
+  "count": 3380,
+  "sha256": "349aa11787813211fe8952103f3d0506aaa2ea9a1744ae388ad8ab222548b177"
 } as const;
 
 // The complete immutable migration tree includes the reviewed protected-Task
@@ -31,11 +31,16 @@ export const SOURCE_ALARM_BASELINE = {
 // Migrations 0412–0413 add an immutable disabled-owner retirement audit and account transition fence.
 // Migrations 0417–0421 preserve retired source exclusions during worker upgrades and full-instance restore.
 // Migrations 0422–0425 add the disabled-owner wait, Journal repair markers and access policy, and a generation-scoped organizer commitment.
+// Migrations 0426–0428 fence authority changes by leaf, track detachment and
+// associate work with the last recovery request and its exact generation.
+// Migration 0429 holds legacy projections for source and ownership checks.
+// 0432 rechecks incomplete native Journal audiences on upgrade and restore.
+// 0430 scopes reattachment wakeups. 0431 fences pre-cutoff application binaries.
 export const MIGRATION_TREE_BASELINE = {
-  "migrations": 426,
-  "snapshots": 397,
-  "tip": 425,
-  "sha256": "32b650d9adef988c2b8cfca18229b11886a8488c2ead5367f2bbac742f7e59e3"
+  "migrations": 433,
+  "snapshots": 404,
+  "tip": 432,
+  "sha256": "cb526e2ebf09fb9816b599d6a9ba43001c960973c3372fc863a04e45cf1b8798"
 } as const;
 
 /**
@@ -120,13 +125,19 @@ export const MIGRATION_TREE_BASELINE = {
 // Journal verification adds a marker upsert and deletion. Reflection pins the narrowed question with the existing model-binding update.
 // The disposable cold-proof fixture creates and toggles a synthetic source owner.
 // Compaction completion clears work state through a lease-scoped typed update.
+// Authority invalidation moves three projection/reconciliation mutations
+// into the reviewed SQL page function. The claim extends one manifest owner
+// deadline. Verified Journal work deletes its own superseded proof cells
+// by root and generation. The other 74 additions are disposable fixtures.
+// Fourteen more fixture sites cover message guards, transitions, legacy events and cross-page cycles.
+// The cycle scheduler updates only the existing wait, retry and timing metadata.
 export const DATABASE_WRITER_BASELINE = {
-  "count": 1806,
-  "insert": 562,
-  "update": 1021,
-  "delete": 204,
-  "unresolved": 19,
-  "sha256": "c5a4968783545cdc500a96d60e88b3203dac9244a2f2e8089fc7d9d53739fec4"
+  "count": 1903,
+  "insert": 602,
+  "update": 1062,
+  "delete": 219,
+  "unresolved": 20,
+  "sha256": "22f06f6f59d16486205a102a799967d731f5c88b3f433df33d5ac9a32aeb0597"
 } as const;
 
 /**

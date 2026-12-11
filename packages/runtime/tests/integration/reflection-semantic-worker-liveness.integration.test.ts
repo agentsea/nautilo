@@ -418,19 +418,21 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       // The manifest is in its scheduling grace, not yet open for takeover.
       // Independent work gets a turn even though both followers are older.
       expect(await store.complete({claim: await claim("first")})).toMatchObject({status: "accepted"});
-      await claim("old-follower"); // Bounded recheck is still possible.
+      // Even after two minutes the follower cannot repeat the live owner's work.
+      expect(await store.complete({claim: await claim("second")})).toMatchObject({status: "accepted"});
       const owner = await claim("owner");
+      expect(await store.claimNext()).toMatchObject({status: "empty"});
       // A fresh manifest cannot continue reserving the target after a failed generation.
       await executor.query(`UPDATE reflection_record_cold_proof_cells SET proof_owner_until=$1
         WHERE proof_target_key=$2`, [new Date(+now+45_000), target]);
       expect(await store.defer({claim: owner, failureCode: "candidate_unavailable"})).toMatchObject({status: "deferred"});
-      await claim("young-follower"); // No timing advance or foreign proof access required.
-      expect(await store.complete({claim: await claim("second")})).toMatchObject({status: "accepted"});
+      await claim("old-follower"); // No timing advance or foreign proof access required.
+      await claim("young-follower");
       expect(await store.claimNext()).toMatchObject({status: "empty"});
     });
   }, 15_000);
 
-  test.each([false, true])("E358 waiters share proof owners without starving an older prerequisite (aged owner: %s)", async agedOwner => {
+  test.each(["just served", "equally aged", "older small group"] as const)("shared proof owners balance demand and waiting time (%s)", async scenario => {
     if (connectionString === undefined) throw new Error("missing integration database URL");
     process.env["DB_DIRECT_CONNECTION"] = connectionString;
     await withIsolatedRecordProductTransaction(async ({handle, executor}) => {
@@ -440,7 +442,8 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       for (const name of names) {
         const id = prefix + name;
         const target = name.startsWith("0-") ? prefix + name.slice(2, 3) : null;
-        const ownerAge = agedOwner && name === "a-owner" ? 40_000 : 0;
+        // Waiting time is weighted by group size. Zero elapsed time ties on queue order.
+        const ownerAge = scenario === "just served" ? 0 : scenario === "older small group" && name === "a-owner" ? 40_000 : 1_000;
         const updated = new Date(+now - (target ? 90_000 : name.endsWith("owner") ? ownerAge : 60_000));
         await executor.query(`INSERT INTO reflection_records
           (record_id,lifecycle,structural_height,producer_policy_version,processing_generation,payload_version,disposition)
@@ -467,7 +470,7 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       };
       expect(await next()).toBe(prefix+"1-normal");
       expect(await next()).toBe(prefix+"2-normal");
-      if (agedOwner) {
+      if (scenario !== "equally aged") {
         // E348 had fewer waiters. Under an uninterrupted stream of busier
         // proofs its owner repeatedly lost six verified records at takeover.
         expect(await next()).toBe(prefix+"a-owner");
@@ -479,9 +482,13 @@ describePostgres("Reflection semantic worker PostgreSQL liveness", () => {
       expect(await next()).toBe(prefix+"0-z-wait-2");
       const [cleared] = await executor.query("SELECT waiting_proof_target FROM reflection_record_semantic_work WHERE record_id=$1", [prefix+"0-z-wait-1"]);
       expect(cleared?.["waiting_proof_target"]).toBeNull();
-      // A live but unproductive dependency cannot suppress a fresh check forever.
+      // A timed recheck alone cannot reopen a follower while a valid owner is working.
       now = new Date(+now+121_000);
       expect(await next()).toBe(prefix+"a-owner");
+      expect(await next()).toBe("empty");
+      // Expire the manifest while the worker still has a lease. A missed wake
+      // must not strand the follower or require a second recovery request.
+      now = new Date(+now+480_000);
       expect(await next()).toBe(prefix+"0-a-wait");
     });
   }, 15_000);
