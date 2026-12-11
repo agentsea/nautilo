@@ -18,7 +18,7 @@ describe("Drizzle schema inventory", () => {
     const tableLocators = inventory.objects
       .filter((object) => object.kind === "table")
       .map((object) => object.locator);
-    expect(tableLocators).toHaveLength(252);
+    expect(tableLocators).toHaveLength(253);
     const reviewedAddedTableLocators = [
       "public.chatgpt_registrations",
       "public.conversion_operations",
@@ -26,6 +26,7 @@ describe("Drizzle schema inventory", () => {
       "public.external_operator_sessions",
       "public.foreground_memory_crypto_publication_receipts",
       "public.group_moderation_scopes",
+      "public.reflection_authority_cutoffs",
       "public.reflection_record_cold_proof_cells",
       "public.reflection_record_fresh_assessments",
       "public.reflection_summary_recoveries",
@@ -61,7 +62,7 @@ describe("Drizzle schema inventory", () => {
       "public.task_run_result_crypto_revisions",
       "public.task_terminal_message_crypto_staging_receipts",
     ] as const;
-    expect(reviewedAddedTableLocators).toHaveLength(40);
+    expect(reviewedAddedTableLocators).toHaveLength(41);
     for (const locator of reviewedAddedTableLocators) {
       expect(tableLocators).toContain(locator);
     }
@@ -77,9 +78,9 @@ describe("Drizzle schema inventory", () => {
         isExisting: true,
       },
     ]);
-    expect(inventory.columns.filter((column) => column.kind === "table")).toHaveLength(3440);
+    expect(inventory.columns.filter((column) => column.kind === "table")).toHaveLength(3449);
     expect(inventory.columns.filter((column) => column.kind === "view")).toHaveLength(6);
-    expect(inventory.constraints).toHaveLength(962);
+    expect(inventory.constraints).toHaveLength(963);
 
     expect(inventory.columns).toContainEqual({
       id: "db.public.session_messages.content",

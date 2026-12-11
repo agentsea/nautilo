@@ -1,5 +1,6 @@
 import type { EncryptionCoverageEntry } from "../src/model";
 import type { DtoDeclaration } from "../src/node/dto-inventory";
+import { REVIEWED_PROOF_FIXTURE_WRITERS } from "./reviewed-reflection-proof-fixtures";
 
 const GET_RECOVERY_ROUTE =
   "http:request_response:GET /api/admin/memory-recovery";
@@ -28,9 +29,10 @@ export const REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS:
       "wire.http.request.response.get.api.admin.memory.recovery.pmqz63",
     locator: GET_RECOVERY_ROUTE,
     structuralSignatures: [
+      "request.query:{execution?:string}",
       "request.query:{progress?:string}",
       "response.body:{error:string}",
-      "response.body:{run:{memory?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"};observedThrough:string;progress?:{memory?:{held:number;queued:number;revisiting:boolean};reflection?:{held:number;queued:number;revisiting:boolean};stenographer?:{held:number;queued:number;revisiting:boolean}};reflection?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"};requestId:string;stenographer?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"}}}",
+      "response.body:{run:{memory?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"};observedThrough:string;progress?:{memory?:{held:number;queued:number;revisiting:boolean};reflection?:{held:number;queued:number;revisiting:boolean};stenographer?:{held:number;queued:number;revisiting:boolean}};reflection?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"};reflectionExecution?:{completed:number;held:number;lastProgressAt?:string;nextRetryAt?:string;readyInputs:number;replaced:number;requiredInputs:number;retryScheduled:number;total:number;waiting:number};requestId:string;stenographer?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"}}}",
     ],
     arbitraryPayloads: [],
   },
@@ -40,7 +42,7 @@ export const REVIEWED_MANUAL_RECOVERY_DTO_DECLARATIONS:
     locator: POST_RECOVERY_ROUTE,
     structuralSignatures: [
       "response.body:{error:string}",
-      "response.body:{memory?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"};observedThrough:string;progress?:{memory?:{held:number;queued:number;revisiting:boolean};reflection?:{held:number;queued:number;revisiting:boolean};stenographer?:{held:number;queued:number;revisiting:boolean}};reflection?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"};requestId:string;stenographer?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"}}",
+      "response.body:{memory?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"};observedThrough:string;progress?:{memory?:{held:number;queued:number;revisiting:boolean};reflection?:{held:number;queued:number;revisiting:boolean};stenographer?:{held:number;queued:number;revisiting:boolean}};reflection?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"};reflectionExecution?:{completed:number;held:number;lastProgressAt?:string;nextRetryAt?:string;readyInputs:number;replaced:number;requiredInputs:number;retryScheduled:number;total:number;waiting:number};requestId:string;stenographer?:{derivedRepair?:{retired:number;sourcesQueued:number;summariesQueued?:number};held:number;queued:number;state:\"assessed\"}|{state:\"paused\"}|{state:\"unavailable\"}}",
     ],
     arbitraryPayloads: [],
   },
@@ -165,6 +167,12 @@ const TURN_TABLE = "public.memory_review_turns";
 const TURN_FIELDS = ["hold_fingerprint", "failure_count"] as const;
 const COLD_TABLE = "public.reflection_record_cold_proof_cells";
 const COLD_FIELDS = ["root_record_id", "generation", "kind", "cell_key", "expires_at", "proof_target_key", "proof_owner_until"] as const;
+const CUTOFF_TABLE = "public.reflection_authority_cutoffs";
+const CUTOFF_FIELDS = [
+  "terminal_leaf_handle", "pending_since", "expanded_through", "requested_generation",
+  "next_boundary_at", "change_transaction", "requires_attachment_check",
+] as const;
+const RECOVERY_COORDINATES = ["last_recovery_request_id", "last_recovery_generation"] as const;
 const REFLECTION_CHECKPOINT = `${REFLECTION_TABLE}.organizer_proposal_checkpoint`;
 const REFLECTION_FIELDS = [
   "manual_recovery_authorized_at",
@@ -209,6 +217,7 @@ const SYNTHETIC_INTEGRATION_DATABASE_WRITERS = [
   "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:insert:public.users:2",
   "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:update:public.users:1",
   "packages/reflection-bridge/scripts/cold-authority-proof.integration.ts#assertColdAuthorityProof:raw_sql:update:public.users:2",
+  ...REVIEWED_PROOF_FIXTURE_WRITERS.keys(),
 ] as const;
 
 const SYNTHETIC_INTEGRATION_METADATA_ALLOWLIST = new Map<string, readonly string[]>([
@@ -253,6 +262,12 @@ const RECOVERY_METADATA_DATABASE_WRITERS = [
     allowlist: ["claim_id", "lease_until", "retry_at", "attempt_count"],
     reason:
       "The delivery claim updates only an opaque worker claim UUID, lease and retry timestamps, and an attempt counter before reading the already classified receipt effect.",
+  },
+  {
+    locator: "packages/reflection-bridge/src/server/postgres-semantic-work-store.ts#claimNext:raw_sql:update:public.reflection_record_cold_proof_cells:1",
+    owner: "packages/reflection-bridge",
+    allowlist: ["proof_owner_until"],
+    reason: "A dispatch can extend only the ownership deadline of a retained manifest for the claimed root, generation and target. Its server-encrypted evidence and expiry remain unchanged.",
   },
 ] as const;
 
@@ -305,7 +320,8 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
           "Disposable integration-database lifetime only; the runner refuses non-test-looking database URLs.",
         testEvidence: [SECURITY_TEST],
       };
-      const metadataAllowlist = SYNTHETIC_INTEGRATION_METADATA_ALLOWLIST.get(locator);
+      const fields = REVIEWED_PROOF_FIXTURE_WRITERS.get(locator);
+      const metadataAllowlist = fields === "public" ? undefined : fields ?? SYNTHETIC_INTEGRATION_METADATA_ALLOWLIST.get(locator);
       if (metadataAllowlist) return {
         ...common,
         classification: "bounded_metadata",
@@ -317,7 +333,7 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
         ...common,
         classification: "public",
         plaintextReason:
-          "This exact integration-only writer creates or mutates fixed synthetic fixture identities, labels, statements, source text, or sealed-byte tamper evidence in a disposable database. It is not imported by product runtime code and cannot receive customer or operator content.",
+          "This exact integration-only writer creates or mutates fixed synthetic fixture identities, labels, statements, source text, dummy manifest bytes, or sealed-byte tamper evidence in a disposable database. It is not imported by product runtime code and cannot receive customer or operator content.",
       };
     },
   ),
@@ -337,6 +353,47 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
       plaintextReason: writer.reason,
     }),
   ),
+  ...metadataEntries({
+    id: "authority-cutoffs",
+    table: CUTOFF_TABLE,
+    fields: CUTOFF_FIELDS,
+    includeTable: true,
+    owner: "packages/db",
+    readers: [
+      "packages/reflection-bridge/src/server/postgres-authority-attachments.ts",
+      "packages/reflection-bridge/src/server/postgres-authority-store.ts",
+      "packages/server/src/lib/reflection-recovery-progress.ts",
+    ],
+    writers: [
+      "packages/db/src/migrations/0426_reflection_authority_cutoffs.sql",
+      "packages/db/src/migrations/0427_reflection_attachment_check.sql",
+    ],
+    retention: "The server retains one lock and invalidation boundary per leaf. Completing expansion clears the cursor and pending timestamp. The attachment check survives reattachment.",
+    tests: [
+      "packages/db/tests/unit/reflection-authority-cutoffs.test.ts",
+      "packages/db/tests/integration/reflection-authority-cutoffs.integration.test.ts",
+    ],
+    reason: "The product-only fence holds a portable leaf identifier, Record cursor, source generation, database transaction identifier, timestamps and an attachment flag. It can reveal a change or future access boundary, but contains no source content, permission list, prompt or key.",
+  }),
+  ...metadataEntries({
+    id: "reflection-execution",
+    table: REFLECTION_TABLE,
+    fields: RECOVERY_COORDINATES,
+    includeTable: false,
+    owner: "packages/reflection-bridge",
+    readers: ["packages/server/src/lib/reflection-recovery-progress.ts"],
+    writers: [
+      "packages/reflection-bridge/src/server/postgres-semantic-work-store.ts",
+      "packages/reflection-bridge/src/server/postgres-derived-record-lineage-repair.ts",
+      "packages/reflection-bridge/src/server/fresh-reflection-assessment.ts",
+    ],
+    retention: "The most recent admission replaces the request UUID and generation together. Both are removed with the work row.",
+    tests: [
+      "packages/reflection-bridge/tests/unit/postgres-semantic-work-store.test.ts",
+      "packages/server/tests/integration/manual-reflection-recovery.integration.test.ts",
+    ],
+    reason: "The request UUID and admitted generation link work to aggregate recovery progress. They carry no access grant, billing approval, Record payload or model input.",
+  }),
   ...metadataEntries({
     id: "db.manual-memory-recovery.single-summary", table: SUMMARY_TABLE, fields: SUMMARY_FIELDS, includeTable: true,
     owner: "packages/reflection-bridge",
@@ -658,15 +715,29 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
         "summariesQueued",
         "progress",
         "revisiting",
+        ...(locator === GET_RECOVERY_ROUTE ? ["execution"] : []),
+        "reflectionExecution",
+        "total",
+        "completed",
+        "replaced",
+        "waiting",
+        "retryScheduled",
+        "readyInputs",
+        "requiredInputs",
+        "lastProgressAt",
+        "nextRetryAt",
         "error",
       ],
       plaintextReason:
-        "The capability-gated route carries one request UUID, literal billable confirmation, observation time, and closed lane states and counts. It never carries Memory or Journal content, Record payloads, model input or output, provider responses, credentials, or keys.",
+        "The capability-gated route carries one request UUID, literal billable confirmation, observation time, closed lane states and counts, and optional aggregate execution counts and timestamps. It never carries Memory or Journal content, Record payloads, model input or output, provider responses, credentials, or keys.",
     }),
   ),
 ];
 
 export const MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS = [
+  CUTOFF_TABLE,
+  ...CUTOFF_FIELDS.map(field => `${CUTOFF_TABLE}.${field}`),
+  ...RECOVERY_COORDINATES.map(field => `${REFLECTION_TABLE}.${field}`),
   `${REFLECTION_TABLE}.narrowed_organizer_question`,
   JOURNAL_ISOLATION_TABLE,
   ...JOURNAL_ISOLATION_FIELDS.map(field => `${JOURNAL_ISOLATION_TABLE}.${field}`),

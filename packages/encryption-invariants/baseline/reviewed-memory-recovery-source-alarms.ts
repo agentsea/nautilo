@@ -17,6 +17,20 @@ export const REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS:
     reason: "The offline finalizer appends a fixed SQL trigger to the exact generated column migration. It reads no stored questions, commitments, generation data or runtime secrets.",
   },
   {
+    locator: "packages/db/scripts/finalize-reflection-attachment-check.ts#filesystem_write:78b4caa4f1e18b16:1",
+    owner: "packages/db",
+    closure: "reviewed_exclusion",
+    exclusionId: "exclusion.memory-recovery.reflection-attachment-migration",
+    reason: "The offline finalizer writes the generated attachment flag migration and fixed trigger SQL selected by the migration journal. It reads no attachment rows, stored content or runtime secrets.",
+  },
+  {
+    locator: "packages/db/scripts/finalize-reflection-authority-cutoffs.ts#filesystem_write:78b4caa4f1e18b16:1",
+    owner: "packages/db",
+    closure: "reviewed_exclusion",
+    exclusionId: "exclusion.memory-recovery.reflection-cutoffs-migration",
+    reason: "The offline finalizer writes the generated cutoff migration and schema-derived SQL definitions selected by the migration journal. It reads no authority rows, Record payloads or runtime secrets.",
+  },
+  {
     locator: "packages/runtime/src/stenographer/repository.ts#log_emitter:dd9ce09822966263:1",
     owner: "packages/runtime",
     closure: "reviewed_exclusion",

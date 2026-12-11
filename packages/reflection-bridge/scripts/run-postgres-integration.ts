@@ -2036,6 +2036,10 @@ try {
         `{${humanActorId}}`,
       ],
     );
+    await transaction.query(
+      `INSERT INTO room_members (room_id, actor_id, room_role) VALUES ($1, $2, 'owner')`,
+      [accessRoomId, humanActorId],
+    );
   }, { isolationLevel: "serializable" });
   await assertHistoricalAuthorityRecovery({
     handle,
@@ -2391,6 +2395,12 @@ try {
           shape === "wrong-kind" ? "private" : "access",
         ],
       );
+      if (shape === "valid") {
+        await handle.query(
+          `INSERT INTO room_members (room_id, actor_id, room_role) VALUES ($1, $2, 'owner')`,
+          [roomId, humanActorId],
+        );
+      }
     }
     return namespaceId;
   }
@@ -2413,7 +2423,7 @@ try {
       includesPublicBoundary: boolean;
     }>[];
     logicalAlternatives: readonly LogicalAlternative[] | null;
-    state?: "current" | "dirty" | "unavailable" | "blocked" | "purged";
+    state?: "current" | "dirty" | "reconciling" | "unavailable" | "blocked" | "purged";
   }>): Promise<void> {
     const fixtureRecordId = `integration:search:${input.name}:${randomUUID()}`;
     const fixtureRecord: DurableRecordEnvelope = {
@@ -2448,9 +2458,6 @@ try {
         ...alternative,
         alternativeCommitment: randomBytes(32),
       })),
-      ...(input.state === "unavailable"
-        ? { unavailableReason: "source_unavailable" as const }
-        : {}),
     }) === "applied", `${input.name}: authority projection failed`);
     assert(await searchProjection.publish({
       recordRef: fixtureRecordId,
@@ -2482,13 +2489,23 @@ try {
         [fixtureRecordId],
       );
     }, { isolationLevel: "serializable" });
-    if (input.state === "dirty") {
+    if (input.state === "dirty" || input.state === "reconciling") {
       await handle.query(
         `UPDATE reflection_record_authority_projections
-            SET processing_state = 'dirty', dirty_since = now(), updated_at = now()
+            SET processing_state = $2, dirty_since = now(), updated_at = now()
           WHERE record_id = $1 AND current = true`,
-        [fixtureRecordId],
+        [fixtureRecordId, input.state],
       );
+    } else if (input.state === "unavailable") {
+      assert(await authority.applyProjectionCas({
+        recordRef: fixtureRecordId,
+        expectedProjectionGeneration: 2,
+        sourceChangeGeneration: 3,
+        terminalAuthorityLeafHandles: [leaf],
+        audienceSetCommitment: randomBytes(32),
+        alternatives: [],
+        unavailableReason: "source_unavailable",
+      }) === "applied", "unavailable fixture must retain its old vector");
     } else if (input.state === "blocked" || input.state === "purged") {
       assert(await authority.block({
         blockRef: `record-block:${randomUUID()}`,
@@ -2499,9 +2516,7 @@ try {
     conformanceFixtures.push({
       recordRef: fixtureRecordId,
       logicalAlternatives: input.logicalAlternatives,
-      stateEligible: input.state !== "unavailable"
-        && input.state !== "blocked"
-        && input.state !== "purged",
+      stateEligible: input.state === undefined || input.state === "current",
     });
   }
 
@@ -2750,7 +2765,7 @@ try {
     accessNamespaces: [{ accessNamespaceId: validPublicNamespace, includesPublicBoundary: true }],
     logicalAlternatives: validPublic,
   });
-  for (const state of ["dirty", "unavailable", "blocked", "purged"] as const) {
+  for (const state of ["dirty", "reconciling", "unavailable", "blocked", "purged"] as const) {
     const namespaceId = await createAccessMapping("valid");
     await publishConformanceFixture({
       name: state,
