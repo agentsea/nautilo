@@ -83,7 +83,7 @@ describe("durable semantic readiness", () => {
         async runExactReplacement(owner, target) {
           calls.push({ owner, target });
           attempt += 1;
-          return attempt === 1 ? "progress" : "installed";
+          return (["progress", "waiting", "changed", "installed"] as const)[attempt - 1]!;
         },
       },
       commitments: { roomAnchor: () => ROOM_COMMITMENT },
@@ -125,16 +125,49 @@ describe("durable semantic readiness", () => {
     const target = { recordRef: "record:replacement", processingGeneration: 7 };
     expect(await readiness.ensureExactReplacementAuthority(claim, target)).toEqual({
       status: "waiting",
-      retryAt: 1_234,
+      retryAt: "after_checkpoint",
     });
-    expect(await readiness.ensureExactReplacementAuthority(claim, target)).toEqual({
-      status: "ready",
-    });
-    expect(calls).toEqual([
-      { owner: claim, target },
-      { owner: claim, target },
-    ]);
+    for (let i = 0; i < 2; i++) {
+      expect(await readiness.ensureExactReplacementAuthority(claim, target)).toEqual({
+        status: "waiting",
+        retryAt: 1_234,
+      });
+    }
+    expect(await readiness.ensureExactReplacementAuthority(claim, target)).toEqual({ status: "ready" });
+    expect(calls).toEqual(Array.from({ length: 4 }, () => ({ owner: claim, target })));
   });
+
+  test.each(["missing", "installed", "revoked", "denied audience", "protected"] as const)(
+    "roots historical Journal proof at its current owner for %s authority", async (scenario) => {
+      const calls: unknown[] = [];
+      const readiness = new DurableRecordSemanticReadiness({
+        coldProof: {
+          async run() { throw new Error("Expected an exact generation fence"); },
+          async runExactReplacement(owner, target) {
+            calls.push({ owner, target }); return scenario === "installed" ? "installed" : "progress";
+          },
+        },
+        authorityProjections: {
+          async isImmediatelyBlocked() { return scenario === "revoked" ? "revoked" : null; },
+          async readCurrent() { return scenario === "denied audience" ? { processingState: "current" } : null; },
+        } as never,
+        authorityReconciliation: { selection: {
+          selectedRepresentation: scenario === "protected" ? "protected" : "ordinary",
+        } } as never,
+        commitments: { roomAnchor: () => ROOM_COMMITMENT }, repository: {} as never,
+        bindings: {} as never, eligibility: {} as never, embedding: {} as never, searchProjections: {} as never,
+        historicalRepairRetryAt: () => 321,
+      });
+      const result = await readiness.ensureHistoricalJournalInput(claim, 8, "retired");
+      if (scenario === "missing" || scenario === "installed") {
+        expect(calls).toEqual([{ owner: claim, target: { recordRef: claim.recordRef, processingGeneration: 8 } }]);
+        expect(result).toEqual({ status: "waiting", retryAt: scenario === "installed" ? 321 : "after_checkpoint" });
+      } else {
+        expect(calls).toEqual([]);
+        expect(result).toEqual({ status: "unavailable", failureCode: "authority_unavailable" });
+      }
+    },
+  );
 
   test("fails closed before delegated proof for blocked or protected replacements", async () => {
     let proofCalls = 0;
@@ -374,6 +407,36 @@ describe("durable semantic readiness", () => {
         projectionGeneration: 1,
       },
     });
+  });
+
+  test.each([
+    ["free assessment", { freshAssessmentId: "click" }],
+    ["singleton recovery", { singleSummaryRecovery: "click", operatorAuthorizedAttempt: true as const }],
+  ] as const)("%s uses only an existing current search projection", async (_label, grant) => {
+    let current: {recordProcessingGeneration:number; roomAnchorCommitment:string} | null = null;
+    let embeddingCalls = 0;
+    const readiness = new DurableRecordSemanticReadiness({
+      commitments: { roomAnchor: () => ROOM_COMMITMENT },
+      repository: { read: async () => ({ status: "available", record }) } as never,
+      bindings: { resolveWork: async () => ({}), resolve: async () => ({ status: "available", binding: { roomAnchorRef: "room" } }) } as never,
+      eligibility: { check: async () => ({ status: "eligible" }) } as never,
+      authorityProjections: { readCurrent: async () => null } as never,
+      authorityReconciliation: {} as never,
+      embedding: { embed: async () => { embeddingCalls++; throw new Error("Unexpected paid embedding"); } },
+      searchProjections: { readCurrent: async () => current } as never,
+    });
+    const owner = { ...claim, ...grant };
+    if ("freshAssessmentId" in grant) {
+      expect((await readiness.ensureAuthority(owner)).status).toBe("unavailable");
+    }
+    for (const value of [null, {recordProcessingGeneration:1,roomAnchorCommitment:ROOM_COMMITMENT},
+      {recordProcessingGeneration:record.processingGeneration,roomAnchorCommitment:"another-room"}]) {
+      current = value;
+      expect((await readiness.ensureSearchProjection(owner)).status).toBe("unavailable");
+    }
+    current = {recordProcessingGeneration:record.processingGeneration,roomAnchorCommitment:ROOM_COMMITMENT};
+    expect((await readiness.ensureSearchProjection(owner)).status).toBe("ready");
+    expect(embeddingCalls).toBe(0);
   });
 
   test("replaces a legacy projection that lacks an exact Room commitment", async () => {

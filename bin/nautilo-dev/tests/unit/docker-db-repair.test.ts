@@ -30,6 +30,25 @@ describe("docker-db legacy repair integration", () => {
     expect(sql).not.toMatch(/\bDROP\b/i);
   });
 
+  test("both restore formats reapply the narrow Journal marker grants after migration", () => {
+    const source = readFileSync(DOCKER_DB_SOURCE, "utf8");
+    const restore = source.slice(source.indexOf("if (options.fullArchive)"));
+    const [full, legacy] = restore.split("Complete database archive restored", 2);
+    for (const branch of [full!, legacy!]) {
+      const migrate = branch.indexOf("runRestoreMigrations(log, undefined, migrationEnv);");
+      expect(migrate).toBeGreaterThan(-1);
+      expect(branch.indexOf("repairOwnershipAndGrants(legacyPostgresContainer(), log);", migrate))
+        .toBeGreaterThan(migrate);
+    }
+    const sql = buildRestoreOwnershipAndGrantsSql();
+    const blanket = sql.indexOf("GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO nautilo;");
+    const revoke = sql.indexOf("REVOKE ALL PRIVILEGES ON TABLE public.room_journal_event_isolations FROM nautilo;");
+    const grant = sql.indexOf("GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.room_journal_event_isolations TO nautilo;");
+    expect(blanket).toBeGreaterThan(-1);
+    expect(revoke).toBeGreaterThan(blanket);
+    expect(grant).toBeGreaterThan(revoke);
+  });
+
   test("post-restore integrity covers the Drizzle schema and migration ledger owners", () => {
     const source = readFileSync(DOCKER_DB_SOURCE, "utf8");
     expect(source).toContain("'drizzle_schema_owner'");

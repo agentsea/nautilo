@@ -146,12 +146,56 @@ describe("Memory transform completion", () => {
     const invoke = model([new AIMessage({ content: "", tool_calls: [{ id: "provider-random", name: "manage_memory", args: { action: "save", content: "Prefers short replies", type: "preference" } }] }), new AIMessage("Done.")]);
     const result = await prepareMemoryReview([new HumanMessage("Remember"), new AIMessage("Completed response"), new ToolMessage({ content: "Actual result", tool_call_id: "tool" })], {
       workId: "work", attemptId: "attempt", modelId: "configured-model", memoryAccessEnvelope: envelope,
-      invokeModel: async (input) => { firstPrompt ||= JSON.stringify(input.messages[0]!.content); return invoke(); },
+      invokeModel: async (input) => {
+        if (!firstPrompt) {
+          expect(input.messages[0]?.getType()).toBe("system");
+          expect(input.messages[0]?.content).toContain("manage_memory");
+          expect(input.messages[0]?.content).not.toContain("Actual result");
+          expect(input.messages[1]?.getType()).toBe("human");
+          firstPrompt = JSON.stringify(input.messages[1]!.content);
+        }
+        return invoke();
+      },
     });
     expect(firstPrompt).toContain("Completed response");
     expect(firstPrompt).toContain("Actual result");
     expect(result.status).toBe("prepared");
     if (result.status === "prepared") expect(result.proposal.operations[0]?.operationId).toBe("work:mutation:0");
+  });
+  test("a constrained gateway must explicitly finish against the staged writes", async () => {
+    setup();
+    const previous = process.env["NAUTILO_GATEWAY_MEMORY_REVIEW_REQUIRE_TOOLS"];
+    process.env["NAUTILO_GATEWAY_MEMORY_REVIEW_REQUIRE_TOOLS"] = "1";
+    const finish = (decision: string) => ({ name: "finish_memory_review", args: { decision }, id: "finish" });
+    const save = { name: "manage_memory", args: { action: "save", content: "A verified preference" }, id: "save" };
+    const called = (...tool_calls: Array<ReturnType<typeof finish> | typeof save>) => new AIMessage({ content: "", tool_calls });
+    const run = async (...responses: AIMessage[]) => prepareMemoryReview([new HumanMessage("Evidence")], {
+      workId: "constrained", modelId: "gateway:test", memoryAccessEnvelope: envelope,
+      invokeModel: async input => {
+        expect(input.requireTool).toBe(true);
+        expect(input.tools.map(tool => tool.name)).toContain("finish_memory_review");
+        return model(responses)();
+      },
+    });
+    try {
+      expect(await run(called(finish("nothing_to_save")))).toMatchObject({ status: "prepared", proposal: { operations: [] } });
+      expect(await run(called(save), called(finish("changes_staged")))).toMatchObject({ status: "prepared" });
+      for (const response of [called(save, finish("nothing_to_save")), called(finish("changes_staged")),
+        called(finish("unknown")), new AIMessage("Nothing to save.")]) {
+        expect(await run(response)).toMatchObject({ status: "failed", reason: "invalid_proposal" });
+      }
+      expect(await run(called(save), called(finish("nothing_to_save")))).toMatchObject({ status: "failed", reason: "invalid_proposal" });
+      expect(await prepareMemoryReview([], { workId: "direct", modelId: "openai:test", memoryAccessEnvelope: envelope,
+        invokeModel: async input => {
+          expect(input.requireTool).toBeUndefined();
+          expect(input.tools.map(tool => tool.name)).not.toContain("finish_memory_review");
+          return new AIMessage("Nothing to save.");
+        },
+      })).toMatchObject({ status: "prepared" });
+    } finally {
+      if (previous === undefined) delete process.env["NAUTILO_GATEWAY_MEMORY_REVIEW_REQUIRE_TOOLS"];
+      else process.env["NAUTILO_GATEWAY_MEMORY_REVIEW_REQUIRE_TOOLS"] = previous;
+    }
   });
   test("standalone tool reviews opt into the reasoning-capable Responses transport", async () => {
     setup();

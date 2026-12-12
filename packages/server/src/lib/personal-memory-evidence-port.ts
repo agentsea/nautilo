@@ -7,6 +7,7 @@ import {
 import {
   and,
   eq,
+  inArray,
   findReflectionEnabledHumanOwnersWith,
   findReflectionLegacyJournalEventSourceWith,
   findReflectionMemoryNamespaceIdsWith,
@@ -65,6 +66,8 @@ type Audience = Readonly<{
 
 export interface PersonalMemoryEvidencePortOptions {
   readonly db: ReflectionSourceReader;
+  readonly onDisabledOwner?: () => void;
+  readonly observeOwners?: (ids: readonly string[]) => void;
   readonly selected: () => RecordRepositorySelection;
   readonly fingerprints?: Pick<OrdinarySourceFingerprintPort, "memory">;
   readonly fingerprintProfileSoul: (input: ProfileSoulFingerprintInput) => string;
@@ -144,9 +147,18 @@ type MemoryEvidenceRecordDependency = Extract<
  * keeps a manual Journal dispatch proof on its already-held transaction rather
  * than re-entering the shared pool through the long-lived Reflection runtime.
  */
-export async function readCurrentOrdinaryMemoryEvidenceRecordWith(
+export function readCurrentOrdinaryMemoryEvidenceRecordWith(
   db: ReflectionSourceReader,
   dependency: MemoryEvidenceRecordDependency,
+) {
+  // A nested predecessor must go through its room and successor proof.
+  return readOrdinaryMemoryEvidenceRecordWith(db, dependency, ["current"]);
+}
+
+async function readOrdinaryMemoryEvidenceRecordWith(
+  db: ReflectionSourceReader,
+  dependency: MemoryEvidenceRecordDependency,
+  lifecycles: ("current" | "superseded" | "resolved")[],
 ) {
   const rows = await db.select({
     recordRef: reflectionRecords.recordId,
@@ -186,6 +198,7 @@ export async function readCurrentOrdinaryMemoryEvidenceRecordWith(
     .where(and(
       eq(reflectionRecords.recordId, dependency.recordRef),
       eq(reflectionRecords.disposition, "available"),
+      inArray(reflectionRecords.lifecycle, lifecycles),
     ))
     .limit(2);
   if (rows.length !== 1) return null;
@@ -225,9 +238,10 @@ export async function readRetiredJournalMemoryEvidenceRecordWith(
   dependency: MemoryEvidenceRecordDependency,
   roomId: string,
 ) {
-  const record = await readCurrentOrdinaryMemoryEvidenceRecordWith(
+  const record = await readOrdinaryMemoryEvidenceRecordWith(
     db,
     dependency,
+    ["superseded", "resolved"],
   );
   if (record === null
     || (record.lifecycle !== "superseded" && record.lifecycle !== "resolved")
@@ -375,8 +389,10 @@ export function createPersonalMemoryEvidencePort(
     const humanIds = await findReflectionEnabledHumanOwnersWith(
       options.db,
       access.humanActorIds,
+      options.onDisabledOwner,
     );
     if (humanIds === null) return null;
+    options.observeOwners?.(humanIds);
     return Object.freeze({
       roomId: room.roomId,
       namespaceId,
@@ -404,10 +420,13 @@ export function createPersonalMemoryEvidencePort(
         audience.roomId,
         audience.namespaceId,
       );
+      if (row !== null && row.sourceUserDisabledAt !== null) {
+        options.onDisabledOwner?.();
+        return null;
+      }
       if (
         row === null
         || row.content === null
-        || row.sourceUserDisabledAt !== null
         || !exactObservedSource(
           dependency,
           String(row.editRevision),
@@ -418,6 +437,7 @@ export function createPersonalMemoryEvidencePort(
           }),
         )
       ) return null;
+      options.observeOwners?.([row.sourceUserId]);
       if (row.role === "user" && row.externalAuthorship === false) {
         return sourceResult(audience, {
           kind: "human",
@@ -458,9 +478,12 @@ export function createPersonalMemoryEvidencePort(
         options.db,
         match[1]!,
       );
+      if (row && row.disabledAt !== null) {
+        options.onDisabledOwner?.();
+        return null;
+      }
       if (
         row === null
-        || row.disabledAt !== null
         || row.soulFile === null
         || !exactObservedSource(
           dependency,
@@ -474,6 +497,7 @@ export function createPersonalMemoryEvidencePort(
           }),
         )
       ) return null;
+      options.observeOwners?.([row.userId]);
       return sourceResult(audience, {
         kind: "human",
         authorHumanId: row.userId,

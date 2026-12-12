@@ -16,6 +16,8 @@ export interface StenographerStatusQueryInput {
   includeRecovery?: boolean;
   includeRecoverySources?: boolean;
   includeAuthorityHolds?: boolean;
+  includeOwnerRetirement?: boolean;
+  includeIsolatedEvents?: boolean;
 }
 
 /**
@@ -78,12 +80,14 @@ export function stenographerStatusRoutes(
     });
   const now = deps.now ?? (() => new Date());
 
-  app.get<{ Querystring: { recovery?: string; sources?: string; holds?: string } }>("/api/admin/stenographer-status", async (request, reply) => {
+  app.get<{ Querystring: { recovery?: string; sources?: string; holds?: string; retirements?: string; isolatedEvents?: string } }>("/api/admin/stenographer-status", async (request, reply) => {
     if (!(await requireServerSettingsRead(request, reply, hasCapability))) return;
 
     const includeRecovery = request.query.recovery === "1";
     const includeRecoverySources = includeRecovery && request.query.sources === "1";
     const includeAuthorityHolds = includeRecovery && request.query.holds === "1";
+    const includeIsolatedEvents = includeRecovery && request.query.isolatedEvents === "1";
+    const includeOwnerRetirement = includeAuthorityHolds && request.query.retirements === "1";
     const until = now();
     const since = new Date(until.getTime() - STENOGRAPHER_STATUS_WINDOW_MS);
 
@@ -95,13 +99,17 @@ export function stenographerStatusRoutes(
         ...(includeRecovery ? { includeRecovery } : {}),
         ...(includeRecoverySources ? { includeRecoverySources } : {}),
         ...(includeAuthorityHolds ? { includeAuthorityHolds } : {}),
+        ...(includeOwnerRetirement ? { includeOwnerRetirement } : {}),
+        ...(includeIsolatedEvents ? { includeIsolatedEvents } : {}),
       });
       const parsed = stenographerAdminStatusSchema.parse(status);
-      const { staleAuthorizedSourceRooms, disabledSourceOwnerRooms, ...statusFields } = parsed;
+      const { staleAuthorizedSourceRooms, disabledSourceOwnerRooms, retiredOwnerWindows, isolatedHistoryEvents, ...statusFields } = parsed;
       return reply.send({
         ...statusFields,
+        ...(includeIsolatedEvents ? { isolatedHistoryEvents } : {}),
         ...(includeRecoverySources ? { staleAuthorizedSourceRooms } : {}),
         ...(includeAuthorityHolds ? { disabledSourceOwnerRooms } : {}),
+        ...(includeOwnerRetirement ? { retiredOwnerWindows } : {}),
       });
     } catch {
       return reply.code(500).send({ error: "Stenographer status unavailable" });

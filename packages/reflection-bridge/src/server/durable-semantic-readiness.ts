@@ -2,6 +2,7 @@ import type {
   DurableRecordEnvelope,
   DurableSleepClaim,
   DurableSleepReadinessResult,
+  DurableSleepSearchReadinessResult,
 } from "@nautilo/reflection/durable";
 import {
   RECORD_SEARCH_POLICY_V1,
@@ -127,11 +128,46 @@ implements DurableSemanticReadinessPort {
         },
       }, AUTHORITY_WORK_MAXIMUM, signal,
     );
+    // A shared replacement may contain thousands of edges. Reuse the
+    // transaction cache for bounded slices once the first checkpoint exists.
+    // Commit each installation separately so its refreshed stamps are visible.
+    let continueUnderLease = false;
+    const visitRoot = async (cells: ColdProofCells) => {
+      // Ordinary small proofs yield after their usual slice. A large saved root
+      // can use the remaining lease for more independently fenced transactions.
+      const cursor = await cells.get<{observations: number}>("state", "cursor");
+      continueUnderLease = (cursor?.observations ?? 0) >= AUTHORITY_WORK_MAXIMUM;
+      return visit(cells);
+    };
+    const visitReplacement = async (cells: ColdProofCells) => {
+      if (owner.recordRef === target.recordRef || !await cells.get("state", "cursor")) return visit(cells);
+      continueUnderLease = true;
+      const started = performance.now();
+      let attemptedInstallation = false;
+      const scoped: ColdProofCells = { ...cells, install(input) {
+        attemptedInstallation = true;
+        return cells.install(input);
+      } };
+      for (let slice = 1; ; slice++) {
+        const result = await visit(scoped);
+        if (result !== "progress" || attemptedInstallation || slice >= 8
+          || performance.now() - started >= 250) return result;
+      }
+    };
     const advance = () => delegated
-      ? proof.runExactReplacement!(owner, target, visit)
-      : proof.run(owner, visit);
+      ? proof.runExactReplacement!(owner, target, visitReplacement, { replayableTraversal: true })
+      : proof.run(owner, visitRoot, { replayableTraversal: true });
+    // Returning to the parent resolver reopens all preceding exposures. Do a
+    // bounded amount of useful work while its lease is live. Each transaction
+    // independently checks the lease, proof owner, representation and policy.
+    const started = performance.now();
     let result = await advance();
-    if (result === "progress" && requestedAudience) {
+    for (let count = 1; continueUnderLease && result === "progress"
+      && count < 8 && performance.now() - started < 1_500; count++) {
+      signal?.throwIfAborted();
+      result = await advance();
+    }
+    if (result === "waiting" && requestedAudience) {
       // The access-Room resolver uses the same connection pool as the proof.
       // Release the proof transaction first. The next visit checks the lease,
       // every recorded authority coordinate, and the exact resolved audience.
@@ -145,6 +181,7 @@ implements DurableSemanticReadinessPort {
         ?.repairMissingTerminalStructuralDependency(repair);
     }
     if (result === "installed") return { status: "ready" };
+    if (result === "progress") return { status: "waiting", retryAt: "after_checkpoint" };
     if (result !== "unavailable" && this.ports.historicalRepairRetryAt) {
       return { status: "waiting", retryAt: this.ports.historicalRepairRetryAt() };
     }
@@ -201,6 +238,31 @@ implements DurableSemanticReadinessPort {
     return this.#advanceColdAuthority(owner, target, true, signal);
   }
 
+  async ensureHistoricalJournalInput(
+    owner: DurableSleepClaim,
+    ownerProcessingGeneration: number,
+    historicalRecordRef: string,
+    signal?: AbortSignal,
+  ): Promise<DurableSleepReadinessResult> {
+    if (this.ports.authorityReconciliation.selection.selectedRepresentation !== "ordinary"
+      || this.ports.historicalRepairRetryAt === undefined
+      || owner.recordRef === historicalRecordRef) return unavailable("authority_unavailable");
+    const projections = this.ports.authorityProjections;
+    if (await projections.isImmediatelyBlocked({ recordRef: historicalRecordRef }) !== null) {
+      return unavailable("authority_unavailable");
+    }
+    const existing = await projections.readCurrent(historicalRecordRef);
+    if (existing !== null) return unavailable("authority_unavailable");
+    const proof = await this.#advanceColdAuthority(owner, {
+      recordRef: owner.recordRef, processingGeneration: ownerProcessingGeneration,
+    }, true, signal);
+    // Successful installation requires the worker to reopen and authorize the
+    // exact retired input from scratch under the current invocation audience.
+    return proof.status === "ready"
+      ? { status: "waiting", retryAt: this.ports.historicalRepairRetryAt() }
+      : proof;
+  }
+
   async ensureAuthority(
     claim: DurableSleepClaim,
     signal?: AbortSignal,
@@ -215,6 +277,7 @@ implements DurableSemanticReadinessPort {
       && (this.ports.authorityReconciliation.selection.selectedRepresentation === "ordinary" || existing.protectedAuthorityCurrent === true)
     ) return { status: "ready" };
 
+    if (claim.freshAssessmentId) return unavailable("authority_unavailable");
     const reconcileWithDurableProgress = async (input: Readonly<{
       recordRef: string;
       current: CurrentAuthorityProjection;
@@ -797,7 +860,7 @@ implements DurableSemanticReadinessPort {
   async ensureSearchProjection(
     claim: DurableSleepClaim,
     signal?: AbortSignal,
-  ): Promise<DurableSleepReadinessResult> {
+  ): Promise<DurableSleepSearchReadinessResult> {
     const work = await this.ports.bindings.resolveWork(claim.recordRef);
     if (work === null) return unavailable("record_unavailable");
     const eligible = await this.ports.eligibility.check({
@@ -815,11 +878,23 @@ implements DurableSemanticReadinessPort {
     const roomAnchorCommitment = this.ports.commitments.roomAnchor(
       resolved.binding.roomAnchorRef,
     );
+    if (claim.freshAssessmentId !== undefined || claim.singleSummaryRecovery !== undefined) {
+      // These grants can reuse a current indexed statement. The singleton
+      // grant covers one Organizer attempt, so rebuilding its vector requires
+      // a separate ordinary maintenance admission.
+      const current = await this.ports.searchProjections.readCurrent(claim.recordRef);
+      return current?.recordProcessingGeneration === opened.record.processingGeneration
+        && current.roomAnchorCommitment === roomAnchorCommitment
+        ? { status: "ready" } : unavailable("projection_unavailable");
+    }
     const embedded = await this.ports.embedding.embed({
       purpose: "record.statement_embedding",
       plaintext: opened.record.semantic.statement,
       ...(signal === undefined ? {} : { signal }),
     });
+    if (embedded.status === "unavailable" && embedded.reason === "embedding_route_refused") {
+      return { status: "waiting_for_embedding_provider" };
+    }
     if (embedded.status !== "available") return unavailable("embedding_unavailable");
     const current = await this.ports.searchProjections.readCurrent(claim.recordRef);
     const desired: RecordSearchProjectionV1 = {

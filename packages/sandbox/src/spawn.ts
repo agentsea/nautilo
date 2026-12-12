@@ -67,10 +67,7 @@ export interface SpawnSandboxedOptions {
    */
   readonly maxBytesPerStream?: number;
   /**
-   * Optional stdin content written to the child process and then
-   * EOF\u0027d. D073 `execute_artifact` uses this to pipe data into
-   * short scripts (e.g. `python3 analyze.py < input.json`). When
-   * omitted stdin is closed immediately (same as pre-D073 behavior).
+   * Optional content to write to stdin before closing it.
    */
   readonly stdin?: string;
 }

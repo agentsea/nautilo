@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { SQL } from "drizzle-orm";
-import { admitMemoryReviewSourceInTx } from "../../src/queries/memory-review";
+import { admitMemoryReviewSourceInTx, MEMORY_REVIEW_AUTHOR_DELETED } from "../../src/queries/memory-review";
 const dialect = new PgDialect();
 const input = { ownerId: "owner", actorId: "actor", accessScope: "namespace", checkpointThreadId: "checkpoint", sessionId: "session", threadId: "thread", agentId: "agent", roomId: "room", turnId: "execution-turn" };
 function fake(referenced: { id: number; humanTurnId: string; role?: string; roomId?: string }[], authorized = true) {
@@ -49,7 +49,9 @@ describe("canonical Memory source admission", () => {
     for (const coordinate of ["room", "agent", "owner", "namespace"]) expect(count.params).toContain(coordinate);
     const updated = dialect.sqlToQuery(state.conflicts[0]!.set["hasHuman"] as SQL);
     expect(updated.sql).toContain('ELSE "memory_review_turns"."has_human" + excluded.has_human');
-    expect(updated.sql).toContain('IS NOT NULL THEN excluded.has_human');
+    expect(updated.sql).toContain('"receipt_id" IS NOT NULL OR');
+    expect(updated.sql).toContain('THEN excluded.has_human');
+    expect(updated.params).toContain(MEMORY_REVIEW_AUTHOR_DELETED);
   });
   test("new source evidence on a failed turn preserves its unknown model outcome fence", async () => {
     const state = fake([{ id: 1, humanTurnId: "human" }]);

@@ -672,6 +672,59 @@ describe("ordinary Stenographer Memory funding", () => {
     expect(admitted.modelId).toBe(recovery.targetModelId);
   });
 
+  test.each(["verified ancestor", "missing ancestor", "retired prompt input"] as const)(
+    "ordinary compaction checks current prompt records and exact historical ancestry (%s)",
+    async (scenario) => {
+      const state = ordinaryCompactionDatabase();
+      const claim = ordinaryCompactionClaim();
+      const ancestorRef = scenario === "retired prompt input" ? "record:event:2" : "record:ancestor";
+      const ancestor = {
+        kind: "record" as const, recordRef: ancestorRef, observedProcessingGeneration: 1,
+        terminalAuthorityLeafHandles: [NAMESPACE],
+      };
+      const historicalRooms: string[] = [];
+      let providerCalls = 0;
+      const runtime = createStenographerMemoryFunding({
+        db: state.db,
+        ports: {
+          readRecord: async ({ recordRef }) => {
+            if (recordRef === ancestorRef) return null;
+            const record = journalRecord(recordRef);
+            return recordRef === "record:event:1"
+              ? { ...record, semantic: { ...record.semantic, modelExposureDependencies: [ancestor] } }
+              : record;
+          },
+          readAudience: async () => ({ humanIds: [HUMAN], includesPublicBoundary: false }),
+          readSource: async () => ({ status: "current", kind: "human", authorHumanId: HUMAN,
+            audienceHumanIds: [HUMAN], includesPublicBoundary: false }),
+        },
+        readRetiredJournalPredecessor: async (dependency, roomId) => {
+          historicalRooms.push(roomId);
+          return scenario === "missing ancestor" || dependency.recordRef !== ancestorRef ? null
+            : { ...journalRecord(ancestorRef), lifecycle: "superseded", processingGeneration: 2 };
+        },
+        budget: { maxVisitedRecords: 256, maxTraversalWork: 512 },
+        commitmentKey: new Uint8Array(32).fill(11),
+        resolveServiceModel: () => "openai:service",
+        assertAvailable: () => Promise.resolve(),
+        createInvoker: () => async () => { providerCalls += 1; return "unused"; },
+      });
+      const admission = runtime.admitCompactionModel(claim, compactionModelExposureDependencies(claim));
+      if (scenario === "verified ancestor") {
+        const admitted = await admission;
+        await admitted.assertCurrent();
+        expect(state.accepted()).toMatchObject({ kind: "service", modelId: "openai:service" });
+        expect(historicalRooms).toEqual([ROOM, ROOM, ROOM]);
+      } else {
+        const failure = await admission.catch((error: unknown) => error);
+        expect(failure).toMatchObject({ message: "Memory input evidence or current authority changed" });
+        expect(state.accepted()).toBeNull();
+        expect(historicalRooms).toEqual(scenario === "missing ancestor" ? [ROOM] : []);
+      }
+      expect(providerCalls).toBe(0);
+    },
+  );
+
   test("freezes a personal compaction binding from exact current Human Record ancestry", async () => {
     const state = ordinaryCompactionDatabase();
     const claim = ordinaryCompactionClaim();

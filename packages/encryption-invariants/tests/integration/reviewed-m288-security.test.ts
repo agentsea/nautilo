@@ -11,7 +11,7 @@ describe("M288 encryption inventory", () => {
     );
     expect(declaration).toBeDefined();
     const status = declaration?.structuralSignatures?.find((signature) =>
-      signature.startsWith("response.body:{current:")
+      signature.startsWith("response.body:{") && signature.includes("current:{")
     );
     expect(status).toContain("currentParentViolations:number");
     expect(status).not.toContain("recordRef");

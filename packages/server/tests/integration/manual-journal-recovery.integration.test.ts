@@ -11,16 +11,19 @@ import {
   eq,
   inArray,
   llmUsageEvents,
+  messageDeletionReceipts,
   namespaces,
   queryStenographerAdminStatus,
   reflectionRecordPayloadRepresentationHeads,
   reflectionRecordPayloadRepresentations,
   reflectionRecordPublications,
+  reflectionRecordSuccessors,
   reflectionRecords,
   roomEventRollups,
   roomEvents,
   roomJournalBatches,
   roomJournalModelRecoveries,
+  roomJournalOwnerRetirements,
   roomJournalState,
   roomMembers,
   rooms,
@@ -38,6 +41,8 @@ import type {
 } from "@nautilo/reflection/durable";
 import {
   encodeDurableRecordEnvelope,
+  readOrdinaryStenographerExtractionHistory,
+  readOrdinaryStenographerPromptHistory,
   type PersonalMemoryEvidence,
 } from "@nautilo/reflection-bridge/server";
 import {
@@ -51,11 +56,17 @@ import {
   compactionCandidateRooms,
   compactionModelExposureDependencies,
   createOrdinaryStenographerIntentAdapter,
+  createNativeStenographerExtractionPublisher,
+  createRecordProductPostgresConnection,
   extractionModelExposureDependencies,
   failCompaction,
   failExtraction,
   historicalCandidateRoomIds,
   REFLECTION_SEMANTIC_RUNTIME_POLICY_V1,
+  reflectionMessageSourceFingerprint,
+  publishCompaction,
+  runCompactionModel,
+  runExtractionModel,
   resolveCurrentOrdinaryExtractionCoordinates,
   resolveCurrentOrdinaryCompactionCoordinates,
   tryClaimCompactionRoom,
@@ -71,6 +82,8 @@ import {
   readCurrentOrdinaryMemoryEvidenceRecordWith,
   readRetiredJournalMemoryEvidenceRecordWith,
 } from "../../src/lib/personal-memory-evidence-port";
+import { retireDisabledOwnerJournalWindows } from "../../src/lib/disabled-owner-journal-retirement";
+import { StaleOwnerRetirementPreview } from "../../src/lib/disabled-owner-review-retirement";
 import { requestManualJournalRecovery } from "../../src/lib/request-manual-journal-recovery";
 
 type Db = ReturnType<typeof createDirectDb>;
@@ -351,7 +364,7 @@ function funding(
           childRecordRefs: [],
           producer: {
             producerRef: "stenographer",
-            policyVersion: "manual-journal-recovery-fixture-v1",
+            policyVersion: TEST_EXTRACTOR_VERSION,
           },
           terminalAuthorityLeafHandles: dependency.terminalAuthorityLeafHandles,
           modelExposureDependencies: [],
@@ -471,7 +484,7 @@ async function addNativeCompactionEvents(
       recordId,
       lifecycle: "current" as const,
       structuralHeight: 0,
-      producerPolicyVersion: "manual-journal-recovery-fixture-v1",
+      producerPolicyVersion: TEST_EXTRACTOR_VERSION,
       processingGeneration: 1,
       payloadVersion: 1,
       disposition: "available" as const,
@@ -543,6 +556,7 @@ function nativeJournalRecord(
   f: Fixture,
   recordId: string,
   statement: string,
+  modelExposureDependencies: readonly DurableModelExposureDependency[] = [],
 ): DurableRecordEnvelope {
   return {
     recordRef: recordId,
@@ -554,15 +568,24 @@ function nativeJournalRecord(
       observedContentFingerprint: `fixture:${recordId}`,
       statement,
       sourceOwnedKind: "journal_event:fact",
-      sourceDependencies: [],
+      observedLogicalObjectRef: recordId,
+      observedRevision: "1",
+      sourceDependencies: [{
+        sourceKind: "message", logicalSourceRef: `message:${f.messageId}`,
+        observedRevision: "0",
+        observedContentFingerprint: reflectionMessageSourceFingerprint({
+          id: f.messageId, editRevision: 0, content: "Synthetic Journal evidence",
+        }),
+        terminalAuthorityLeafHandle: f.namespaceId, authorityBearing: true,
+      }],
       anchors: [{ kind: "room", role: "origin", anchorRef: f.roomId }],
       childRecordRefs: [],
       producer: {
         producerRef: "stenographer",
-        policyVersion: "manual-journal-recovery-fixture-v1",
+        policyVersion: TEST_EXTRACTOR_VERSION,
       },
       terminalAuthorityLeafHandles: [f.namespaceId],
-      modelExposureDependencies: [],
+      modelExposureDependencies,
     },
   };
 }
@@ -572,6 +595,7 @@ async function rewriteNativeRecordRepresentation(
   recordId: string,
   statement: string,
   now: Date,
+  exposure?: readonly DurableModelExposureDependency[],
 ): Promise<void> {
   await db.transaction(async (tx) => {
     await tx.insert(reflectionRecordPayloadRepresentations).values({
@@ -580,7 +604,7 @@ async function rewriteNativeRecordRepresentation(
       representationGeneration: 2,
       payloadVersion: 1,
       plaintextPayloadBytes: encodeDurableRecordEnvelope(
-        nativeJournalRecord(f, recordId, statement),
+        nativeJournalRecord(f, recordId, statement, exposure),
       ),
       createdAt: now,
     });
@@ -817,6 +841,157 @@ async function authorizeCompactionRecovery(
 }
 
 describe("manual Journal recovery on PostgreSQL", () => {
+  test("isolates competing legacy successors even when only one disputed branch is selected", async () => {
+    const f = await fixture("legacy-successor-fork");
+    const [batch] = await db.insert(roomJournalBatches).values({
+      roomId: f.roomId, lane: "historical", fromMessageIdExclusive: 0, throughMessageIdInclusive: f.messageId,
+      extractorVersion: TEST_EXTRACTOR_VERSION, observationPublicationVersion: 2, status: "completed", completedAt: BASE,
+    }).returning({ id: roomJournalBatches.id });
+    await addNativeCompactionEvents(f, batch!.id, 1, 8);
+    const [root, first, second, descendant, independent, nativeParent, nativeChild, challenger] =
+      f.recordIds as [string, string, string, string, string, string, string, string];
+    await db.transaction(async tx => {
+      await tx.execute(sql`select set_config('nautilo.stenographer_writer_version','2',true)`);
+      // Reconstruct historical legacy projections in this fixture even on a database
+      // where a previous test has already activated the forward-only writer fence.
+      await tx.update(roomEvents).set({
+        projectionKind: "legacy", recordId: null, nativeAttachedAt: null, statement: "Legacy observation",
+      }).where(inArray(roomEvents.id, [root, first, second, descendant, challenger]));
+      await tx.update(roomEvents).set({ status: "superseded" }).where(eq(roomEvents.id, root));
+      await tx.update(roomEvents).set({ supersedesEventId: root }).where(inArray(roomEvents.id, [first, second]));
+      await tx.update(roomEvents).set({ status: "resolved" }).where(eq(roomEvents.id, first));
+      await tx.update(roomEvents).set({ resolvesEventId: first }).where(eq(roomEvents.id, descendant));
+      await tx.update(roomEvents).set({ status: "resolved" }).where(eq(roomEvents.id, nativeParent));
+      await tx.update(roomEvents).set({ resolvesEventId: nativeParent }).where(inArray(roomEvents.id, [nativeChild, challenger]));
+      await tx.update(reflectionRecords).set({ lifecycle: "resolved", processingGeneration: 2 })
+        .where(eq(reflectionRecords.recordId, nativeParent));
+      await tx.insert(reflectionRecordSuccessors).values({
+        predecessorRecordId: nativeParent, successorRecordId: nativeChild, relation: "resolves",
+      });
+    });
+    const history = await readOrdinaryStenographerExtractionHistory(createRecordProductPostgresConnection(db), {
+      roomId: f.roomId,
+    });
+    expect(history.events.map(event => event.id)).toEqual([independent, nativeChild]);
+    expect([...history.unavailableReasons]).toEqual([first, second, descendant, challenger].map(
+      id => [id, "unverified_predecessor"],
+    ));
+    for (const id of [descendant, second, challenger]) {
+      const narrowed = await readOrdinaryStenographerPromptHistory(db, f.roomId, 0, [id]);
+      expect(narrowed.events).toHaveLength(0);
+      expect(narrowed.unavailableReasons.get(id)).toBe("unverified_predecessor");
+    }
+    const native = await readOrdinaryStenographerPromptHistory(db, f.roomId, 0, [nativeChild]);
+    expect(native.events.map(event => event.id)).toEqual([nativeChild]);
+  });
+
+  test.each(["unchanged", "changed"] as const)(
+    "checks %s native Journal statements at publication after model dispatch",
+    async scenario => {
+      const f = await fixture(`journal-publication-witness-${scenario}`);
+      const [contextBatch] = await db.insert(roomJournalBatches).values({
+        roomId: f.roomId, fromMessageIdExclusive: 0, throughMessageIdInclusive: f.messageId,
+        extractorVersion: TEST_EXTRACTOR_VERSION, lane: "historical", observationPublicationVersion: 2,
+        status: "completed", completedAt: BASE,
+      }).returning({ id: roomJournalBatches.id });
+      await addNativeCompactionEvents(f, contextBatch!.id, 1, 80);
+      await db.update(roomJournalState).set({ compactionDueAt: BASE }).where(eq(roomJournalState.roomId, f.roomId));
+      const now = new Date();
+      const extraction = await tryClaimRoom(db, f.roomId, now);
+      const compaction = await tryClaimCompactionRoom(db, f.roomId, now);
+      if (!extraction || !compaction) throw new Error("expected both Journal claims");
+      const exposed = compaction.plan.protectedTail.at(-1)!;
+      expect(extraction.visibleEvents.map(event => event.id)).toContain(exposed.id);
+      const extractResult = await runExtractionModel({ claim: extraction, invoke: async prompt => {
+        expect(prompt).toContain(exposed.statement);
+        return '{"operations":[]}';
+      } });
+      const compactResult = await runCompactionModel({ claim: compaction, invoke: async prompt => {
+        expect(prompt).toContain(exposed.statement);
+        return '{"content":"The observations were reviewed."}';
+      } });
+      if (!extractResult.ok || !compactResult.ok
+        || !extractResult.modelExposureDependencies || !compactResult.modelExposureDependencies) {
+        throw new Error("expected complete synthetic model responses and exposure");
+      }
+      await funding(() => async () => "unused", f.userId)
+        .admitCompactionModel(compaction, compactResult.modelExposureDependencies);
+      await rewriteNativeRecordRepresentation(f, exposed.id,
+        scenario === "changed" ? "Revised after the model answered" : exposed.statement, now);
+      const publisher = await createNativeStenographerExtractionPublisher({
+        db, selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
+        commitmentKey: COMMITMENT_KEY, semanticCommitmentKey: COMMITMENT_KEY,
+      });
+      const published = publisher.publishExtraction({
+        claim: extraction, modelId: MODEL, now, operations: extractResult.output.operations,
+        modelExposureDependencies: extractResult.modelExposureDependencies,
+      });
+      if (scenario === "changed") {
+        expect(await published.catch((error: unknown) => error)).toMatchObject({
+          message: "Stenographer prompt evidence changed before native publication",
+        });
+      } else {
+        expect(await published).toEqual({ published: true, eventsWritten: 0 });
+      }
+      expect(await publishCompaction({
+        db, claim: compaction, now, modelId: MODEL, content: compactResult.content,
+        modelExposureDependencies: compactResult.modelExposureDependencies,
+      })).toBe(scenario === "unchanged");
+      const rollups = await db.select({ id: roomEventRollups.id }).from(roomEventRollups)
+        .where(eq(roomEventRollups.roomId, f.roomId));
+      expect(rollups).toHaveLength(scenario === "unchanged" ? 1 : 0);
+    },
+  );
+
+  test.each(["superseded", "resolved"] as const)(
+    "verifies a %s Journal predecessor only beneath a current prompt record",
+    async (lifecycle) => {
+      const f = await fixture(`nested-${lifecycle}`);
+      const [sourceBatch] = await db.insert(roomJournalBatches).values({
+        roomId: f.roomId,
+        fromMessageIdExclusive: 0,
+        throughMessageIdInclusive: f.messageId,
+        extractorVersion: TEST_EXTRACTOR_VERSION,
+        status: "completed",
+        completedAt: BASE,
+      }).returning({ id: roomJournalBatches.id });
+      await addNativeCompactionEvents(f, sourceBatch!.id, 1, 3);
+      const [root, predecessor, successor] = f.recordIds;
+      const dependency = (recordRef: string) => ({
+        kind: "record" as const,
+        recordRef,
+        observedProcessingGeneration: 1,
+        terminalAuthorityLeafHandles: [f.namespaceId],
+      });
+      const prompt = dependency(root!);
+      const ancestor = dependency(predecessor!);
+      await rewriteNativeRecordRepresentation(f, root!, "current fact", BASE, [ancestor]);
+
+      await db.transaction(async (tx) => {
+        const classify = (
+          dependencies: readonly DurableModelExposureDependency[],
+          roomId = f.roomId,
+        ) => classifyTransactionalJournalInputs(
+          tx, dependencies, roomId, REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.budget.hierarchy,
+        );
+        expect(await classify([{ ...ancestor, observedProcessingGeneration: 2 }])).toBeNull();
+
+        await tx.update(reflectionRecords).set({ lifecycle, processingGeneration: 2 })
+          .where(eq(reflectionRecords.recordId, ancestor.recordRef));
+        expect(await classify([prompt])).toBeNull();
+
+        await tx.insert(reflectionRecordSuccessors).values({
+          predecessorRecordId: ancestor.recordRef,
+          successorRecordId: successor!,
+          relation: lifecycle === "superseded" ? "supersedes" : "resolves",
+        });
+        expect(await classify([prompt])).toEqual({ kind: "service", reason: "incomplete" });
+        expect(await classify([prompt], randomUUID())).toBeNull();
+        expect(await classify([prompt, ancestor])).toBeNull();
+      });
+    },
+  );
+
   test("reports active unknown provider outcomes until each journal lane recovers", async () => {
     const room = await fixture("Recovery dashboard");
     const currentHolds = async () => (await queryStenographerAdminStatus({
@@ -940,8 +1115,11 @@ describe("manual Journal recovery on PostgreSQL", () => {
       });
 
       if (sourceState === "reverted") {
-        await db.update(roomEvents).set({ status: "superseded" })
-          .where(eq(roomEvents.id, f.recordIds[0]!));
+        await db.transaction(async tx => {
+          await tx.execute(sql`SELECT set_config('nautilo.stenographer_writer_version', '2', true)`);
+          await tx.update(roomEvents).set({ status: "superseded" })
+            .where(eq(roomEvents.id, f.recordIds[0]!));
+        });
       }
       const coords = await db.transaction((tx) =>
         resolveCurrentOrdinaryExtractionCoordinates(tx, f.roomId, retry.batchId)
@@ -2190,6 +2368,41 @@ describe("manual Journal recovery on PostgreSQL", () => {
     );
   });
 
+  test("retires unspent exact-replay approval when the accepted evidence no longer fits the projection", async () => {
+    const f = await fixture("legacy-extraction-changed-projection");
+    const { claim } = await authorizeExtractionRecovery(f);
+    const dependencies = extractionModelExposureDependencies(claim);
+    if (!dependencies?.length) throw new Error("expected exposed source evidence");
+    // The old worker accepted a different set of visible rows. The later
+    // operator approved the current rows, but did not reauthorize a changed input.
+    await db.update(roomJournalBatches).set({
+      acceptedModelBinding: {
+        version: 1, kind: "service", role: "memorySummarization", modelId: RECOVERY_MODEL,
+        inputCommitment: personalMemoryOperationInputCommitment({
+          commitmentKey: COMMITMENT_KEY, operationKey: claim.batchId,
+          role: "memorySummarization", dependencies: undefined,
+        }),
+      },
+    }).where(eq(roomJournalBatches.id, claim.batchId));
+    let calls = 0;
+    const worker = createOrdinaryStenographerIntentAdapter({
+      ...funding(() => async () => { calls++; return '{"operations":[]}'; }, f.userId),
+      db, claimExtraction: async () => claim,
+      publishExtraction: async () => { throw new Error("stale approval must not publish"); },
+    });
+    const operation = await worker.prepareExtraction({
+      roomId: f.roomId, lane: "live", modelId: RECOVERY_MODEL, now: new Date(), signal: new AbortController().signal,
+    });
+    expect(await operation.publish({ revalidationToken: 1 })).toMatchObject({ status: "failed" });
+    expect(calls).toBe(0);
+    const [retired] = await db.select().from(roomJournalModelRecoveries)
+      .where(eq(roomJournalModelRecoveries.id, claim.manualModelRecoveryId!));
+    expect(retired).toMatchObject({ freshServiceInputs: false, spentAt: null, claimLeaseToken: null });
+    expect(retired?.sourceChangedAt).toBeInstanceOf(Date);
+    expect(await tryClaimRoom(db, f.roomId, new Date())).toBeNull();
+    await neutralizeSyntheticFreshExtractionHold(f.roomId, claim.batchId);
+  });
+
   test("lets a legacy extraction grant cover its observed receipt", async () => {
     const covered = await fixture("legacy-extraction-observed-receipt");
     const coveredRecovery = await authorizeExtractionRecovery(covered);
@@ -2988,10 +3201,10 @@ describe("manual Journal recovery on PostgreSQL", () => {
     30_000,
   );
 
-  test.each(["live", "historical"] as const)(
-    "holds a spent manual %s invalid response until a new explicit recovery click",
-    async (lane) => {
-      const f = await fixture(`manual-invalid-${lane}`);
+  test.each([["live", false], ["historical", false], ["live", true]] as const)(
+    "holds a spent manual %s invalid response until a new explicit recovery click (unrelated room delay: %s)",
+    async (lane, unrelatedDelay) => {
+      const f = await fixture(`manual-invalid-${lane}-${unrelatedDelay}`);
       if (lane === "historical") {
         await db.update(roomJournalState).set({
           historicalBackfillStatus: "pending",
@@ -3110,6 +3323,12 @@ describe("manual Journal recovery on PostgreSQL", () => {
       )).toBeNull();
 
       const clickedAt = new Date(invalidAt.getTime() + 1_000);
+      if (unrelatedDelay) {
+        await db.update(roomJournalState).set({
+          lastExtractionErrorAt: new Date(invalidAt.getTime() + 1),
+          extractionRetryAfter: scheduledAt,
+        }).where(eq(roomJournalState.roomId, f.roomId));
+      }
       const click = await requestManualJournalRecovery({
         db,
         now: clickedAt,
@@ -3119,13 +3338,20 @@ describe("manual Journal recovery on PostgreSQL", () => {
       });
       expect(click.queued).toBeGreaterThanOrEqual(1);
       const clickedCandidates = lane === "live"
-        ? await candidateRoomIds(db, scheduledAt, 100)
-        : await historicalCandidateRoomIds(db, scheduledAt, 100);
-      expect(clickedCandidates).toContain(f.roomId);
+        ? await candidateRoomIds(db, clickedAt, 100)
+        : await historicalCandidateRoomIds(db, clickedAt, 100);
+      if (unrelatedDelay) {
+        expect(clickedCandidates).not.toContain(f.roomId);
+        const [state] = await db.select({ retry: roomJournalState.extractionRetryAfter })
+          .from(roomJournalState).where(eq(roomJournalState.roomId, f.roomId));
+        expect(state?.retry).toEqual(scheduledAt);
+      } else {
+        expect(clickedCandidates).toContain(f.roomId);
+      }
       const rearmed = await tryClaimRoom(
         db,
         f.roomId,
-        scheduledAt,
+        unrelatedDelay ? scheduledAt : clickedAt,
         120_000,
         lane,
       );
@@ -3442,6 +3668,20 @@ describe("manual Journal recovery on PostgreSQL", () => {
       .not.toBe(recovered?.manualModelRecoveryId);
   }, 30_000);
 
+  test("a missing ordinary rollup parks its room before a provider claim", async () => {
+    const affected = await fixture("missing-ordinary-rollup");
+    const healthy = await fixture("unrelated-rollup");
+    await db.insert(roomEventRollups).values({
+      roomId: affected.roomId, throughEventSequence: 1, content: null,
+      sourceEventCount: 1, compactorVersion: "fixture", modelId: MODEL,
+    });
+    const now = new Date();
+    expect(await tryClaimRoom(db, affected.roomId, now)).toBeNull();
+    expect((await tryClaimRoom(db, healthy.roomId, now))?.roomId).toBe(healthy.roomId);
+    expect(await db.select({ id: roomJournalBatches.id }).from(roomJournalBatches)
+      .where(eq(roomJournalBatches.roomId, affected.roomId))).toEqual([]);
+  });
+
   test("parks changed compaction inputs until a fresh service-authorized click", async () => {
     const f = await fixture("drifted-legacy-compaction");
     const other = await fixture("compaction-fairness");
@@ -3471,6 +3711,14 @@ describe("manual Journal recovery on PostgreSQL", () => {
     const coordinates = await db.transaction(tx =>
       resolveCurrentOrdinaryCompactionCoordinates(tx, f.roomId));
     if (!coordinates) throw new Error("expected legacy compaction coordinates");
+    const classifyPayer = () => db.transaction(tx => classifyTransactionalJournalInputs(
+      tx, coordinates.dependencies ?? [], f.roomId, REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.budget.hierarchy,
+    ));
+    // A journal of one enabled human's messages is personally funded. Give
+    // the service-recovery fixture a real, independently verifiable external source.
+    expect(await classifyPayer()).toMatchObject({ kind: "human", humanUserId: f.userId });
+    await db.update(sessionMessages).set({ externalAuthorship: true }).where(eq(sessionMessages.id, f.messageId));
+    expect(await classifyPayer()).toMatchObject({ kind: "service" });
     await recordUnknownAttempt({
       roomId: f.roomId,
       callType: "room_event_compaction",
@@ -3948,11 +4196,41 @@ describe("manual Journal recovery on PostgreSQL", () => {
     expect(await candidateRoomIds(db, resumedAt))
       .not.toContain(exact.f.roomId);
 
+    const status = (now = resumedAt) => queryStenographerAdminStatus({
+      now, since: firstClaimAt, until: now, includeAuthorityHolds: true,
+    }, db);
+    const held = await status();
+    const beforeExpiry = await status(disabledAt);
+    expect(beforeExpiry.disabledSourceOwnerRooms).toBe(held.disabledSourceOwnerRooms);
+    expect(held.disabledSourceOwnerRooms).toBeGreaterThan(0);
+    const [parked] = await db.select({ token: roomJournalState.leaseToken })
+      .from(roomJournalState).where(eq(roomJournalState.roomId, exact.f.roomId));
+    if (!parked?.token) throw new Error("expected a parked token");
+    await db.update(roomJournalState).set({ leaseToken: randomUUID() })
+      .where(eq(roomJournalState.roomId, exact.f.roomId));
+    expect((await status()).current.staleLeases).toBe(held.current.staleLeases + 1);
+    await db.update(roomJournalState).set({ leaseToken: parked.token })
+      .where(eq(roomJournalState.roomId, exact.f.roomId));
+
+    // A receipt arriving after the parked claim prevents status from treating
+    // this as a known unspent hold, even with the original token still intact.
+    await recordUnknownAttempt({
+      roomId: exact.f.roomId, callType: "room_stenographer", modelId: RECOVERY_MODEL,
+      at: resumedAt, operationId: exact.claim.batchId, payerHumanId: exact.f.userId,
+    });
+    expect((await status()).current.staleLeases).toBe(held.current.staleLeases + 1);
+    await db.delete(llmUsageEvents).where(and(
+      eq(llmUsageEvents.roomId, exact.f.roomId), eq(llmUsageEvents.occurredAt, resumedAt),
+    ));
+
     // Authority recovery is operational, not a new consent decision. Once the
     // same owner is available, the parked unspent grant resumes after its lease
     // without another Recover click or stale-input reauthorization.
     await db.update(users).set({ disabledAt: null })
       .where(eq(users.id, exact.f.userId));
+    const restored = await status();
+    expect(restored.disabledSourceOwnerRooms).toBe(held.disabledSourceOwnerRooms! - 1);
+    expect(restored.current.staleLeases).toBe(held.current.staleLeases + 1);
     expect(await candidateRoomIds(db, resumedAt, 100))
       .toContain(exact.f.roomId);
     const resumed = await tryClaimRoom(db, exact.f.roomId, resumedAt);
@@ -3970,4 +4248,412 @@ describe("manual Journal recovery on PostgreSQL", () => {
     ));
     expect(reusedGrant).toEqual({ spentAt: null, sourceChangedAt: null });
   }, 30_000);
+  test("recovers a pre-dispatch stop with no failure model only from matching service usage", async () => {
+    for (const mode of ["matching", "personal", "mixed", "other-model", "different-time"] as const) {
+      const f = await fixture(`missing-failure-model-${mode}`);
+      const started = new Date(Date.now() - 20_000);
+      const claim = await tryClaimRoom(db, f.roomId, started);
+      if (!claim) throw new Error("expected original Journal batch");
+      await funding(() => async () => "unused", f.userId)
+        .admitExtractionModel(claim, extractionModelExposureDependencies(claim));
+      await recordUnknownAttempt({
+        roomId: f.roomId, callType: "room_stenographer", operationId: claim.batchId,
+        modelId: mode === "other-model" ? RECOVERY_MODEL : MODEL,
+        fundingKind: mode === "personal" ? "personal" : "service", payerHumanId: f.userId,
+        at: new Date(started.getTime() + 1000),
+      });
+      if (mode === "mixed") {
+        await recordUnknownAttempt({
+          roomId: f.roomId, callType: "room_stenographer", operationId: claim.batchId,
+          modelId: MODEL, fundingKind: "personal", payerHumanId: f.userId,
+          at: new Date(started.getTime() + 1500),
+        });
+      }
+      const stopped = new Date(started.getTime() + 2000);
+      await db.update(roomJournalBatches).set({
+        status: "failed", errorCode: "provider_outcome_unknown", attemptCount: 2,
+        lastErrorAttempt: 2, lastErrorModelId: null, lastErrorAt: stopped,
+        startedAt: mode === "different-time" ? started : stopped,
+      }).where(eq(roomJournalBatches.id, claim.batchId));
+      await db.update(roomJournalState).set({ leaseToken: null, leaseExpiresAt: null })
+        .where(eq(roomJournalState.roomId, f.roomId));
+
+      await requestManualJournalRecovery({
+        db, now: stopped, observedThrough: stopped, authorizedBy: f.userId, modelId: RECOVERY_MODEL,
+      });
+      const grants = await db.select().from(roomJournalModelRecoveries)
+        .where(eq(roomJournalModelRecoveries.workId, claim.batchId));
+      const [batch] = await db.select({ model: roomJournalBatches.lastErrorModelId })
+        .from(roomJournalBatches).where(eq(roomJournalBatches.id, claim.batchId));
+      expect(grants.length).toBe(mode === "matching" ? 1 : 0);
+      expect(batch?.model).toBe(mode === "matching" ? MODEL : null);
+    }
+  });
+
+});
+
+test("audited Journal retirement skips only an unchanged disabled-owner window and preserves independent future inputs", async () => {
+  const f = await fixture("journal-owner-retirement");
+  const active = await fixture("journal-retirement-operator");
+  const rollback = new Error("rollback synthetic retirement");
+  const result = await db
+    .transaction(async (tx) => {
+      const now = new Date();
+      const [batch] = await tx
+        .insert(roomJournalBatches)
+        .values({
+          roomId: f.roomId,
+          fromMessageIdExclusive: 0,
+          throughMessageIdInclusive: f.messageId,
+          extractorVersion: TEST_EXTRACTOR_VERSION,
+          status: "failed",
+          attemptCount: 1200,
+          errorCode: "input_authority_unavailable",
+          lastErrorAttempt: 1200,
+          lastErrorAt: now,
+          startedAt: BASE,
+        })
+        .returning();
+      await tx
+        .update(roomJournalState)
+        .set({
+          lastExtractionErrorCode: "input_authority_unavailable",
+          lastExtractionErrorAt: now,
+          extractionFailureCount: 1200,
+        })
+        .where(eq(roomJournalState.roomId, f.roomId));
+      await tx.update(users).set({ disabledAt: now }).where(eq(users.id, f.userId));
+      const preview = () => retireDisabledOwnerJournalWindows(tx, active.userId);
+      const run = (token: string) => retireDisabledOwnerJournalWindows(tx, active.userId, token);
+      const initial = await preview();
+      expect(initial.count).toBe(1);
+      await tx
+        .insert(messageDeletionReceipts)
+        .values({
+          operationId: randomUUID(),
+          roomId: f.roomId,
+          messageId: f.messageId,
+          actorUserId: f.userId,
+          actorId: f.userActorId,
+          source: "room_message",
+          authority: "author",
+          outcome: "deleted",
+        });
+      expect((await preview()).count).toBe(0);
+      await tx.delete(messageDeletionReceipts).where(eq(messageDeletionReceipts.messageId, f.messageId));
+      await tx
+        .update(sessionMessages)
+        .set({ editRevision: 1, editedAt: now })
+        .where(eq(sessionMessages.id, f.messageId));
+      expect((await preview()).count).toBe(0);
+      expect(await run(initial.commitment).catch((e: unknown) => e)).toBeInstanceOf(StaleOwnerRetirementPreview);
+      await tx
+        .update(sessionMessages)
+        .set({ editRevision: 0, editedAt: null })
+        .where(eq(sessionMessages.id, f.messageId));
+      await tx
+        .update(roomJournalState)
+        .set({ leaseToken: randomUUID(), leaseExpiresAt: new Date(Date.now() + 60_000) })
+        .where(eq(roomJournalState.roomId, f.roomId));
+      expect((await preview()).count).toBe(0);
+      await tx
+        .update(roomJournalState)
+        .set({ leaseToken: null, leaseExpiresAt: null })
+        .where(eq(roomJournalState.roomId, f.roomId));
+      const [unknown] = await tx
+        .insert(llmUsageEvents)
+        .values({
+          roomId: f.roomId,
+          callType: "room_stenographer",
+          model: MODEL,
+          provider: "fixture",
+          providerRoute: "fixture",
+          fundingKind: "service",
+          endpoint: "/v1/chat/completions",
+          attemptOutcome: "unknown",
+          costState: "unknown",
+          metadata: { operationId: batch!.id },
+        })
+        .returning({ id: llmUsageEvents.id });
+      expect((await preview()).count).toBe(0);
+      await tx.delete(llmUsageEvents).where(eq(llmUsageEvents.id, unknown!.id));
+      await tx.update(users).set({ disabledAt: null }).where(eq(users.id, f.userId));
+      expect((await preview()).count).toBe(0);
+      await tx
+        .update(users)
+        .set({ disabledAt: new Date(now.valueOf() + 1) })
+        .where(eq(users.id, f.userId));
+      expect(await run(initial.commitment).catch((e: unknown) => e)).toBeInstanceOf(StaleOwnerRetirementPreview);
+      const [laterSession] = await tx
+        .insert(sessions)
+        .values({
+          roomId: f.roomId,
+          ownerId: active.userId,
+          agentId: f.agentId,
+          personaId: "owner",
+          threadId: randomUUID(),
+          channel: "electron",
+        })
+        .returning({ id: sessions.id });
+      const [mixed] = await tx
+        .insert(sessionMessages)
+        .values({ sessionId: laterSession!.id, role: "user", content: "synthetic later input" })
+        .returning();
+      expect((await preview()).count).toBe(0);
+      await tx.delete(sessionMessages).where(eq(sessionMessages.id, mixed!.id));
+      const clean = await preview();
+      expect(clean.count).toBe(1);
+      expect(await run(clean.commitment)).toEqual(clean);
+      expect(await run(clean.commitment)).toEqual(clean);
+      expect((await preview()).count).toBe(0);
+      expect(
+        await tx
+          .select()
+          .from(roomJournalOwnerRetirements)
+          .where(eq(roomJournalOwnerRetirements.batchId, batch!.id)),
+      ).toMatchObject([{ authorizedBy: active.userId, sourceIds: [f.messageId], policyVersion: 1 }]);
+      expect(await tx.select().from(roomJournalBatches).where(eq(roomJournalBatches.id, batch!.id))).toEqual([
+        batch!,
+      ]);
+      expect(
+        await tx
+          .select({ id: sessionMessages.id })
+          .from(sessionMessages)
+          .where(eq(sessionMessages.sessionId, f.sessionId)),
+      ).toEqual([{ id: f.messageId }]);
+      expect(await tx.select().from(roomEvents).where(eq(roomEvents.roomId, f.roomId))).toHaveLength(0);
+      expect(await tx.select().from(llmUsageEvents).where(eq(llmUsageEvents.roomId, f.roomId))).toHaveLength(
+        0,
+      );
+      expect(
+        await tx
+          .transaction(async (inner) =>
+            inner
+              .delete(roomJournalOwnerRetirements)
+              .where(eq(roomJournalOwnerRetirements.batchId, batch!.id)),
+          )
+          .catch((e: unknown) => e),
+      ).toBeInstanceOf(Error);
+      // The fixture nests transactions in one connection. Clear the current
+      // product marker to model the next operation from an older connection.
+      await tx.execute(sql`SELECT set_config('nautilo.journal_retirement_aware', '', true)`);
+      const oldScan = await tx.transaction(inner =>
+        inner.update(roomJournalState).set({
+          extractionScanProgress: {
+            version: 1, live: null, historical: null,
+            authorityHold: { lane: "live", sources: [{ messageId: f.messageId, sourceOwnerId: f.userId }] },
+          },
+          extractionAuthorizationWaitingSince: now,
+        }).where(eq(roomJournalState.roomId, f.roomId)),
+      ).catch((error: unknown) => error);
+      expect(oldScan).toBeInstanceOf(Error);
+      expect((oldScan as { cause?: { code?: string } }).cause?.code).toBe("55P03");
+      const newInputs = await tx
+        .insert(sessionMessages)
+        .values(
+          Array.from({ length: 5 }, (_, i) => ({
+            sessionId: laterSession!.id,
+            role: "user" as const,
+            content: "Authorized new input " + i,
+            fingerprint: i === 0 ? `fp:v1:human:${f.roomId}` : randomUUID(),
+            createdAt: new Date(now.valueOf() + 10 + i),
+          })),
+        )
+        .returning({ id: sessionMessages.id });
+      // A worker running the rollback image can still see the old messages
+      // after restoration. Its batch reservation must roll back with its lease.
+      await tx.update(users).set({ disabledAt: null }).where(eq(users.id, f.userId));
+      const legacyLease = randomUUID();
+      const oldSkip = await tx.transaction(inner =>
+        inner.update(roomJournalState).set({
+          lastProcessedMessageId: newInputs.at(-1)!.id,
+        }).where(eq(roomJournalState.roomId, f.roomId)),
+      ).catch((error: unknown) => error);
+      expect(oldSkip).toBeInstanceOf(Error);
+      expect((oldSkip as { cause?: { code?: string } }).cause?.code).toBe("55P03");
+      const oldExpiredSkip = await tx.transaction(async inner => {
+        await inner.execute(sql`SELECT set_config('nautilo.journal_retirement_aware', 'v1', true)`);
+        await inner.update(roomJournalState).set({
+          leaseToken: randomUUID(), leaseExpiresAt: new Date(now.valueOf() - 1),
+        }).where(eq(roomJournalState.roomId, f.roomId));
+        await inner.execute(sql`SELECT set_config('nautilo.journal_retirement_aware', '', true)`);
+        await inner.update(roomJournalState).set({
+          lastProcessedMessageId: newInputs.at(-1)!.id,
+        }).where(eq(roomJournalState.roomId, f.roomId));
+      }).catch((error: unknown) => error);
+      expect(oldExpiredSkip).toBeInstanceOf(Error);
+      expect((oldExpiredSkip as { cause?: { code?: string } }).cause?.code).toBe("55P03");
+      const housekeeping = await tx.transaction(async inner => {
+        await inner.update(roomJournalState).set({ suspendedAt: now }).where(eq(roomJournalState.roomId, f.roomId));
+        const [advanced] = await inner.update(roomJournalState).set({
+          lastProcessedMessageId: newInputs.at(-1)!.id,
+        }).where(eq(roomJournalState.roomId, f.roomId)).returning({
+          cursor: roomJournalState.lastProcessedMessageId,
+        });
+        expect(advanced?.cursor).toBe(newInputs.at(-1)!.id);
+        throw rollback;
+      }).catch((error: unknown) => error);
+      expect(housekeeping).toBe(rollback);
+      const oldClaim = await tx.transaction(async (inner) => {
+        await inner.insert(roomJournalBatches).values({
+          roomId: f.roomId, fromMessageIdExclusive: f.messageId,
+          throughMessageIdInclusive: newInputs.at(-1)!.id,
+          extractorVersion: TEST_EXTRACTOR_VERSION, status: "running",
+          attemptCount: 1, startedAt: now,
+        });
+        return inner.update(roomJournalState).set({
+          leaseToken: legacyLease, leaseExpiresAt: new Date(now.valueOf() + 60_000),
+        }).where(eq(roomJournalState.roomId, f.roomId));
+      }).catch((error: unknown) => error);
+      expect(oldClaim).toBeInstanceOf(Error);
+      expect((oldClaim as { cause?: { code?: string } }).cause?.code).toBe("55P03");
+      expect(await tx.select().from(roomJournalBatches).where(eq(roomJournalBatches.roomId, f.roomId))).toEqual([batch!]);
+      const claim = await tryClaimRoom(tx as unknown as Db, f.roomId, new Date(now.valueOf() + 60_000));
+      expect(claim?.sourceRows.map((s) => s.id)).toEqual(newInputs.map((s) => s.id));
+      expect(claim?.priorContextRows.some((s) => s.id === f.messageId)).toBe(false);
+      expect(await tx.select().from(llmUsageEvents).where(eq(llmUsageEvents.roomId, f.roomId))).toHaveLength(0);
+      throw rollback;
+    })
+    .catch((error: unknown) => error);
+  expect(result).toBe(rollback);
+});
+
+test("Journal retirement fences an expired unspent attempt and preserves earlier failed provider receipts", async () => {
+  const f = await fixture("journal-retire-unspent");
+  const active = await fixture("journal-retire-unspent-operator");
+  const rollback = new Error("rollback parked fixture");
+  const result = await db
+    .transaction(async (tx) => {
+      const now = new Date(),
+        start = new Date(now.getTime() - 10_000),
+        expiry = new Date(now.getTime() - 100);
+      const token = randomUUID(),
+        batchId = randomUUID();
+      const binding = {
+        version: 1,
+        kind: "service",
+        role: "memorySummarization",
+        modelId: MODEL,
+        inputCommitment: personalMemoryOperationInputCommitment({
+          commitmentKey: COMMITMENT_KEY,
+          operationKey: batchId,
+          role: "memorySummarization",
+          dependencies: undefined,
+        }),
+      } as const;
+      await tx
+        .insert(roomJournalBatches)
+        .values({
+          id: batchId,
+          roomId: f.roomId,
+          fromMessageIdExclusive: 0,
+          throughMessageIdInclusive: f.messageId,
+          extractorVersion: TEST_EXTRACTOR_VERSION,
+          status: "running",
+          startedAt: start,
+          attemptCount: 178,
+          acceptedModelBinding: binding,
+        });
+      await tx
+        .insert(roomJournalModelRecoveries)
+        .values({
+          roomId: f.roomId,
+          sourceBatchId: batchId,
+          workId: batchId,
+          workKind: "extraction",
+          rebuildGeneration: 0,
+          observedAttempt: 4,
+          observedFailureAt: BASE,
+          observedThrough: BASE,
+          targetModelId: MODEL,
+          authorizedBy: active.userId,
+          authorizedAt: BASE,
+          claimLeaseToken: token,
+          claimedAt: start,
+        });
+      await tx
+        .update(roomJournalState)
+        .set({
+          leaseToken: token,
+          leaseExpiresAt: expiry,
+          extractionRetryAfter: expiry,
+          lastExtractionErrorAt: start,
+          lastExtractionErrorCode: "input_authority_unavailable",
+        })
+        .where(eq(roomJournalState.roomId, f.roomId));
+      await tx.update(users).set({ disabledAt: now }).where(eq(users.id, f.userId));
+      const [receipt] = await tx
+        .insert(llmUsageEvents)
+        .values({
+          roomId: f.roomId,
+          callType: "room_stenographer",
+          model: MODEL,
+          provider: "fixture",
+          providerRoute: "fixture",
+          fundingKind: "service",
+          endpoint: "/v1/chat/completions",
+          attemptOutcome: "failed",
+          costState: "pending",
+          occurredAt: BASE,
+          metadata: { operationId: batchId },
+        })
+        .returning();
+      const preview = () => retireDisabledOwnerJournalWindows(tx, active.userId);
+      const initial = await preview();
+      expect(initial.count).toBe(1);
+      await tx.update(llmUsageEvents).set({ occurredAt: now }).where(eq(llmUsageEvents.id, receipt!.id));
+      expect((await preview()).count).toBe(0);
+      await tx
+        .update(llmUsageEvents)
+        .set({ occurredAt: BASE, attemptOutcome: "unknown" })
+        .where(eq(llmUsageEvents.id, receipt!.id));
+      expect((await preview()).count).toBe(0);
+      await tx
+        .update(llmUsageEvents)
+        .set({ attemptOutcome: "failed" })
+        .where(eq(llmUsageEvents.id, receipt!.id));
+      await tx
+        .update(roomJournalModelRecoveries)
+        .set({ spentAt: now })
+        .where(eq(roomJournalModelRecoveries.sourceBatchId, batchId));
+      expect((await preview()).count).toBe(0);
+      await tx
+        .update(roomJournalModelRecoveries)
+        .set({ spentAt: null })
+        .where(eq(roomJournalModelRecoveries.sourceBatchId, batchId));
+      const prior = await tx.select().from(llmUsageEvents).where(eq(llmUsageEvents.roomId, f.roomId));
+      const grants = await tx
+        .select()
+        .from(roomJournalModelRecoveries)
+        .where(eq(roomJournalModelRecoveries.sourceBatchId, batchId));
+      const { commitment } = await preview();
+      expect(await retireDisabledOwnerJournalWindows(tx, active.userId, commitment)).toEqual({
+        count: 1,
+        commitment,
+      });
+      expect(await tx.select().from(llmUsageEvents).where(eq(llmUsageEvents.roomId, f.roomId))).toEqual(
+        prior,
+      );
+      expect(
+        await tx
+          .select()
+          .from(roomJournalModelRecoveries)
+          .where(eq(roomJournalModelRecoveries.sourceBatchId, batchId)),
+      ).toEqual(grants);
+      expect(
+        await tx.select().from(roomJournalBatches).where(eq(roomJournalBatches.id, batchId)),
+      ).toMatchObject([
+        {
+          status: "failed",
+          errorCode: "input_authority_unavailable",
+          acceptedModelBinding: binding,
+          attemptCount: 178,
+          completedAt: null,
+        },
+      ]);
+      expect(await tryClaimRoom(tx as unknown as Db, f.roomId, now)).toBeNull();
+      throw rollback;
+    })
+    .catch((error: unknown) => error);
+  expect(result).toBe(rollback);
 });

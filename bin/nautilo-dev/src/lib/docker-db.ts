@@ -293,6 +293,7 @@ export const DATA_TABLES = [
   "public.message_backfill_tool_contexts",
   "public.message_backfill_tool_pending_calls",
   "public.memory_review_turns",
+  "public.memory_review_owner_retirements",
   "public.memory_review_model_recoveries",
   "public.memory_recovery_runs",
   // Per-click deferred work references its recovery run and must survive an
@@ -348,8 +349,14 @@ export const DATA_TABLES = [
   // room_events.source_batch_id is a required FK.
   "public.room_journal_state",
   "public.room_journal_batches",
+  "public.room_journal_owner_retirements",
   "public.room_journal_model_recoveries",
+  // Native events reference their Reflection Record and can reference a crypto object.
+  // Both identity tables can be restored before any Journal projections.
+  "public.reflection_records",
+  "public.crypto_objects",
   "public.room_events",
+  "public.room_journal_event_isolations",
   "public.room_event_rollups",
   // content-free crypto-first journal publication receipts. Restored
   // after their Room and source-batch parents.
@@ -357,7 +364,6 @@ export const DATA_TABLES = [
   // dormant Reflection Record graph, immutable representations, and
   // content-free protected publication receipts. Restore FK parents first;
   // publications remain last so exact replay/recovery state survives moves.
-  "public.reflection_records",
   "public.reflection_record_dependencies",
   "public.reflection_record_authority_dependencies",
   "public.reflection_record_successors",
@@ -390,6 +396,8 @@ export const DATA_TABLES = [
   "public.reflection_record_source_dependency_index",
   "public.reflection_record_semantic_work_admissions",
   "public.reflection_record_semantic_work",
+  "public.reflection_record_fresh_assessments",
+  "public.reflection_summary_recoveries",
   // Encrypted, authenticated cold-proof scratch is generation-scoped durable
   // work state. Restore it after semantic work so an accepted in-flight proof
   // can resume without losing its fixed authority coordinates.
@@ -427,11 +435,6 @@ export const DATA_TABLES = [
   // signed, content-free Browser Room-history read receipts and their
   // exactly-once terminal outcome counts.
   "public.encryption_transition_history_read_admissions",
-  // protected Artifact rows reference their encrypted control object.
-  // The object table has no foreign-key parents, so restore it before the
-  // mixed legacy/protected Artifact table and omit it from the later crypto
-  // block. Blob rows precede revision rows for the exact retained-blob FK.
-  "public.crypto_objects",
   "public.task_cancellation_crypto_staging_receipts",
   "public.task_terminal_message_crypto_staging_receipts",
   // Immutable publication receipts survive restore with their ciphertext parents.
@@ -673,14 +676,7 @@ export async function restoreFromGzip(
   // repair before migrations, which correctly run as the non-superuser owner.
   repairOwnershipAndGrants(legacyPostgresContainer(), log);
 
-  // CRITICAL: invoke the `packages/db` migration script DIRECTLY (cwd =
-  // packages/db) with DB_CONNECTION_STRING in the spawned env — never
-  // `bun run db:migrate` from the repo root, which routes through Turbo.
-  // The direct-Postgres migration env supplies both DB_DIRECT_CONNECTION
-  // and DB_CONNECTION_STRING, so Drizzle targets the named restore DB.
-  // Without it, a named source instance using a different port would
-  // migrate the WRONG database, leaving the target DB with zero public
-  // tables and causing restore to fail at `COPY public.users`.
+  // Use the same owner-compatible migrations and ledger hashes as server startup.
   runRestoreMigrations(log, undefined, migrationEnv);
 
   repairOwnershipAndGrants(legacyPostgresContainer(), log);
@@ -758,10 +754,13 @@ export async function restoreFromGzip(
       // triggers/FKs here: the restore table order must be dependency-safe,
       // and seeded tables must be skipped coherently. A FK failure is a
       // restore bug, not something to bypass.
+      const restoreInput = table === "public.memory_review_owner_retirements"
+        ? `SET nautilo.restore_memory_owner_retirements = 'v1';\n${copyBlock}`
+        : copyBlock;
       const out = execSync(
         `docker exec -i ${pgContainer} psql -U ${DB_USER} -v ON_ERROR_STOP=1 ${DB_NAME}`,
         {
-          input: copyBlock,
+          input: restoreInput,
           encoding: "utf8",
           stdio: ["pipe", "pipe", "pipe"],
           maxBuffer: 512 * 1024 * 1024,
@@ -854,7 +853,7 @@ function resolveNautiloOwnerConnectionString(
 }
 
 /**
- * Env for `bun run db:migrate` during restore. Drizzle reads
+ * Connection environment for the restore migration runner. It reads
  * `DB_DIRECT_CONNECTION` first; legacy installs may only supply
  * `DB_CONNECTION_STRING`, so both are set to the operator/admin URL.
  * Inherited runtime direct URLs are always overridden.
@@ -910,9 +909,7 @@ export type RestoreMigrationSpawnFn = (
 /**
  * Apply Drizzle migrations to the restore target DB.
  *
- * Runs `bun run db:migrate` with cwd pinned to `packages/db` and the
- * explicit direct/admin migration env. Bypasses the repo-root Turbo wrapper,
- * which does not forward the restore target connection to packages/db.
+ * The subprocess uses the selected database owner and the server migration adapter.
  */
 export function runRestoreMigrations(
   log: (msg: string) => void = console.log,
@@ -921,7 +918,7 @@ export function runRestoreMigrations(
 ): void {
   const dbPkgDir = join(process.cwd(), "packages", "db");
   log("  Running migrations on clean database...");
-  const result = spawnFn("bun", ["run", "db:migrate"], {
+  const result = spawnFn("bun", ["scripts/migrate-restore.ts"], {
     cwd: dbPkgDir,
     env: buildRestoreMigrationEnv(parentEnv),
     stdio: ["ignore", "pipe", "pipe"],

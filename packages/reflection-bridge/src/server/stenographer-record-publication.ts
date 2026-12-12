@@ -39,6 +39,8 @@ export interface StenographerRecordPublicationInput {
   readonly modelExposureDependencies?: readonly DurableModelExposureDependency[];
 }
 
+export class InvalidStenographerRecordBindingError extends TypeError {}
+
 export interface StenographerRecordPayloadBinding {
   readonly eventId: string;
   readonly roomId: string;
@@ -210,9 +212,9 @@ export function assertStenographerRecordPayloadBinding(
       envelope.lifecycle === "current"
       && (expectedLifecycle === "superseded" || expectedLifecycle === "resolved")
     );
-  const expectedSources = [...binding.sourceMessageIds]
-    .sort((left, right) => left - right)
-    .map((messageId) => `message:${messageId}`);
+  // Message IDs are numeric in the projection and textual references in the
+  // canonical Record codec. Authenticate the same distinct identities in both.
+  const expectedSources = new Set(binding.sourceMessageIds.map((id) => `message:${id}`));
   const actualSources = envelope.semantic.sourceDependencies.map(
     (source) => source.logicalSourceRef,
   );
@@ -235,8 +237,10 @@ export function assertStenographerRecordPayloadBinding(
     || envelope.semantic.terminalAuthorityLeafHandles.length !== 1
     || envelope.semantic.terminalAuthorityLeafHandles[0]
       !== binding.namespaceId
-    || actualSources.length !== expectedSources.length
-    || actualSources.some((source, index) => source !== expectedSources[index])
+    || expectedSources.size !== binding.sourceMessageIds.length
+    || actualSources.length !== expectedSources.size
+    || new Set(actualSources).size !== actualSources.length
+    || actualSources.some((source) => !expectedSources.has(source))
     || envelope.semantic.sourceDependencies.some((source) =>
       source.sourceKind !== "message"
       || source.terminalAuthorityLeafHandle !== binding.namespaceId
@@ -245,6 +249,6 @@ export function assertStenographerRecordPayloadBinding(
       || source.observedContentFingerprint === undefined
     )
   ) {
-    throw new TypeError("Stenographer Record payload binding is invalid");
+    throw new InvalidStenographerRecordBindingError("Stenographer Record payload binding is invalid");
   }
 }

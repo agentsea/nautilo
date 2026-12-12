@@ -3,6 +3,10 @@ import type { DurableRecordEnvelope, DurableSleepClaim, SuccessorEdge } from "@n
 
 import type { CurrentAuthorityProjection, MaterializedAccessAudience } from "./authority-contracts";
 
+// A checkpointed parent may need to wait behind other eligible work before a
+// different worker can resume its lease. Only actual proof progress renews it.
+export const SHARED_PROOF_QUEUE_GRACE_SECONDS = 180;
+
 export type ColdSource = Pick<DurableRecordEnvelope["semantic"]["sourceDependencies"][number],
   "sourceKind" | "logicalSourceRef" | "terminalAuthorityLeafHandle" | "observedRevision" | "observedContentFingerprint">;
 
@@ -30,8 +34,15 @@ export interface ColdProofObservation {
   } | null;
 }
 
+// These routing coordinates are part of the immutable record stamp. Changes
+// to historical authority projections never modify them during a refresh.
+type ColdEdge = Pick<ColdProofObservation, "recordRef" | "lifecycle" | "generation" | "declared" | "successor">;
+const edgeKey = (ref: string) => JSON.stringify(["edge-v1", ref]);
+
 export type ColdCellKind = "state" | "frame" | "visit" | "observation" | "path" | "coordinate" | "leaf" | "source" | "chunk" | "readset";
 export interface ColdProofCells {
+  /** Read previously sealed cells into this transaction’s cache without observing new records. */
+  prefetch?(coordinates: readonly (readonly [ColdCellKind, string])[]): Promise<void>;
   get<T>(kind: ColdCellKind, key: string): Promise<T | null>;
   set(kind: ColdCellKind, key: string, value: unknown): Promise<void>;
   /** All observations, including historical eligibility and leaf access, must still match. */
@@ -42,7 +53,12 @@ export interface ColdProofCells {
   leaf(handle: string): Promise<{ handle: string; stamp: string; audience: EffectiveAudienceAlternative } | null>;
 }
 export interface ColdProofStore {
-  run(claim: DurableSleepClaim, visit: (cells: ColdProofCells) => Promise<ColdProofResult>): Promise<ColdProofResult>;
+  run(
+    claim: DurableSleepClaim,
+    visit: (cells: ColdProofCells) => Promise<ColdProofResult>,
+    /** Only replayable traversal may checkpoint before its serializable publication. */
+    options?: Readonly<{ replayableTraversal: true }>,
+  ): Promise<ColdProofResult>;
   /**
    * Resume a proof for an exact canonical replacement under another live
    * Reflection claim. The owner is the durable fence; the target is sealed
@@ -52,9 +68,11 @@ export interface ColdProofStore {
     owner: DurableSleepClaim,
     target: Readonly<{ recordRef: string; processingGeneration: number }>,
     visit: (cells: ColdProofCells) => Promise<ColdProofResult>,
+    /** The native traversal may be replayed on a fresh snapshot before its first publication. */
+    options?: Readonly<{ replayableTraversal: true }>,
   ): Promise<ColdProofResult>;
 }
-export type ColdProofResult = "installed" | "progress" | "unavailable" | "changed";
+export type ColdProofResult = "installed" | "progress" | "waiting" | "unavailable" | "changed";
 
 export interface ColdProofServices {
   materialize(humans: readonly string[]): Promise<MaterializedAccessAudience | null>;
@@ -66,6 +84,8 @@ interface Scope {
   depth: number;
   /** Retired structural nodes must have an exact exposure somewhere in this historical scope. */
   missingCoordinates: number;
+  reusedExposureClosure?: boolean;
+  verifyAllCoordinates?: boolean;
 }
 interface State {
   main: Scope;
@@ -81,23 +101,29 @@ interface Frame {
   handles: string[];
   following: string | null;
   sourceIndex: number;
+  exposureOnly?: boolean;
   leafIndex: number;
   audience?: EffectiveAudienceAlternative;
   access?: MaterializedAccessAudience;
 }
 const key = (...parts: (string | number)[]) => JSON.stringify(parts);
+// These keys share the proof's sealed claim/generation domain. They never
+// authorize a second parent, lease or installation.
+const exposureClosureKey = (ref: string) => key(1, "exposure-only", ref);
+const visitKey = (scope: Scope, ref: string) =>
+  scope.verifyAllCoordinates ? key(1, "all-coordinates", scope.root, ref) : key(scope.root, ref);
 const frameKey = (scope: Scope) => key(scope.root, scope.depth);
 function same(a: readonly string[], b: readonly string[]): boolean {
   const right = [...b].sort();
   return a.length === b.length && [...a].sort().every((v, i) => v === right[i]);
 }
-function coordinateMatches(node: ColdProofObservation, exposure: RecordExposure): boolean {
+function coordinateMatches(node: ColdEdge, exposure: RecordExposure): boolean {
   return same(node.declared, exposure.terminalAuthorityLeafHandles)
     && (node.lifecycle === "current" ? node.generation === exposure.observedProcessingGeneration
       : (node.lifecycle === "superseded" || node.lifecycle === "resolved")
         && node.generation === exposure.observedProcessingGeneration + 1);
 }
-function exactSuccessor(node: ColdProofObservation): boolean {
+function exactSuccessor(node: ColdEdge): boolean {
   return node.successor !== null && node.successor.predecessorRecordRef === node.recordRef
     && ((node.lifecycle === "superseded" && node.successor.relation === "supersedes")
       || (node.lifecycle === "resolved" && node.successor.relation === "resolves"));
@@ -126,9 +152,9 @@ export async function advanceColdAuthorityProof(
     state = { main: initialScope(root), history: null, refresh: null, observations: 0, leaves: 0, sources: 0 };
     await cells.set("frame", frameKey(state.main), initialFrame(root));
   }
-  const save = async (): Promise<ColdProofResult> => {
+  const save = async (result: "progress" | "waiting"): Promise<ColdProofResult> => {
     await cells.set("state", "cursor", state);
-    return "progress";
+    return result;
   };
   const read = async (ref: string) => {
     const existing = await cells.get<ColdProofObservation>("observation", ref);
@@ -138,6 +164,20 @@ export async function advanceColdAuthorityProof(
     await cells.set("observation", ref, node);
     state.observations++;
     return node;
+  };
+  const readEdge = async (ref: string): Promise<ColdEdge | null> => {
+    if (!cells.prefetch) return read(ref);
+    const id = edgeKey(ref);
+    const cached = await cells.get<ColdEdge>("state", id);
+    if (cached) return cached;
+    const node = await read(ref);
+    if (!node) return null;
+    // Dense journals revisit the same edge thousands of times. Avoid
+    // decoding the target's full list of exposures just to check its identity.
+    const {recordRef, lifecycle, generation, declared, successor} = node;
+    const edge = {recordRef, lifecycle, generation, declared, successor};
+    await cells.set("state", id, edge);
+    return edge;
   };
   const readLeaf = async (handle: string) => {
     type Leaf = NonNullable<Awaited<ReturnType<ColdProofCells["leaf"]>>>;
@@ -172,8 +212,17 @@ export async function advanceColdAuthorityProof(
       if (state.history === null && node.lifecycle !== "current") return "unavailable";
       frame.handles = [...new Set(node.direct)];
       if (frame.handles.some(h => !node.declared.includes(h))) return "unavailable";
-      await cells.set("visit", key(scope.root, node.recordRef), "active");
+      frame.exposureOnly = state.history !== null && node.children.length === 0;
+      await cells.set("visit", visitKey(scope, node.recordRef), "active");
       frame.index = 0;
+      if (frame.exposureOnly && scope.depth === 0
+        && await cells.get("visit", exposureClosureKey(node.recordRef)) === true) {
+        // This Record was an exact nested exposure in a previous historical
+        // scope. Its own projection still needs its audience and installation.
+        frame.handles = [...node.declared];
+        frame.index = node.exposures.length;
+        frame.sourceIndex = node.sources.length;
+      }
       await cells.set("frame", id, frame);
       continue;
     }
@@ -215,12 +264,23 @@ export async function advanceColdAuthorityProof(
         continue;
       }
       if (!same(frame.handles, node.declared)) return "unavailable";
-      await cells.set("visit", key(scope.root, node.recordRef), "complete");
+      if (frame.exposureOnly) await cells.set("visit", exposureClosureKey(node.recordRef), true);
+      await cells.set("visit", visitKey(scope, node.recordRef), "complete");
       if (scope.depth > 0) {
         scope.depth--;
         continue;
       }
+      if (scope.missingCoordinates !== 0 && scope.reusedExposureClosure && !scope.verifyAllCoordinates) {
+        // A structural edge elsewhere in this scope might take its exact
+        // retired-generation witness from an edge inside a reused closure.
+        // Revisit edges once with fresh visit keys. Keep the original coordinate
+        // cells and count. Only an actual exact exposure can discharge a need.
+        state.history = { ...initialScope(scope.root), missingCoordinates: scope.missingCoordinates, verifyAllCoordinates: true };
+        await cells.set("frame", frameKey(state.history), initialFrame(scope.root));
+        continue;
+      }
       if (scope.missingCoordinates !== 0 || node.declared.length === 0) return "unavailable";
+      if (scope.verifyAllCoordinates) await cells.set("visit", key(scope.root, node.recordRef), "complete");
       if (!frame.audience || frame.audience.humanRefs.length === 0) return "unavailable";
       if (state.history !== null && node.historical?.state === "current") {
         if (!same(node.declared, node.historical.handles)) return "unavailable";
@@ -229,29 +289,42 @@ export async function advanceColdAuthorityProof(
       }
       if (!frame.access) {
         const access = await services.materialize(frame.audience.humanRefs);
-        if (!access) return save();
+        if (!access) return save("waiting");
         frame.access = access;
         await cells.set("frame", id, frame);
         // A newly materialized exact-access Room must be visible to the
         // following serializable installation transaction.
-        if (!await cells.accessVisible(frame.access)) return save();
+        if (!await cells.accessVisible(frame.access)) return save("waiting");
       }
       const install = await cells.install({ recordRef: scope.root, handles: node.declared,
         observations: state.observations, leaves: state.leaves, sources: state.sources, audience: frame.audience, access: frame.access });
-      if (install === "busy") return save();
+      if (install === "busy") return save("waiting");
       if (install !== "installed") return install;
       if (state.history === null) return "installed";
       state.history = null;
       state.refresh = scope.root;
-      return save();
+      return save("progress");
     }
-    const child = await read(target);
+    const exposureIndex = frame.index - node.children.length;
+    if (cells.prefetch && exposure && !frame.following && exposureIndex % 16 === 0
+      && node.exposures.length - exposureIndex >= 8) {
+      const keys: [ColdCellKind, string][] = [];
+      for (const next of node.exposures.slice(exposureIndex, exposureIndex + 16)) {
+        const ref = next.recordRef;
+        keys.push(["state", edgeKey(ref)], ["visit", visitKey(scope, ref)]);
+        if (state.history) keys.push(["coordinate", key(scope.root, ref)], ["visit", exposureClosureKey(ref)]);
+        else keys.push(["visit", key(ref, ref)]);
+      }
+      await cells.prefetch(keys);
+    }
+    const child = await readEdge(target);
     if (child === null) return "unavailable";
     if (exposure && !coordinateMatches(child, exposure)) return "unavailable";
     if (child.lifecycle !== "current") {
       if (!exactSuccessor(child)) {
         if (structural && target === node.children[frame.index] && child.lifecycle === "sunset" && child.successor === null) {
-          await services.repairSunset?.(node, child);
+          const observation = await read(target);
+          if (observation) await services.repairSunset?.(node, observation);
         }
         return "unavailable";
       }
@@ -270,7 +343,9 @@ export async function advanceColdAuthorityProof(
           await cells.set("frame", id, frame);
           continue;
         }
-        const current = child.historical;
+        const observation = await read(target);
+        if (!observation) return "unavailable";
+        const current = observation.historical;
         if (current && !["current", "dirty", "reconciling"].includes(current.state)) return "unavailable";
         if (await cells.get("visit", key(target, target)) !== "complete") {
           // A previously materialized projection still requires the inherited
@@ -296,9 +371,14 @@ export async function advanceColdAuthorityProof(
         await cells.set("coordinate", k, "needed");
       }
     }
-    const visited = await cells.get<"active" | "complete">("visit", key(scope.root, target));
+    const visited = await cells.get<"active" | "complete">("visit", visitKey(scope, target));
     if (visited === "active") return "unavailable";
-    if (visited === "complete") {
+    const historyClosure = state.history !== null
+      && await cells.get("visit", exposureClosureKey(target)) === true;
+    const reuse = historyClosure && !scope.verifyAllCoordinates && visited !== "complete";
+    if (visited === "complete" || reuse) {
+      if (!historyClosure) frame.exposureOnly = false;
+      if (reuse) scope.reusedExposureClosure = true;
       if (!accepted(child.declared)) return "unavailable";
       await cells.set("frame", id, frame);
     } else {
@@ -307,5 +387,5 @@ export async function advanceColdAuthorityProof(
       await cells.set("frame", frameKey(scope), initialFrame(target));
     }
   }
-  return save();
+  return save(maxSteps > 0 ? "progress" : "waiting");
 }

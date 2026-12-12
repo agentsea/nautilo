@@ -15,14 +15,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { mkdtemp, readFile, writeFile, symlink, rm, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  createStorageZones,
-  ensureDirectoryTree,
-  fromRuntimeConfig,
-  resolveNautiloRuntimePaths,
-} from "@nautilo/config";
-import { resetArtifactStorage, setArtifactStorage } from "@nautilo/agent";
-import * as sandbox from "@nautilo/sandbox";
+import * as agent from "@nautilo/agent";
 import { testModeRoutes } from "../../src/routes/test-mode";
 import {
   validateInvocationRequest,
@@ -346,89 +339,42 @@ describe("POST /api/test/tool-invoke", () => {
     expect(body.layerHit).toBe("unknown");
   });
 
-  // ---------------------------------------------------------------------
-  // D073 / Sprint 2 G5 — execute_artifact lives on the cloud branch.
-  //
-  // The unit-level route harness may inherit artifact storage from
-  // nearby package initializers, so this test asserts the stable
-  // signal instead: dispatch reached execute_artifact (handler layer)
-  // rather than the unknown-tool path.
-  //
-  // End-to-end execute_artifact behavior (script runs, sandbox
-  // contains, etc.) is covered by:
-  //   - Host: packages/agent/tests/integration/execute-artifact.test.ts
-  //   - VM:   scripts/security-test-env/expected-outcomes.json
-  //           EXEC-LINUX-* / EXEC-MACOS-* matrix rows.
-  // ---------------------------------------------------------------------
-  test("execute_artifact reaches the cloud factory", async () => {
+  test("rejects dispatch of the retired artifact script runner", async () => {
+    const tool = "execute_artifact";
     const r = await app.inject({
       method: "POST",
       url: "/api/test/tool-invoke",
       headers: auth(),
-      payload: {
-        tool: "execute_artifact",
-        args: { path: "smoke/print.py", zone: "home" },
-        securityLevel: "standard",
-      },
+      payload: { tool, args: { path: "smoke/print.py", zone: "home" } },
     });
+
     expect(r.statusCode).toBe(200);
     const body = parseBody<ToolInvocationResponse>(r.body);
-    // Dispatch landed in the handler; classifier didn't get a
-    // zone/realpath flavor so layerHit stays "handler". Either a
-    // missing-storage or missing-artifact diagnostic proves the
-    // factory was registered. An unsupported factory would have
-    // returned layerHit=unknown before reaching execute_artifact.
-    expect(body.blocked).toBe(true);
-    expect(body.layerHit).toBe("handler");
-    expect(body.reason).toMatch(/not initialised|artifact not found/);
+    expect(body).toMatchObject({ blocked: true, layerHit: "unknown" });
+    expect(body.reason).toContain("not supported");
   });
 
   test("returns the complete cloud-handler result beyond the former 10,000-character crop", async () => {
-    const root = await mkdtemp(join(tmpdir(), "nautilo-test-cloud-result-"));
-    const paths = resolveNautiloRuntimePaths({
-      config: fromRuntimeConfig({}),
-      env: {},
-      userHomeDir: root,
-    });
     const sentinel = "COMPLETE-CLOUD-RESULT-SENTINEL";
-    const longOutput = `${"x".repeat(10_000)}${sentinel}`;
-    const priorHome = process.env["HOME"];
-    const priorUserProfile = process.env["USERPROFILE"];
-    await ensureDirectoryTree(paths);
-    setArtifactStorage(createStorageZones(paths));
-    await writeFile(join(paths.rootDir, "home", "long-output.txt"), longOutput);
-    await writeFile(join(paths.rootDir, "home", "long-output.sh"), "#!/bin/sh\ncat long-output.txt\n");
-    // Control only subprocess output; retain artifact admission, output
-    // formatting, and the actual HTTP response path under test.
-    const processResult = spyOn(sandbox, "spawnSandboxed").mockResolvedValue({
-      stdout: longOutput, stderr: "", exitCode: 0, timedOut: false, signal: null,
-      stdoutTruncated: false, stderrTruncated: false, aborted: false,
-      stoppedEarly: false, durationMs: 0,
-    });
-    process.env["HOME"] = root;
-    process.env["USERPROFILE"] = root;
+    const longOutput = "x".repeat(10_000) + sentinel;
+    const fileTool = agent.createFileTool();
+    const invoke = spyOn(fileTool, "invoke").mockResolvedValue(longOutput);
+    const factory = spyOn(agent, "createFileTool").mockReturnValue(fileTool);
+
     try {
       const r = await app.inject({
         method: "POST",
         url: "/api/test/tool-invoke",
         headers: auth(),
-        payload: {
-          tool: "execute_artifact",
-          args: { path: "long-output.sh", zone: "home" },
-          securityLevel: "standard",
-        },
+        payload: { tool: "file", args: { command: "read", path: "output.txt", zone: "workspace" } },
       });
 
       expect(r.statusCode).toBe(200);
       const body = parseBody<ToolInvocationResponse>(r.body);
-      expect(body).toMatchObject({ blocked: false, layerHit: "handler" });
-      expect(body.result).toContain(sentinel);
+      expect(body).toMatchObject({ blocked: false, layerHit: "handler", result: longOutput });
     } finally {
-      processResult.mockRestore();
-      resetArtifactStorage();
-      if (priorHome === undefined) delete process.env["HOME"]; else process.env["HOME"] = priorHome;
-      if (priorUserProfile === undefined) delete process.env["USERPROFILE"]; else process.env["USERPROFILE"] = priorUserProfile;
-      await rm(root, { recursive: true, force: true });
+      factory.mockRestore();
+      invoke.mockRestore();
     }
   });
 

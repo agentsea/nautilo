@@ -27,7 +27,7 @@ const healthCache = new Map<string, ModelHealth>();
 /** Positive probe results stay fresh briefly so we do not hammer the API. */
 const CACHE_TTL_MS = 60_000;
 /** After invoke failures (429, timeout, etc.), skip this model in fallback until this elapses. */
-const INVOKE_FAILURE_COOLDOWN_MS = 90_000;
+export const INVOKE_FAILURE_COOLDOWN_MS = 90_000;
 const HEALTH_CHECK_TIMEOUT_MS = 10_000;
 
 /**

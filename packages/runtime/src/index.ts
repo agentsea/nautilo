@@ -787,6 +787,7 @@ export {
   readMemoryReviewSourceRevisionSnapshot,
   PostgresMemoryReviewRepository,
   selectMemoryReviewPrefix,
+  selectIndependentMemoryReviewSuffix,
   type MemoryReviewSourceTurn,
   type MemoryReviewSourceRevision,
 } from "./memory-review/repository";

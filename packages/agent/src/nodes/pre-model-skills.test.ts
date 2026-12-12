@@ -261,7 +261,6 @@ describe("preModelNode — skills v1 (catalog + engaged re-inject)", () => {
     expect(patch.toolNames).not.toContain("share_artifact");
     expect(patch.toolNames).not.toContain("read_artifact_events");
     expect(patch.toolNames).not.toContain("convert");
-    expect(patch.toolNames).not.toContain("execute_artifact");
   });
 
   test("a validated local focused-file target also activates file", async () => {

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type ButtonHTMLAttributes, type Ref } from "react";
+import { useReaderFind } from "./use-reader-find";
 import { X } from "lucide-react";
 import type { PublicMiniAppDto } from "@nautilo/api-client/browser";
 import { requestOpenMiniApp, supportsMiniAppPreview } from "../../adapters/open-mini-app-ref";
@@ -75,15 +76,20 @@ function ReaderActionButton({
   onClick,
   disabled,
   title,
+  buttonRef,
+  ...accessibility
 }: {
   children: ReactNode;
   onClick: () => void;
   disabled?: boolean;
   title?: string;
-}) {
+  buttonRef?: Ref<HTMLButtonElement>;
+} & Pick<ButtonHTMLAttributes<HTMLButtonElement>, "aria-expanded" | "aria-keyshortcuts">) {
   return (
     <button
       type="button"
+      ref={buttonRef}
+      {...accessibility}
       onClick={onClick}
       disabled={disabled}
       title={title}
@@ -335,14 +341,25 @@ export function ReaderSurface({
     canEditInThisChannel(file, !!desktopAPI);
   const secondaryOpenWithApps = primaryApp === null ? openWithApps : openWithApps.slice(1);
 
+  const kind = state.kind === "ready" ? state.adapter.kind : null;
+  const findKind = kind === "html" || kind === "markdown" ? kind : null;
+  const find = useReaderFind(findKind, associationIdentity,
+    state.kind === "ready" && kind === "html" ? (state.data as { findId?: string })?.findId : undefined);
+
   return (
-    <section className="grid h-full min-w-0 grid-rows-[48px_1fr] overflow-hidden bg-background">
+    <section ref={find.surface} className="grid h-full min-w-0 grid-rows-[48px_auto_minmax(0,1fr)] overflow-hidden bg-background">
       <header className="flex items-center justify-between border-b border-border px-4">
         <div className="min-w-0">
           <h2 className="truncate text-sm font-semibold text-foreground">{fileName}</h2>
           <div className="truncate text-[11px] text-foreground-muted">{relPath}</div>
         </div>
         <div className="flex items-center gap-2">
+          {findKind && (
+            <ReaderActionButton buttonRef={find.button} onClick={find.openFind} disabled={!find.ready}
+              aria-expanded={find.open} aria-keyshortcuts="Control+f Meta+f" title="Find in document (⌘/Ctrl+F)">
+              Find
+            </ReaderActionButton>
+          )}
           {primaryApp !== null ? (
             <ReaderActionButton
               onClick={() => requestOpenMiniApp(primaryApp.id, file)}
@@ -422,6 +439,7 @@ export function ReaderSurface({
           </button>
         </div>
       </header>
+      <div>{find.bar}</div>
 
       <div className="flex min-h-0 flex-col overflow-y-auto px-6 py-5">
         {openError && (
@@ -523,7 +541,7 @@ export function ReaderSurface({
           </div>
         )}
         {state.kind === "ready" && (
-          <div className="flex min-h-0 flex-1 flex-col">
+          <div ref={find.content} className="flex min-h-0 flex-1 flex-col">
             <state.adapter.Component file={file} data={state.data} />
           </div>
         )}

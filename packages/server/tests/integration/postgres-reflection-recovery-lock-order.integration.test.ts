@@ -6,6 +6,7 @@ import {
   createPostgresJsCanonicalBridgeConnection,
   eq,
   inArray,
+  llmUsageEvents, namespaces, rooms, users, reflectionSummaryRecoveries,
   memoryRecoveryRuns,
   memoryRecoveryDeferredItems,
   reflectionRecords,
@@ -849,3 +850,172 @@ test("manual recovery assesses more than 65,535 candidates with bounded binds", 
     if (error !== rollback) throw error;
   }
 }, 60_000);
+
+test("simultaneous operator clicks cannot authorize two replacements for one settled pair", async () => {
+  const ids = [randomUUID(), randomUUID()];
+  const operator = randomUUID(),
+    room = randomUUID(),
+    namespace = randomUUID();
+  const modelId = "surplus:synthetic-model",
+    now = new Date("1981-01-01T00:00:01Z");
+  const seen = new Date(+now - 1),
+    started = new Date(+seen - 100);
+  const binding = {
+    version: 1,
+    kind: "service",
+    role: "memoryReflection",
+    modelId,
+    inputCommitment: `hmac-sha256:${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")}`,
+  } as const;
+  const client = createPostgresJsCanonicalBridgeConnection(db);
+  const inside = deferred(),
+    release = deferred();
+  const rollback = new Error("discard synthetic authorization");
+  await db.transaction(async (tx) => {
+    await tx
+      .insert(users)
+      .values({
+        id: operator,
+        name: "Test operator",
+        email: operator + "@integration.test",
+      });
+    await tx
+      .insert(namespaces)
+      .values({
+        id: namespace,
+        scope: "private",
+        label: "Concurrency fixture",
+      });
+    await tx
+      .insert(rooms)
+      .values({
+        id: room,
+        namespaceId: namespace,
+        type: "private",
+        ownerId: operator,
+        label: "Test room",
+        graphThreadId: room,
+      });
+    for (const [i, id] of ids.entries()) {
+      await tx
+        .insert(reflectionRecords)
+        .values({
+          recordId: id,
+          producerPolicyVersion: "test",
+          structuralHeight: 1,
+          processingGeneration: 1,
+          lifecycle: "current",
+          createdAt: started,
+          updatedAt: started,
+        });
+      await tx
+        .insert(reflectionRecordSemanticWork)
+        .values({
+          recordId: id,
+          stage: "organization",
+          changeReason: "scheduled_review",
+          generation: 1,
+          acceptedModelBinding: binding,
+          acceptedModelBindingGeneration: 1,
+          dueSince: started,
+          startedAt: started,
+          createdAt: started,
+          updatedAt: started,
+          ...(i === 0
+            ? {
+                state: "quarantined" as const,
+                recoverAfter: now,
+                quarantineRound: 1,
+                attemptCount: 8,
+                failureCode: "publication_unavailable",
+                failureDetail: "publication_plan_stale",
+              }
+            : {
+                state: "complete" as const,
+                completedGeneration: 1,
+                completedAt: started,
+                completionOutcome: "completed",
+              }),
+        });
+    }
+    await tx
+      .insert(llmUsageEvents)
+      .values({
+        roomId: room,
+        callType: "room_reflection",
+        model: modelId,
+        provider: "venice",
+        providerRoute: "surplus",
+        fundingKind: "service",
+        endpoint: "/v1/chat/completions",
+        providerRequestId: randomUUID(),
+        attemptOutcome: "succeeded",
+        costState: "actual",
+        actualCostUsd: "0.000265",
+        occurredAt: started,
+        updatedAt: started,
+        settledAt: started,
+        metadata: {
+          operationId: `reflection:${binding.inputCommitment}:primary`,
+        },
+      });
+  });
+  let previews = 0;
+  const click = (first: boolean) =>
+    client.transaction(
+      async (tx, executor) => {
+        const handle = await verifyRecordProductPostgresHandle({
+          query: executor.query.bind(executor),
+          transaction: (use) => use(executor),
+        });
+        const store = new PostgresSemanticWorkStore({
+          handle,
+          commitments: createHmacRecordSemanticCommitmentPort(
+            new Uint8Array(32),
+          ),
+        });
+        const result = await store.requestManualProviderRecovery({
+          now,
+          observedThrough: seen,
+          authorizedBy: operator,
+          modelId,
+          previewSingleSummary: async () => {
+            previews++;
+            inside.resolve();
+            await release.promise;
+            return "c".repeat(64);
+          },
+        });
+        if (first) {
+          expect(result.queued).toBe(1);
+          expect(
+            await tx
+              .select()
+              .from(reflectionSummaryRecoveries)
+              .where(eq(reflectionSummaryRecoveries.recordId, ids[0]!)),
+          ).toHaveLength(1);
+          throw rollback;
+        }
+        return result.queued;
+      },
+      { isolationLevel: "read committed" },
+    );
+  try {
+    const first = click(true).catch((e: unknown) => e);
+    try {
+      await Promise.race([
+        inside.promise,
+        first.then((result) => {
+          throw result;
+        }),
+      ]);
+      expect(await click(false)).toBe(0);
+    } finally {
+      release.resolve();
+    }
+    expect(await first).toBe(rollback);
+    expect(previews).toBe(1);
+  } finally {
+    await deleteProviderHolds(ids);
+  }
+}, 15000);

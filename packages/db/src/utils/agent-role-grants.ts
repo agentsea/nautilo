@@ -38,6 +38,7 @@ export const SENSITIVE_TABLES = [
   "memory_recovery_deferred_items",
   "memory_review_effect_deliveries",
   "room_journal_model_recoveries",
+  "room_journal_event_isolations",
   "protected_task_run_output_bindings",
   "task_run_message_associations",
   "protected_task_execution_segment_receipts",
@@ -95,6 +96,7 @@ export const SENSITIVE_TABLES = [
   // must not undo the migration's product-only boundary.
   "reflection_record_semantic_work",
   "reflection_record_semantic_work_admissions",
+  "reflection_record_fresh_assessments",
   "reflection_record_dependency_change_repairs",
   "reflection_record_source_change_repairs",
   "reflection_record_source_dependency_index",

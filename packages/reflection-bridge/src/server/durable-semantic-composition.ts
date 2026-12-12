@@ -24,6 +24,7 @@ import type {
   DurableSleepModelLaneReadiness,
   DurableSleepOrganizerViewResult,
   DurableSleepReadinessResult,
+  DurableSleepSearchReadinessResult,
   DurableSleepSemanticPort,
 } from "@nautilo/reflection/durable";
 import type { EffectiveAudienceAlternative } from "@nautilo/reflection/authority";
@@ -172,7 +173,7 @@ export interface DurableSemanticReadinessPort {
   ensureSearchProjection(
     claim: DurableSleepClaim,
     signal?: AbortSignal,
-  ): Promise<DurableSleepReadinessResult>;
+  ): Promise<DurableSleepSearchReadinessResult>;
 }
 
 export interface DurableOrganizerModelPort {
@@ -224,6 +225,7 @@ export type CrossRoomOrganizerAugmentationResult =
       existingParents: readonly OrganizerRecordInput[];
       applicationPlanToken: CrossRoomApplicationPlanToken;
       batchCoordinates?: ReadonlyMap<string, string>;
+      batchFencedMemoryRefs?: readonly string[];
       unsupportedAuthorityShapes: number;
       authorityParentsResolved: number;
       authorityParentsSkipped: number;
@@ -274,13 +276,14 @@ export type CrossRoomOrganizerPublicationPlanningResult =
  */
 export interface CrossRoomOrganizerPartitionPort {
   augment(input: Readonly<{
-    claim: DurableSleepClaim;
+    claim: Pick<DurableSleepClaim, "recordRef" | "logicalObjectRef" | "generation" | "changeReason">;
     changed: DurableRecordEnvelope;
     binding: SameRoomSemanticBinding;
     queryEmbedding: RecordEmbeddingV1;
     sameRoomCandidates: readonly OrganizerRecordInput[];
     sameRoomParents: readonly OrganizerRecordInput[];
     sameRoomPlanInputs: readonly CrossRoomInputCoordinate[];
+    omitCandidate?: Extract<DurableModelExposureDependency, { kind: "record" }>;
     /** Same-binding ranked seeds whose unique current parent uses another binding. */
     authorityParentSeeds: readonly Readonly<{
       recordRef: string;
@@ -308,9 +311,10 @@ export interface CrossRoomOrganizerPartitionPort {
 }
 
 export type GroundedDependencyLossDecision =
+  | { readonly status: "journal_repair_required" }
   | { readonly status: "stable" }
   | { readonly status: "invalid_model_output" }
-  | Readonly<{ status: "waiting"; retryAt: number }>
+  | Extract<DurableSleepReadinessResult, { status: "waiting" }>
   | Readonly<{
       status: "unavailable";
       evidence?: Readonly<{
@@ -424,13 +428,14 @@ implements DurableSleepSemanticPort {
   ensureSearchProjection(
     claim: DurableSleepClaim,
     signal?: AbortSignal,
-  ): Promise<DurableSleepReadinessResult> {
+  ): Promise<DurableSleepSearchReadinessResult> {
     return this.ports.readiness.ensureSearchProjection(claim, signal);
   }
 
   async loadOrganizerView(
-    claim: DurableSleepClaim,
+    claim: Pick<DurableSleepClaim, "recordRef" | "logicalObjectRef" | "generation" | "changeReason" | "modelBatchFamilyKey" | "freshAssessmentId" | "operatorAuthorizedAttempt" | "narrowedOrganizerQuestion">,
     signal?: AbortSignal,
+    denied?: Extract<DurableModelExposureDependency, { kind: "record" }>,
   ): Promise<DurableSleepOrganizerViewResult> {
     const now = this.ports.now ?? performance.now.bind(performance);
     const sameRoomStartedAt = now();
@@ -461,6 +466,8 @@ implements DurableSleepSemanticPort {
       return { status: "unavailable", failureCode: "candidate_unavailable" };
     }
 
+    const omitCandidate = (claim.modelBatchFamilyKey === "fresh" || claim.narrowedOrganizerQuestion !== undefined) && !claim.operatorAuthorizedAttempt
+      && !claim.freshAssessmentId && denied?.recordRef !== claim.recordRef ? denied : undefined;
     const promotion = claim.changeReason === "scheduled_review";
     const discovered = await this.ports.organizerNeighbors.discover({
       changed: changed.record,
@@ -522,7 +529,9 @@ implements DurableSleepSemanticPort {
         logicalSourceRef: candidate.logicalSourceRef,
         score: candidate.score,
       })),
-    });
+    }).filter(candidate => candidate.kind !== "record" || !omitCandidate
+      || candidate.coordinate.recordRef !== omitCandidate.recordRef
+      || candidate.coordinate.recordProcessingGeneration !== omitCandidate.observedProcessingGeneration);
     const memoryInputs = new Map(
       scoredMemories.map((candidate) => [candidate.selectionRef, candidate.input]),
     );
@@ -588,6 +597,7 @@ implements DurableSleepSemanticPort {
     }
 
     let applicationPlanToken: CrossRoomApplicationPlanToken | undefined;
+    let batchFencedMemoryRefs: readonly string[] | undefined;
     let batchCoordinates: ReadonlyMap<string, string> | undefined;
     let modelExposureDependencies:
       | readonly DurableModelExposureDependency[]
@@ -665,6 +675,7 @@ implements DurableSleepSemanticPort {
         sameRoomCandidates: candidates,
         sameRoomParents: existingParents,
         sameRoomPlanInputs,
+        ...(omitCandidate ? { omitCandidate } : {}),
         authorityParentSeeds: [
           ...selectedAuthorityParentCoordinates,
           ...discovered.discovery.authorityParentTargetCoordinates,
@@ -743,6 +754,7 @@ implements DurableSleepSemanticPort {
       }
       applicationPlanToken = augmented.applicationPlanToken;
       batchCoordinates = augmented.batchCoordinates;
+      batchFencedMemoryRefs = augmented.batchFencedMemoryRefs;
       modelExposureDependencies = this.ports.crossRoom
         .readModelExposureDependencies?.(applicationPlanToken);
       unsupportedAuthorityShapes = augmented.unsupportedAuthorityShapes;
@@ -758,6 +770,7 @@ implements DurableSleepSemanticPort {
         candidates,
         existingParents,
         ...(batchCoordinates === undefined ? {} : { batchCoordinates }),
+        ...(batchFencedMemoryRefs === undefined ? {} : { batchFencedMemoryRefs }),
         maxSelectedChildren: applicationPlanToken === undefined
           ? CANDIDATE_POLICY_V1.sameRoomBound
           : CANDIDATE_POLICY_V1.sameRoomBound + CANDIDATE_POLICY_V1.crossRoomBound,
@@ -849,6 +862,13 @@ implements DurableSleepSemanticPort {
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
     if (loss.status === "stable") return { status: "not_applicable" };
+    if (loss.status === "journal_repair_required") {
+      return {
+        status: "unavailable",
+        failureCode: "publication_unavailable",
+        failureDetail: "publication_invalid_record_shape",
+      };
+    }
     if (loss.status === "invalid_model_output") {
       return { status: "unavailable", failureCode: "invalid_model_output" };
     }
@@ -942,6 +962,10 @@ implements DurableSleepSemanticPort {
   async applyProposal(
     input: Parameters<DurableSleepSemanticPort["applyProposal"]>[0],
   ): Promise<DurableSleepApplyResult> {
+    if (input.claim.freshAssessmentId !== undefined) {
+      // An unpaid topology assessment cannot apply or resume a model proposal.
+      return { status: "unavailable", failureCode: "publication_unavailable", failureDetail: "publication_evidence_unavailable" };
+    }
     if (input.applicationPlanToken === undefined || this.ports.crossRoom === undefined) {
       const startedAt = (this.ports.now ?? performance.now.bind(performance))();
       const result = await this.ports.proposals.apply(input);

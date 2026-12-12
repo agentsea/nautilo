@@ -390,12 +390,11 @@ export async function runProtectedStenographerExtraction(
         assertActive(input.signal);
       } catch (error) {
         assertActive(input.signal);
+        const reason = error instanceof ProtectedStenographerProviderOutcomeUnknownError
+          ? "provider_outcome_unknown" : mapModelFailure(error);
         result = await rejectWithoutPublication(
           input.capability,
-          error instanceof ProtectedStenographerProviderOutcomeUnknownError
-              || mapModelFailure(error) === "provider_outcome_unknown"
-            ? "provider_outcome_unknown"
-            : "provider_failure",
+          reason === "provider_outcome_unknown" || reason === "input_too_large" ? reason : "provider_failure",
         );
         return;
       }

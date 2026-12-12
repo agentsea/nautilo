@@ -1,3 +1,4 @@
+import { DurableSleepSourceOwnerDisabledError } from "@nautilo/reflection";
 import { describe, expect, test } from "bun:test";
 import type { DurableModelExposureDependency, DurableRecordEnvelope } from "@nautilo/reflection/durable";
 import { classifyPersonalMemoryEvidence, assertSamePersonalMemoryEvidence, PersonalMemoryEvidenceChangedError, type PersonalMemoryEvidencePort } from "../../src/server/personal-memory-evidence";
@@ -61,6 +62,14 @@ describe("personal Memory exact input proof", () => {
       {status:"current",kind:"unknown",audienceHumanIds:["human-a"],includesPublicBoundary:false},
       {status:"current",kind:"human",authorHumanId:"human-a",audienceHumanIds:["human-a"],includesPublicBoundary:true},
     ] as const) expect(await classifyPersonalMemoryEvidence({dependencies:[source("x")],budget,ports:port({readSource:async()=>value})})).toMatchObject({kind:"service"});
+  });
+  test("attributes a disabled nested source to the exact top-level prompt record", async () => {
+    const failure = await classifyPersonalMemoryEvidence({ dependencies: [recordDep], budget, ports: port({
+      readRecord: async () => record([source("nested")]),
+      readSource: async () => { throw new DurableSleepSourceOwnerDisabledError(); },
+    }) }).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(DurableSleepSourceOwnerDisabledError);
+    expect(failure).toMatchObject({ inputRecord: recordDep });
   });
   test("stale source, generation and authority block rather than silently funding service", async () => {
     expect(await classifyPersonalMemoryEvidence({dependencies:[source("x")],budget,ports:port({readSource:async()=>null})}).catch((error: unknown) => error)).toBeInstanceOf(PersonalMemoryEvidenceChangedError);

@@ -1,4 +1,5 @@
 import { strict as assert } from "node:assert";
+import { DurableSleepSourceOwnerDisabledError } from "@nautilo/reflection";
 import { randomBytes, randomUUID } from "node:crypto";
 import type { DurableRecordEnvelope, DurableSleepClaim } from "@nautilo/reflection/durable";
 import {
@@ -17,7 +18,7 @@ export async function assertColdAuthorityProof(input: {
   // participates. No existing disposable fixture principal is modified.
   const ns = randomUUID();
   const accessRoomId = randomUUID();
-  const {humanActorId, messageId} = await handle.transaction(async tx => {
+  const {humanActorId, messageId, sourceOwnerId} = await handle.transaction(async tx => {
     const [owner] = await tx.query<{id: string}>(`INSERT INTO users (name,email,handle)
       VALUES ('Cold proof fixture',$1,$2) RETURNING id`, [`cold-${run}@integration.test`, `cold_${run.replaceAll("-", "").slice(0,20)}`]);
     assert.ok(owner);
@@ -28,12 +29,16 @@ export async function assertColdAuthorityProof(input: {
     await tx.query("INSERT INTO namespaces(id,scope,label) VALUES($1,'integration',$2)", [ns, `cold:${run}`]);
     await tx.query(`INSERT INTO rooms(id,owner_id,type,label,graph_thread_id,namespace_id,human_actor_ids,kind)
       VALUES($1,$2,'shared',$3,$3,$4,$5::uuid[],'access')`, [accessRoomId,owner.id,`cold:${run}`,ns,[actor.id]]);
+    // The author can be disabled without changing the current Room audience.
+    const [author] = await tx.query<{id: string}>(`INSERT INTO users(name,email,handle)
+      VALUES ('Synthetic message author',$1,$2) RETURNING id`, [`source-${run}@integration.test`, `author_${run.replaceAll("-", "").slice(0,20)}`]);
+    assert.ok(author);
     const session = randomUUID();
-    await tx.query("INSERT INTO sessions(id,thread_id,owner_id,room_id,message_count) VALUES($1,$2,$3,$4,1)", [session,`cold:${run}`,owner.id,accessRoomId]);
+    await tx.query("INSERT INTO sessions(id,thread_id,owner_id,room_id,message_count) VALUES($1,$2,$3,$4,1)", [session,`cold:${run}`,author.id,accessRoomId]);
     const [msg] = await tx.query<{id:number}>("INSERT INTO session_messages(session_id,role,content,fingerprint,human_turn_id) VALUES($1,'user',$2,$3,$3) RETURNING id",
       [session,"source evidence",`cold:${run}`]);
     assert.ok(msg);
-    return { humanActorId: actor.id, messageId: msg.id };
+    return { humanActorId: actor.id, messageId: msg.id, sourceOwnerId: author.id };
   }, { isolationLevel: "serializable" });
   const binding = `journal:namespace:${ns}:ordinary:v1`;
   const selection = { selectedRepresentation: "ordinary", migrationGeneration: 1 } as const;
@@ -92,6 +97,16 @@ export async function assertColdAuthorityProof(input: {
       [ref, token]);
     return { recordRef: ref, logicalObjectRef: ref, stage: "authority_projection", generation: 1, changeReason: "created", leaseToken: token };
   };
+  const authorClaim = await lease(await publish("disabled-message-owner", []));
+  await handle.query("UPDATE users SET disabled_at=now() WHERE id=$1", [sourceOwnerId]);
+  await assert.rejects(() => readiness().ensureAuthority(authorClaim), DurableSleepSourceOwnerDisabledError);
+  assert.equal(await projections.readCurrent(authorClaim.recordRef), null);
+  await handle.query("UPDATE users SET disabled_at=NULL WHERE id=$1", [sourceOwnerId]);
+  let resumed = await readiness().ensureAuthority(authorClaim);
+  for (let attempts = 0; resumed.status === "waiting" && attempts < 8; attempts++) {
+    resumed = await readiness().ensureAuthority(authorClaim);
+  }
+  assert.equal(resumed.status, "ready");
   const refs: string[] = [];
   for (let i=0; i<299; i++) refs.push(await publish(String(i), i === 0 ? [] : [refs[i-1]!]));
   for (const size of [255, 256, 257, 300]) {
@@ -177,10 +192,18 @@ export async function assertColdAuthorityProof(input: {
 
   const scratch = await publish("scratch", [refs[298]!]);
   const scratchClaim = await lease(scratch);
-  assert.equal((await readiness().ensureAuthority({...scratchClaim, leaseToken:randomUUID()})).status, "waiting");
+  const assertDelayed = (result: Awaited<ReturnType<DurableRecordSemanticReadiness["ensureAuthority"]>>) => {
+    assert.equal(result.status, "waiting");
+    assert.equal(typeof result.retryAt, "number");
+  };
+  assertDelayed(await readiness().ensureAuthority({...scratchClaim, leaseToken:randomUUID()}));
+  await handle.transaction(async tx => {
+    await tx.query("SELECT record_id FROM reflection_record_semantic_work WHERE record_id=$1 FOR UPDATE", [scratch]);
+    assertDelayed(await readiness().ensureAuthority(scratchClaim));
+  }, { isolationLevel: "read committed" });
   const count = async () => Number((await handle.query("SELECT count(*)::int n FROM reflection_record_cold_proof_cells WHERE root_record_id=$1", [scratch]))[0]!['n']);
   assert.equal(await count(), 0);
-  assert.equal((await readiness().ensureAuthority(scratchClaim)).status, "waiting");
+  assert.deepEqual(await readiness().ensureAuthority(scratchClaim), { status: "waiting", retryAt: "after_checkpoint" });
   const original = await count();
   assert.ok(original > 10);
   await handle.query("UPDATE reflection_record_cold_proof_cells SET expires_at=now()-interval '1 day' WHERE root_record_id=$1 AND cell_key<>'manifest'", [scratch]);
@@ -193,7 +216,7 @@ export async function assertColdAuthorityProof(input: {
   assert.equal(await count(), original-4, "idle GC must respect the page size");
   assert.equal((await readiness().ensureAuthority(scratchClaim)).status, "waiting");
   await handle.query("UPDATE reflection_record_cold_proof_cells SET sealed_value=set_byte(sealed_value,15,get_byte(sealed_value,15)#1) WHERE root_record_id=$1 AND cell_key='manifest'",[scratch]);
-  assert.equal((await readiness().ensureAuthority(scratchClaim)).status, "waiting");
+  assertDelayed(await readiness().ensureAuthority(scratchClaim));
   assert.equal(await count(), 0);
   assert.equal(await projections.readCurrent(scratch), null);
 

@@ -52,7 +52,6 @@ import { join as pathJoin } from "node:path";
 import type { FastifyInstance } from "fastify";
 import {
   buildRelaySandboxProfile,
-  createExecuteArtifactTool,
   createFileTool,
   validateBeforeExecution,
 } from "@nautilo/agent";
@@ -87,18 +86,11 @@ export type { ToolInvocationLayer, ToolInvocationRequest, ToolInvocationResponse
  *
  * - `file`             — unified file tool (D079); takes a context
  *                        with ownerId / workspacePath / currentFolder.
- * - `execute_artifact` — D073 sandboxed script runner; ignores the
- *                        context arg (uses module-globals
- *                        `getArtifactZone` + `resolveServerPosture`).
- *                        The factory wrapper exists so the dispatch
- *                        loop has a uniform shape.
  */
 type ToolLike = { invoke: (args: Record<string, unknown>) => Promise<unknown> };
 type ToolFactory = (context: Record<string, unknown>) => ToolLike;
 const SUPPORTED_CLOUD_TOOLS: Record<string, ToolFactory> = {
   file: (ctx) => createFileTool(ctx) as unknown as ToolLike,
-  execute_artifact: () =>
-    createExecuteArtifactTool() as unknown as ToolLike,
 };
 
 /**

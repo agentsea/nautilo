@@ -2193,6 +2193,17 @@ export const backgroundCryptoAuthorizationRequests = pgTable(
     ...mutablePolicies("background_crypto_authorization_requests", {
       delete: true,
     }),
+    pgPolicy("journal_owner_retirement_aware_requests", {
+      as: "restrictive",
+      for: "all",
+      to: nautiloCryptoRole,
+      using: sql`CASE
+        WHEN current_setting('nautilo.journal_retirement_aware', true) = 'v1'
+          OR ${table.workKind} NOT IN ('stenographer.extraction', 'stenographer.historical', 'stenographer.rebuild')
+        THEN true
+        ELSE NOT public.journal_request_needs_aware_worker(${table.workId})
+      END`,
+    }),
   ],
 ).enableRLS();
 

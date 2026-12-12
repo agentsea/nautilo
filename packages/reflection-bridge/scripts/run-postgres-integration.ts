@@ -78,11 +78,11 @@ const connection: RecordProductPostgresConnection = {
   async transaction<Result>(
     callback: (transaction: RecordProductPostgresExecutor) => Promise<Result>,
     options: Readonly<{
-      isolationLevel: "serializable" | "read committed";
+      isolationLevel: "serializable" | "repeatable read" | "read committed";
     }>,
   ): Promise<Result> {
     return await client.begin(
-      options.isolationLevel === "serializable" ? "ISOLATION LEVEL SERIALIZABLE" : "ISOLATION LEVEL READ COMMITTED",
+      `isolation level ${options.isolationLevel}`,
       async (transaction) => callback(executor(transaction)),
     ) as Result;
   },

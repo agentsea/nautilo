@@ -718,6 +718,7 @@ describe("ordinary Stenographer intent adapter", () => {
         return '{"operations":[]}';
       },
       publishExtraction: async (input) => {
+        expect(input.modelExposureDependencies).toEqual([]);
         publishedModel = input.modelId;
         return { published: true, eventsWritten: 0 };
       },

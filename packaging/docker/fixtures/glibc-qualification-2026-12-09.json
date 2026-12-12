@@ -1,0 +1,102 @@
+{
+  "sourceSha": "07d09c9b3a32f6e82c5e8c3f861924f1a008458c",
+  "images": {
+    "server": {
+      "digests": {
+        "linux/amd64": "sha256:feff5304f7aff471c98fd5bf7cfa168d42c0862d8805a8fa99fb2ba90bd1ec5d",
+        "linux/arm64": "sha256:5c46a440ab2bb94361dec2b2cb4a13c02d8f18f1b09e6dc9cf3c41ac7d4282a6"
+      },
+      "findings": [
+        {
+          "scanner": "grype",
+          "advisoryId": "CVE-2026-146837",
+          "packageName": "libc-bin",
+          "installedVersion": "2.41-12+deb13u6",
+          "severity": "high",
+          "fixable": false
+        },
+        {
+          "scanner": "grype",
+          "advisoryId": "CVE-2026-146837",
+          "packageName": "libc6",
+          "installedVersion": "2.41-12+deb13u6",
+          "severity": "high",
+          "fixable": false
+        },
+        {
+          "scanner": "grype",
+          "advisoryId": "CVE-2026-146838",
+          "packageName": "libc-bin",
+          "installedVersion": "2.41-12+deb13u6",
+          "severity": "high",
+          "fixable": false
+        },
+        {
+          "scanner": "grype",
+          "advisoryId": "CVE-2026-146838",
+          "packageName": "libc6",
+          "installedVersion": "2.41-12+deb13u6",
+          "severity": "high",
+          "fixable": false
+        }
+      ]
+    },
+    "bootstrap": {
+      "digests": {
+        "linux/amd64": "sha256:9d1d1321d0cad51865ec987470dbda88c271163ae81beb0d06ed300d89ea0f03",
+        "linux/arm64": "sha256:daee21b9f4f1e8125b998e4cbf701be5b73c20102abdf298c687b77b68a59e22"
+      },
+      "findings": [
+        {
+          "scanner": "grype",
+          "advisoryId": "CVE-2026-136270",
+          "packageName": "libc6",
+          "installedVersion": "2.41-12+deb13u5",
+          "severity": "high",
+          "fixable": true,
+          "fixedVersions": [
+            "2.41-12+deb13u6"
+          ]
+        },
+        {
+          "scanner": "grype",
+          "advisoryId": "CVE-2026-146837",
+          "packageName": "libc6",
+          "installedVersion": "2.41-12+deb13u5",
+          "severity": "high",
+          "fixable": false
+        },
+        {
+          "scanner": "grype",
+          "advisoryId": "CVE-2026-146838",
+          "packageName": "libc6",
+          "installedVersion": "2.41-12+deb13u5",
+          "severity": "high",
+          "fixable": false
+        },
+        {
+          "scanner": "grype",
+          "advisoryId": "CVE-2026-84243",
+          "packageName": "libc6",
+          "installedVersion": "2.41-12+deb13u5",
+          "severity": "high",
+          "fixable": true,
+          "fixedVersions": [
+            "2.41-12+deb13u6"
+          ]
+        },
+        {
+          "scanner": "trivy",
+          "advisoryId": "CVE-2026-136270",
+          "packageName": "libc6",
+          "installedVersion": "2.41-12+deb13u5",
+          "severity": "high",
+          "fixable": true,
+          "fixedVersions": [
+            "2.41-12+deb13u6"
+          ]
+        }
+      ]
+    }
+  }
+}

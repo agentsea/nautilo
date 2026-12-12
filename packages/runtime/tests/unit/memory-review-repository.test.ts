@@ -333,7 +333,8 @@ describe("Memory repository query contracts without a live database", () => {
     expect(sql).toContain("(p.first_message_id,p.id)<(t.first_message_id,t.id)");
     expect(sql).toContain("p.owner_id=t.owner_id");
     expect(sql).toContain("p.access_scope=t.access_scope");
-    expect(sql).toContain("coalesce(p.failure_code=ANY");
+    expect(sql).toContain("coalesce((p.failure_code=ANY");
+    expect(sql).toContain("p.failure_code='invalid_proposal' AND p.retry_at IS NULL");
     expect(sql).toContain("jsonb_array_elements_text(p.source_ids)");
     expect(sql).toContain("jsonb_array_elements_text(t.source_ids)");
     expect(sql).toContain("active.lease_until >");

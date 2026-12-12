@@ -52,13 +52,6 @@ export const REVIEWED_MAIN_2026_09_09_DOCUMENTMEDIA_SOURCE_ALARMS: readonly Sour
     "reason": "This exact backup or export call is reviewed as a plaintext transfer boundary whose content and retention remain governed by the owning feature's coverage declaration."
   },
   {
-    "locator": "packages/agent/src/tools/execute-artifact/execute-artifact.ts#log_emitter:89b81c36ea23316a:1",
-    "owner": "packages/agent",
-    "closure": "declaration",
-    "declarationId": "source.main-2026-09-09.documentMedia.8",
-    "reason": "This exact call remains on Nautilo's reviewed plaintext diagnostic boundary. The review does not claim that generic logged values are encrypted or content-free; it records the moved or added call site so further drift still fails closed."
-  },
-  {
     "locator": "packages/agent/src/tools/file/workspace-commands.ts#log_emitter:7ef703451e44cded:1",
     "owner": "packages/agent",
     "closure": "declaration",

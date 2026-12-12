@@ -4,6 +4,8 @@ import * as db from "@nautilo/db";
 import * as serviceAttempt from "../../src/usage/service-embedding-attempt";
 import * as surplusEmbeddingAttempt from "../../src/usage/surplus-embedding-attempt";
 import {
+  ReflectionEmbeddingCooldown,
+  isEmbeddingRouteRefusal,
   EmbeddingProviderError,
   embedTextWithProvenance,
   embedTexts,
@@ -50,6 +52,29 @@ function parseRequestBody(body: unknown): unknown {
 }
 
 describe("memory embedding providers", () => {
+  test("a refused route permits one recovery probe without sharing vectors or blocking a new credential", async () => {
+    let clock = 0;
+    const cooldown = new ReflectionEmbeddingCooldown(100, () => clock);
+    const route = {provider: "venice", model: "model", endpoint: "endpoint", transport: "surplus_marketplace", apiKey: "test"} as const;
+    const rejection = new EmbeddingProviderError({code: "request_failed", status: 403, provider: "venice", message: "refused"});
+    let calls = 0;
+    const refuse = async () => { calls++; throw rejection; };
+    expect(await cooldown.run(route, 1536, refuse).catch((error: unknown) => error)).toBe(rejection);
+    for (let index = 0; index < 391; index++) expect(await cooldown.run(route, 1536, refuse).catch((error: unknown) => error)).toBe(rejection);
+    expect(calls).toBe(1);
+    expect(await cooldown.run({...route, apiKey: "rotated"}, 1536, async () => "new key")).toBe("new key");
+    clock = 100;
+    let release!: (value: string) => void;
+    const probe = cooldown.run(route, 1536, () => new Promise<string>(resolve => { release = resolve; }));
+    expect(await cooldown.run(route, 1536, refuse).catch((error: unknown) => error)).toBe(rejection);
+    release("first record");
+    expect(await probe).toBe("first record");
+    expect(await cooldown.run(route, 1536, async () => "second record")).toBe("second record");
+    for (const status of [400, 413, 422]) expect(isEmbeddingRouteRefusal(new EmbeddingProviderError({
+      code: "request_failed", status, provider: "openai", message: "input",
+    }))).toBe(false);
+  });
+
   beforeEach(() => {
     delete process.env["OPENAI_API_KEY"];
     delete process.env["OPENROUTER_API_KEY"];

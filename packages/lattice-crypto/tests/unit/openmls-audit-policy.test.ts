@@ -26,6 +26,7 @@ type RecordedFinding = {
     replace: null;
   };
   versions: { patched: string[]; unaffected: string[] };
+  affected?: { arch: string[]; os: string[]; functions: Record<string, string[]> };
 };
 type AuditFixture = Omit<
   typeof recordedFindings,
@@ -41,35 +42,39 @@ function fixture(): AuditFixture {
 }
 
 describe("exact expiring OpenMLS risk decisions", () => {
-  test("retains all nine findings and three visible warnings without mutating raw input", () => {
+  test("retains ten findings and four visible warnings without mutating raw input", () => {
     const report = fixture();
     const before = JSON.stringify(report);
     const result = evaluateAudit(report);
-    expect(result.exceptions).toEqual(decisions.map((entry) => entry.id));
-    expect(result.visibleWarnings).toHaveLength(3);
+    expect([...result.exceptions].sort()).toEqual(decisions.map((entry) => entry.id).sort());
+    expect(result.visibleWarnings).toHaveLength(4);
+    expect(result.visibleWarnings).toContain("RUSTSEC-2026-0441");
     expect(JSON.stringify(report)).toBe(before);
   });
 
-  test("requires exact current wrapper, manifest, lock and WASM bytes", () => {
-    const hashes: Record<string, string> = {};
-    for (const [path, expected] of Object.entries(review.hashes)) {
-      const actual = createHash("sha256")
-        .update(readFileSync(new URL(`../../${path}`, import.meta.url)))
-        .digest("hex");
-      expect(actual).toBe(expected);
-      hashes[path] = actual;
-    }
+  test("accepts the reviewed digests and rejects drift in every bound artifact", () => {
+    const reviewedAt = new Date(review.reviewedAt);
     expect(() =>
-      validateReview(new Date(review.reviewedAt), hashes),
+      validateReview(reviewedAt, review.hashes),
     ).not.toThrow();
-    for (const path of Object.keys(hashes)) {
+    for (const path of Object.keys(review.hashes)) {
       expect(() =>
-        validateReview(new Date(review.reviewedAt), {
-          ...hashes,
+        validateReview(reviewedAt, {
+          ...review.hashes,
           [path]: "0".repeat(64),
         }),
       ).toThrow("bytes changed");
     }
+  });
+
+  test("the reviewed artifact digests identify the candidate bytes", () => {
+    const currentHashes = Object.fromEntries(
+      Object.keys(review.hashes).map((path) => [
+        path,
+        createHash("sha256").update(readFileSync(new URL(`../../${path}`, import.meta.url))).digest("hex"),
+      ]),
+    );
+    expect(() => validateReview(new Date(review.reviewedAt), currentHashes)).not.toThrow();
   });
 
   test("fails at the exact expiry, before review, or for invalid time", () => {
@@ -124,6 +129,18 @@ describe("exact expiring OpenMLS risk decisions", () => {
     const unaffected = fixture();
     unaffected.vulnerabilities.list[0]!.versions.unaffected = ["=0.5.5"];
     expect(() => evaluateAudit(unaffected)).toThrow("unaffected range");
+  });
+
+  test("the Curve25519 disposition rejects changes to its advisory's affected target or unaffected range", () => {
+    const report = fixture();
+    const curve = report.vulnerabilities.list.find((finding) =>
+      finding.advisory.id === "RUSTSEC-2026-0620"
+    )!;
+    curve.affected!.arch = ["x86_64", "wasm32"];
+    expect(() => evaluateAudit(report)).toThrow("Changed target scope requires review");
+    curve.affected!.arch = ["x86_64"];
+    curve.versions.unaffected = [];
+    expect(() => evaluateAudit(report)).toThrow("Changed unaffected range requires review");
   });
 
   test("rejects filtered, inconsistent, absent or malformed scanner reports", () => {

@@ -21,6 +21,7 @@ type Provider = "openai" | "venice" | "surplus";
 type WireReply =
   | { kind: "text"; text: string }
   | { kind: "save"; content: string }
+  | { kind: "wire_lost" }
   | { kind: "ambiguous" };
 
 const MODELS: Record<Provider, string> = {
@@ -101,7 +102,7 @@ function responseUsage() {
   };
 }
 
-function openAIResponse(reply: Exclude<WireReply, { kind: "ambiguous" }>, index: number) {
+function openAIResponse(reply: Exclude<WireReply, { kind: "ambiguous" | "wire_lost" }>, index: number) {
   const output = reply.kind === "save"
     ? [{
         type: "function_call", id: `fc-${index}`, call_id: `call-${index}`,
@@ -120,7 +121,7 @@ function openAIResponse(reply: Exclude<WireReply, { kind: "ambiguous" }>, index:
   };
 }
 
-function chatResponse(reply: Exclude<WireReply, { kind: "ambiguous" }>, index: number) {
+function chatResponse(reply: Exclude<WireReply, { kind: "ambiguous" | "wire_lost" }>, index: number) {
   const message = reply.kind === "save"
     ? {
         role: "assistant", content: null,
@@ -140,7 +141,7 @@ function chatResponse(reply: Exclude<WireReply, { kind: "ambiguous" }>, index: n
   };
 }
 
-function surplusResponse(reply: Exclude<WireReply, { kind: "ambiguous" }>, index: number): Response {
+function surplusResponse(reply: Exclude<WireReply, { kind: "ambiguous" | "wire_lost" }>, index: number): Response {
   const delta = reply.kind === "save"
     ? {
         role: "assistant", content: "",
@@ -192,6 +193,7 @@ function installWire(provider: Provider, replies: WireReply[]) {
     calls.push({ path: new URL(target).pathname, body, payer: getUsageContext() });
     const reply = replies.shift();
     if (!reply) throw new Error("unexpected provider call");
+    if (reply.kind === "wire_lost") throw new TypeError("Connection reset after request");
     // The request has crossed the wire, but the provider never confirms whether
     // it completed. Ignore cooperative abort so the attempt supervisor, rather
     // than an SDK-specific network retry policy, owns the terminal outcome.
@@ -358,6 +360,15 @@ describe("Memory review provider wire compatibility", () => {
       const settlements = provider === "surplus" ? surplusSettlements : directSettlements;
       expect(settlements).toHaveLength(1);
       expect(settlements[0]).toMatchObject({ outcome: "failed", costState: "actual", actualCostUsd: 0 });
+    });
+
+    test(`${provider} sends exactly once when a Memory request loses its connection`, async () => {
+      const { calls, result } = await review(provider, [
+        { kind: "wire_lost" },
+        { kind: "text", text: "Nothing to save." },
+      ]);
+      expect(calls).toHaveLength(1);
+      expect(result).toMatchObject({ status: "failed", reason: "provider_outcome_unknown" });
     });
 
     test(`${provider} quarantines a post-wire ambiguous failure from automatic replay`, async () => {

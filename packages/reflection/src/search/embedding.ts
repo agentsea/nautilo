@@ -31,6 +31,7 @@ export interface RecordEmbeddingRequest {
 }
 
 export type RecordEmbeddingUnavailableReason =
+  | "embedding_route_refused"
   | "provider_unavailable"
   | "invalid_response"
   | "cancelled";

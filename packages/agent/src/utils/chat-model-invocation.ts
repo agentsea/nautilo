@@ -65,6 +65,7 @@ import {
 import { projectSystemMessagesForProvider } from "./provider-system-messages";
 import {
   ModelAttemptSupervisor,
+  directGatewayMemoryFirstProgressMs,
   resolveModelAttemptPolicy,
   classifyModelStreamProgress,
   type ResolvedModelAttemptPolicy,
@@ -1356,6 +1357,8 @@ async function invokeScopedChatModelWithFallback(
           log(`[nautilo/agent] Attempting model: ${currentModelId}`);
           const model = await createUniversalModel(currentModelId, {
             maxTokens,
+            // A transport retry after dispatch can duplicate a charge under the same durable attempt.
+            ...(invokeOptions?.sameModelRetryMode === "none" ? { maxRetries: 0 } : {}),
             // Foreground attempts are supervised above. `null` deliberately
             // suppresses the provider wrapper's unrelated 120s default; an
             // explicit caller absolute remains owned by the supervisor.
@@ -1380,6 +1383,9 @@ async function invokeScopedChatModelWithFallback(
                 ...(invokeOptions?.useOpenAIResponsesApi === true ? { useOpenAIResponsesApi: true } : {}),
                 ...(openAIExplicitPromptCache ? { openAIExplicitPromptCache: true } : {}),
               }, maxTokens) ? "/v1/responses" : "/v1/chat/completions";
+          const directFirstProgressMs = callerFirstProgressTimeoutMs ?? directGatewayMemoryFirstProgressMs(
+            currentModelId, getUsageContext()?.callType, process.env["NAUTILO_GATEWAY_MEMORY_FIRST_PROGRESS_MS"],
+          );
           return await invokeForegroundAttemptWithUsageContext(
             modelWithTools,
             attemptMessages,
@@ -1397,7 +1403,7 @@ async function invokeScopedChatModelWithFallback(
             {
               ...(callerProviderTimeoutMs === undefined ? {} : { providerTimeoutMs: callerProviderTimeoutMs }),
               callerSuppliedProviderTimeout: callerProviderTimeoutMs !== undefined,
-              ...(callerFirstProgressTimeoutMs === undefined ? {} : { firstProgressTimeoutMs: callerFirstProgressTimeoutMs }),
+              ...(directFirstProgressMs === undefined ? {} : { firstProgressTimeoutMs: directFirstProgressMs }),
               ...(invokeOptions?.isolatedProgress ? { isolatedProgress: true } : {}),
               ...(invokeOptions?.validateResponse ? { validateResponse: invokeOptions.validateResponse } : {}),
               onOpenRouterCreditHoldSettled: () => { creditHoldSettledByModel.add(currentModelId); },

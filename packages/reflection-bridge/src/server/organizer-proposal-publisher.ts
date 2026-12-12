@@ -10,6 +10,7 @@ import type {
   PartitionedOrganizeProposal,
 } from "@nautilo/reflection";
 import {
+  DurableSleepOrganizationUnavailableError,
   deriveOrganizerEvidenceClosure,
   isStrictOrganizerEvidenceSuperset,
   organizerEvidenceClosuresArePairwiseDisjoint,
@@ -190,6 +191,7 @@ export interface OrganizerCrossRoomPublicationFencePort {
 }
 
 export interface OrganizerProposalApplicationInput {
+  readonly assertPublicationCurrent?: () => Promise<void>;
   readonly proposal: PartitionedOrganizeProposal;
   /** Native Record whose durable work item caused this decision. */
   readonly changedRecordRef: string;
@@ -640,7 +642,8 @@ export class OrganizerProposalPublisher {
         return this.#dissolve(input.proposal, input, bindings);
       }
       return this.#publish(input.proposal, input, bindings);
-    } catch {
+    } catch (error) {
+      if (error instanceof DurableSleepOrganizationUnavailableError) throw error;
       return unavailable("publication_unexpected_exception");
     }
   }
@@ -972,6 +975,7 @@ export class OrganizerProposalPublisher {
     if (parent.lifecycle !== "current" && parent.lifecycle !== "stale") return unavailable();
     const exposureFence = await this.#revalidateModelExposures(input, bindings);
     if (exposureFence !== null) return exposureFence;
+    await input.assertPublicationCurrent?.();
     const transitioned = await this.#repository.transitionLifecycle({
       recordRef: parent.recordRef,
       expectedProcessingGeneration: parent.processingGeneration,
@@ -1438,6 +1442,7 @@ export class OrganizerProposalPublisher {
         : { originPublicationBindingRef: bindings.originPublicationBindingRef }),
     };
     if (input.signal?.aborted) return unavailable();
+    await input.assertPublicationCurrent?.();
     const published = await this.#repository.publish(publication);
     // A structural conflict can be the expected loser of a concurrent
     // predecessor extension. That claim must retry from the winning current

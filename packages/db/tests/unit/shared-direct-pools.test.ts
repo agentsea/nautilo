@@ -212,6 +212,9 @@ describe("crypto-role runtime owner", () => {
     expect(applicationName(postgresCalls[0]!.connectionString)).toBe(
       "nautilo.crypto-direct",
     );
+    expect(new URL(postgresCalls[0]!.connectionString).searchParams.get(
+      "nautilo.journal_retirement_aware",
+    )).toBe("v1");
     expect(baseUrl(postgresCalls[0]!.connectionString)).toBe(
       baseUrl(CRYPTO_RUNTIME_CONN),
     );

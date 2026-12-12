@@ -283,7 +283,7 @@ notice and the imported lattice-lab MIT notice are retained in the shipped
 Its exact `wasm32-unknown-unknown` registry closure is **173 packages**. The
 complete package-by-package table—with every crate name, exact version,
 license expression, and canonical crates.io link—is retained in
-[`packages/lattice-crypto/THIRD_PARTY_NOTICES.cargo.md`](packages/lattice-crypto/THIRD_PARTY_NOTICES.cargo.md)
+[`packages/lattice-crypto/vendor/openmls-cargo-licenses.md`](packages/lattice-crypto/vendor/openmls-cargo-licenses.md)
 and is copied into the server runtime alongside the artifact. In particular,
 the active build includes [hpke-rs](https://github.com/cryspen/hpke-rs),
 `hpke-rs-crypto`, and `hpke-rs-rust-crypto` 0.6.1 under MPL-2.0; its lock

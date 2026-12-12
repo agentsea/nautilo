@@ -1,12 +1,15 @@
+import { StaleOwnerRetirementPreview } from "../lib/disabled-owner-review-retirement";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { memoryAdminStatusSchema, memoryRetryResponseSchema, memoryRecoveryRunSchema, type MemoryRecoveryRun, type MemoryAdminStatus } from "@nautilo/types";
+import { memoryAdminStatusSchema, memoryOwnerRetirementCommitmentSchema, memoryRetryResponseSchema, memoryRecoveryRunSchema, type MemoryRecoveryRun, type MemoryAdminStatus } from "@nautilo/types";
 import { getUserCapabilities } from "@nautilo/trust";
 import { z } from "zod";
 import { STENOGRAPHER_STATUS_WINDOW_MS } from "./stenographer-status";
 
 export interface MemoryStatusRoutesDeps {
-  queryStatus(input: { now: Date; since: Date; until: Date; includeRecovery?: boolean }): Promise<MemoryAdminStatus>;
+  queryStatus(input: { now: Date; since: Date; until: Date; includeRecovery?: boolean; includeOwnerRetirement?: boolean }): Promise<MemoryAdminStatus>;
   /** The repository atomically marks only safely retryable failed work due. */
+  ownerRetirement?(this: void, actor: string, commitment?: string): Promise<{count: number; commitment: string}>;
+  journalOwnerRetirement?(this: void, actor: string, commitment?: string): Promise<{count: number; commitment: string}>;
   retryFailed(): Promise<{ requested: number }>;
   requestModelRecovery(input: {
     workId: string; headTurnId: string; authorizedBy: string; now: Date;
@@ -40,18 +43,42 @@ export function memoryStatusRoutes(app: FastifyInstance, deps: MemoryStatusRoute
     if (!allowed) reply.code(403).send({ error: `${capability} capability required` });
     return allowed;
   }
-  app.get<{ Querystring: { recovery?: string } }>("/api/admin/memory-status", async (request, reply) => {
+  app.get<{ Querystring: { recovery?: string; ownerRetirement?: string } }>("/api/admin/memory-status", async (request, reply) => {
     if (!await authorize(request, reply, "read_server_settings")) return;
     const until = (deps.now ?? (() => new Date()))();
     try {
       return reply.send(memoryAdminStatusSchema.parse(await deps.queryStatus({
         ...(request.query.recovery === "1" && { includeRecovery: true }),
+        ...(request.query.recovery === "1" && request.query.ownerRetirement === "1" && {includeOwnerRetirement: true}),
         now: until, until, since: new Date(until.getTime() - STENOGRAPHER_STATUS_WINDOW_MS),
       })));
     } catch {
       return reply.code(503).send({ error: "Memory processing status unavailable" });
     }
   });
+  async function retireOwnerWork(request: FastifyRequest, reply: FastifyReply) {
+    if (!await authorize(request, reply, "manage_server_operations")) return;
+    const journal = request.routeOptions.url === "/api/admin/journal-owner-retirement";
+    const input = z.discriminatedUnion("action", [
+      z.object({action: z.literal("preview")}).strict(),
+      z.object({
+        action: z.literal("retire"),
+        commitment: journal ? z.string().regex(/^[0-9a-f]{64}$/) : memoryOwnerRetirementCommitmentSchema,
+      }).strict(),
+    ]).safeParse(request.body);
+    if (!input.success) return reply.code(400).send({error: "Invalid retirement request"});
+    const retire = journal ? deps.journalOwnerRetirement : deps.ownerRetirement;
+    if (!retire) return reply.code(503).send({error: "Retirement unavailable"});
+    try {
+      return reply.send(await retire(request.sessionUserId!,
+        input.data.action === "retire" ? input.data.commitment : undefined));
+    } catch (error) {
+      if (error instanceof StaleOwnerRetirementPreview) return reply.code(409).send({error: "The retirement preview is no longer valid. Preview the eligible work again."});
+      return reply.code(503).send({error: "Could not verify retirement. Refresh the preview."});
+    }
+  }
+  app.post("/api/admin/memory-owner-retirement", retireOwnerWork);
+  app.post("/api/admin/journal-owner-retirement", retireOwnerWork);
   app.get("/api/admin/memory-recovery", async (request, reply) => {
     if (!await authorize(request, reply, "read_server_settings")) return;
     try {

@@ -1,8 +1,11 @@
-import { and, asc, count, eq, gt, gte, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, count, eq, gt, gte, isNull, lte, ne, not, notExists, exists, or, sql } from "drizzle-orm";
+import { QueryBuilder } from "drizzle-orm/pg-core";
 import { parseMemoryOperationBinding, type MemoryOperationBinding } from "@nautilo/types";
 import { getSharedDirectDb, type DirectDatabase } from "../config/direct-database";
 import { llmUsageEvents } from "../schema/llm-usage";
-import { reflectionRecordSemanticWork } from "../schema/reflection-records";
+import {
+  reflectionRecordAuthorityReconciliations, reflectionRecordPublications, reflectionRecords, reflectionRecordSemanticWork,
+} from "../schema/reflection-records";
 
 type ServiceBinding = Extract<MemoryOperationBinding, { kind: "service" }>;
 type QueryDb = Pick<DirectDatabase, "select">;
@@ -15,6 +18,7 @@ export type ReflectionRecoveryDiagnostics = Readonly<{
   resumedFromSavedProposal: number;
   quarantinedByReason: {
     invalidSelection: number;
+    embeddingUnavailable: number;
     missingAuthority: number;
     stalePlan: number;
     unavailableSource: number;
@@ -22,6 +26,30 @@ export type ReflectionRecoveryDiagnostics = Readonly<{
     unknown: number;
   };
 }>;
+
+/** Reporting only. Keep retired members in the paid operation's recovery family. */
+export function retiredReflectionProviderOutcomeSql() {
+  const qb = new QueryBuilder();
+  const work = reflectionRecordSemanticWork;
+  const publication = reflectionRecordPublications;
+  const reconciliation = reflectionRecordAuthorityReconciliations;
+  return sql<boolean>`(${and(
+    eq(work.state, "complete"),
+    eq(work.completionOutcome, "provider_outcome_unknown"),
+    eq(work.completedGeneration, work.generation),
+    isNull(work.leaseToken),
+    isNull(work.organizerProposalCheckpoint),
+    exists(qb.select({ id: reflectionRecords.recordId }).from(reflectionRecords).where(and(
+      eq(reflectionRecords.recordId, work.recordId), eq(reflectionRecords.lifecycle, "sunset"),
+    ))),
+    notExists(qb.select({ id: publication.recordId }).from(publication).where(and(
+      eq(publication.recordId, work.recordId), ne(publication.state, "complete"),
+    ))),
+    notExists(qb.select({ id: reconciliation.recordId }).from(reconciliation).where(and(
+      eq(reconciliation.recordId, work.recordId), ne(reconciliation.state, "complete"),
+    ))),
+  )}) is true`;
+}
 
 function serviceBinding(value: unknown): ServiceBinding | null {
   try {
@@ -88,6 +116,7 @@ export async function readReflectionRecoveryDiagnostics(
       binding: reflectionRecordSemanticWork.acceptedModelBinding,
     }).from(reflectionRecordSemanticWork).where(and(
       eq(reflectionRecordSemanticWork.state, "complete"),
+      not(retiredReflectionProviderOutcomeSql()),
       eq(reflectionRecordSemanticWork.completionOutcome, "provider_outcome_unknown"),
       eq(reflectionRecordSemanticWork.acceptedModelBindingGeneration, reflectionRecordSemanticWork.generation),
       afterRecordId === null ? undefined : gt(reflectionRecordSemanticWork.recordId, afterRecordId),
@@ -188,6 +217,9 @@ export async function readReflectionRecoveryDiagnostics(
       eq(work.failureCode, "candidate_unavailable"),
       eq(work.failureDetail, "candidate_selection_invalid"),
     )})`.mapWith(Number),
+    embeddingUnavailable: sql<number>`count(*) filter (where ${and(
+      eq(work.stage, "search_projection"), eq(work.failureCode, "embedding_unavailable"),
+    )})`.mapWith(Number),
     missingAuthority: sql<number>`count(*) filter (where ${eq(work.failureCode, "authority_unavailable")})`.mapWith(Number),
     stalePlan: sql<number>`count(*) filter (where ${and(
       eq(work.failureCode, "publication_unavailable"),
@@ -208,6 +240,7 @@ export async function readReflectionRecoveryDiagnostics(
   }).from(work).where(eq(work.state, "quarantined"));
   const quarantinedByReason = {
     invalidSelection: diagnosticCount(reasons?.invalidSelection),
+    embeddingUnavailable: diagnosticCount(reasons?.embeddingUnavailable),
     missingAuthority: diagnosticCount(reasons?.missingAuthority),
     stalePlan: diagnosticCount(reasons?.stalePlan),
     unavailableSource: diagnosticCount(reasons?.unavailableSource),
@@ -220,4 +253,76 @@ export async function readReflectionRecoveryDiagnostics(
     quarantinedByReason,
     resumedFromSavedProposal: diagnosticCount(resume?.count),
   };
+}
+
+/** Current causes that have a positive, content-free observation. These counts
+ * are lower bounds when more held records or source coordinates exist. */
+export type ReflectionAssessmentReasons = Readonly<{
+  disabledSourceOwner: number;
+  incompleteSourceExposure: number;
+  requiresOrganizer: number;
+  staleAfterDependencyLoss: number;
+  limited: boolean;
+}>;
+
+export async function readReflectionAssessmentReasons(
+  db: Pick<DirectDatabase, "execute"> = getSharedDirectDb(),
+): Promise<ReflectionAssessmentReasons> {
+  // The partial work index bounds the seed scan before any joins. Examine up to
+  // 32 current native Records and their first 32 source IDs.
+  // No transcript contents, embedding vectors or provider ledger scan.
+  const [row] = await db.execute<ReflectionAssessmentReasons & Record<string, unknown>>(sql`
+    WITH seed AS MATERIALIZED (
+      SELECT record_id,generation,manual_recovery_id,state,failure_code,failure_detail,recover_after
+      FROM reflection_record_semantic_work w
+      WHERE w.stage='organization' AND w.change_reason='created' AND w.lease_token IS NULL
+        AND w.organizer_proposal_checkpoint IS NULL AND (
+          (w.accepted_model_binding->>'kind'='service' AND (
+            (w.state='quarantined' AND w.failure_code='authority_unavailable')
+            OR (w.state='complete' AND w.completed_generation=w.generation
+              AND w.completion_outcome='provider_outcome_unknown')))
+          OR (w.manual_recovery_id IS NOT NULL AND w.state='quarantined'))
+      ORDER BY w.record_id LIMIT 129
+    ), candidates AS MATERIALIZED (
+      SELECT w.record_id,e.room_id,e.source_message_ids,
+        (w.failure_code='publication_unavailable' AND w.failure_detail='assessment_requires_organizer'
+          AND w.recover_after='infinity'::timestamptz AND a.recovery_id IS NOT NULL) IS TRUE AS needs_organizer
+      FROM (SELECT * FROM seed ORDER BY record_id LIMIT 128) w
+      JOIN reflection_records r ON r.record_id=w.record_id AND r.lifecycle='current'
+        AND r.disposition='available' AND r.structural_height=0
+      JOIN room_events e ON e.record_id=w.record_id AND e.id::text=w.record_id AND e.status='active'
+        AND e.projection_kind='native' AND e.native_attached_at IS NOT NULL AND e.crypto_object_id IS NULL
+      LEFT JOIN reflection_record_fresh_assessments a ON a.recovery_id=w.manual_recovery_id
+        AND a.record_id=w.record_id AND a.fresh_generation=w.generation
+      WHERE w.manual_recovery_id IS NULL OR a.recovery_id IS NOT NULL
+      ORDER BY w.record_id LIMIT 33
+    ), examined AS MATERIALIZED (SELECT * FROM candidates ORDER BY record_id LIMIT 32),
+    reasons AS (
+      SELECT e.record_id,e.needs_organizer,
+        coalesce(bool_or(u.disabled_at IS NOT NULL),false) AS disabled,
+        coalesce(bool_or(s.id IS NOT NULL AND m.role IN ('assistant','tool')
+          AND (m.metadata #>> '{nautilo_memory_model_exposure,status}'='incomplete'
+            OR NOT coalesce(m.metadata ? 'nautilo_memory_model_exposure',false))),false) AS incomplete,
+        coalesce(bool_or(src.id IS NULL OR m.id IS NULL OR s.id IS NULL OR u.id IS NULL),false) AS missing
+      FROM examined e
+      LEFT JOIN LATERAL unnest(e.source_message_ids[1:32]) src(id) ON true
+      LEFT JOIN session_messages m ON m.id=src.id
+      LEFT JOIN sessions s ON s.id=m.session_id AND s.room_id=e.room_id
+      LEFT JOIN users u ON u.id=s.owner_id
+      GROUP BY e.record_id,e.needs_organizer
+    )
+    SELECT count(*) FILTER (WHERE disabled)::integer AS "disabledSourceOwner",
+      count(*) FILTER (WHERE NOT disabled AND incomplete)::integer AS "incompleteSourceExposure",
+      count(*) FILTER (WHERE NOT disabled AND NOT incomplete AND needs_organizer)::integer AS "requiresOrganizer",
+      (SELECT count(*)::integer FROM reflection_record_semantic_work w
+        JOIN reflection_records r ON r.record_id=w.record_id AND r.lifecycle='stale'
+        WHERE w.state='complete' AND w.completed_generation=w.generation
+          AND w.completion_outcome='provider_outcome_unknown'
+          AND w.stage='organization' AND w.change_reason='dependency_lost') AS "staleAfterDependencyLoss",
+      ((SELECT count(*) FROM seed)>128 OR (SELECT count(*) FROM candidates)>32 OR EXISTS (SELECT 1 FROM examined WHERE cardinality(source_message_ids)>32)
+        OR coalesce(bool_or(missing),false)) AS limited
+    FROM reasons
+  `);
+  if (!row) throw new Error("Reflection assessment reasons unavailable");
+  return row;
 }

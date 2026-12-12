@@ -240,8 +240,9 @@ test("a legacy receipt without model targets is held until an explicit new click
       id: input.requestId, authorizedBy: input.authorizedBy, observedThrough: input.now,
       stenographer: completed, reflection: completed,
     });
-    service.start();
-    await new Promise(resolve => setTimeout(resolve, 100));
+    // Drive both receipts with one worker. A concurrent poll can own the
+    // last page while processNextPage correctly reports no claimable work.
+    while (await service.processNextPage(input.requestId)) { /* drain */ }
     const [saved] = await db.select().from(memoryRecoveryRuns).where(eq(memoryRecoveryRuns.id, input.requestId));
     expect(saved?.memory).toEqual({ state: "unavailable" });
     expect(wakeCount).toBe(0);

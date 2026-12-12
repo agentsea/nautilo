@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 
+import { DurableSleepSourceOwnerDisabledError } from "@nautilo/reflection";
+import { getCurrentProtectedMemoryEvidence } from "../../src/lib/protected-memory-model-evidence";
 import { afterAll, describe, expect, test } from "bun:test";
 import {
   type DirectDatabase,
@@ -2452,6 +2454,7 @@ describe.serial("Protected Reflection protected Reflection production compositio
       );
       expect(searchCoordinates).toEqual({processing_generation: 1, record_processing_generation: 1});
 
+      let probeDisabledAudience = topology === "shared-domain";
       let modelCalls = 0;
       const modelPrompts: string[] = [];
       const protectedSemantics = createProductionProtectedReflectionSemantics({
@@ -2463,6 +2466,18 @@ describe.serial("Protected Reflection protected Reflection production compositio
         readiness: {ensureAuthority: maintenance.ensureAuthority, ensureSearchProjection: protectedSearch.ensureSearchProjection},
         model: {
           invoke: async (_claim, prompt) => {
+            if (probeDisabledAudience) {
+              probeDisabledAudience = false;
+              const evidence = getCurrentProtectedMemoryEvidence();
+              if (!evidence) throw new Error("Missing protected funding evidence");
+              await product.unsafe("UPDATE users SET disabled_at=now() WHERE id=$1", [fixture.userId]);
+              try {
+                await evidence.readAudience(fixture.sourceNamespaceId);
+              } finally {
+                await product.unsafe("UPDATE users SET disabled_at=NULL WHERE id=$1", [fixture.userId]);
+              }
+              throw new Error("Disabled protected audience did not report a hold");
+            }
             modelCalls += 1;
             modelPrompts.push(prompt);
             if (prompt.includes("You are repairing one derived memory statement")) {
@@ -2583,6 +2598,12 @@ describe.serial("Protected Reflection protected Reflection production compositio
       const {modelExposureDependencies, applicationPlanToken} = organizerView.view;
       if (modelExposureDependencies === undefined || applicationPlanToken === undefined) {
         throw new Error("Protected Organizer must prepare exact exposure and a publication plan");
+      }
+      if (probeDisabledAudience) {
+        const denied = await protectedSemantics.invokeOrganizer(organizationClaim, "Verify current funding", undefined,
+          modelExposureDependencies).catch((error: unknown) => error);
+        expect(denied).toBeInstanceOf(DurableSleepSourceOwnerDisabledError);
+        expect(modelCalls).toBe(0);
       }
       const modelResponse = await protectedSemantics.invokeOrganizer(
         organizationClaim,

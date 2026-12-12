@@ -29,6 +29,7 @@ export type PostgresJsBridgeRow = Readonly<
 
 export type PostgresJsBridgeIsolationLevel =
   | "serializable"
+  | "repeatable read"
   | "read committed";
 
 export interface PostgresJsBridgeExecutor {

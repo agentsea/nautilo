@@ -201,14 +201,6 @@ const CANON: Record<string, CanonEntry> = {
   // drop an engaged skill from the next rebuild (graph state only).
   eject:              { impact: "read-only",   standardVerb: "auto" },
 
-  // --- execute_artifact ---
-  // Sandboxed script execution. Catalog impact is
-  // destructive because it runs code (even though contained to artifact
-  // zones by @nautilo/sandbox). The tool also sets requiresApproval +
-  // approvalLevel=prove_it in register-all.ts; this canon pins only the
-  // Catalog impact→verb-map fallback, where destructive at standard maps to ask.
-  execute_artifact:   { impact: "destructive", standardVerb: "ask" },
-
   // --- Research ---
   run_deep_research:  { impact: "high",        standardVerb: "auto" },
   // Desktop-local scanners and the Task-owned evidence ledger are

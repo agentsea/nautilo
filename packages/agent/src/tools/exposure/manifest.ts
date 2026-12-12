@@ -146,7 +146,6 @@ export const TOOL_EXPOSURE_MANIFEST: ToolExposureManifest = {
       "read_artifact_events",
       "file",
       "convert",
-      "execute_artifact",
     ],
     // explicit Git/GitHub workstation intent may need to establish the
     // local Current Folder before shell execution. This is the narrow folder

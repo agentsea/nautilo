@@ -1,6 +1,6 @@
 /**
- * Shared virtualized file tree (D075) used by the **Files** tab (root =
- * current folder) and the **Workspace** tab (D079, root = Genie workspace).
+ * Shared virtualized file tree used by the **Files** tab (root =
+ * current folder) and the **Workspace** tab (root = Genie workspace).
  *
  * Same lazy tree, ignore rules, .gitignore-at-root, search debounce,
  * keyboard nav, and cited-file glyph — only the mount root + a few
@@ -294,8 +294,7 @@ export function formatFsTrashError(
  *
  * Extracted from inline JSX so the outline-suppression invariants are
  * unit-testable. The yellow `:focus-visible` outline that Chromium
- * paints by default has regressed twice now (once pre-D087 and once
- * during the staged-patch UX pass) — the rule "focus state is a
+ * paints by default has regressed before — the rule "focus state is a
  * subtle bg-background-element shift, NOT a default outline ring"
  * needs a hard assertion so a casual refactor doesn't bring it back.
  *
@@ -556,7 +555,7 @@ function FileTreeViewInner(props: {
   });
   const [foldersFirst, setFoldersFirst] = useState<boolean>(() => {
     try {
-      // Default on (matches pre-D270-5 behavior) unless explicitly disabled.
+      // Default on unless explicitly disabled.
       return localStorage.getItem(LS_FOLDERS_FIRST) !== "0";
     } catch {
       return true;
@@ -881,7 +880,7 @@ function FileTreeViewInner(props: {
     [refreshOpenDirectories],
   );
 
-  // D448 local mutations publish a durable committed event through the shared
+  // Local mutations publish a durable committed event through the shared
   // event hub. They intentionally do not also emit a generic fs watcher event,
   // so the Files tree must consume the committed path directly. This keeps a
   // newly created agent output visible without requiring focus churn or a
@@ -1084,7 +1083,7 @@ function FileTreeViewInner(props: {
   const [focusedIndex, setFocusedIndex] = useState(0);
   // Distinguishes "user actively focused/clicked a row" from the default
   // focusedIndex=0 on mount, so "New folder" with no interaction targets the
-  // current-folder root instead of silently nesting inside the first row (D357).
+  // current-folder root instead of silently nesting inside the first row.
   const [hasFocusInteraction, setHasFocusInteraction] = useState(false);
   useEffect(() => {
     if (visibleRows.length === 0) return;
@@ -1695,6 +1694,7 @@ function VirtualTreeBody(props: {
       ].join(" ")}
       tabIndex={0}
       role="tree"
+      data-reader-file-tree
       aria-label={treeAriaLabel}
       onKeyDown={onKeyDown}
       onDragOver={onRootDragOver}
@@ -1858,7 +1858,7 @@ function FileRow(props: {
       // setNautiloFileRefOnDragData resets effectAllowed to "copy" (for the
       // composer attach). Restore "copyMove" so an intra-tree drop onto a
       // folder (dropEffect "move") is still accepted — otherwise the browser
-      // forces dropEffect to "none" and the folder rejects the file. (D357)
+      // forces dropEffect to "none" and the folder rejects the file.
       e.dataTransfer.effectAllowed = "copyMove";
     }
   };

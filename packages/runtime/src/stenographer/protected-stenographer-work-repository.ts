@@ -9,6 +9,7 @@ import {
   eq,
   isNotNull,
   isNull,
+  JOURNAL_RETIREMENT_AWARE_EXTRACTION_SQL,
   lte,
   or,
   roomEvents,
@@ -1022,6 +1023,16 @@ const SOURCE_METADATA_PROJECTION = `
     ON human_actor.owner_id = s.owner_id
    AND human_actor.kind = 'user'`;
 
+// Retirement applies to prior context and duplicate checks for the selected
+// generation, including after the Room moves to protected processing.
+const PROTECTED_PRIOR_SOURCE_OUTSIDE_RETIREMENT = `NOT EXISTS (
+  SELECT 1 FROM room_journal_owner_retirements retirement
+  WHERE retirement.room_id = s.room_id AND retirement.rebuild_generation = $5::integer
+    AND sm.id > retirement.from_message_id_exclusive
+    AND sm.id <= retirement.through_message_id_inclusive
+    AND sm.id = ANY(retirement.source_ids)
+)`;
+
 const ROLLUP_METADATA_PROJECTION = `
   SELECT
     rollup.id::text AS rollup_id,
@@ -1782,12 +1793,14 @@ export class PostgresProtectedStenographerWorkRepository {
             AND sm.id <= $2::integer
             AND sm.role = 'user'
             AND sm.fingerprint = ANY($3::text[])
+            AND ${PROTECTED_PRIOR_SOURCE_OUTSIDE_RETIREMENT}
           LIMIT $4::integer`,
         [
           roomId,
           cursor,
           `{${pendingFingerprints.join(",")}}`,
           pendingFingerprints.length,
+          state.rebuildGeneration,
         ],
       );
     const seenFingerprints = new Set(
@@ -1851,6 +1864,7 @@ export class PostgresProtectedStenographerWorkRepository {
       const rebuildCompleted = rebuildMode && through === state.rebuildTarget;
       const historicalCompleted = lane === "historical"
         && through === state.historicalTarget;
+      await transaction.query(JOURNAL_RETIREMENT_AWARE_EXTRACTION_SQL, []);
       const acknowledged = await executeTypedConversationProductQuery(
         transaction,
         typedDb.update(roomJournalState)
@@ -1967,6 +1981,7 @@ export class PostgresProtectedStenographerWorkRepository {
               AND lifecycle.key_class = 'ai'
               AND lifecycle.completion = 'complete'
               AND sm.crypto_object_id IS NOT NULL
+              AND ${PROTECTED_PRIOR_SOURCE_OUTSIDE_RETIREMENT}
             ORDER BY sm.id DESC
             LIMIT $4::integer
          )
@@ -1978,6 +1993,7 @@ export class PostgresProtectedStenographerWorkRepository {
           state.priorContextFloor,
           cursor,
           priorLimit,
+          state.rebuildGeneration,
         ],
       );
     let priorBindings: readonly ProtectedStenographerMessageBinding[];
@@ -2155,6 +2171,7 @@ export class PostgresProtectedStenographerWorkRepository {
         now.getTime() + PROTECTED_STENOGRAPHER_WORK_LEASE_MS,
       );
     if (!reusableLease) {
+      await transaction.query(JOURNAL_RETIREMENT_AWARE_EXTRACTION_SQL, []);
       const leased = await executeTypedConversationProductQuery(
         transaction,
         typedDb.update(roomJournalState)

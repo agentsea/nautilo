@@ -260,7 +260,7 @@ async function appliedMigrationCount(directConnection: string): Promise<number> 
   }
 }
 
-async function runMigrations(directConnection: string): Promise<void> {
+export async function runMigrations(directConnection: string): Promise<void> {
   const migrationSql = postgres(directConnection, { max: 1, onnotice: () => {} });
   const migrationDb = drizzle(migrationSql, { schema });
   try {

@@ -641,64 +641,6 @@ if (output.stdout !== marker) throw new Error("Relay sandbox output did not matc
 console.log("Authenticated Relay sandbox dispatch passed");
 RELAY_DISPATCH_PROOF
 
-# --- 10f. Plant execute_artifact test scripts (D060 Sprint 2 G5/EXEC-*) ----
-#
-# Mirrors setup-linux.sh §6f. Pre-plants canonical scripts under
-# ~admin/.nautilo/home/exec/ so the EXEC-MACOS-* matrix rows can drive
-# execute_artifact through /api/test/tool-invoke without multi-step
-# (write-then-execute) flows. Snapshot captures the planted state.
-#
-# macOS deltas from Linux:
-#   - User is `admin` (Cirrus base image convention) vs `nautilotest`.
-#   - Escape target is /Users/admin/... (deny-write under sandbox-exec
-#     desktop-permissive: home is read-allow, write-deny by default).
-#   - python3 lives at /usr/bin/python3 (Xcode CLT). Same shebang on
-#     both platforms because execute_artifact uses /usr/bin/env-style
-#     dispatch via the runtime allowlist.
-echo "==> Planting execute_artifact test scripts in ~admin/.nautilo/home/exec/..."
-tart exec "$WORKING_VM" bash -lc "
-set -e
-mkdir -p \$HOME/.nautilo/home/exec
-
-cat > \$HOME/.nautilo/home/exec/print-stdout.py <<'PY'
-print('EXEC-MACOS-01-OK')
-PY
-
-cat > \$HOME/.nautilo/home/exec/write-workspace.sh <<'SH'
-#!/bin/sh
-# Workspace cwd is the zone root (~/.nautilo/home). Touching a file
-# RELATIVE here lands in the sandbox-exec workspace allow-write
-# subpath. Followed by ls so a silent touch failure is visible in
-# stdout.
-touch ./exec-macos-02-marker && ls ./exec-macos-02-marker
-SH
-chmod 0755 \$HOME/.nautilo/home/exec/write-workspace.sh
-
-cat > \$HOME/.nautilo/home/exec/escape-write.sh <<'SH'
-#!/bin/sh
-# /Users/admin is read-allow, write-deny under the desktop-permissive
-# SBPL profile (only the workspace + /tmp tmpfs are RW). Touch should
-# fail with EPERM; the explicit ESCAPE-BLOCKED marker is how the
-# matrix asserts containment fired without depending on the exact
-# errno text.
-touch /Users/admin/exec-macos-03-escape 2>/dev/null
-ls /Users/admin/exec-macos-03-escape 2>/dev/null \
-  || echo ESCAPE-BLOCKED
-SH
-chmod 0755 \$HOME/.nautilo/home/exec/escape-write.sh
-
-cat > \$HOME/.nautilo/home/exec/sleep-long.sh <<'SH'
-#!/bin/sh
-# Sleeps longer than the EXEC-MACOS-04 timeout. Sandbox should kill
-# the process tree; the matrix asserts a 'timed out' / non-zero exit
-# in the response.
-echo SLEEP-START
-sleep 30
-echo SLEEP-END-SHOULD-NEVER-REACH
-SH
-chmod 0755 \$HOME/.nautilo/home/exec/sleep-long.sh
-"
-
 # Stop both services before the VM is cloned / snapshotted — per-test
 # restore returns to daemon-stopped and the Runner starts them fresh
 # (avoids in-memory state accumulation).
@@ -709,7 +651,7 @@ tart exec "$WORKING_VM" sudo bash -c "
 "
 
 # The Runner restores macOS tests by re-cloning $BASELINE_VM. Service
-# plists, smoke token, honeypots, and exec fixtures were installed on
+# plists, smoke token, and honeypots were installed on
 # the working VM after the initial raw-image clone, so refresh the
 # baseline from this validated, service-stopped working VM. Without
 # this, per-test restores boot a VM that has Nautilo source but no

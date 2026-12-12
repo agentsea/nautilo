@@ -7,6 +7,7 @@ import {
   projectStenographerEvidence,
   runStenographerCompaction,
   runStenographerExtraction,
+  validateStenographerOutput,
   type StenographerExtractionSnapshot,
 } from "../../src";
 
@@ -96,6 +97,45 @@ describe("shared Stenographer extraction", () => {
         visibleEventReferences: ["E1"],
       },
     });
+  });
+
+  test("distinguishes historical events from transition targets and keeps arbitrary diagnostics private", async () => {
+    const prompts: string[] = [];
+    const result = await runStenographerExtraction({
+      snapshot: { ...snapshot, visibleEvents: [{
+        localReference: "E73", kind: "fact", statement: "An earlier decision.", active: false,
+      }] },
+      invoke: async (prompt) => {
+        prompts.push(prompt);
+        return JSON.stringify({ operations: [] });
+      },
+      validateProposal: () => ({ ok: false, reason: "private adapter diagnostic" }),
+    });
+    expect(result).toEqual({ ok: false, errorCode: "invalid_output", attempts: 2 });
+    expect(prompts[0]).toContain("E73 | fact | inactive | An earlier decision.");
+    expect(prompts[1]).not.toContain("private adapter diagnostic");
+  });
+
+  test("accepts numeric event sequences only through the same source and event checks", () => {
+    const context = { visibleSourceReferences: ["M1"], visibleEventReferences: [
+      { localReference: "E445", active: true }, { localReference: "E446", active: false },
+    ] };
+    const resolve = (target: unknown, sources: unknown[] = ["M1"]) => ({
+      op: "resolve", eventSequence: target, statement: "Decision reached.", sourceMessageIds: sources,
+    });
+    const check = (...operations: unknown[]) => validateStenographerOutput(JSON.stringify({ operations }), context);
+    expect(check(resolve(445))).toEqual(check(resolve("E445")));
+    expect(check(resolve("445"))).toEqual(check(resolve("E445")));
+    expect(check({ ...resolve(445), op: "supersede", kind: "decision" })).toMatchObject({
+      ok: true, proposal: { operations: [{ eventReference: "E445" }] },
+    });
+    expect(check(resolve(438))).toMatchObject({ ok: false, reason: "event_not_visible" });
+    expect(check(resolve(446))).toMatchObject({ ok: false, reason: "event_not_active" });
+    expect(check(resolve(445), resolve("E445"))).toMatchObject({ ok: false, reason: "event_reused" });
+    expect(check(resolve(445, [1]))).toMatchObject({ ok: false, reason: "schema" });
+    for (const target of [0, -1, 4.5, "0445", "445.0", "4e2", "+445", " 445", Number.MAX_SAFE_INTEGER + 1]) {
+      expect(check(resolve(target))).toMatchObject({ ok: false, reason: "schema" });
+    }
   });
 
   test("reports only rows and journal context actually disclosed by projection", () => {
@@ -191,7 +231,7 @@ describe("shared Stenographer extraction", () => {
       },
     });
     expect(result).toMatchObject({ ok: true, attempts: 2 });
-    expect(prompts[1]).toContain("previous response was invalid");
+    expect(prompts[1]).toContain("Failed check: source_cross_room.");
     expect(signals).toEqual([controller.signal, controller.signal]);
   });
 
@@ -292,7 +332,8 @@ describe("shared Stenographer extraction", () => {
     expect(result.inputCodePoints).toBeLessThanOrEqual(80_000);
     expect(countCodePoints(prompts[0]!)).toBeLessThanOrEqual(80_000);
     expect(countCodePoints(prompts[1]!)).toBeLessThanOrEqual(80_000);
-    expect(prompts[0]).not.toContain("E1 | fact |");
+    expect(prompts[0]).not.toMatch(/\bE1\b/);
+    expect(prompts[1]).toContain("Failed check: event_not_visible.");
     expect(prompts[0]).toContain("E368 | fact |");
     expect(result.modelExposure?.visibleEventReferences).not.toContain("E1");
     expect(result.modelExposure?.visibleEventReferences).toContain("E368");
@@ -300,6 +341,36 @@ describe("shared Stenographer extraction", () => {
 });
 
 describe("shared Stenographer compaction", () => {
+  test("repairs an oversized rollup using its code-point count and the original evidence", async () => {
+    const evidence = "[Older effective events to absorb, oldest first]\nE1 | fact | fixture";
+    const oversized = JSON.stringify({ content: "🪐".repeat(19_455) });
+    const prompts: string[] = [];
+    const result = await runStenographerCompaction({
+      prompt: evidence,
+      invoke: async prompt => {
+        prompts.push(prompt);
+        return prompts.length === 1 ? oversized : '{"content":"Concise supported fact."}';
+      },
+    });
+    expect(result).toMatchObject({ ok: true, attempts: 2, content: "Concise supported fact." });
+    expect(prompts[1]).toContain("19455 Unicode code points");
+    expect(prompts[1]).toContain("6000");
+    expect(prompts[1]).toContain("400 to 600 words");
+    expect(prompts[1]).toContain("ten topic groups");
+    expect(prompts[1]!.endsWith(evidence)).toBe(true);
+    expect(prompts[1]).not.toContain("🪐");
+  });
+
+  test.each([true, false])("rejects an oversized rollup without truncation when repair is %s", async repair => {
+    let calls = 0;
+    const result = await runStenographerCompaction({
+      prompt: "fixture", allowOutputRepair: repair,
+      invoke: async () => { calls++; return JSON.stringify({ content: "🪐".repeat(12_001) }); },
+    });
+    expect(calls).toBe(repair ? 2 : 1);
+    expect(result).toEqual({ ok: false, errorCode: "invalid_output", attempts: repair ? 2 : 1 });
+  });
+
   test("records malformed output without requesting a second call", async () => {
     let calls = 0;
     const result = await runStenographerCompaction({

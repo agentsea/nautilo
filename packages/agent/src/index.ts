@@ -1143,9 +1143,7 @@ export {
   type PerFileSweepResult,
   type HourlySweepResult,
 } from "./tools/file/backups";
-export { createExecuteArtifactTool } from "./tools/execute-artifact/execute-artifact";
 export { createTranscribeAudioTool } from "./tools/audio/transcribe-audio";
-export { detectRuntime, listSupportedExtensions, RUNTIME_ALLOWLIST } from "./tools/execute-artifact/runtimes";
 export { buildRelaySandboxProfile } from "./relay/sandbox-profile-builder";
 
 // Prompts
@@ -1236,6 +1234,8 @@ export {
 } from "./tools/memory/share-memory";
 export {
   EmbeddingProviderError,
+  ReflectionEmbeddingCooldown,
+  isEmbeddingRouteRefusal,
   embedText,
   embedTexts,
   embedTextWithProvenance,
@@ -1414,6 +1414,7 @@ export {
   getHealthyModels,
   clearHealthCache,
   markModelInvokeFailure,
+  INVOKE_FAILURE_COOLDOWN_MS,
   modelInvokeCooldownRemainingMs,
 } from "./utils/model-health";
 

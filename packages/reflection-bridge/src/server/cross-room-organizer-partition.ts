@@ -12,15 +12,17 @@ import {
   type DurableRecordReadPort,
   type DurableSourceDependency,
 } from "@nautilo/reflection/durable";
-import type {
-  OrganizerRecordInput,
-  PartitionedOrganizeProposal,
+import {
+  CANDIDATE_POLICY_V1,
+  type OrganizerRecordInput,
+  type PartitionedOrganizeProposal,
 } from "@nautilo/reflection";
 
 import type { RecordRepositorySelection } from "./contracts";
 import {
   assertCrossRoomCandidatePlan,
   crossRoomApplicationPlanToken,
+  crossRoomFencedMemoryRefs,
   CROSS_ROOM_EXECUTION_PLAN_LIMITS,
   type CrossRoomApplicationPlanToken,
   type CrossRoomCandidatePlan,
@@ -294,6 +296,7 @@ implements CrossRoomOrganizerPartitionPort {
       invocationAudience: input.binding.invocationAudience,
       selection: this.ports.selection,
       changedRecordRef: input.changed.recordRef,
+      intent: input.claim.changeReason === "scheduled_review" ? "promotion" : "attachment",
       changedPublicationBindingRef: input.binding.publicationBindingRef,
       authorityParentSeeds: input.authorityParentSeeds,
     });
@@ -302,10 +305,17 @@ implements CrossRoomOrganizerPartitionPort {
     // Record and selected same-Room inputs may themselves carry several
     // terminal authority leaves. Keep them on the exact-plan path so derived
     // parents never fall back to the legacy single-leaf publisher.
+    // Exclude only the exact optional coordinate. Current parents remain
+    // part of the publication topology even when their owner is disabled.
+    const omitted = input.omitCandidate;
+    const selected = discovered.candidates.filter(candidate => !omitted || candidate.kind !== "record"
+      || candidate.recordRef !== omitted.recordRef
+      || candidate.recordProcessingGeneration !== omitted.observedProcessingGeneration
+      || (candidate.structuralHeight > 0 && input.claim.changeReason !== "scheduled_review"));
     const fenced = await this.ports.store.fence({
       selection: this.ports.selection,
       changed: discovered.changed,
-      candidates: discovered.candidates,
+      candidates: selected,
     });
     if (fenced.status !== "current") {
       return {
@@ -321,7 +331,7 @@ implements CrossRoomOrganizerPartitionPort {
 
     const candidates: OrganizerRecordInput[] = [];
     const existingParents: OrganizerRecordInput[] = [];
-    for (const candidate of discovered.candidates) {
+    for (const candidate of selected) {
       if (input.signal?.aborted) {
         return { status: "unavailable", failureCode: "candidate_unavailable" };
       }
@@ -370,6 +380,7 @@ implements CrossRoomOrganizerPartitionPort {
       if (
         candidate.kind === "record"
         && candidate.structuralHeight > 0
+        && input.claim.changeReason !== "scheduled_review"
       ) existingParents.push(opened);
       else candidates.push(opened);
     }
@@ -377,7 +388,7 @@ implements CrossRoomOrganizerPartitionPort {
     const inputs = [
       changedCoordinate(discovered.changed),
       ...input.sameRoomPlanInputs,
-      ...discovered.candidates.map(inputCoordinate),
+      ...selected.map(inputCoordinate),
     ].filter((coordinate, index, all) => all.findIndex((candidate) =>
       candidate.kind === coordinate.kind
       && (candidate.kind === "record"
@@ -403,7 +414,7 @@ implements CrossRoomOrganizerPartitionPort {
       commitments: {
         authority: createHash("sha256")
           .update("nautilo-reflection-cross-room-authority-plan-v1\0", "utf8")
-          .update(discovered.candidates
+          .update(selected
             .map((candidate) => `${candidateIdentity(candidate)}:${candidate.audience.humanRefs.length}:${candidate.audience.includesPublicBoundary}`)
             .sort(compareStrings)
             .join("\0"), "utf8")
@@ -512,6 +523,7 @@ implements CrossRoomOrganizerPartitionPort {
       candidates,
       existingParents,
       applicationPlanToken: this.ports.codec.seal(plan),
+      batchFencedMemoryRefs: crossRoomFencedMemoryRefs(plan.inputs),
       batchCoordinates: new Map(plan.inputs.map(coordinate => [
         planCoordinateIdentity(coordinate), coordinateForBatch(coordinate),
       ])),
@@ -600,6 +612,13 @@ implements CrossRoomOrganizerPartitionPort {
           planCoordinateIdentity(right),
         );
       });
+      // Older workers could ask two valid questions whose combined paid answer
+      // exceeded the publication fence. Reassess that exact saved answer through
+      // the stale-plan path. Never remove an exposed Memory to make it fit.
+      if (tokens.length > 1 && input.proposal.operation !== "no_change"
+        && crossRoomFencedMemoryRefs(mergedInputs).length > CANDIDATE_POLICY_V1.crossRoomBound) {
+        return Promise.resolve({ status: "stale", failureDetail: "publication_plan_stale" });
+      }
       const { publicationPlan: _publicationPlan, ...candidateBase } = candidatePlan;
       const mergedPlan: CrossRoomCandidatePlan = {
         ...candidateBase,

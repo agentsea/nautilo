@@ -1,6 +1,7 @@
 import type { EffectiveAudienceAlternative } from "@nautilo/reflection/authority";
 import {
   CANDIDATE_POLICY_V1,
+  DURABLE_SLEEP_WORK_INTENT_POLICY_V1,
   normalizeOrganizerCurrentParents,
 } from "@nautilo/reflection";
 import {
@@ -508,6 +509,7 @@ function publicationCohortJoin(
 
 function recordRankSql(
   selection: RecordRepositorySelection = ORDINARY_SELECTION,
+  intent: "attachment" | "promotion" = "attachment",
 ): string {
   return `WITH authority_first AS MATERIALIZED (
             SELECT record.record_id, record.structural_height,
@@ -568,6 +570,8 @@ function recordRankSql(
              WHERE record.disposition = 'available'
                AND record.lifecycle = 'current'
                AND authority.processing_state = 'current'
+               ${intent === "promotion" ? `AND record.structural_height > 0
+               AND record.created_at <= now() - ($13::integer * interval '1 millisecond')` : ""}
                AND record.record_id <> $9
                AND publication.publication_binding_ref <> $10
                AND NOT EXISTS (
@@ -1456,6 +1460,7 @@ export class PostgresCrossRoomOrganizerStore {
     changedPublicationBindingRef: string;
     authorityParentSeeds?: readonly CrossRoomAuthorityParentSeed[];
     overfetch?: CrossRoomOrganizerOverfetch;
+    intent?: "attachment" | "promotion";
   }>): Promise<CrossRoomOrganizerDiscoveryResult> {
     assertCanonicalRecordEmbeddingV1(input.embedding);
     const humanActorIds = canonicalHumanActorIds(input.invocationAudience);
@@ -1509,7 +1514,7 @@ export class PostgresCrossRoomOrganizerStore {
           input.changedPublicationBindingRef,
           input.selection.selectedRepresentation,
         ]);
-        recordRows = await transaction.query(recordRankSql(input.selection), [
+        recordRows = await transaction.query(recordRankSql(input.selection, input.intent), [
           vectorLiteral(input.embedding.vector),
           provenance.provider,
           provenance.canonicalModel,
@@ -1522,8 +1527,9 @@ export class PostgresCrossRoomOrganizerStore {
           input.changedPublicationBindingRef,
           CANDIDATE_POLICY_V1.semanticMinimumScore,
           overfetch,
+          ...(input.intent === "promotion" ? [DURABLE_SLEEP_WORK_INTENT_POLICY_V1.promotionDelayMilliseconds] : []),
         ]);
-        memoryRows = await transaction.query(memoryRankSql(input.selection), [
+        memoryRows = input.intent === "promotion" ? [] : await transaction.query(memoryRankSql(input.selection), [
               vectorLiteral(input.embedding.vector),
               provenance.provider,
               provenance.canonicalModel,

@@ -26,11 +26,13 @@ import {
   reflectionRecordAuthorityBlocks,
   reflectionRecordAuthorityDependencies,
   reflectionRecordPayloadRepresentations,
+  reflectionRecordPayloadRepresentationHeads,
   reflectionRecordSemanticWork,
   reflectionRecordSuccessors,
   reflectionRecords,
   roomEvents,
   roomJournalBatches,
+  roomJournalEventIsolations,
   roomJournalRecordRebuildRetirements,
   roomJournalState,
   roomMembers,
@@ -45,6 +47,7 @@ import {
   PostgresSemanticWorkStore,
   createHmacRecordSemanticCommitmentPort,
   verifyRecordProductPostgresHandle,
+  readOrdinaryStenographerPromptHistory,
 } from "@nautilo/reflection-bridge/server";
 import { editHumanRoomMessage } from "@nautilo/trust";
 import { createProductionReflectionMemoryRuntime } from "../../src/reflection/production-reflection-memory";
@@ -56,10 +59,13 @@ import {
   candidateRoomIds,
   claimJournalRebuildExtraction,
   claimNextExtraction,
+  compactionCandidateRooms,
   failExtraction,
   prepareNextJournalRebuild,
+  renewStenographerProviderLease,
   tryClaimRoom,
 } from "../../src/stenographer/repository";
+import { extractionModelExposureDependencies } from "../../src/stenographer/semantic-adapter";
 import {
   createNativeStenographerExtractionPublisher,
   createRecordProductPostgresConnection,
@@ -249,6 +255,157 @@ async function initializeFixtureJournal(fixture: Fixture): Promise<void> {
 }
 
 describe("M230 Room-journal rebuild (live Postgres)", () => {
+  test("a historical rebuild reports time since cursor progress and detects a stalled cursor", async () => {
+    const fixture = await makeFixture("rebuild-progress-health");
+    try {
+      await initializeFixtureJournal(fixture);
+      const [remaining] = await db.insert(sessionMessages).values({
+        sessionId: fixture.sessionId, role: "user", content: "next old message",
+        fingerprint: `fp:v1:human:${randomUUID()}`, createdAt: SECOND_MESSAGE_TIME,
+      }).returning({ id: sessionMessages.id });
+      const status = (now: Date) => queryStenographerAdminStatus({ now, since: BASE, until: now }, db);
+      const live = await status(REBUILD_TIME);
+      expect(live.current.oldestOverdueMs).toBeGreaterThan(5 * 60_000);
+      await db.update(roomJournalState).set({
+        rebuildRequestedAt: REBUILD_TIME, rebuildTargetMessageId: remaining!.id,
+      }).where(eq(roomJournalState.roomId, fixture.roomId));
+      expect((await status(REBUILD_TIME)).current.oldestOverdueMs).toBe(0);
+
+      const progressed = new Date(REBUILD_TIME.getTime() + 10 * 60_000);
+      await db.update(roomJournalState).set({
+        lastProcessedMessageId: fixture.messageId, lastProcessedAt: progressed,
+      }).where(eq(roomJournalState.roomId, fixture.roomId));
+      const active = await status(new Date(progressed.getTime() + 1_000));
+      expect(active.current.dueRooms).toBeGreaterThan(0);
+      expect(active.current.oldestOverdueMs).toBe(1_000);
+      expect(active.health).toBe("delayed");
+
+      const stalled = await status(new Date(progressed.getTime() + 5 * 60_000));
+      expect(stalled.current.oldestOverdueMs).toBe(5 * 60_000);
+      expect(stalled.health).toBe("degraded");
+    } finally {
+      await cleanupFixture(fixture);
+    }
+  });
+
+  test("compaction becomes overdue only while its Room can run it outside a rebuild", async () => {
+    const fixture = await makeFixture("rebuild-compaction-status");
+    try {
+      await initializeFixtureJournal(fixture);
+      const status = () => queryStenographerAdminStatus({
+        now: REBUILD_TIME, since: BASE, until: REBUILD_TIME,
+      }, db);
+      const before = await status();
+      await db.update(roomJournalState).set({
+        compactionDueAt: BASE,
+        rebuildRequestedAt: FIRST_EDIT_TIME,
+        rebuildTargetMessageId: fixture.messageId,
+      }).where(eq(roomJournalState.roomId, fixture.roomId));
+      const rebuilding = await status();
+      expect((await compactionCandidateRooms(db, REBUILD_TIME)).map(row => row.roomId))
+        .not.toContain(fixture.roomId);
+      expect(rebuilding.current.rebuildingRooms).toBe(before.current.rebuildingRooms + 1);
+      expect(rebuilding.compaction.awaitingRooms).toBe(before.compaction.awaitingRooms);
+      expect(rebuilding.compaction.oldestOverdueMs).toBe(before.compaction.oldestOverdueMs);
+
+      await db.update(roomJournalState).set({
+        rebuildRequestedAt: null, rebuildTargetMessageId: null,
+      }).where(eq(roomJournalState.roomId, fixture.roomId));
+      const runnable = await status();
+      expect((await compactionCandidateRooms(db, REBUILD_TIME)).map(row => row.roomId))
+        .toContain(fixture.roomId);
+      expect(runnable.compaction.awaitingRooms).toBe(before.compaction.awaitingRooms + 1);
+      expect(runnable.compaction.oldestOverdueMs).toBeGreaterThanOrEqual(REBUILD_TIME.getTime() - BASE.getTime());
+      expect(runnable.health).toBe("degraded");
+    } finally {
+      await cleanupFixture(fixture);
+    }
+  });
+
+  test("compaction renewal cannot revive a lease that expired while waiting for a competing poll", async () => {
+    const fixture = await makeFixture("slow-compaction-lock");
+    try {
+      await initializeFixtureJournal(fixture);
+      const token = randomUUID();
+      const expiry = new Date(Date.now() + 10_000);
+      const claim = { roomId: fixture.roomId, leaseToken: token, providerLease: { durationMs: 1_500, expiresAt: expiry } };
+      await db.update(roomJournalState).set({ compactionLeaseToken: token, compactionLeaseExpiresAt: expiry })
+        .where(eq(roomJournalState.roomId, claim.roomId));
+      expect(await renewStenographerProviderLease(db, claim)).toBe(true);
+      expect((await readState(claim.roomId))?.leaseExpiresAt).toBeNull();
+
+      const expiresWhileLocked = new Date(Date.now() + 180);
+      let pending: Promise<boolean> | undefined;
+      await db.transaction(async tx => {
+        await tx.update(roomJournalState).set({ compactionLeaseExpiresAt: expiresWhileLocked })
+          .where(eq(roomJournalState.roomId, claim.roomId));
+        pending = renewStenographerProviderLease(db, claim);
+        await new Promise(resolve => setTimeout(resolve, 300));
+      });
+      expect(await pending).toBe(false);
+      expect((await readState(claim.roomId))?.compactionLeaseExpiresAt?.getTime()).toBe(expiresWhileLocked.getTime());
+    } finally { await cleanupFixture(fixture); }
+  });
+
+  test.each(["live", "reclaimed", "interrupted", "never dispatched"] as const)(
+    "a slow ordinary Journal provider call with a %s lease cannot duplicate or revive work", async scenario => {
+      const fixture = await makeFixture("slow-provider");
+      const leaseMs = 900;
+      const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+      try {
+        await initializeFixtureJournal(fixture);
+        const claim = await tryClaimRoom(db, fixture.roomId, new Date(), leaseMs, "live");
+        if (!claim?.providerLease) throw new Error("missing live test claim");
+        const initialDeadline = claim.providerLease.expiresAt;
+        const otherToken = randomUUID();
+        const controller = new AbortController();
+        let calls = 0;
+        let published = 0;
+        const adapter = createOrdinaryStenographerIntentAdapter({
+          db, claimExtraction: async () => claim,
+          admitExtractionModel: async () => ({
+            modelId: "test",
+            assertCurrent: async () => {
+              const state = await readState(claim.roomId);
+              if (state?.leaseToken !== claim.leaseToken || !state.leaseExpiresAt || state.leaseExpiresAt <= new Date()) {
+                throw new Error("lease lost before publication");
+              }
+            },
+            invoke: async (_prompt, signal, onDispatch) => {
+              if (scenario !== "never dispatched") { onDispatch?.(); calls++; }
+              if (scenario === "interrupted") controller.abort();
+              if (scenario === "reclaimed") {
+                await db.update(roomJournalState).set({ leaseToken: otherToken, leaseExpiresAt: new Date(Date.now() + 15_000) })
+                  .where(eq(roomJournalState.roomId, claim.roomId));
+              }
+              await pause(Math.max(0, initialDeadline.getTime() - Date.now()) + leaseMs / 2);
+              if (scenario === "live") {
+                const current = await readState(claim.roomId);
+                expect(current?.leaseToken).toBe(claim.leaseToken);
+                expect(current?.leaseExpiresAt?.getTime()).toBeGreaterThan(Date.now());
+                expect(await tryClaimRoom(db, claim.roomId, new Date(), leaseMs, "live")).toBeNull();
+              }
+              signal?.throwIfAborted();
+              return JSON.stringify({ operations: [] });
+            },
+          }),
+          publishExtraction: async input => { published++; return publisher.publishExtraction(input); },
+        });
+        const prepared = await adapter.prepareExtraction({ roomId: claim.roomId, lane: "live",
+          modelId: "test", now: new Date(), signal: controller.signal });
+        const result = await prepared.publish({ revalidationToken: 1 });
+        const state = await readState(claim.roomId);
+        expect(calls).toBe(scenario === "never dispatched" ? 0 : 1);
+        expect(published).toBe(scenario === "live" ? 1 : 0);
+        expect(result.status === "completed").toBe(scenario === "live");
+        expect(state?.lastProcessedMessageId).toBe(scenario === "live" ? fixture.messageId : 0);
+        if (scenario === "reclaimed") expect(state?.leaseToken).toBe(otherToken);
+        if (scenario === "interrupted") expect(state?.lastExtractionErrorCode).toBe("provider_outcome_unknown");
+        expect(await renewStenographerProviderLease(db, claim)).toBe(false);
+      } finally { await cleanupFixture(fixture); }
+    },
+  );
+
   test.each([
     ["openai:gpt-5.6-sol", "openai", "venice:test-model", "provider_refused", false],
     ["venice:test-model", "venice", "openai:gpt-5.6-sol", "provider_refused", false],
@@ -621,7 +778,6 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
 
   test("publishes and advances a rebuild whose active journal exceeds the model input cap", async () => {
     const fixture = await makeFixture("oversized-active-journal");
-    const publishedRecordRefs: string[] = [];
     try {
       await initializeFixtureJournal(fixture);
       const additionalMessages = await db.insert(sessionMessages).values(
@@ -710,10 +866,6 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
       }).from(roomEvents)
         .where(eq(roomEvents.roomId, fixture.roomId))
         .orderBy(roomEvents.sequence);
-      publishedRecordRefs.push(...journalEvents.flatMap((event) =>
-        typeof event.recordId === "string" ? [event.recordId] : []
-      ));
-
       expect(outcome).toMatchObject({
         status: "completed",
         metrics: { operations: 1, eventsWritten: 1 },
@@ -749,18 +901,9 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
       });
       expect(typeof finalEvent?.recordId).toBe("string");
     } finally {
-      const roomRecords = await db.select({
-        recordId: reflectionRecordPayloadRepresentations.recordId,
-      }).from(reflectionRecordPayloadRepresentations).where(sql`
-        convert_from(
-          ${reflectionRecordPayloadRepresentations.plaintextPayloadBytes},
-          'UTF8'
-        )::jsonb #>> '{anchors,0,anchorRef}' = ${fixture.roomId}
-      `);
-      const cleanupRecordRefs = [...new Set([
-        ...publishedRecordRefs,
-        ...roomRecords.map((record) => record.recordId),
-      ])];
+      const roomRecords = await db.select({ recordId: roomEvents.recordId }).from(roomEvents)
+        .where(eq(roomEvents.roomId, fixture.roomId));
+      const cleanupRecordRefs = roomRecords.flatMap(row => row.recordId ? [row.recordId] : []);
       if (cleanupRecordRefs.length > 0) {
         await db.delete(reflectionRecordSemanticWork)
           .where(inArray(
@@ -770,6 +913,152 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
         await db.update(reflectionRecords)
           .set({ disposition: "purged" })
           .where(inArray(reflectionRecords.recordId, cleanupRecordRefs));
+      }
+      await cleanupFixture(fixture);
+    }
+  });
+
+  test.each(["source binding", "null source", "nested source", "malformed bytes"] as const)("isolates a broken Journal event (%s) from prompts and publications while fencing dependent operations", async damage => {
+    const fixture = await makeFixture("isolated-event");
+    try {
+      await initializeFixtureJournal(fixture);
+      const first = await tryClaimRoom(db, fixture.roomId, FIRST_EXTRACTION_TIME);
+      if (!first) throw new Error("missing initial claim");
+      await publisher.publishExtraction({
+        claim: first, modelId: null, now: FIRST_EXTRACTION_TIME,
+        operations: ["first observation", "broken observation", "third observation"].map(statement => ({
+          op: "append" as const, kind: "fact" as const, statement, sourceMessageIds: [fixture.messageId],
+        })),
+      });
+      const [firstEvent, broken, third] = await db.select().from(roomEvents)
+        .where(eq(roomEvents.roomId, fixture.roomId)).orderBy(roomEvents.sequence);
+      if (!firstEvent || !broken?.recordId || !third) throw new Error("missing seeded events");
+      const [msg] = await db.insert(sessionMessages).values({
+        sessionId: fixture.sessionId, role: "assistant", content: "Another observation",
+        fingerprint: `fp:v1:assistant:${randomUUID()}`, createdAt: SECOND_MESSAGE_TIME,
+      }).returning({ id: sessionMessages.id });
+      if (!msg) throw new Error("missing second message");
+      const recordId = broken.recordId;
+      const [original] = await db.select({ bytes: reflectionRecordPayloadRepresentations.plaintextPayloadBytes })
+        .from(reflectionRecordPayloadRepresentations)
+        .where(and(eq(reflectionRecordPayloadRepresentations.recordId, recordId),
+          eq(reflectionRecordPayloadRepresentations.representation, "ordinary"),
+          eq(reflectionRecordPayloadRepresentations.representationGeneration, 1)));
+      if (!original?.bytes) throw new Error("missing original Journal body");
+      const setDamage = (repair: boolean) => db.transaction(async tx => {
+        if (damage !== "malformed bytes") {
+          await tx.execute(sql`select set_config('nautilo.stenographer_writer_version','2',true)`);
+          const sourceMessageIds = repair ? [fixture.messageId]
+            : damage === "null source" ? sql`array[null]::integer[]`
+            : damage === "nested source" ? sql`array[[${fixture.messageId}::integer]]`
+            : [msg.id];
+          await tx.update(roomEvents).set({ sourceMessageIds })
+            .where(eq(roomEvents.id, broken.id));
+        } else {
+          const generation = repair ? 3 : 2;
+          await tx.insert(reflectionRecordPayloadRepresentations).values({
+            recordId, representation: "ordinary", representationGeneration: generation, payloadVersion: 1,
+            plaintextPayloadBytes: repair ? original.bytes : new Uint8Array([255]),
+          });
+          await tx.update(reflectionRecordPayloadRepresentationHeads)
+            .set({ currentRepresentationGeneration: generation })
+            .where(and(eq(reflectionRecordPayloadRepresentationHeads.recordId, recordId),
+              eq(reflectionRecordPayloadRepresentationHeads.representation, "ordinary")));
+        }
+      });
+      await setDamage(false);
+      const readIsolation = () => db.select({
+        id: roomJournalEventIsolations.eventId, reason: roomJournalEventIsolations.reason,
+      }).from(roomJournalEventIsolations).where(eq(roomJournalEventIsolations.roomId, fixture.roomId));
+      const claim = await tryClaimRoom(db, fixture.roomId, SECOND_EXTRACTION_TIME);
+      if (!claim) throw new Error("broken context blocked the room");
+      expect(claim.visibleEvents.map(event => event.id)).toEqual([firstEvent.id, third.id]);
+      // Prompt reading and claim creation cannot mutate the repair observations.
+      expect(await readIsolation()).toEqual([]);
+      const dependencies = extractionModelExposureDependencies(claim);
+      if (!dependencies) throw new Error("missing exact prompt exposure");
+
+      // The Record codec also accepts an embedded NUL, which PostgreSQL jsonb cannot represent.
+      const append = { op: "append" as const, kind: "fact" as const, statement: "independent\u0000result", sourceMessageIds: [msg.id] };
+      const publication = { claim, modelId: null, now: SECOND_EXTRACTION_TIME, modelExposureDependencies: dependencies };
+      expect(await publisher.publishExtraction({
+        ...publication, operations: [append, { op: "resolve", eventSequence: broken.sequence,
+          statement: "unsafe reference", sourceMessageIds: [msg.id] }],
+      }).catch((error: unknown) => error)).toMatchObject({ message: "journal transition rejected: target_not_found" });
+      expect(await publisher.publishExtraction({
+        ...publication, operations: [append], modelExposureDependencies: [...dependencies, {
+          kind: "record", recordRef: broken.recordId, observedProcessingGeneration: 1,
+          terminalAuthorityLeafHandles: [fixture.namespaceId],
+        }],
+      }).catch((error: unknown) => error)).toMatchObject({ message: "Stenographer prompt evidence changed before native publication" });
+      expect(await readIsolation()).toEqual([]); // A failed publication rolls back all changes.
+      expect(await db.select({ id: roomEvents.id }).from(roomEvents)
+        .where(eq(roomEvents.roomId, fixture.roomId))).toHaveLength(3);
+      expect(await publisher.publishExtraction({
+        ...publication, operations: [append, { op: "resolve", eventSequence: third.sequence,
+          statement: "verified transition", sourceMessageIds: [msg.id] }],
+      })).toEqual({ published: true, eventsWritten: 2 });
+      const events = await db.select().from(roomEvents).where(eq(roomEvents.roomId, fixture.roomId)).orderBy(roomEvents.sequence);
+      expect(events.map(event => event.sequence)).toEqual([1, 2, 3, 4, 5]);
+      expect(events[1]?.status).toBe("active");
+      expect(events[2]?.status).toBe("resolved");
+      expect(events[4]?.resolvesEventId).toBe(third.id);
+      expect(await publisher.publishExtraction({ ...publication, operations: [append] }))
+        .toEqual({ published: false, eventsWritten: 0 });
+
+      expect(await readIsolation()).toEqual([{ id: broken.id, reason: "invalid_record" }]);
+
+      // Reopening the original record makes only its previously fenced target
+      // available. The already published batch remains fenced by its lease.
+      await setDamage(true);
+      const [repairMessage] = await db.insert(sessionMessages).values({
+        sessionId: fixture.sessionId, role: "assistant", content: "Resolve the recovered observation.",
+        fingerprint: `fp:v1:assistant:${randomUUID()}`, createdAt: SECOND_EXTRACTION_TIME,
+      }).returning({ id: sessionMessages.id });
+      const repair = await tryClaimRoom(db, fixture.roomId, REBUILD_TIME);
+      if (!repair || !repairMessage) throw new Error("missing post-repair claim");
+      expect(repair.visibleEvents.map(event => event.id)).toContain(broken.id);
+      const repairExposure = extractionModelExposureDependencies(repair);
+      if (!repairExposure) throw new Error("missing post-repair exposure");
+      expect(await publisher.publishExtraction({
+        claim: repair, now: REBUILD_TIME, modelId: null,
+        modelExposureDependencies: repairExposure,
+        operations: [{ op: "resolve", eventSequence: broken.sequence,
+          statement: "recovered observation resolved", sourceMessageIds: [repairMessage.id] }],
+      })).toEqual({ published: true, eventsWritten: 1 });
+      expect((await db.select({ resolves: roomEvents.resolvesEventId, sequence: roomEvents.sequence })
+        .from(roomEvents).where(eq(roomEvents.roomId, fixture.roomId)).orderBy(roomEvents.sequence)).at(-1))
+        .toEqual({ sequence: 6, resolves: broken.id });
+      expect(await readIsolation()).toEqual([]);
+
+      // A projection must keep the immutable predecessor and operation written
+      // with the native successor, including when both candidate parents open.
+      const successor = events[4]!;
+      for (const link of [
+        { resolvesEventId: null, supersedesEventId: null },
+        { resolvesEventId: firstEvent.id, supersedesEventId: null },
+        { resolvesEventId: null, supersedesEventId: third.id },
+      ]) {
+        await db.transaction(async tx => {
+          await tx.execute(sql`select set_config('nautilo.stenographer_writer_version','2',true)`);
+          await tx.update(roomEvents).set(link).where(eq(roomEvents.id, successor.id));
+        });
+        const history = await readOrdinaryStenographerPromptHistory(db, fixture.roomId, 0);
+        expect(history.unavailableReasons.get(successor.id)).toBe("unverified_predecessor");
+        expect(history.events.map(event => event.id)).not.toContain(successor.id);
+        expect(history.events.map(event => event.id)).toContain(firstEvent.id);
+      }
+    } finally {
+      const rows = await db.select({ recordId: roomEvents.recordId }).from(roomEvents)
+        .where(eq(roomEvents.roomId, fixture.roomId));
+      const recordIds = rows.flatMap(row => row.recordId ? [row.recordId] : []);
+      if (recordIds.length > 0) {
+        await db.delete(reflectionRecordSemanticWork).where(inArray(reflectionRecordSemanticWork.recordId, recordIds));
+        await db.update(reflectionRecords).set({ disposition: "purged" }).where(inArray(reflectionRecords.recordId, recordIds));
+        await db.delete(reflectionRecordPayloadRepresentationHeads)
+          .where(inArray(reflectionRecordPayloadRepresentationHeads.recordId, recordIds));
+        await db.delete(reflectionRecordPayloadRepresentations)
+          .where(inArray(reflectionRecordPayloadRepresentations.recordId, recordIds));
       }
       await cleanupFixture(fixture);
     }
@@ -909,6 +1198,9 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
         .where(eq(roomJournalRecordRebuildRetirements.roomId, fixture.roomId)))
         .toEqual([{ state: "pending" }, { state: "pending" }]);
 
+      // A stale record is still owned by the unfinished rebuild.
+      expect(await beforeDeadline.claimNext()).toEqual({ status: "empty" });
+
       await editHumanRoomMessage({
         roomId: fixture.roomId,
         messageId: fixture.messageId,
@@ -1001,12 +1293,27 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
           state: "sunset",
         })));
 
+      // A saved model attempt retains its original reconciliation deadline.
+      await db.update(reflectionRecordSemanticWork).set({
+        acceptedModelBinding: {
+          version: 1, kind: "service", role: "memoryReflection", modelId: "service-model",
+          inputCommitment: `hmac-sha256:${"W".repeat(43)}`,
+        },
+        acceptedModelBindingGeneration: reflectionRecordSemanticWork.generation,
+      }).where(inArray(reflectionRecordSemanticWork.recordId, recordRefs));
       expect(await beforeDeadline.claimNext()).toEqual({ status: "empty" });
-      const semanticWork = new PostgresSemanticWorkStore({
-        handle,
-        commitments,
-        clock: () => TARGET_RECOVERY_TIME,
-      });
+      await db.update(reflectionRecordSemanticWork).set({
+        acceptedModelBinding: null, acceptedModelBindingGeneration: null,
+      }).where(inArray(reflectionRecordSemanticWork.recordId, recordRefs));
+
+      // The replacement has also become runnable. It was serviced after the
+      // retirements and cannot indefinitely push their free settlement behind
+      // the old quarantine deadlines.
+      await db.update(reflectionRecordSemanticWork).set({
+        nextAttemptAt: QUARANTINE_TIME,
+        updatedAt: QUARANTINE_TIME,
+      }).where(eq(reflectionRecordSemanticWork.recordId, survivor.recordId));
+      const semanticWork = beforeDeadline;
       const recoveredStages = new Map<string, string>();
       for (let index = 0; index < recordRefs.length; index += 1) {
         const recovered = await semanticWork.claimNext();
@@ -1051,6 +1358,11 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
         )
         .where(eq(reflectionRecords.recordId, survivor.recordId)))
         .toEqual([{ lifecycle: "current", semanticWorkState: "due" }]);
+      const next = await semanticWork.claimNext();
+      expect(next).toMatchObject({ status: "claimed", claim: { recordRef: survivor.recordId } });
+      if (next.status === "claimed") {
+        expect(await semanticWork.pause({ claim: next.claim })).toMatchObject({ status: "accepted" });
+      }
     } finally {
       if (cleanupRecordRefs.length > 0) {
         await db.update(reflectionRecords)

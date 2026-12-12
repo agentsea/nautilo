@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import {
+  createPostgresJsCanonicalBridgeExecutor, REFLECTION_FRESH_ASSESSMENT_PARKED_AT,
   createDirectDb, eq, inArray, llmUsageEvents, namespaces, queryReflectionAdminStatus, reflectionRecords,
   reflectionRecordSemanticWork, roomEvents, roomJournalBatches, rooms, users,
   sql,
 } from "@nautilo/db";
+import { DURABLE_SLEEP_QUARANTINE_RECOVERY_POLICY_VERSION } from "@nautilo/reflection";
+import { createHmacRecordSemanticCommitmentPort, PostgresSemanticWorkStore, verifyRecordProductPostgresHandle } from "@nautilo/reflection-bridge/server";
 import { bootstrapTestDbInstance } from "@nautilo/db/testing";
 import { disabledReflectionSemanticSchedulerStatus, reflectionModelOperationId } from "@nautilo/runtime";
 import type { MemoryOperationBinding } from "@nautilo/types";
@@ -17,6 +20,77 @@ beforeAll(() => {
   db = createDirectDb(4);
 });
 afterAll(async () => { await db?.end(); });
+
+test("Reflection status counts disabled-owner holds before and after authority projection", async () => {
+  const rollback = new Error("roll back status fixture");
+  await db.transaction(async tx => {
+    const now = new Date();
+    const status = () => queryReflectionAdminStatus({
+      now, since: now, until: now, scheduler: disabledReflectionSemanticSchedulerStatus(),
+    }, tx);
+    const previous = await status();
+    const stages = [
+      {stage: "authority_projection", state: "due"},
+      {stage: "organization", state: "checkpointed"},
+    ] as const;
+    const ids = stages.map(() => randomUUID());
+    for (const [i, stage] of stages.entries()) {
+      const recordId = ids[i]!;
+      await tx.insert(reflectionRecords).values({
+        recordId, producerPolicyVersion: "status-fixture", lifecycle: "current", structuralHeight: 0,
+        disposition: "available", processingGeneration: 1, payloadVersion: 1,
+      });
+      await tx.insert(reflectionRecordSemanticWork).values({
+        recordId, generation: 1, completedGeneration: 0, changeReason: "created",
+        ...stage, nextAttemptAt: now, waitingReason: "source_owner_disabled",
+      });
+    }
+    const held = await status();
+    expect(held.current.disabledOwnerHolds).toBe((previous.current.disabledOwnerHolds ?? 0) + 2);
+    expect(held.projections.pendingDisabledOwner).toBe((previous.projections.pendingDisabledOwner ?? 0) + 2);
+    throw rollback;
+  }).catch((error: unknown) => { if (error !== rollback) throw error; });
+});
+
+test("Reflection status and the current worker recognize only narrowed quarantines parked by an older worker", async () => {
+  const rollback = new Error("roll back mixed-worker status fixture");
+  const outcome: unknown = await db.transaction(async tx => {
+    // Isolate the aggregate and claim order from other integration work without changing it.
+    await tx.execute(sql`CREATE TEMP TABLE reflection_record_semantic_work
+      (LIKE public.reflection_record_semantic_work INCLUDING ALL) ON COMMIT DROP`);
+    const executor = createPostgresJsCanonicalBridgeExecutor(tx);
+    const handle = await verifyRecordProductPostgresHandle({query: executor.query, transaction: use => use(executor)});
+    const now = new Date("2026-01-01T00:00:00Z");
+    const later = new Date("2026-01-02T00:00:00Z");
+    const sentinel = new Date(REFLECTION_FRESH_ASSESSMENT_PARKED_AT);
+    const status = () => queryReflectionAdminStatus({
+      now, since: now, until: now, scheduler: disabledReflectionSemanticSchedulerStatus(),
+    }, tx);
+    const store = new PostgresSemanticWorkStore({handle, clock: () => now,
+      commitments: createHmacRecordSemanticCommitmentPort(new Uint8Array(32).fill(17))});
+    const receipt = {generation: 1, omitted: "a".repeat(64), question: "b".repeat(64)};
+    const insert = async (recoverAfter: Date, narrowed: boolean) => {
+      const recordId = randomUUID();
+      await tx.insert(reflectionRecords).values({recordId, producerPolicyVersion: "fixture",
+        lifecycle: "current", structuralHeight: 0, processingGeneration: 1});
+      await tx.insert(reflectionRecordSemanticWork).values({recordId, generation: 1, changeReason: "created",
+        stage: "organization", state: "quarantined", recoverAfter, dueSince: now, quarantineRound: 1,
+        recoveryPolicyVersion: DURABLE_SLEEP_QUARANTINE_RECOVERY_POLICY_VERSION,
+        failureCode: "publication_unavailable", ...(narrowed && {narrowedOrganizerQuestion: receipt})});
+      return recordId;
+    };
+    await insert(sentinel, false);
+    await insert(later, true);
+    expect(await status()).toMatchObject({current: {recoveryEligible: 0}, nextRecoveryAt: later.toISOString()});
+    expect(await store.claimNext()).toEqual({status: "empty"});
+    const parked = await insert(sentinel, true);
+    expect(await status()).toMatchObject({current: {recoveryEligible: 1}, nextRecoveryAt: now.toISOString()});
+    expect(await store.claimNext()).toMatchObject({status: "claimed", claim: {recordRef: parked, narrowedOrganizerQuestion: receipt}});
+    expect(await status()).toMatchObject({current: {recoveryEligible: 0}, nextRecoveryAt: later.toISOString()});
+    throw rollback;
+  }).catch((error: unknown) => error);
+  expect(outcome).toBe(rollback);
+});
 
 test("Reflection recovery finds refused service work past an ambiguous attempt and queues it once", async () => {
   const suffix = randomUUID();

@@ -178,6 +178,26 @@ ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
 ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
   GRANT ALL ON SEQUENCES TO ${NAUTILO_APP_ROLE};
 
+-- Journal verification updates current repair markers with ordinary DML.
+DO $journal_isolation$
+BEGIN
+  IF to_regclass('public.room_journal_event_isolations') IS NOT NULL THEN
+    REVOKE ALL PRIVILEGES ON TABLE public.room_journal_event_isolations FROM ${NAUTILO_APP_ROLE};
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.room_journal_event_isolations TO ${NAUTILO_APP_ROLE};
+  END IF;
+END
+$journal_isolation$;
+
+-- A free Reflection assessment is append-only, including on a restored DB.
+DO $reflection_assessment$
+BEGIN
+  IF to_regclass('public.reflection_record_fresh_assessments') IS NOT NULL THEN
+    REVOKE ALL PRIVILEGES ON TABLE public.reflection_record_fresh_assessments FROM ${NAUTILO_APP_ROLE};
+    GRANT SELECT, INSERT ON TABLE public.reflection_record_fresh_assessments TO ${NAUTILO_APP_ROLE};
+  END IF;
+END
+$reflection_assessment$;
+
 -- Task execution evidence remains immutable after broad legacy grant repair.
 -- DELETE and the segment FK-lock column are restored only after the corrective
 -- migration installed both enabled guards. Older startup states stay closed.

@@ -1,7 +1,16 @@
 import { sql, type SQL } from "drizzle-orm";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
+import type { DirectDatabase } from "../config/direct-database";
 
 type SqlReference = SQL | AnyPgColumn;
+
+/** Declare that this transaction selects extraction inputs with retirement filtering. */
+export const JOURNAL_RETIREMENT_AWARE_EXTRACTION_SQL =
+  "SELECT set_config('nautilo.journal_retirement_aware', 'v1', true)";
+
+export function markRetirementAwareJournalExtraction(tx: Pick<DirectDatabase, "execute">) {
+  return tx.execute(sql`SELECT set_config('nautilo.journal_retirement_aware', 'v1', true)`);
+}
 
 export type StenographerExtractionAuthorityLane =
   | "live"
@@ -108,4 +117,13 @@ export function stenographerDisabledSourceAuthorityReady(
   refs: StenographerDisabledSourceAuthorityRefs,
 ): SQL {
   return sql`(${stenographerDisabledSourceAuthorityHold(refs)}) IS NOT TRUE`;
+}
+
+/** A confirmed skip belongs to one Room and rebuild generation. Reopening a Room later must never
+ * bring a retired message back as prior model context or as a duplicate of a new Human input. */
+export function journalSourceOutsideOwnerRetirement(room: SqlReference, message: SqlReference): SQL {
+  return sql`NOT EXISTS (SELECT 1 FROM room_journal_owner_retirements retired
+    JOIN room_journal_state active ON active.room_id=retired.room_id AND active.rebuild_generation=retired.rebuild_generation
+    WHERE retired.room_id=${room} AND ${message}>retired.from_message_id_exclusive
+      AND ${message}<=retired.through_message_id_inclusive AND ${message}=ANY(retired.source_ids))`;
 }

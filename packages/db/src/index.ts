@@ -1062,13 +1062,20 @@ export {
   type RoomJournalMutationTransaction,
 } from "./queries/room-journal-state";
 export { queryStenographerAdminStatus } from "./queries/stenographer-status";
-export { stenographerDisabledSourceAuthorityReady } from "./queries/stenographer-disabled-source-authority";
+export {
+  JOURNAL_RETIREMENT_AWARE_EXTRACTION_SQL,
+  journalSourceOutsideOwnerRetirement,
+  markRetirementAwareJournalExtraction,
+  stenographerDisabledSourceAuthorityReady,
+} from "./queries/stenographer-disabled-source-authority";
 export {
   classifyReflectionHealth,
   queryReflectionAdminStatus,
 } from "./queries/reflection-status";
 export {
   classifyReflectionHeldProviderEvidence,
+  readReflectionAssessmentReasons,
+  type ReflectionAssessmentReasons,
   readReflectionRecoveryDiagnostics,
   type ReflectionRecoveryDiagnostics,
 } from "./queries/reflection-recovery-diagnostics";

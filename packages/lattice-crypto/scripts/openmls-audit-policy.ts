@@ -5,17 +5,17 @@ import { fileURLToPath } from "node:url";
 // Reviewed release risk, not a claim that the affected implementations are safe.
 // Changing the wrapper, lock, binary, finding, or compatible candidate requires review.
 export const review = {
-  reviewedAt: "2026-10-24T00:00:00Z",
-  expiresAt: "2026-10-31T00:00:00Z",
+  reviewedAt: "2026-12-08T00:00:00Z",
+  expiresAt: "2027-01-31T00:00:00Z",
   hashes: {
     "openmls-wasm/Cargo.lock":
-      "9d02b24f94ad56fd385124672fc98b5a14781614de825ec72e5310d7aae2a806",
+      "ed6fe6b257ad5bd4fcb2dec3352c59d179fe77af84afaf9488d4993f387d36c9",
     "openmls-wasm/Cargo.toml":
       "703fe5f2d19b8522d26ccd221ef305d71f3527d6e720d959676bf33d654e46be",
     "openmls-wasm/src/lib.rs":
       "b812dff2950491c7f40c8a376c4dae5ffd018ae2697c2cd045acd785ee1ec638",
     "vendor/openmls-wasm/openmls_wasm_bg.wasm":
-      "eaf881b96ce5c00e4c95a9f906e68f8611779df3d6f06fe17c45b5174ca7fb4b",
+      "ebd7813839302ec40c5f8afd3b82cacb7cd838d0e9a25c1695653268dabb51a8",
   },
 } as const;
 
@@ -25,6 +25,8 @@ type Decision = {
   version: string;
   checksum: string;
   patched: string[];
+  unaffected?: string[];
+  affectedArchitecture?: string;
   cvss: string | null;
 };
 
@@ -40,6 +42,17 @@ export const decisions: Decision[] = [
     checksum:
       "0dc92fb57ca44df6db8059111ab3af99a63d5d0f8375d9972e319a379c6bab76",
     patched: [">=0.7.6"],
+    cvss: null,
+  },
+  {
+    id: "RUSTSEC-2026-0620",
+    name: "curve25519-dalek",
+    version: "4.1.3",
+    checksum:
+      "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be",
+    patched: [">=5.1.0"],
+    unaffected: ["<1.1.0"],
+    affectedArchitecture: "x86_64",
     cvss: null,
   },
   {
@@ -135,6 +148,12 @@ const warnings = [
     "2.0.1",
     "11ec05c52be0a07b08061f7dd003e7d7092e0472bc731b4af7bb1ef876109802",
   ],
+  [
+    "RUSTSEC-2026-0441",
+    "pin-utils",
+    "0.1.0",
+    "8b870d8c151b6f2fb93e84a13146138f05d02ed11c7e7c54f8826aaaf7c9f184",
+  ],
 ];
 
 // Reviewed stable candidates in the actual supported dependency chains. Any new
@@ -148,6 +167,8 @@ const candidates = [
   ["p256", "^0.13", "0.13.2"],
   ["elliptic-curve", "^0.13.1", "0.13.8"],
   ["crypto-bigint", "^0.5", "0.5.5"],
+  ["curve25519-dalek", "^4", "4.1.3"],
+  ["pin-utils", "^0.1.0", "0.1.1"],
   ["libcrux-aesgcm", "^0.0.7", "0.0.7"],
   ["libcrux-chacha20poly1305", "^0.0.7", "0.0.7"],
   ["libcrux-kem", "^0.0.7", "0.0.7"],
@@ -200,7 +221,6 @@ function identity(value: unknown) {
   same(pkg["replace"], null, "Unreviewed package replacement");
   same(advisory["package"], pkg["name"], "Advisory package mismatch");
   same(advisory["withdrawn"], null, "Withdrawn advisory requires review");
-  same(versions["unaffected"], [], "Changed unaffected range requires review");
   return { finding, advisory, pkg, versions };
 }
 
@@ -235,12 +255,25 @@ export function evaluateAudit(input: unknown) {
   );
   const used = new Set<string>();
   for (const raw of findings) {
-    const { advisory, pkg, versions } = identity(raw);
+    const { finding, advisory, pkg, versions } = identity(raw);
     const decision = decisions.find((entry) => entry.id === advisory["id"]);
     assert(
       decision && !used.has(decision.id),
       "Unreviewed or duplicate Rust vulnerability",
     );
+    same(
+      versions["unaffected"],
+      decision.unaffected ?? [],
+      `Changed unaffected range requires review: ${decision.id}`,
+    );
+    if (decision.affectedArchitecture !== undefined) {
+      const affected = object(finding["affected"]);
+      same(
+        [affected["arch"], affected["os"], affected["functions"]],
+        [[decision.affectedArchitecture], [], {}],
+        `Changed target scope requires review: ${decision.id}`,
+      );
+    }
     same(
       [
         pkg["name"],
@@ -272,6 +305,7 @@ export function evaluateAudit(input: unknown) {
     same(kind, "unmaintained", "Unreviewed Rust warning category");
     for (const raw of array(values)) {
       const { finding, advisory, pkg, versions } = identity(raw);
+      same(versions["unaffected"], [], "Changed unaffected range requires review");
       const expected = warnings.find(([id]) => id === advisory["id"]);
       assert(
         expected && !seenWarnings.has(expected[0]!),

@@ -20,7 +20,7 @@ import {
  * the WRONG database, leaving the target DB with zero public tables;
  * restore then failed at `COPY public.users`.
  *
- * Fix: `runRestoreMigrations` spawns `bun run db:migrate` with cwd
+ * Fix: `runRestoreMigrations` spawns the server-compatible migrator with cwd
  * pinned to `packages/db` with M212's explicit direct/admin connection env,
  * bypassing the root Turbo wrapper entirely.
  */
@@ -36,7 +36,7 @@ function isolatedEnv(): NodeJS.ProcessEnv {
 }
 
 describe("runRestoreMigrations — spawns packages/db migration directly (regression)", () => {
-  test("invokes `bun run db:migrate` with cwd pinned to packages/db (not repo root / Turbo)", () => {
+  test("invokes the restore migration entry point from packages/db", () => {
     const calls: Array<{ cmd: string; args: readonly string[]; opts: { cwd: string; env: NodeJS.ProcessEnv } }> = [];
     const spawnMock = mock(
       ((cmd: string, args: readonly string[], opts: { cwd: string; env: NodeJS.ProcessEnv }) => {
@@ -50,10 +50,7 @@ describe("runRestoreMigrations — spawns packages/db migration directly (regres
     expect(spawnMock).toHaveBeenCalledTimes(1);
     const call = calls[0]!;
     expect(call.cmd).toBe("bun");
-    // Script name is exactly the packages/db script, NOT `turbo run db:migrate`.
-    expect(call.args).toEqual(["run", "db:migrate"]);
-    // cwd MUST be packages/db — the thing that actually runs drizzle-kit
-    // migrate with the env we pass. Root cwd is the bug.
+    expect(call.args).toEqual(["scripts/migrate-restore.ts"]);
     expect(call.opts.cwd).toBe(join(process.cwd(), "packages", "db"));
   });
 
@@ -66,9 +63,7 @@ describe("runRestoreMigrations — spawns packages/db migration directly (regres
       }) as unknown as RestoreMigrationSpawnFn,
     );
 
-    // A runtime URL must be replaced with the instance's direct Postgres
-    // connection: migrations must create extensions and cannot use the
-    // restricted `nautilo` application role.
+    // Restore uses the named instance's DB owner after extension and role repair.
     const namedParentEnv = {
       ...isolatedEnv(),
       NAUTILO_INSTANCE_ID: "d425-source",

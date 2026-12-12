@@ -1,9 +1,13 @@
+import { readSummaryRecoveryFingerprint, type SummaryRecoveryCheck, type SummaryRecoveryPreview } from "@nautilo/reflection-bridge/server";
 import { getExternalRoomPolicy } from "@nautilo/trust";
 import { log } from "@nautilo/logger";
 import { createHmac } from "node:crypto";
 
 import {
   embedTextWithProvenance,
+  ReflectionEmbeddingCooldown,
+  isEmbeddingRouteRefusal,
+  INVOKE_FAILURE_COOLDOWN_MS,
   markModelInvokeFailure,
   modelInvokeCooldownRemainingMs,
   type AuthoredMemorySemanticChange,
@@ -93,6 +97,7 @@ import {
 
 import { createHmacProfileSoulFingerprint } from "../executors/foreground-authored-context";
 import { BackgroundAttemptUnavailableError } from "../background-processing/attempt";
+import { SavedOrganizerPublications } from "./saved-organizer-publication";
 import { createReflectionOrganizationAttemptOpener } from "./organization-attempt";
 import type { MaintenanceGate } from "../maintenance-controller";
 import {
@@ -192,6 +197,7 @@ function sameAuthorityLeaves(
 }
 
 export interface ProductionReflectionMemoryRuntime {
+  readonly previewSingleSummary: SummaryRecoveryPreview;
   readonly readMemoryEvidenceRecord: (dependency: MemoryEvidenceRecordDependency) => Promise<DurableRecordEnvelope | null>;
   readonly readHistoricalOrganizerEvidenceRecord: (dependency: MemoryEvidenceRecordDependency) => Promise<DurableRecordEnvelope | null>;
   readonly readHistoricalJournalEvidenceRecord: (dependency: MemoryEvidenceRecordDependency) => Promise<DurableRecordEnvelope | null>;
@@ -237,13 +243,22 @@ export interface ProductionReflectionMemoryInput {
     }>): Promise<void>;
   }>;
   readonly resolveModelId: () => string;
+  readonly summaryServicePayer?: (dependencies: readonly DurableModelExposureDependency[]) => Promise<boolean>;
   readonly recoverProviderRefusals?: (input: { now: Date; limit: number; signal: AbortSignal }) => Promise<void>;
+  readonly assertSavedOrganizerEvidence?: (input: Readonly<{
+    db: Pick<DirectDatabase, "select">;
+    claim: DurableSleepClaim;
+    binding: MemoryOperationBinding;
+    dependencies: readonly DurableModelExposureDependency[];
+    lockOwners: boolean;
+  }>) => Promise<void>;
   readonly admitMemoryModel?: (
     request: AdmitReflectionMemoryModelRequest,
   ) => Promise<AdmittedReflectionMemoryModel>;
   readonly resolveMemoryModelBatchKey?: (input: Readonly<{
     claim: DurableSleepClaim;
     retainedFamilyKey?: string;
+    requireCompleteEvidence?: true;
     roomId: string;
     dependencies: readonly DurableModelExposureDependency[] | undefined;
   }>) => Promise<string>;
@@ -257,6 +272,7 @@ export interface ProductionReflectionMemoryInput {
 }
 
 export interface AdmitReflectionMemoryModelRequest {
+  readonly requireCompleteEvidence?: true;
   readonly claims: readonly DurableSleepClaim[];
   readonly dependencies: readonly DurableModelExposureDependency[] | undefined;
   readonly assertCurrent: () => Promise<void>;
@@ -358,13 +374,15 @@ export class ReflectionModelInvocationState<T extends object> {
 }
 
 function recordEmbedding(): RecordEmbeddingPort {
+  const cooldown = new ReflectionEmbeddingCooldown(INVOKE_FAILURE_COOLDOWN_MS);
   return Object.freeze({
     async embed(input: RecordEmbeddingRequest): Promise<RecordEmbeddingResult> {
       if (input.signal?.aborted) {
         return { status: "unavailable", reason: "cancelled" };
       }
       try {
-        const value = await embedTextWithProvenance(input.plaintext, input.signal);
+        const statement = input.purpose === "record.statement_embedding";
+        const value = await embedTextWithProvenance(input.plaintext, input.signal, undefined, statement ? cooldown : undefined);
         if (value.dimensions !== 1_536) {
           return { status: "unavailable", reason: "invalid_response" };
         }
@@ -380,7 +398,10 @@ function recordEmbedding(): RecordEmbeddingPort {
             vector: canonicalizeRecordEmbeddingV1(value.vector),
           },
         };
-      } catch {
+      } catch (error) {
+        if (!input.signal?.aborted && input.purpose === "record.statement_embedding" && isEmbeddingRouteRefusal(error)) {
+          return { status: "unavailable", reason: "embedding_route_refused" };
+        }
         return {
           status: "unavailable" as const,
           reason: input.signal?.aborted ? "cancelled" : "provider_unavailable",
@@ -434,7 +455,13 @@ export async function createProductionReflectionMemoryRuntime(
   const semanticCommitments = createHmacRecordSemanticCommitmentPort(
     input.commitmentKey,
   );
+  const sourceFingerprints = createHmacOrdinarySourceFingerprintPort(input.commitmentKey);
+  const coldSourceFingerprints = { memory: (row: Parameters<typeof sourceFingerprints.memory>[0]) => sourceFingerprints.memory(row), profileSoul: createHmacProfileSoulFingerprint(input.commitmentKey) };
+  const summaryRecoveryCheck: SummaryRecoveryCheck = (tx, recordRef, dependencies, sourceReadOptions) =>
+    input.selection.selectedRepresentation !== "ordinary" ? Promise.resolve(null)
+      : readSummaryRecoveryFingerprint(tx, recordRef, dependencies, input.commitmentKey, coldSourceFingerprints, sourceReadOptions);
   const semanticWork = new PostgresSemanticWorkStore({
+    summaryRecoveryCheck,
     handle,
     commitments: semanticCommitments,
     leaseMilliseconds: REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.leaseMilliseconds,
@@ -509,7 +536,7 @@ export async function createProductionReflectionMemoryRuntime(
       if (reserved.reserved) workerHolder.current?.wakeup(1);
     },
   };
-  const sourceFingerprints = createHmacOrdinarySourceFingerprintPort(input.commitmentKey);
+
   const sources = new SelectedRoomLocalSourceAdapter({
     selection: input.selection,
     bindings: bindings.evidence,
@@ -669,7 +696,21 @@ export async function createProductionReflectionMemoryRuntime(
     "organizer-proposal/v1", claim.recordRef, claim.generation, claim.changeReason,
     binding.modelId, binding.inputCommitment,
   ];
+  const assertSavedExposure = async (
+    db: Pick<DirectDatabase, "select">, claim: DurableSleepClaim, binding: MemoryOperationBinding,
+    checkpoint: Pick<DurableOrganizerProposalCheckpoint, "applicationPlanToken" | "modelExposureDependencies">, lockOwners: boolean,
+  ) => {
+    if (!input.assertSavedOrganizerEvidence || !checkpoint.applicationPlanToken || !checkpoint.modelExposureDependencies?.length) {
+      throw new DurableSleepOrganizationUnavailableError();
+    }
+    await input.assertSavedOrganizerEvidence({db, claim, binding, dependencies: checkpoint.modelExposureDependencies, lockOwners});
+  };
+  const savedProposals = new SavedOrganizerPublications(input.db, semanticWork, semanticCommitments);
   const organizerCheckpoints: NonNullable<DurableSleepSemanticPort["organizerCheckpoints"]> = {
+    ownsNarrowedQuestion(_claim, signal) {
+      signal?.throwIfAborted();
+      return Promise.resolve(true);
+    },
     async read(claim, signal) {
       signal?.throwIfAborted();
       const saved = await semanticWork.readOrganizerProposalCheckpoint(claim);
@@ -681,6 +722,10 @@ export async function createProductionReflectionMemoryRuntime(
       if (JSON.stringify(identity) !== JSON.stringify(checkpointIdentity(claim, saved.binding))) {
         throw new DurableSleepOrganizationUnavailableError();
       }
+      if (semanticWork.hasNarrowedOrganizerQuestion(claim)) {
+        await assertSavedExposure(input.db, claim, saved.binding, checkpoint, false);
+        savedProposals.remember(claim, saved.sealed);
+      }
       return checkpoint;
     },
     async save(items, signal) {
@@ -691,7 +736,7 @@ export async function createProductionReflectionMemoryRuntime(
           // A complete authenticated plan is needed to revalidate all original
           // question evidence, including uncited inputs and batch siblings.
           if (checkpoint.applicationPlanToken === undefined || checkpoint.modelExposureDependencies === undefined) {
-            saved.push(claim);
+            if (!semanticWork.hasNarrowedOrganizerQuestion(claim)) saved.push(claim);
             continue;
           }
           const admitted = modelInvocationState.admissionFor(claim);
@@ -701,11 +746,7 @@ export async function createProductionReflectionMemoryRuntime(
             JSON.stringify([checkpointIdentity(claim, admitted.binding), checkpoint]),
           );
           if (ciphertext.byteLength > organizerCheckpointMaxBytes) throw new Error("Organizer checkpoint exceeds its bound");
-          await semanticWork.saveOrganizerProposalCheckpoints([{
-            claim,
-            binding: admitted.binding,
-            sealed: ciphertext,
-          }]);
+          await savedProposals.save(claim, admitted.binding, ciphertext);
           saved.push(claim);
         } catch (error) {
           if (signal?.aborted) throw error;
@@ -724,6 +765,7 @@ export async function createProductionReflectionMemoryRuntime(
     assertAdditionalCurrent?: () => Promise<void>,
   ): Promise<string> => {
     if (claims.length < 1) throw new TypeError("Record model batch cannot be empty");
+    if (claims.some(claim => claim.freshAssessmentId !== undefined)) throw new DurableSleepOrganizationUnavailableError();
     const contexts = await resolveContexts();
     if (contexts.length !== claims.length) {
       throw new DurableSleepOrganizationUnavailableError();
@@ -763,6 +805,7 @@ export async function createProductionReflectionMemoryRuntime(
           assertExposure: () => Promise.resolve(),
         }
       : await input.admitMemoryModel({
+          ...(claims.some(claim => semanticWork.hasNarrowedOrganizerQuestion(claim)) && { requireCompleteEvidence: true }),
           claims,
           dependencies,
           assertCurrent,
@@ -811,8 +854,9 @@ export async function createProductionReflectionMemoryRuntime(
       }
       const hasOperatorAttempt = claims.some(claim => claim.operatorAuthorizedAttempt);
       const manualAttempt = hasOperatorAttempt
-        ? await semanticWork.consumeManualProviderAttempt(claims)
+        ? await semanticWork.consumeManualProviderAttempt(claims, { dependencies, wireKind })
         : "not_applicable";
+      if (manualAttempt === "evidence_changed") throw new DurableSleepOrganizationUnavailableError();
       if (
         hasOperatorAttempt
         && (
@@ -827,6 +871,7 @@ export async function createProductionReflectionMemoryRuntime(
       if (wireKind === "repair" && "binding" in admitted) {
         consumedRepairs.add(admitted);
       }
+      const singleSummaryClaim = claims[0]?.singleSummaryRecovery ? claims[0] : undefined;
       const response = await createRoomSideModelInvoker({
         modelId,
         ...(admitted.humanUserId === null
@@ -848,6 +893,12 @@ export async function createProductionReflectionMemoryRuntime(
           ? {}
           : { fundingSession: admitted.fundingSession }),
         assertCurrent: assertInvocationCurrent,
+        ...(singleSummaryClaim ? {
+          beforeProviderDispatch: async () => {
+            await assertInvocationCurrent();
+            await semanticWork.assertSummaryDispatchCurrent(singleSummaryClaim, dependencies);
+          },
+        } : {}),
       })(prompt, signal);
       try {
         await assertInvocationCurrent();
@@ -916,7 +967,8 @@ export async function createProductionReflectionMemoryRuntime(
   );
   const proposals: DurableOrganizerProposalApplicationPort = {
     async apply(application) {
-      if (application.claim.changeReason === "parent_conflict") {
+      const changeReason = application.claim.changeReason;
+      if (changeReason === "parent_conflict") {
         throw new TypeError("parent-conflict work cannot publish an Organizer proposal");
       }
       const admitted = modelInvocationState.admissionFor(application.claim);
@@ -951,80 +1003,95 @@ export async function createProductionReflectionMemoryRuntime(
               : "publication_legacy_leaf_unavailable" as const,
           };
         }
-        return await new OrganizerProposalPublisher({
-          repository,
-          sourceDependencies: {
-            async validate({ dependency, readBindingRef, signal }) {
-              const result = await sources.readExact({
-                dependency,
-                evidenceBindingRef: readBindingRef,
-                returnedBytesMaximum: RECORD_SEARCH_POLICY_V1.returnedBytesMaximum,
-                ...(signal === undefined ? {} : { signal }),
-              });
-              if (result.status === "available" || result.status === "verified") {
-                return "current";
-              }
-              await invalidation.admit({
-                dependency,
-                reason: result.status === "changed" ? "changed" : "unavailable",
-              });
-              return "unavailable";
+        const publish = (selectedRepository: DualModeRecordRepository, assertPublicationCurrent?: () => Promise<void>) =>
+          new OrganizerProposalPublisher({
+            repository: selectedRepository,
+            sourceDependencies: {
+              async validate({ dependency, readBindingRef, signal }) {
+                const result = await sources.readExact({
+                  dependency,
+                  evidenceBindingRef: readBindingRef,
+                  returnedBytesMaximum: RECORD_SEARCH_POLICY_V1.returnedBytesMaximum,
+                  ...(signal === undefined ? {} : { signal }),
+                });
+                if (result.status === "available" || result.status === "verified") {
+                  return "current";
+                }
+                await invalidation.admit({
+                  dependency,
+                  reason: result.status === "changed" ? "changed" : "unavailable",
+                });
+                return "unavailable";
+              },
             },
-          },
-          inheritedSourceBindings: {
-            async resolve(dependency) {
-              const resolved = await bindings.evidence.resolveNamespace(
-                dependency.terminalAuthorityLeafHandle,
-              );
-              if (
-                application.claim.changeReason === "dependency_lost"
-                && input.selection.selectedRepresentation === "ordinary"
-                && (
-                  typeof dependency.observedRevision !== "string"
-                  || dependency.observedRevision.trim().length === 0
-                  || typeof dependency.observedContentFingerprint !== "string"
-                  || dependency.observedContentFingerprint.trim().length === 0
-                  || !context.opened.semantic.terminalAuthorityLeafHandles.includes(
-                    dependency.terminalAuthorityLeafHandle,
-                  )
-                  || resolved === null
-                  || !invocationAudienceIsEligible(
-                    context.binding.invocationAudience,
-                    [resolved.audience],
-                  )
-                  || await authorityProjections.isImmediatelyBlocked({
-                    recordRef: context.opened.recordRef,
-                    terminalAuthorityLeafHandles: [
+            inheritedSourceBindings: {
+              async resolve(dependency) {
+                const resolved = await bindings.evidence.resolveNamespace(
+                  dependency.terminalAuthorityLeafHandle,
+                );
+                if (
+                  application.claim.changeReason === "dependency_lost"
+                  && input.selection.selectedRepresentation === "ordinary"
+                  && (
+                    typeof dependency.observedRevision !== "string"
+                    || dependency.observedRevision.trim().length === 0
+                    || typeof dependency.observedContentFingerprint !== "string"
+                    || dependency.observedContentFingerprint.trim().length === 0
+                    || !context.opened.semantic.terminalAuthorityLeafHandles.includes(
                       dependency.terminalAuthorityLeafHandle,
-                    ],
-                  }) !== null
-                )
-              ) return null;
-              return resolved?.bindingRef ?? null;
+                    )
+                    || resolved === null
+                    || !invocationAudienceIsEligible(
+                      context.binding.invocationAudience,
+                      [resolved.audience],
+                    )
+                    || await authorityProjections.isImmediatelyBlocked({
+                      recordRef: context.opened.recordRef,
+                      terminalAuthorityLeafHandles: [
+                        dependency.terminalAuthorityLeafHandle,
+                      ],
+                    }) !== null
+                  )
+                ) return null;
+                return resolved?.bindingRef ?? null;
+              },
             },
+            identity: createHmacOrganizerPublicationIdentityPort(input.commitmentKey),
+            crossRoomFences: crossRoomPublicationPlanner,
+            recordBindings: publicationBindings,
+            room: {
+              roomAnchorRef: context.binding.roomAnchorRef,
+              // Exact cross-Room plans carry and revalidate the complete output
+              // authority. This legacy leaf is consulted only by same-Room plans.
+              terminalAuthorityLeafHandle: publicationLeaf,
+              readBindingRef: context.binding.readBindingRef,
+              publicationBindingRef: context.binding.publicationBindingRef,
+              producerPolicyVersion: CANDIDATE_POLICY_V1.version,
+            },
+          }).apply({
+            ...(assertPublicationCurrent && {assertPublicationCurrent}),
+            proposal: application.proposal,
+            changedRecordRef: application.claim.recordRef,
+            idempotencyKey: application.idempotencyKey,
+            budget: application.budget,
+            changeReason,
+            ...(application.publicationPlan === undefined
+              ? {}
+              : { publicationPlan: application.publicationPlan }),
+            ...(application.signal === undefined ? {} : { signal: application.signal }),
+          });
+        return await savedProposals.publish({
+          claim: application.claim,
+          publishOrdinary: () => publish(repository),
+          assertEvidence: async (tx, binding) => {
+            if (!application.publicationPlan?.modelExposureDependencies) throw new DurableSleepOrganizationUnavailableError();
+            await assertSavedExposure(tx, application.claim, binding, application.publicationPlan, true);
           },
-          identity: createHmacOrganizerPublicationIdentityPort(input.commitmentKey),
-          crossRoomFences: crossRoomPublicationPlanner,
-          recordBindings: publicationBindings,
-          room: {
-            roomAnchorRef: context.binding.roomAnchorRef,
-            // Exact cross-Room plans carry and revalidate the complete output
-            // authority. This legacy leaf is consulted only by same-Room plans.
-            terminalAuthorityLeafHandle: publicationLeaf,
-            readBindingRef: context.binding.readBindingRef,
-            publicationBindingRef: context.binding.publicationBindingRef,
-            producerPolicyVersion: CANDIDATE_POLICY_V1.version,
-          },
-        }).apply({
-          proposal: application.proposal,
-          changedRecordRef: application.claim.recordRef,
-          idempotencyKey: application.idempotencyKey,
-          budget: application.budget,
-          changeReason: application.claim.changeReason,
-          ...(application.publicationPlan === undefined
-            ? {}
-            : { publicationPlan: application.publicationPlan }),
-          ...(application.signal === undefined ? {} : { signal: application.signal }),
+          publishSaved: (held, assertCurrent) => publish(new DualModeRecordRepository({
+            selection: input.selection, product: new PostgresRecordProductStore(held, semanticWork),
+            commitment: createHmacRecordRequestCommitmentPort(input.commitmentKey),
+          }), assertCurrent),
+          ...(application.signal && {signal: application.signal}),
         });
       } finally {
         modelInvocationState.delete(application.claim);
@@ -1036,10 +1103,7 @@ export async function createProductionReflectionMemoryRuntime(
     selection: input.selection,
     key: input.commitmentKey,
     commitments: authorityReconciliation.commitments,
-    sourceFingerprints: {
-      memory: row => sourceFingerprints.memory(row),
-      profileSoul: createHmacProfileSoulFingerprint(input.commitmentKey),
-    },
+    sourceFingerprints: coldSourceFingerprints,
   });
   const readinessPorts = {
     commitments: searchCommitments,
@@ -1075,6 +1139,7 @@ export async function createProductionReflectionMemoryRuntime(
         throw new DurableSleepOrganizationUnavailableError();
       }
       return input.resolveMemoryModelBatchKey({
+        ...(semanticWork.hasNarrowedOrganizerQuestion(claim) && { requireCompleteEvidence: true }),
         claim,
         ...(retainedFamilyKey === undefined ? {} : { retainedFamilyKey }),
         roomId: binding.roomId,
@@ -1142,6 +1207,14 @@ export async function createProductionReflectionMemoryRuntime(
           ...(input.selection.selectedRepresentation === "ordinary"
             ? {
                 replacementAuthority: {
+                  async ensureHistoricalJournalInput({ ownerProcessingGeneration, historicalRecordRef, signal }) {
+                    const result = await readiness.ensureHistoricalJournalInput(
+                      lossInput.claim, ownerProcessingGeneration, historicalRecordRef, signal,
+                    );
+                    return result.status === "waiting"
+                      ? { status: "waiting", retryAt: result.retryAt }
+                      : { status: result.status };
+                  },
                   async ensureCurrentAuthority({
                     recordRef,
                     processingGeneration,
@@ -1161,7 +1234,7 @@ export async function createProductionReflectionMemoryRuntime(
             : {}),
           source: sources,
           ...(input.selection.selectedRepresentation === "ordinary"
-            ? { inheritedMemorySource: sources }
+            ? { inheritedMemorySource: sources, nativeJournalSource: sources }
             : {}),
           invalidation,
           statements: {
@@ -1412,6 +1485,14 @@ export async function createProductionReflectionMemoryRuntime(
     });
   };
   return {
+    async previewSingleSummary(tx, recordRef, generation) {
+      if (input.selection.selectedRepresentation !== "ordinary") return null;
+      const loaded = await semantic.loadOrganizerView({recordRef, logicalObjectRef: recordRef, generation, changeReason: "scheduled_review"});
+      if (loaded.status !== "ready") return null;
+      const dependencies = loaded.view.modelExposureDependencies;
+      if (!dependencies?.length || !await input.summaryServicePayer?.(dependencies)) return null;
+      return summaryRecoveryCheck(tx, recordRef, dependencies);
+    },
     async readMemoryEvidenceRecord(dependency) {
       const context = await contextForRecord(dependency.recordRef);
       if (context === null || context.opened.processingGeneration !== dependency.observedProcessingGeneration

@@ -92,6 +92,7 @@ describe("agent-role-grants SQL shape — public contract preserved", () => {
       "reflection_record_search_projections",
       "reflection_record_semantic_work",
       "reflection_record_semantic_work_admissions",
+      "reflection_record_fresh_assessments",
       "reflection_record_dependency_change_repairs",
       "reflection_record_source_change_repairs",
       "reflection_record_source_dependency_index",
@@ -122,6 +123,7 @@ describe("agent-role-grants SQL shape — public contract preserved", () => {
       "memory_review_model_recoveries",
       "memory_recovery_runs",
       "room_journal_model_recoveries",
+      "room_journal_event_isolations",
     ] as const) {
       expect(SENSITIVE_TABLES).toContain(table);
       expect(sql).toContain(`'${table}'`);

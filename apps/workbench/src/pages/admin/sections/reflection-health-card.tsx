@@ -226,6 +226,7 @@ function StatusBody({
         <Fact label="Records" value={count(status.current.totalRecords)} />
         <Fact label="Backlog" value={count(status.current.backlog)} />
         <Fact label="Processing" value={count(status.current.claimed)} />
+        {!!status.current.disabledOwnerHolds && <Fact label="Waiting for disabled accounts" value={count(status.current.disabledOwnerHolds)} />}
         <Fact label="Deferred" value={count(status.current.deferred)} />
         <Fact label="Quarantined" value={count(status.current.quarantined)} />
         <Fact label="Recovery eligible" value={count(status.current.recoveryEligible)} />
@@ -296,6 +297,12 @@ function StatusBody({
           Unresolved provider outcomes ({status.unresolvedProviderOutcomes})
         </p>
       ) : null}
+
+      {(status.retiredProviderOutcomes ?? 0) > 0 && (
+        <p className="mt-4 text-xs text-foreground-muted">
+          Retired jobs with provider history ({status.retiredProviderOutcomes})
+        </p>
+      )}
 
       {status.currentFailures.length > 0 ? (
         <div className="mt-4 border-t border-border/60 pt-3">

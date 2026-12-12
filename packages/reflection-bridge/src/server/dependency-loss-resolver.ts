@@ -1,7 +1,9 @@
+import { DurableSleepSourceOwnerDisabledError } from "@nautilo/reflection";
 import type {
   DurableModelExposureDependency,
   DurableRecordEnvelope,
   DurableSourceDependency,
+  DurableSleepReadinessResult,
 } from "@nautilo/reflection/durable";
 import type { EffectiveAudienceAlternative } from "@nautilo/reflection/authority";
 
@@ -48,6 +50,22 @@ export interface GroundedDependencyStatementPort {
   >;
 }
 
+/** An exact Journal observation can be verified without returning message contents. */
+export interface NativeJournalMessageVerificationPort {
+  verifyNativeJournalMessage(input: Readonly<{
+    dependency: DurableSourceDependency;
+    owningRecordRef: string;
+    originRoomId: string;
+    originBindingRef: string;
+    sourceOwnedKind: string;
+    invocationAudience: EffectiveAudienceAlternative;
+    signal?: AbortSignal;
+  }>): Promise<
+    | Readonly<{ status: "verified"; kind: "message" }>
+    | Extract<CanonicalRecordSourceReadResult, { status: "changed" | "unavailable" }>
+  >;
+}
+
 export interface DeclaredInheritedMemorySourceReadPort {
   readExactDeclaredMemory(input: Readonly<{
     dependency: DurableSourceDependency;
@@ -68,13 +86,22 @@ export interface DeclaredInheritedMemorySourceReadPort {
  * that projection; an unavailable result never grants read authority.
  */
 export interface ExactReplacementAuthorityReadinessPort {
+  /** Prove an exact retired exposure only by traversing the current Journal owner. */
+  ensureHistoricalJournalInput?(input: Readonly<{
+    ownerProcessingGeneration: number;
+    historicalRecordRef: string;
+    signal?: AbortSignal;
+  }>): Promise<
+    | Readonly<{ status: "ready" | "unavailable" }>
+    | Extract<DurableSleepReadinessResult, { status: "waiting" }>
+  >;
   ensureCurrentAuthority(input: Readonly<{
     recordRef: string;
     processingGeneration: number;
     signal?: AbortSignal;
   }>): Promise<
     | Readonly<{ status: "ready" | "unavailable" }>
-    | Readonly<{ status: "waiting"; retryAt: number }>
+    | Extract<DurableSleepReadinessResult, { status: "waiting" }>
   >;
 }
 
@@ -284,6 +311,7 @@ implements GroundedDependencyLossPort {
     eligibility: ProjectedAuthorityEligibility;
     source: CanonicalRecordSourceReadPort;
     inheritedMemorySource?: DeclaredInheritedMemorySourceReadPort;
+    nativeJournalSource?: NativeJournalMessageVerificationPort;
     replacementAuthority?: ExactReplacementAuthorityReadinessPort;
     invalidation: RecordSourceInvalidationPort;
     statements: GroundedDependencyStatementPort;
@@ -292,6 +320,18 @@ implements GroundedDependencyLossPort {
   async resolve(
     input: Parameters<GroundedDependencyLossPort["resolve"]>[0],
   ): Promise<GroundedDependencyLossDecision> {
+    const journalLeaf = input.record.structuralHeight === 0
+      && input.record.semantic.producer.producerRef === "stenographer"
+      && input.record.semantic.sourceOwnedKind?.startsWith("journal_event:") === true;
+    const currentNativeEvent = journalLeaf && input.record.lifecycle === "current"
+      && input.record.semantic.posture === "derived"
+      && input.record.semantic.observedLogicalObjectRef === input.record.recordRef
+      && input.record.semantic.childRecordRefs.length === 0
+      && input.record.semantic.anchors.length === 1
+      && input.record.semantic.anchors[0]?.kind === "room"
+      && input.record.semantic.anchors[0]?.role === "origin"
+      && input.record.semantic.anchors[0]?.anchorRef === input.binding.roomAnchorRef;
+    const nativeMessageChecks = new Map<string, () => Promise<boolean>>();
     const remainingChildRecordRefs: string[] = [];
     const remainingChildRecordSet = new Set<string>();
     const remainingSourceDependencies: DurableSourceDependency[] = [];
@@ -563,6 +603,28 @@ implements GroundedDependencyLossPort {
           ...(input.signal === undefined ? {} : { signal: input.signal }),
         });
         if (
+          sameRoom.status === "unavailable" && sameRoom.reason === "outside_binding"
+          && currentNativeEvent && dependency.sourceKind === "message"
+          && input.record.semantic.terminalAuthorityLeafHandles.includes(dependency.terminalAuthorityLeafHandle)
+          && this.ports.nativeJournalSource
+        ) {
+          const owner = this.ports.nativeJournalSource;
+          const verify = () => owner.verifyNativeJournalMessage({
+            dependency,
+            owningRecordRef: input.record.recordRef,
+            originRoomId: input.binding.roomAnchorRef,
+            originBindingRef: input.binding.publicationBindingRef,
+            sourceOwnedKind: input.record.semantic.sourceOwnedKind!,
+            invocationAudience,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+          });
+          const result = await verify();
+          if (result.status === "verified") {
+            nativeMessageChecks.set(identity, async () => (await verify()).status === "verified");
+          }
+          return { result, inherited: true };
+        }
+        if (
           sameRoom.status !== "unavailable"
           || this.ports.inheritedMemorySource === undefined
         ) return { result: sameRoom, inherited: false };
@@ -585,9 +647,10 @@ implements GroundedDependencyLossPort {
       const opened = await openExact(input.binding.invocationAudience);
       const exact = opened.result;
       if (exact.status === "unavailable") {
-        if (!opened.inherited) {
+        if (!opened.inherited && exact.reason !== "outside_binding") {
           await this.ports.invalidation.admit({ dependency, reason: "unavailable" });
         }
+        if (exact.reason === "source_owner_disabled") throw new DurableSleepSourceOwnerDisabledError();
         return "unavailable";
       }
       if (exact.status === "changed") {
@@ -647,7 +710,8 @@ implements GroundedDependencyLossPort {
     const retainExactRecordExposure = async (
       exposure: Extract<DurableModelExposureDependency, { kind: "record" }>,
     ): Promise<
-      "available" | "historical" | "excluded" | "lost" | "unavailable"
+      | "available" | "historical" | "excluded" | "lost" | "unavailable"
+      | Extract<GroundedDependencyLossDecision, { status: "waiting" }>
     > => {
       const readBindingRef = await currentReadBinding(
         this.ports.recordBindings,
@@ -719,7 +783,37 @@ implements GroundedDependencyLossPort {
         recordRef: exposure.recordRef,
         invocationAudience: input.binding.invocationAudience,
       });
-      if (eligible.status !== "eligible") return "excluded";
+      if (eligible.status !== "eligible") {
+        // Native Journal events can reference current observations whose own
+        // organization work is waiting on access projections. Use the live
+        // claim to advance only this exact ordinary input, then check its
+        // generation, payload and audience again before retaining it.
+        if (historical) {
+          const authority = this.ports.replacementAuthority;
+          if (!currentNativeEvent || input.record.recordRef !== input.claim.recordRef
+            || authority?.ensureHistoricalJournalInput === undefined) {
+            return "excluded";
+          }
+          const proof = await authority.ensureHistoricalJournalInput({
+            ownerProcessingGeneration: input.record.processingGeneration,
+            historicalRecordRef: exposure.recordRef,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+          });
+          // Resume with fresh bindings, generation, successor and audience checks.
+          // Even a successful proof is not authorization to consume a retired body.
+          if (proof.status === "waiting") return proof;
+          return "excluded";
+        }
+        if (!journalLeaf || input.record.lifecycle !== "current"
+          || this.ports.replacementAuthority === undefined) return "excluded";
+        const readiness = await ensureReplacementAuthority(opened.record);
+        if (readiness.status === "waiting") return readiness;
+        if (readiness.status !== "ready" || !await validateCurrentRecord(
+          exposure,
+          opened.record,
+          input.binding.invocationAudience,
+        )) return "excluded";
+      }
       // Authenticated retired exposure proves that the existing summary may
       // remain stable. It is immutable provenance, not current evidence for a
       // new model input or publication, so never copy its text or coordinate
@@ -765,6 +859,7 @@ implements GroundedDependencyLossPort {
       if (exposureIdentities.has(identity)) continue;
       if (exposure.kind === "record") {
         const current = await retainExactRecordExposure(exposure);
+        if (typeof current !== "string") return current;
         if (current === "unavailable") return { status: "unavailable" };
         if (current === "lost") lost += 1;
         if (current === "excluded") recomputeWithoutHistoricalExposure = true;
@@ -776,7 +871,18 @@ implements GroundedDependencyLossPort {
     }
 
     if (lost === 0 && !recomputeWithoutHistoricalExposure) {
+      for (const recheck of nativeMessageChecks.values()) {
+        input.signal?.throwIfAborted();
+        if (!await recheck()) return { status: "unavailable" };
+      }
+      if (nativeMessageChecks.size > 0) await input.assertCurrent?.();
       return { status: "stable" };
+    }
+    // A Journal event is derived, but Stenographer owns its publication and
+    // retirement alongside the Room event. An Organizer replacement requires
+    // a Record child and cannot update the Journal's event binding.
+    if (journalLeaf) {
+      return { status: "journal_repair_required" };
     }
     if (
       remainingChildRecordRefs.length === 0

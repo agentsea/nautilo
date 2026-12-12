@@ -2,10 +2,12 @@
 // November 30. The full daemon environment, unresolved credential transport,
 // and OfficeCLI scratch payloads remain explicit release-blocking alarm debt
 // in the review manifest.
-// Enrollment resume adds two fixed-string observer warnings.
+// Enrollment resume and optional Reflection diagnostics emit fixed-string warnings.
+// Journal extraction logs the Room UUID and unreadable-event count. The two offline migration finalizers write fixed SQL.
+// Retiring the legacy artifact script runner removes its audit log write and warning.
 export const SOURCE_ALARM_BASELINE = {
-  "count": 3372,
-  "sha256": "bc0fc3c59d9e5468997a159f05806860325b21e1303b76ca91adcfc7e008fe90"
+  "count": 3374,
+  "sha256": "3042c5eb4034e8e7183cbca169ca600061899d925e05a7008b3c2cdb412380c8"
 } as const;
 
 // The complete immutable migration tree includes the reviewed protected-Task
@@ -25,11 +27,15 @@ export const SOURCE_ALARM_BASELINE = {
 // migration inventory pins those exact generated SQL and snapshot bytes and
 // proves the earlier schema/snapshot tree remains byte-identical without a DB.
 // Journal recovery widens the extraction digest and failure-code constraints.
+// Reflection adds a fresh-assessment ledger, checkpoint ownership and wake indexes.
+// Migrations 0412–0413 add an immutable disabled-owner retirement audit and account transition fence.
+// Migrations 0417–0421 preserve retired source exclusions during worker upgrades and full-instance restore.
+// Migrations 0422–0425 add the disabled-owner wait, Journal repair markers and access policy, and a generation-scoped organizer commitment.
 export const MIGRATION_TREE_BASELINE = {
-  "migrations": 409,
-  "snapshots": 380,
-  "tip": 408,
-  "sha256": "e19baf7da2a224436d16a40295f1a24d15c578eb759194f16ae5e0c83134e90d"
+  "migrations": 426,
+  "snapshots": 397,
+  "tip": 425,
+  "sha256": "32b650d9adef988c2b8cfca18229b11886a8488c2ead5367f2bbac742f7e59e3"
 } as const;
 
 /**
@@ -107,13 +113,20 @@ export const MIGRATION_TREE_BASELINE = {
 // retirement writers. The final dispatch guard moves the spend update and
 // two deletes into its per-invocation closure.
 // Invite completion reuses the same 12 writers under the shared completion function.
+// Manual Reflection appends a content-free assessment receipt. Memory retires
+// proven author deletions using two guarded turn updates. Stenographer renews
+// its active provider lease under the matching Room token.
+// Settled sunset closures claim and complete existing work without touching content or billing.
+// Journal verification adds a marker upsert and deletion. Reflection pins the narrowed question with the existing model-binding update.
+// The disposable cold-proof fixture creates and toggles a synthetic source owner.
+// Compaction completion clears work state through a lease-scoped typed update.
 export const DATABASE_WRITER_BASELINE = {
-  "count": 1782,
-  "insert": 556,
-  "update": 1004,
-  "delete": 203,
+  "count": 1806,
+  "insert": 562,
+  "update": 1021,
+  "delete": 204,
   "unresolved": 19,
-  "sha256": "b45b26c761ea556cff4bce0daa105d40977c223e7d585f1ded29d824e1a9ead1"
+  "sha256": "c5a4968783545cdc500a96d60e88b3203dac9244a2f2e8089fc7d9d53739fec4"
 } as const;
 
 /**

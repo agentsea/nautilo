@@ -27,7 +27,6 @@ describe("requiredCapabilities on catalog entries", () => {
     ["file", "use_project_content"],
     ["apply_patch", "use_project_content"],
     ["convert", "use_project_content"],
-    ["execute_artifact", "use_project_execution"],
     ["generate_repo_docs", "use_project_execution"],
     ["run_shell", "use_workstation"],
     ["terminal", "use_workstation"],

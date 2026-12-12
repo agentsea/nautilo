@@ -21,7 +21,7 @@ const lock = await readFile(
   "utf8",
 );
 const notice = await readFile(
-  new URL("THIRD_PARTY_NOTICES.cargo.md", packageRoot),
+  new URL("vendor/openmls-cargo-licenses.md", packageRoot),
   "utf8",
 );
 

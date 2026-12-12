@@ -109,7 +109,7 @@ export function createPersonalMemoryReviewAdmitter(options: PersonalMemoryReview
         claim.agentId,
         `room:${claim.roomId}`,
         invocation.signal ? { signal: invocation.signal } : undefined,
-        { ...fundingOptions, ...(beforeProviderDispatch === undefined ? {} : { beforeProviderDispatch }) },
+        { ...fundingOptions, ...(invocation.requireTool ? { toolBindingOptions: { tool_choice: "required" } } : {}), ...(beforeProviderDispatch === undefined ? {} : { beforeProviderDispatch }) },
       );
       return response;
     }));

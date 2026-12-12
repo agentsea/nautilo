@@ -4,7 +4,7 @@ import { getToolPolicy, getRegisteredToolNames } from "../../src/tool-policies";
 describe("tool policy registry", () => {
   test("all built-in tool policies are registered, including local execution replacements", () => {
     const names = getRegisteredToolNames();
-    expect(names).toHaveLength(109);
+    expect(names).toHaveLength(108);
     expect(names).toContain("exec_command");
     expect(names).toContain("write_stdin");
     expect(names).toContain("read_shell_output");
@@ -181,12 +181,6 @@ describe("tool policy registry", () => {
     expect(policy.requiredCapability).toBe("use_transcription");
     expect(policy.impact).toBe("high");
     expect(policy.requiresApproval).toBe(true);
-  });
-
-  test("execute_artifact requires project-execution authority and destructive impact", () => {
-    const policy = getToolPolicy("execute_artifact");
-    expect(policy.requiredCapability).toBe("use_project_execution");
-    expect(policy.impact).toBe("destructive");
   });
 
   test("mini_app requires Admin-grade manage_server_operations, destructive, static approval", () => {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { MemoryProviderOutcomeUnknownError, SurplusOutcomeUnknownError } from "@nautilo/agent";
+import { MemoryProviderOutcomeUnknownError, PreparedContextExceededError, SurplusOutcomeUnknownError } from "@nautilo/agent";
 import {
   classifyRoomSideInvocationFailure,
   mapModelFailure,
@@ -21,6 +21,10 @@ describe("room-side model failure classification", () => {
   test("maps unavailable exact input authority to its durable fence", () => {
     expect(mapModelFailure(new StenographerInputAuthorityUnavailableError()))
       .toBe("input_authority_unavailable");
+  });
+
+  test("reports a local pre-dispatch context rejection as oversized input", () => {
+    expect(mapModelFailure(new PreparedContextExceededError("gateway:local", 8512, 8192))).toBe("input_too_large");
   });
 
   test("retains ordinary provider and timeout recovery", () => {

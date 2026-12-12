@@ -26,6 +26,9 @@ const RECORD_NON_RUNTIME_INVENTORY_REFERENCES = new Set([
   // none is a production data-access caller.
   "packages/reflection-bridge/tests/unit/postgres-authority-receipts.test.ts",
   "packages/server/tests/lattice-integration/protected-reflection-composition.integration.test.ts",
+  // The lease race fixture recognizes the bridge's publication lookup so its
+  // two database connections can exercise the real lease lock in a scratch schema.
+  "packages/server/tests/integration/manual-reflection-recovery.integration.test.ts",
   // M327 lifecycle fixtures characterize bridge-owned publication settlement
   // SQL; production Server code reaches that owner through bridge composition.
   "packages/server/tests/unit/reflection-semantic-commit-settlement.test.ts",
