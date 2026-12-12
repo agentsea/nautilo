@@ -35,8 +35,13 @@ for (const kind of ["server", "bootstrap"] as const) {
     expect(current.exceptions.filter((entry: VulnerabilityPolicyExceptionV1) =>
       glibc(entry) && entry.installedVersion === previousVersion
     )).toEqual([]);
-    expect(current.exceptions.filter((entry: VulnerabilityPolicyExceptionV1) => !glibc(entry)))
-      .toEqual(prior.exceptions.filter((entry: VulnerabilityPolicyExceptionV1) => !glibc(entry)));
+    expect(current.exceptions.filter((entry: VulnerabilityPolicyExceptionV1) =>
+      !glibc(entry) && !(kind === "server" && entry.advisoryId === "CVE-2026-148636")
+    ))
+      .toEqual(prior.exceptions.filter((entry: VulnerabilityPolicyExceptionV1) => !glibc(entry))
+        .map((entry: VulnerabilityPolicyExceptionV1) => entry.expiresAt === "2026-12-25T00:00:00Z"
+          ? { ...entry, reviewedAt: "2026-12-12T00:00:00Z", expiresAt: "2027-01-02T00:00:00Z" }
+          : entry));
   });
 
   // The November change predates the seven short-lived December 4 additions.

@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expectedElfMachine, runtimeArchForPlatform } from "./native-runtime-contract.ts";
 import { executionMode } from "./native-runtime-probe-cli.ts";
-import { officeCliProbeEnvironment } from "./native-runtime-probe.ts";
+import { officeCliProbeEnvironment, probePerlModules } from "./native-runtime-probe.ts";
 
 describe("native runtime contract", () => {
   test("keeps native Sharp probes aligned with the canonical runtime install", () => {
@@ -44,5 +45,30 @@ describe("native runtime contract", () => {
       OFFICECLI_SKIP_UPDATE: "1",
       OFFICECLI_NO_AUTO_RESIDENT: "1",
     });
+  });
+
+  test("fails when CPAN::Meta::YAML is present or the image search fails", async () => {
+    const root = mkdtempSync(join(tmpdir(), "nautilo-perl-probe-"));
+    try {
+      await expect(probePerlModules(root)).resolves.toEqual({ cpanMetaYamlPresent: false });
+      await expect(probePerlModules(join(root, "missing")))
+        .rejects.toThrow("Could not verify the runtime filesystem");
+      const moduleDirectory = join(root, "usr", "share", "perl", "CPAN", "Meta");
+      mkdirSync(moduleDirectory, { recursive: true });
+      writeFileSync(join(moduleDirectory, "YAML.pm"), "");
+      await expect(probePerlModules(root)).rejects.toThrow("CPAN::Meta::YAML is present");
+      rmSync(join(root, "usr"), { recursive: true });
+
+      const searchPath = Bun.spawnSync(["/usr/bin/perl", "-le", "print $INC[0]"]).stdout.toString().trimEnd();
+      const directory = join(root, searchPath, "CPAN");
+      const target = join(root, "test-module-directory");
+      mkdirSync(directory, { recursive: true });
+      mkdirSync(target);
+      writeFileSync(join(target, "YAML.pm"), "");
+      symlinkSync(target, join(directory, "Meta"));
+      await expect(probePerlModules(root)).rejects.toThrow("CPAN::Meta::YAML is present");
+    } finally {
+      rmSync(root, { recursive: true });
+    }
   });
 });

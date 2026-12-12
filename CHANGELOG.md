@@ -7,6 +7,9 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Update the server's pinned headless Chrome runtime to stable 159.0.8154.59
+  on Linux AMD64 and ARM64, preserving complete browser payloads and licenses.
+
 - Reflection checks shared Journal history in dependency order and reuses verified evidence. Access changes hide affected memories while permissions are rechecked. Administrators can see how many jobs from the latest recovery finished and which are still waiting.
 
 - Genie no longer offers the legacy script runner for Workspace artifacts.

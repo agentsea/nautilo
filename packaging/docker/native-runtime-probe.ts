@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, readdir, realpath } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, readdir, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { collectNativeRuntimeInventory, runtimeArchForPlatform, type NativeRuntimePlatform, expectedElfMachine } from "./native-runtime-contract.ts";
@@ -52,12 +52,40 @@ export function assertBrowserLinkage(exitCode: number, stdout: string, stderr: s
   }
 }
 
-async function browserCommand(args: string[]): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+async function probeCommand(args: string[]): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   const child = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
   ]);
   return { stdout, stderr, exitCode };
+}
+
+export async function probePerlModules(root = "/"): Promise<{ cpanMetaYamlPresent: false }> {
+  const result = await probeCommand(["/usr/bin/find", root, "-xdev", "-path", "*/CPAN/Meta/YAML.pm", "-print", "-quit"]);
+  if (result.exitCode !== 0 || result.stderr.trim() !== "") {
+    throw new Error("Could not verify the runtime filesystem for CPAN::Meta::YAML");
+  }
+  if (result.stdout !== "") {
+    throw new Error("CPAN::Meta::YAML is present in the runtime image");
+  }
+
+  // The filesystem walk does not follow directory symlinks. Check Perl's
+  // effective search paths too, without evaluating the module.
+  const searchPath = await probeCommand(["/usr/bin/perl", "-le", "print for @INC"]);
+  if (searchPath.exitCode !== 0 || searchPath.stderr.trim() !== "" || searchPath.stdout.trim() === "") {
+    throw new Error("Could not verify Perl's module search paths");
+  }
+  for (const directory of searchPath.stdout.trimEnd().split("\n")) {
+    const modulePath = join(root === "/" ? directory : join(root, directory), "CPAN/Meta/YAML.pm");
+    let module;
+    try {
+      module = await lstat(modulePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" && (error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error;
+    }
+    if (module) throw new Error("CPAN::Meta::YAML is present in the runtime image");
+  }
+  return { cpanMetaYamlPresent: false };
 }
 
 async function browserLibraries(directory: string): Promise<string[]> {
@@ -83,13 +111,13 @@ export async function probeBrowser(platform: NativeRuntimePlatform): Promise<Rec
     throw new Error("Installed browser receipt or executable differs from the source pin");
   }
   assertBrowserElf(bytes, platform);
-  const version = await browserCommand([realExecutable, "--version"]);
+  const version = await probeCommand([realExecutable, "--version"]);
   const actualVersion = version.stdout.trim().match(/^(?:Google Chrome for Testing|Google Chrome|Chromium|HeadlessChrome) (\d+\.\d+\.\d+\.\d+)$/)?.[1];
   if (version.exitCode !== 0 || actualVersion !== chromiumArtifacts.version) throw new Error("Installed browser reports an unexpected version");
   const checkedFiles = [...new Set([realExecutable, ...await browserLibraries("/opt/nautilo/chromium")])].sort();
   for (const file of checkedFiles) {
     assertBrowserElf(await readFile(file), platform);
-    const linkage = await browserCommand(["ldd", file]);
+    const linkage = await probeCommand(["ldd", file]);
     assertBrowserLinkage(linkage.exitCode, linkage.stdout, linkage.stderr);
   }
   const result = {
@@ -200,6 +228,7 @@ async function main(): Promise<void> {
   }
   const inventory = await collectNativeRuntimeInventory(platform);
   const browser = await probeBrowser(platform);
+  const perlModules = await probePerlModules();
 
   await import(
     "/srv/repo/packages/encryption-invariants/src/node/database-writer-inventory.ts"
@@ -244,6 +273,7 @@ async function main(): Promise<void> {
     platform,
     observedRuntime: { os: process.platform, architecture: process.arch },
     inventory,
+    perlModules,
     encryptionInventory: { typescriptVersion: typescript.version },
     sharp: {
       version: sharp.versions?.sharp,
