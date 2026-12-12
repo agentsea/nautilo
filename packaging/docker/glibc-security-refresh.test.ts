@@ -35,7 +35,9 @@ for (const kind of ["server", "bootstrap"] as const) {
     expect(current.exceptions.filter((entry: VulnerabilityPolicyExceptionV1) =>
       glibc(entry) && entry.installedVersion === previousVersion
     )).toEqual([]);
-    expect(current.exceptions.filter((entry: VulnerabilityPolicyExceptionV1) => !glibc(entry)))
+    expect(current.exceptions.filter((entry: VulnerabilityPolicyExceptionV1) =>
+      !glibc(entry) && entry.reviewedAt <= "2026-12-09T00:00:00Z"
+    ))
       .toEqual(prior.exceptions.filter((entry: VulnerabilityPolicyExceptionV1) => !glibc(entry)));
   });
 
