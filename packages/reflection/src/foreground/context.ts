@@ -68,11 +68,17 @@ export type ForegroundRecordSelectionResult =
 
 export interface ForegroundRecordContextPort {
   readonly representation: "ordinary" | "protected";
+  /** Scope shared reads to one render or dispatch pass. Each pass starts fresh. */
+  beginOrdinaryJournalValidation?(): ForegroundRecordContextPort;
+  checkOrdinaryJournalValidationIsCurrent?(): Promise<boolean>;
   /** Historical ancestry only. Never authorizes rendering a retired event. */
   checkRetiredJournalPredecessor?(record: Extract<DurableModelExposureDependency, { kind: "record" }>): Promise<boolean>;
   readOrdinaryJournalSource?(source: Extract<DurableModelExposureDependency, { kind: "source" }>): Promise<readonly DurableModelExposureDependency[] | null>;
+  /** Results follow the input order, including null for unavailable sources. */
+  readOrdinaryJournalSources?(sources: readonly Extract<DurableModelExposureDependency, { kind: "source" }>[]): Promise<readonly (readonly DurableModelExposureDependency[] | null)[]>;
   /** Canonical ordinary reopen used for native Journal rows as well as search hits. */
   reopenOrdinaryRecord?(recordRef: string): Promise<ForegroundRecordContextItemV1 | null>;
+  reopenOrdinaryRecords?(recordRefs: readonly string[]): Promise<ReadonlyMap<string, ForegroundRecordContextItemV1 | null>>;
   select(input: Readonly<{
     readonly query: string;
     readonly limit: number;

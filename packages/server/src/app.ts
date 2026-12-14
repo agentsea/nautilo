@@ -2444,14 +2444,17 @@ export async function createApp(options?: CreateAppOptions) {
     let bound: ReturnType<
       Awaited<ReturnType<typeof reflectionRuntime>>["foregroundRecordContextPortForRoom"]
     > | undefined;
-    return {
+    const resolve = async () => {
+      const runtime = await reflectionRuntime();
+      bound ??= runtime.foregroundRecordContextPortForRoom(roomId);
+      return bound;
+    };
+    const port: NonNullable<typeof bound> = {
       get representation() {
         return recordRepositorySelection.selectedRepresentation;
       },
       async reopenOrdinaryRecord(recordRef) {
-        const runtime = await reflectionRuntime();
-        bound ??= runtime.foregroundRecordContextPortForRoom(roomId);
-        return bound.reopenOrdinaryRecord?.(recordRef) ?? null;
+        return (await resolve()).reopenOrdinaryRecord?.(recordRef) ?? null;
       },
       async checkRetiredJournalPredecessor(record) {
         const runtime = await reflectionRuntime();
@@ -2460,23 +2463,35 @@ export async function createApp(options?: CreateAppOptions) {
       readOrdinaryJournalSource(source) {
         return memoryEvidence.readForegroundJournalSource(roomId, source);
       },
+      beginOrdinaryJournalValidation() {
+        const sourcePass = memoryEvidence.beginForegroundJournalValidation(roomId);
+        let recordPass: ReturnType<typeof resolve> | undefined;
+        const resolvePass = () => recordPass ??= resolve().then((owner) =>
+          owner.beginOrdinaryJournalValidation?.() ?? owner);
+        return {
+          ...port,
+          readOrdinaryJournalSources: (sources) => sourcePass.readSources(sources),
+          checkOrdinaryJournalValidationIsCurrent: () => sourcePass.isCurrent(),
+          async reopenOrdinaryRecords(recordRefs) {
+            return (await resolvePass()).reopenOrdinaryRecords?.(recordRefs) ?? new Map();
+          },
+        };
+      },
       async select(request) {
-        const runtime = await reflectionRuntime();
-        bound ??= runtime.foregroundRecordContextPortForRoom(roomId);
-        return bound.select(request);
+        return (await resolve()).select(request);
       },
       async selectStructural(request) {
-        const runtime = await reflectionRuntime();
-        bound ??= runtime.foregroundRecordContextPortForRoom(roomId);
-        if (bound.selectStructural === undefined) return {
+        const owner = await resolve();
+        if (owner.selectStructural === undefined) return {
           status: "unavailable" as const,
           representation: "protected" as const,
           queryEmbeddingStatus: "unavailable" as const,
           reason: "incompatible_projection" as const,
         };
-        return bound.selectStructural(request);
+        return owner.selectStructural(request);
       },
     };
+    return port;
   });
   const uninstallAuthoredMemorySemanticChangeSink =
     installAuthoredMemorySemanticChangeSink(async (change) => {

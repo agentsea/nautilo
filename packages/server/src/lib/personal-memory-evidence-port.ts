@@ -10,11 +10,13 @@ import {
   inArray,
   isNull,
   findReflectionEnabledHumanOwnersWith,
+  findReflectionLegacyJournalEventSourcesWith,
   findReflectionLegacyJournalEventSourceWith,
   findReflectionMemoryNamespaceIdsWith,
   findReflectionMemorySourceWith,
   findReflectionMessageSourceWith,
   findReflectionProfileSoulSourceWith,
+  findReflectionRollupSourcesWith,
   findReflectionRollupSourceWith,
   reflectionRecordPayloadRepresentationHeads,
   reflectionRecordPayloadRepresentations,
@@ -86,6 +88,13 @@ export interface PersonalMemoryEvidencePortOptions {
 }
 
 interface ServerMemoryEvidencePort extends PersonalMemoryEvidencePort {
+  /** Share audience reads during one Journal validation and recheck them at its end. */
+  beginForegroundJournalValidation(roomId: string): {
+    readSources(
+      sources: readonly SourceDependency[],
+    ): Promise<readonly (readonly DurableModelExposureDependency[] | null)[]>;
+    isCurrent(): Promise<boolean>;
+  };
   readForegroundJournalSource(
     roomId: string,
     dependency: SourceDependency,
@@ -359,6 +368,56 @@ function exactObservedSource(
     && dependency.observedContentFingerprint === fingerprint;
 }
 
+function observedRollupAncestry(
+  dependency: SourceDependency,
+  row: Awaited<ReturnType<typeof findReflectionRollupSourceWith>>,
+): readonly DurableModelExposureDependency[] | undefined | null {
+  if (row === null || row.content === null) return null;
+  const ancestry = normalizeStoredExposure(row.modelExposureDependencies);
+  if (ancestry === INVALID_EXPOSURE) return null;
+  return exactObservedSource(
+    dependency,
+    `through:${row.throughEventSequence}:version:${row.compactorVersion}`,
+    stenographerJournalRollupObservationFingerprint({
+      rollupId: row.id,
+      throughEventSequence: row.throughEventSequence,
+      content: row.content,
+      compactorVersion: row.compactorVersion,
+      ...(ancestry === undefined ? {} : { modelExposureDependencies: ancestry }),
+    }),
+  ) ? ancestry : null;
+}
+
+function isObservedLegacyJournalEvent(
+  dependency: SourceDependency,
+  row: Awaited<ReturnType<typeof findReflectionLegacyJournalEventSourceWith>>,
+): boolean {
+  return row !== null && row.statement !== null && exactObservedSource(
+    dependency,
+    `sequence:${row.sequence}:status:${row.status}`,
+    stenographerJournalEventObservationFingerprint({
+      eventId: row.id,
+      sequence: row.sequence,
+      kind: row.kind,
+      statement: row.statement,
+      status: row.status,
+    }),
+  );
+}
+
+function foregroundJournalSourceId(dependency: SourceDependency): string | null {
+  const pattern = dependency.sourceKind === "journal_rollup" ? ROLLUP_REF
+    : dependency.sourceKind === "journal_event" ? JOURNAL_EVENT_REF : null;
+  const id = pattern?.exec(dependency.logicalSourceRef)?.[1];
+  // PostgreSQL accepts UUIDs with optional hyphens between groups of four
+  // digits and returns their canonical spelling.
+  if (id === undefined || !/^[0-9a-f]{4}(?:-?[0-9a-f]{4}){7}$/iu.test(id)) {
+    return null;
+  }
+  return id.toLowerCase().replaceAll("-", "")
+    .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/u, "$1-$2-$3-$4-$5");
+}
+
 function sourceResult(
   audience: Audience,
   evidence:
@@ -542,24 +601,8 @@ export function createPersonalMemoryEvidencePort(
         audience.roomId,
         audience.namespaceId,
       );
-      if (row === null || row.content === null) return null;
-      const ancestry = normalizeStoredExposure(
-        row.modelExposureDependencies,
-      );
-      if (ancestry === INVALID_EXPOSURE) return null;
-      if (!exactObservedSource(
-        dependency,
-        `through:${row.throughEventSequence}:version:${row.compactorVersion}`,
-        stenographerJournalRollupObservationFingerprint({
-          rollupId: row.id,
-          throughEventSequence: row.throughEventSequence,
-          content: row.content,
-          compactorVersion: row.compactorVersion,
-          ...(ancestry === undefined
-            ? {}
-            : { modelExposureDependencies: ancestry }),
-        }),
-      )) return null;
+      const ancestry = observedRollupAncestry(dependency, row);
+      if (ancestry === null) return null;
       return ancestry === undefined
         ? sourceResult(audience, { kind: "unknown" })
         : sourceResult(audience, {
@@ -577,22 +620,9 @@ export function createPersonalMemoryEvidencePort(
         audience.roomId,
         audience.namespaceId,
       );
-      if (
-        row === null
-        || row.statement === null
-        || !exactObservedSource(
-          dependency,
-          `sequence:${row.sequence}:status:${row.status}`,
-          stenographerJournalEventObservationFingerprint({
-            eventId: row.id,
-            sequence: row.sequence,
-            kind: row.kind,
-            statement: row.statement,
-            status: row.status,
-          }),
-        )
-      ) return null;
-      return sourceResult(audience, { kind: "unknown" });
+      return isObservedLegacyJournalEvent(dependency, row)
+        ? sourceResult(audience, { kind: "unknown" })
+        : null;
     }
 
     if (dependency.sourceKind === "memory") {
@@ -667,6 +697,84 @@ export function createPersonalMemoryEvidencePort(
 
   const result: ServerMemoryEvidencePort = {
     readRecord: options.readRecord,
+    beginForegroundJournalValidation(roomId) {
+      const audiences = new Map<string, Promise<Audience | null>>();
+      let observedProtected = false;
+      const ordinarySelectionIsCurrent = () => {
+        observedProtected ||= options.selected().selectedRepresentation !== "ordinary";
+        return !observedProtected;
+      };
+      const readSources = async (sources: readonly SourceDependency[]) => {
+        const results: (readonly DurableModelExposureDependency[] | null)[] =
+          sources.map(() => null);
+        if (sources.length === 0 || !ordinarySelectionIsCurrent()) return results;
+
+        const byNamespace = new Map<string, {
+          dependency: SourceDependency;
+          id: string;
+          index: number;
+        }[]>();
+        for (const [index, dependency] of sources.entries()) {
+          const id = foregroundJournalSourceId(dependency);
+          if (id === null) continue;
+          const namespaceId = dependency.terminalAuthorityLeafHandle;
+          const entries = byNamespace.get(namespaceId) ?? [];
+          entries.push({ dependency, id, index });
+          byNamespace.set(namespaceId, entries);
+        }
+
+        await Promise.all([...byNamespace].map(async ([namespaceId, entries]) => {
+          let currentAudience = audiences.get(namespaceId);
+          if (currentAudience === undefined) {
+            currentAudience = readAudience(namespaceId, roomId);
+            audiences.set(namespaceId, currentAudience);
+          }
+          const audience = await currentAudience;
+          if (audience === null) return;
+
+          const rollupIds = new Set<string>();
+          const eventIds = new Set<string>();
+          for (const { dependency, id } of entries) {
+            const ids = dependency.sourceKind === "journal_rollup" ? rollupIds : eventIds;
+            ids.add(id);
+          }
+          const [rollups, events] = await Promise.all([
+            findReflectionRollupSourcesWith(
+              options.db, [...rollupIds], audience.roomId, audience.namespaceId,
+            ),
+            findReflectionLegacyJournalEventSourcesWith(
+              options.db, [...eventIds], audience.roomId, audience.namespaceId,
+            ),
+          ]);
+          const rollupsById = new Map(rollups.map((row) => [row.id, row]));
+          const eventsById = new Map(events.map((row) => [row.id, row]));
+          for (const { dependency, id, index } of entries) {
+            results[index] = dependency.sourceKind === "journal_rollup"
+              ? observedRollupAncestry(dependency, rollupsById.get(id) ?? null) ?? null
+              : isObservedLegacyJournalEvent(dependency, eventsById.get(id) ?? null)
+                ? []
+                : null;
+          }
+        }));
+        return results;
+      };
+      return {
+        readSources,
+        async isCurrent() {
+          if (audiences.size === 0) return !observedProtected;
+          if (!ordinarySelectionIsCurrent()) return false;
+          const current = await Promise.all([...audiences].map(async ([namespaceId, prior]) => {
+            const [observed, resolved] = await Promise.all([prior, readAudience(namespaceId, roomId)]);
+            if (observed === null || resolved === null) return observed === resolved;
+            return observed.roomId === resolved.roomId
+              && observed.namespaceId === resolved.namespaceId
+              && observed.includesPublicBoundary === resolved.includesPublicBoundary
+              && sameAuthorityLeaves(observed.humanIds, resolved.humanIds);
+          }));
+          return ordinarySelectionIsCurrent() && current.every(Boolean);
+        },
+      };
+    },
     async readForegroundJournalSource(roomId, dependency) {
       if (options.selected().selectedRepresentation !== "ordinary"
         || (dependency.sourceKind !== "journal_rollup" && dependency.sourceKind !== "journal_event")) return null;

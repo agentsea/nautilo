@@ -118,11 +118,51 @@ test("denied prebound Journal events and nested rollups disappear before renderi
 });
 
 test("replayed Journal context reopens the exact observations on every provider attempt", async () => {
-  const { port, revoke } = journalPort();
+  const { port: legacy } = journalPort();
+  const previous = { ...rollup, logicalSourceRef: "journal-rollup:previous" };
+  const legacyEvent = { ...rollup, sourceKind: "journal_event", logicalSourceRef: "journal-event:legacy" };
+  const olderDecision = { ...observation, recordRef: "record:older-decision" };
+  let eligible = true;
+  const sourceBatches: string[][] = [];
+  const recordBatches: string[][] = [];
+  let passes = 0;
+  const port: ForegroundRecordContextPort = {
+    representation: "ordinary",
+    select: legacy.select,
+    beginOrdinaryJournalValidation() {
+      const admitted = eligible;
+      passes++;
+      return {
+        representation: "ordinary",
+        select: legacy.select,
+        async readOrdinaryJournalSources(sources) {
+          sourceBatches.push(sources.map(source => source.logicalSourceRef));
+          return sources.map(source => {
+            if (!admitted) return null;
+            if (source.logicalSourceRef === rollup.logicalSourceRef) return [previous, legacyEvent];
+            return source.logicalSourceRef === previous.logicalSourceRef ? [observation, olderDecision] : [];
+          });
+        },
+        async reopenOrdinaryRecords(refs) {
+          recordBatches.push([...refs]);
+          return new Map(refs.map(ref => [ref, admitted ? {
+            recordRef: ref, lifecycle: "current", structuralHeight: 1,
+            statement: "Native decision", modelExposureDependency: { ...observation, recordRef: ref },
+          } : null]));
+        },
+      };
+    },
+  };
   installForegroundRecordContextPortFactory(() => port);
   const [message] = await renderJournal(port);
   expect(message?.content).toContain("Native decision");
   expect(message?.content).toContain("Compacted decision");
+  expect(passes).toBe(1);
+  expect(sourceBatches).toEqual([
+    [rollup.logicalSourceRef],
+    [previous.logicalSourceRef, legacyEvent.logicalSourceRef],
+  ]);
+  expect(recordBatches).toEqual([[observation.recordRef, olderDecision.recordRef]]);
   const { serde } = new MemorySaver();
   const [type, bytes] = await serde.dumpsTyped(message);
   const replay = await serde.loadsTyped(type, bytes) as HumanMessage;
@@ -133,7 +173,13 @@ test("replayed Journal context reopens the exact observations on every provider 
   const guard = foregroundJournalDispatchGuard("room", [replay]);
   expect(guard).toBeDefined();
   await guard!();
-  revoke();
+  expect(passes).toBe(2);
+  expect(sourceBatches.slice(2)).toEqual(sourceBatches.slice(0, 2));
+  expect(recordBatches).toEqual([
+    [observation.recordRef, olderDecision.recordRef],
+    [observation.recordRef, olderDecision.recordRef],
+  ]);
+  eligible = false;
   let dispatched = 0;
   for (const attempt of ["initial", "fallback"]) {
     await Promise.resolve(expect(runPersonalLlmAttempt({
@@ -143,6 +189,7 @@ test("replayed Journal context reopens the exact observations on every provider 
     })).rejects.toThrow("Foreground Journal authority changed"));
   }
   expect(dispatched).toBe(0);
+  expect(passes).toBe(4);
 });
 
 test("a deep rollup checks shared historical children once and rejects cycles", async () => {
@@ -164,6 +211,47 @@ test("a deep rollup checks shared historical children once and rejects cycles", 
   expect(historical).toBe(1);
   loop = true;
   expect(await checkJournalRollup(deep, root)).toBe(false);
+});
+
+test("a cycle across a batched frontier omits the rollup while keeping the current native event", async () => {
+  const { port: legacy } = journalPort();
+  const left = { ...rollup, logicalSourceRef: "journal-rollup:left" };
+  const right = { ...rollup, logicalSourceRef: "journal-rollup:right" };
+  const port: ForegroundRecordContextPort = {
+    representation: "ordinary",
+    select: legacy.select,
+    reopenOrdinaryRecord: legacy.reopenOrdinaryRecord!,
+    async readOrdinaryJournalSources(sources) {
+      return sources.map(source => {
+        if (source.logicalSourceRef === rollup.logicalSourceRef) return [left, right];
+        return source.logicalSourceRef === left.logicalSourceRef ? [right] : [left];
+      });
+    },
+  };
+  const [message] = await renderJournal(port);
+  expect(message?.content).toContain("Native decision");
+  expect(message?.content).not.toContain("Compacted decision");
+});
+
+test("a retired Record validates rollup ancestry without authorizing the native event", async () => {
+  const { port: legacy } = journalPort();
+  const port: ForegroundRecordContextPort = {
+    ...legacy,
+    async reopenOrdinaryRecords(refs) {
+      return new Map(refs.map(ref => [ref, null]));
+    },
+    async checkRetiredJournalPredecessor(prior) {
+      return prior.recordRef === observation.recordRef;
+    },
+  };
+  installForegroundRecordContextPortFactory(() => port);
+  const messages = await renderJournal(port);
+  expect(messages[0]?.content).toContain("Compacted decision");
+  expect(messages[0]?.content).not.toContain("Native decision");
+  await foregroundJournalDispatchGuard("room", messages)!();
+  const priorMessages = await renderJournal(legacy);
+  await Promise.resolve(expect(foregroundJournalDispatchGuard("room", priorMessages)!())
+    .rejects.toThrow("Foreground Journal authority changed"));
 });
 
 test("budget elision guards the visible Journal tail without checking the omitted middle at dispatch", async () => {
