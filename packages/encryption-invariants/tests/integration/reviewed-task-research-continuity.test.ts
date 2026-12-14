@@ -168,7 +168,7 @@ test("Task research continuity reviews only the new recovery log while keeping a
   expect(source).toContain("const modelConfig = getModelById(currentModelId)");
   const scan = await scanSourceAlarms({ repoRoot: root, scanRoots: ["packages/agent/src/utils"] });
   const alarms = scan.alarms.filter((alarm) => alarm.path === "packages/agent/src/utils/chat-model-invocation.ts");
-  expect(alarms).toHaveLength(22);
+  expect(alarms).toHaveLength(25);
   expect(scan.errors).toEqual([]);
   expect(REVIEWED_TASK_RESEARCH_SOURCE_ALARMS).toHaveLength(1);
   expect(CURRENT_SOURCE_ALARM_REVIEWS).toContainEqual(REVIEWED_TASK_RESEARCH_SOURCE_ALARMS[0]!);

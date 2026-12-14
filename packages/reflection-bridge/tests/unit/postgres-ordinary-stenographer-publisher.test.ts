@@ -195,6 +195,13 @@ describe("ordinary Stenographer native-Record publisher", () => {
     ) ?? "");
     expect(projection).toContain("id, room_id, sequence, kind, statement, status");
     expect(projection).toContain("projection_kind, record_id, crypto_object_id");
+    const proof = statements.find((statement) =>
+      normalizedSql(statement).includes("insert into room_journal_verified_payloads")
+    );
+    expect(proof).toBeDefined();
+    expect(parametersByStatement.get(proof!)).toEqual([
+      "0198f40a-5058-7000-8000-000000000001", 1, 1,
+    ]);
     expect(statements.some((statement) =>
       normalizedSql(statement).includes("insert into room_journal_record_cutover")
     )).toBeTrue();
@@ -421,5 +428,8 @@ describe("ordinary Stenographer native-Record publisher", () => {
       normalizedSql(statement).includes("update room_events")
         && normalizedSql(statement).includes("returning id")
     )).toBeTrue();
+    expect(statements.some((statement) =>
+      normalizedSql(statement).includes("insert into room_journal_verified_payloads")
+    )).toBeFalse();
   });
 });

@@ -39,6 +39,8 @@ export const SENSITIVE_TABLES = [
   "memory_review_effect_deliveries",
   "room_journal_model_recoveries",
   "room_journal_event_isolations",
+  "room_journal_revisions",
+  "room_journal_verified_payloads",
   "protected_task_run_output_bindings",
   "task_run_message_associations",
   "protected_task_execution_segment_receipts",

@@ -7,6 +7,10 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Genies prepare long Room conversations faster by checking compacted Journal
+  history in batches. They recheck access before each model attempt and
+  withhold affected Journal entries while edited or deleted messages are rebuilt.
+
 - Update the server's pinned headless Chrome runtime to stable 159.0.8154.59
   on Linux AMD64 and ARM64, preserving complete browser payloads and licenses.
 

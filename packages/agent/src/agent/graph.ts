@@ -186,7 +186,8 @@ export function shouldContinueAfterPreModel(
   state: NautiloState,
 ): "agent" | "foreground_context_refresh" {
   return state.foregroundContextRefreshEligible === true
-    && state.foregroundContextRefresh?.reason === "context_pressure"
+    && (state.foregroundContextRefresh?.reason === "context_pressure"
+      || state.foregroundContextRefresh?.reason === "journal_proof")
     && state.foregroundContextRefresh.status === "pending"
     ? "foreground_context_refresh"
     : "agent";

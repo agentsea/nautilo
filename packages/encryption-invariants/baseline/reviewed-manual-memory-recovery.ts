@@ -167,6 +167,10 @@ const TURN_TABLE = "public.memory_review_turns";
 const TURN_FIELDS = ["hold_fingerprint", "failure_count"] as const;
 const COLD_TABLE = "public.reflection_record_cold_proof_cells";
 const COLD_FIELDS = ["root_record_id", "generation", "kind", "cell_key", "expires_at", "proof_target_key", "proof_owner_until"] as const;
+const JOURNAL_PROOFS = [
+  { table: "public.room_journal_revisions", fields: ["room_id", "revision", "source_transaction"] },
+  { table: "public.room_journal_verified_payloads", fields: ["record_id", "representation_generation", "publication_processing_generation"] },
+] as const;
 const CUTOFF_TABLE = "public.reflection_authority_cutoffs";
 const CUTOFF_FIELDS = [
   "terminal_leaf_handle", "pending_since", "expanded_through", "requested_generation",
@@ -353,6 +357,20 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
       plaintextReason: writer.reason,
     }),
   ),
+  ...JOURNAL_PROOFS.flatMap(({ table, fields }) => metadataEntries({
+    id: table.split(".")[1]!.replaceAll("_", "-"),
+    table, fields, includeTable: true, owner: "packages/db",
+    readers: ["packages/db/src/queries/reflection-sources.ts",
+      "packages/reflection-bridge/src/server/postgres-foreground-journal-coordinates.ts"],
+    writers: ["packages/db/src/migrations/0433_slimy_mysterio.sql",
+      "packages/db/src/migrations/0434_journal_message_boundaries.sql",
+      "packages/db/src/migrations/0435_journal_recovery_fences.sql",
+      "packages/reflection-bridge/src/server/postgres-foreground-journal-payload-proof.ts"],
+    retention: "Revisions follow the Room lifetime. Verified payloads expire on replacement or deletion of their bound coordinates.",
+    tests: ["packages/db/tests/integration/foreground-journal-revisions.integration.test.ts",
+      "packages/server/tests/integration/foreground-native-journal.integration.test.ts"],
+    reason: "Only an opaque Room or Record key, a random revision, a transaction marker and generation counters support immediate invalidation. The product role checks the current audience separately. No statement, model input, grant or cryptographic key is stored.",
+  })),
   ...metadataEntries({
     id: "authority-cutoffs",
     table: CUTOFF_TABLE,
@@ -750,6 +768,7 @@ export const REVIEWED_MANUAL_MEMORY_RECOVERY_COVERAGE:
 
 export const MANUAL_MEMORY_RECOVERY_DATABASE_LOCATORS = [
   "public.reflection_record_authority_projections.missing_attachment_key",
+  ...JOURNAL_PROOFS.flatMap(({ table, fields }) => [table, ...fields.map(field => `${table}.${field}`)]),
   CUTOFF_TABLE,
   ...CUTOFF_FIELDS.map(field => `${CUTOFF_TABLE}.${field}`),
   ...RECOVERY_COORDINATES.map(field => `${REFLECTION_TABLE}.${field}`),

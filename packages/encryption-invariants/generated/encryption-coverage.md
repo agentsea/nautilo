@@ -19,7 +19,7 @@ Baseline debt blocks applicable release claims.
 
 | Surface | Observed | Classified | Reviewed debt links | Baseline debt |
 |---|---:|---:|---:|---:|
-| db | 3988 | 3395 | 126 | 767 |
+| db | 3996 | 3403 | 126 | 767 |
 | file | 20 | 4 | 2 | 14 |
 | wire | 1489 | 434 | 322 | 733 |
 | cache | 7 | 0 | 0 | 7 |
@@ -34,31 +34,31 @@ Baseline debt blocks applicable release claims.
 | Scanner | Metric | Value |
 |---|---|---:|
 | source | Semantic declarations | 67 |
-| source | Alarms | 3380 |
-| source | Alarm fingerprint | `349aa11787813211fe8952103f3d0506aaa2ea9a1744ae388ad8ab222548b177` |
+| source | Alarms | 3390 |
+| source | Alarm fingerprint | `0854416cec2f43985c04be04108933e063cb7439f4f83bb0b49b4e521ba1acd8` |
 | source | Alarm baseline debt | 2040 |
-| source | Reviewed alarm exclusions | 506 |
+| source | Reviewed alarm exclusions | 516 |
 | source | Unmapped alarms | 0 |
 | source | Scan exclusions | 16 |
-| schema | Objects | 254 |
-| schema | Tables | 253 |
+| schema | Objects | 256 |
+| schema | Tables | 255 |
 | schema | Views | 1 |
-| schema | Columns | 3456 |
-| migrations | Files | 433 |
-| migrations | Snapshots | 404 |
-| migrations | Tail index | 432 |
-| migrations | Tree fingerprint | `cb526e2ebf09fb9816b599d6a9ba43001c960973c3372fc863a04e45cf1b8798` |
-| migrations | Current tables | 253 |
-| migrations | Current columns | 3450 |
-| migrations | Historical created tables | 269 |
+| schema | Columns | 3462 |
+| migrations | Files | 436 |
+| migrations | Snapshots | 407 |
+| migrations | Tail index | 435 |
+| migrations | Tree fingerprint | `e7dd6e1650083fb07093961b7119d93d54a833828ce6a198f9cd79f911d5e406` |
+| migrations | Current tables | 255 |
+| migrations | Current columns | 3456 |
+| migrations | Historical created tables | 271 |
 | migrations | Historical dropped tables | 21 |
-| database writers | Total | 1903 |
-| database writers | Inserts | 602 |
+| database writers | Total | 1904 |
+| database writers | Inserts | 603 |
 | database writers | Updates | 1062 |
 | database writers | Deletes | 219 |
 | database writers | Unresolved SQL | 20 |
 | database writers | Raw SQL | 274 |
-| database writers | Fingerprint | `22f06f6f59d16486205a102a799967d731f5c88b3f433df33d5ac9a32aeb0597` |
+| database writers | Fingerprint | `b64ed5849d01c64660240658e5d4c15eeb40cf8d62ec42b0bbd6fd4b6c997094` |
 | database writers | Audit errors | 0 |
 | DTO | Observations | 936 |
 | DTO | Declarations | 936 |
@@ -91,7 +91,7 @@ Baseline debt blocks applicable release claims.
 | protected | 275 |
 | server_encrypted | 2 |
 | server_readable | 15 |
-| bounded_metadata | 3403 |
+| bounded_metadata | 3411 |
 | public | 39 |
 | operator_secret | 55 |
 | device_local | 27 |
@@ -3176,6 +3176,10 @@ Baseline debt blocks applicable release claims.
 | `db.main-2026-08-14-m267.public-room-journal-record-rebuild-retirements-room-id` | db | `public.room_journal_record_rebuild_retirements.room_id` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/unit/migration-0168-m267-stenographer-record-cutover.test.ts` |
 | `db.main-2026-08-14-m267.public-room-journal-record-rebuild-retirements-state` | db | `public.room_journal_record_rebuild_retirements.state` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/unit/migration-0168-m267-stenographer-record-cutover.test.ts` |
 | `db.main-2026-08-14-m267.public-room-journal-record-rebuild-retirements` | db | `public.room_journal_record_rebuild_retirements` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/unit/migration-0168-m267-stenographer-record-cutover.test.ts` |
+| `db.manual-memory-recovery.room-journal-revisions.3` | db | `public.room_journal_revisions.revision` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/integration/foreground-journal-revisions.integration.test.ts`<br>`packages/server/tests/integration/foreground-native-journal.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.room-journal-revisions.2` | db | `public.room_journal_revisions.room_id` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/integration/foreground-journal-revisions.integration.test.ts`<br>`packages/server/tests/integration/foreground-native-journal.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.room-journal-revisions.4` | db | `public.room_journal_revisions.source_transaction` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/integration/foreground-journal-revisions.integration.test.ts`<br>`packages/server/tests/integration/foreground-native-journal.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.room-journal-revisions.1` | db | `public.room_journal_revisions` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/integration/foreground-journal-revisions.integration.test.ts`<br>`packages/server/tests/integration/foreground-native-journal.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.personal-memory-funding.journal-compaction-binding` | db | `public.room_journal_state.compaction_accepted_model_binding` | bounded_metadata | packages/runtime | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-personal-memory-funding-security.test.ts`<br>`packages/runtime/tests/unit/memory-review-repository.test.ts`<br>`packages/runtime/tests/unit/stenographer-repository-parameters.test.ts`<br>`packages/reflection-bridge/tests/unit/postgres-semantic-work-store.test.ts` |
 | `db.personal-memory-funding.journal-compaction-plan` | db | `public.room_journal_state.compaction_accepted_plan` | bounded_metadata | packages/runtime | not_applicable | `packages/encryption-invariants/tests/integration/reviewed-personal-memory-funding-security.test.ts`<br>`packages/runtime/tests/unit/stenographer-repository-parameters.test.ts`<br>`packages/db/tests/unit/room-journal-funding-schema.test.ts` |
 | `db.main-2026-09-12.stenographer-authorization-wait.1` | db | `public.room_journal_state.compaction_authorization_waiting_since` | bounded_metadata | packages/lattice-bridge | not_applicable | `packages/db/tests/unit/room-journal-state.test.ts`<br>`packages/lattice-bridge/tests/unit/postgres-stenographer-authorization-wait.test.ts` |
@@ -3193,6 +3197,10 @@ Baseline debt blocks applicable release claims.
 | `db.main-2026-08-14-m267.public-room-journal-state-record-conversion-lease-token` | db | `public.room_journal_state.record_conversion_lease_token` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/unit/migration-0168-m267-stenographer-record-cutover.test.ts` |
 | `db.main-2026-08-14-m267.public-room-journal-state-record-conversion-retry-after` | db | `public.room_journal_state.record_conversion_retry_after` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/unit/migration-0168-m267-stenographer-record-cutover.test.ts` |
 | `db.main-2026-08-14-m267.public-room-journal-state-record-conversion-status` | db | `public.room_journal_state.record_conversion_status` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/unit/migration-0168-m267-stenographer-record-cutover.test.ts` |
+| `db.manual-memory-recovery.room-journal-verified-payloads.4` | db | `public.room_journal_verified_payloads.publication_processing_generation` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/integration/foreground-journal-revisions.integration.test.ts`<br>`packages/server/tests/integration/foreground-native-journal.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.room-journal-verified-payloads.2` | db | `public.room_journal_verified_payloads.record_id` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/integration/foreground-journal-revisions.integration.test.ts`<br>`packages/server/tests/integration/foreground-native-journal.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.room-journal-verified-payloads.3` | db | `public.room_journal_verified_payloads.representation_generation` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/integration/foreground-journal-revisions.integration.test.ts`<br>`packages/server/tests/integration/foreground-native-journal.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
+| `db.manual-memory-recovery.room-journal-verified-payloads.1` | db | `public.room_journal_verified_payloads` | bounded_metadata | packages/db | not_applicable | `packages/db/tests/integration/foreground-journal-revisions.integration.test.ts`<br>`packages/server/tests/integration/foreground-native-journal.integration.test.ts`<br>`packages/encryption-invariants/tests/integration/reviewed-manual-memory-recovery-security.test.ts` |
 | `db.main-2026-08-03.public-room-notification-settings-level` | db | `public.room_notification_settings.level` | bounded_metadata | packages/trust | not_applicable | `packages/db/tests/unit/migration-0127-m233-notification-intelligence.test.ts`<br>`packages/server/tests/unit-isolated/notification-preferences-routes.test.ts` |
 | `db.main-2026-08-03.public-room-notification-settings-room-id` | db | `public.room_notification_settings.room_id` | bounded_metadata | packages/trust | not_applicable | `packages/db/tests/unit/migration-0127-m233-notification-intelligence.test.ts`<br>`packages/server/tests/unit-isolated/notification-preferences-routes.test.ts` |
 | `db.main-2026-08-03.public-room-notification-settings-updated-at` | db | `public.room_notification_settings.updated_at` | bounded_metadata | packages/trust | not_applicable | `packages/db/tests/unit/migration-0127-m233-notification-intelligence.test.ts`<br>`packages/server/tests/unit-isolated/notification-preferences-routes.test.ts` |

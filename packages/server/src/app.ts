@@ -54,7 +54,7 @@ import { createHmacProtectedStenographerRecordCommitmentPort, createHmacRecordSe
 import { createProductionProtectedStenographerComposition } from "./background/stenographer-composition";
 import { createEventFeed } from "@nautilo/event-feed";
 import type { ServerEvent } from "@nautilo/types";
-import { moderationAccessAllowedSql, sql, users, createEventFeedStorage, createEventFeedPreferenceStore, listArtifactFeedRecipientUserIds } from "@nautilo/db";
+import { moderationAccessAllowedSql, readOrdinaryJournalStampWith, sql, users, createEventFeedStorage, createEventFeedPreferenceStore, listArtifactFeedRecipientUserIds } from "@nautilo/db";
 import { eventFeedRoutes } from "./routes/event-feed";
 import { eventFeedPreferenceRoutes } from "./routes/event-feed-preferences";
 import { publishEventFeedChanged } from "./realtime/ws-publisher";
@@ -2463,6 +2463,11 @@ export async function createApp(options?: CreateAppOptions) {
       readOrdinaryJournalSource(source) {
         return memoryEvidence.readForegroundJournalSource(roomId, source);
       },
+      async readOrdinaryJournalStamp() {
+        if (recordRepositorySelection.selectedRepresentation !== "ordinary") return null;
+        const stamp = await readOrdinaryJournalStampWith(getServerDirectDb(), roomId);
+        return recordRepositorySelection.selectedRepresentation === "ordinary" ? stamp : null;
+      },
       beginOrdinaryJournalValidation() {
         const sourcePass = memoryEvidence.beginForegroundJournalValidation(roomId);
         let recordPass: ReturnType<typeof resolve> | undefined;
@@ -2472,6 +2477,9 @@ export async function createApp(options?: CreateAppOptions) {
           ...port,
           readOrdinaryJournalSources: (sources) => sourcePass.readSources(sources),
           checkOrdinaryJournalValidationIsCurrent: () => sourcePass.isCurrent(),
+          async validateNativeJournalRecords(input) {
+            return (await resolvePass()).validateNativeJournalRecords?.(input);
+          },
           async reopenOrdinaryRecords(recordRefs) {
             return (await resolvePass()).reopenOrdinaryRecords?.(recordRefs) ?? new Map();
           },

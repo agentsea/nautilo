@@ -1442,7 +1442,7 @@ describe("M230 Room-journal rebuild (live Postgres)", () => {
         || event.recordId === originalEvent.recordId ? [] : [event.recordId]));
 
       const runtime = await createProductionReflectionMemoryRuntime({
-        db,
+        db: getSharedDirectDb(),
         selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
         commitmentKey: new Uint8Array(32).fill(67),
         maintenanceGate: { isAcceptingWork: async () => false },

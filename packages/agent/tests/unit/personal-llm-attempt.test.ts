@@ -43,6 +43,35 @@ describe("durable personal direct attempts", () => {
     expect(await result).toBe("answer");
   });
 
+  test("server-funded chat cancelled during the pre-dispatch check never starts the provider", async () => {
+    const cancellation = new AbortController();
+    const stopped = new Error("Turn cancelled during Journal stamp read");
+    let releaseCheck!: () => void;
+    let enterCheck!: () => void;
+    const checking = new Promise<void>(resolve => { enterCheck = resolve; });
+    const checked = new Promise<void>(resolve => { releaseCheck = resolve; });
+    let calls = 0;
+    const h = harness();
+    const attempt = runWithUsageContext({ callType: "chat", funding: { kind: "server", providerRoute: "openai" } },
+      () => runPersonalLlmAttempt({
+        modelId,
+        endpoint: "/v1/chat/completions",
+        signal: cancellation.signal,
+        async beforeProviderDispatch() {
+          enterCheck();
+          await checked;
+        },
+        async invoke() { calls++; },
+      }, h.deps));
+    await checking;
+    cancellation.abort(stopped);
+    releaseCheck();
+    await Promise.resolve(expect(attempt).rejects.toBe(stopped));
+    expect(calls).toBe(0);
+    expect(h.begun).toEqual([]);
+    expect(h.settled).toEqual([]);
+  });
+
   test("an old uninstall cannot clear a later process owner", () => {
     const uninstallFirst = installPersonalLlmAttemptOwner(owner);
     expect(getPersonalLlmAttemptOwner()).toEqual(owner);

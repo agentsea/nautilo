@@ -17,6 +17,7 @@ import {
   hasContentPrivateModelDiagnostics,
   createNautiloGraph,
   streamForegroundGraph,
+  iterateWithForegroundJournalReceipts,
   defaultPostModelDeps,
   selectPromptBriefMemories,
   stagePromptBriefMemoryStructuralPage,
@@ -579,7 +580,11 @@ function messageTokensEventHasVisibleContent(event: ServerEvent): boolean {
  * LangGraph executor for the Job class. Replaces echo/slow-task stubs.
  * Wraps graph.streamEvents and yields ServerEvents through the event bus.
  */
-export async function* langgraphExecutor(
+export async function* langgraphExecutor(...args: Parameters<typeof runLanggraphExecutor>): AsyncGenerator<ServerEvent> {
+  yield* iterateWithForegroundJournalReceipts(runLanggraphExecutor(...args));
+}
+
+async function* runLanggraphExecutor(
   input: Record<string, unknown>,
   _jobId: string,
   laneKey: string | null,
@@ -1103,6 +1108,7 @@ export async function* langgraphExecutor(
         liveShadowContext?.session?.authorizationDeadlineAt,
       )
       : await buildProtectedRoomHybridContext({
+          roomId,
           hits: imageAssistanceHistory(protectedTurn.history.filter((hit) => !memoryReviewSourceIds(input).includes(hit.messageId))),
           journal: protectedTurn.journal ?? { rollup: null, events: [] },
           currentHumanText: message,

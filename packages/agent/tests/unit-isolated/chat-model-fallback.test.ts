@@ -226,7 +226,7 @@ let invokeChatModelWithFallback: (
     preparedStableSystemPrefixLength?: number;
     providerCacheRoomId?: string | null;
     recoverContext?: RecoverPreparedContext;
-    beforeProviderDispatch?: (signal?: AbortSignal) => Promise<void>;
+    beforeProviderDispatch?: (signal?: AbortSignal, messages?: readonly BaseMessage[]) => Promise<void>;
   },
 ) => Promise<{ response: AIMessage; modelUsed: string }>;
 
@@ -851,6 +851,34 @@ describe("invokeChatModelWithFallback (chain)", () => {
     expect(out.modelUsed).toBe(B);
     expect(out.response).toBeInstanceOf(AIMessage);
     expect(modelIdsFromCalls()).toEqual([A, B]);
+  });
+
+  test("a live authority guard checks the provider inputs on fallback and disables SDK retries", async () => {
+    policyState = { enabled: true, chain: [A, B] };
+    const revoked = new Error("Foreground Journal authority changed");
+    const providerCalls: string[] = [];
+    let checks = 0;
+    createUniversalModelMock.mockImplementation(async (modelId: string): Promise<AuraModel> => ({
+      bindTools: () => ({
+        invoke: async () => {
+          providerCalls.push(modelId);
+          throw TOKEN_LIMIT_ERR;
+        },
+      }),
+    }) as unknown as AuraModel);
+
+    const result = await invokeChatModelWithFallback(messages, tools, A, "user-1", "agent-1", null, undefined, {
+      beforeProviderDispatch: async (_signal, providerMessages) => {
+        expect(providerMessages).toEqual(messages);
+        if (++checks > 1) throw revoked;
+      },
+    }).catch((error: unknown) => error);
+
+    expect(result).toBe(revoked);
+    expect(checks).toBe(2);
+    expect(providerCalls).toEqual([A]);
+    expect(modelIdsFromCalls()).toEqual([A, B]);
+    expect(modelOptionsFromCalls().map(options => options?.["maxRetries"])).toEqual([0, 0]);
   });
 
   test("4. chain [A,B,C], A and B error → C succeeds", async () => {

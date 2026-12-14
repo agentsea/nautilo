@@ -73,6 +73,7 @@ import {
   PostgresAuthorityProjectionStore,
   PostgresCrossRoomOrganizerStore,
   PostgresCurrentRecordPublicationBinding,
+  PostgresForegroundJournalRecords,
   PostgresRecordProductStore,
   PostgresRecordSearchProjectionStore,
   PostgresSameRoomOrganizerNeighbors,
@@ -488,10 +489,12 @@ export async function createProductionReflectionMemoryRuntime(
     leaseMilliseconds: REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.leaseMilliseconds,
   });
   const product = new PostgresRecordProductStore(handle, semanticWork);
+  const requestCommitment = createHmacRecordRequestCommitmentPort(input.commitmentKey);
+  const nativeJournalRecords = new PostgresForegroundJournalRecords(handle, input.selection, requestCommitment);
   const repository = new DualModeRecordRepository({
     selection: input.selection,
     product,
-    commitment: createHmacRecordRequestCommitmentPort(input.commitmentKey),
+    commitment: requestCommitment,
     ...(input.protectedRecordPublication === undefined
       ? {}
       : { protectedPublication: input.protectedRecordPublication }),
@@ -1619,6 +1622,7 @@ export async function createProductionReflectionMemoryRuntime(
           const reopen = (recordRef: string) => reopenRecord(recordRef, () => invocation ??= readInvocation());
           return {
             ...port,
+            validateNativeJournalRecords: (request) => nativeJournalRecords.validate(roomId, request),
             async reopenOrdinaryRecords(recordRefs) {
               const results = new Map<string, ForegroundRecordContextItemV1 | null>();
               const distinctRefs = [...new Set(recordRefs)];

@@ -1,3 +1,4 @@
+import { foregroundJournalNeedsRebuild } from "../memory/foreground-journal";
 import { isExternalRoomState, prepareExternalRoomTextContext } from "../tools/external-room-policy";
 import { projectToolResults, withResultReader } from "../tools/result-reader/result-projection";
 import { getCapabilityFundingSession } from "../runtime/capability-funding";
@@ -1411,10 +1412,12 @@ export async function preModelNode(
       maximumContextCharacters,
     );
     const browserDecisionPhase = currentBrowserDecision(state)?.phase;
-    const pressure =
+    const journalNeedsRebuild = state.foregroundContextRefreshSource != null
+      && foregroundJournalNeedsRebuild(state.roomId, finalPreparedMessages);
+    const refresh =
       state.foregroundContextRefresh == null
       && state.foregroundContextRefreshLastProjection !== progressFingerprint
-      && estimateTokenCount(finalPreparedMessages) > finalMessageTokens
+      && (journalNeedsRebuild || estimateTokenCount(finalPreparedMessages) > finalMessageTokens)
       && state.noProgressPendingCorrection == null
       && state.noProgressPendingStop == null
       && state.approvalDenied !== true
@@ -1430,11 +1433,11 @@ export async function preModelNode(
       foregroundContextMaximumCharacters: maximumContextCharacters,
       foregroundContextBoundToolTokens: estimateBoundToolTokens(finalTools),
       foregroundContextReservedMessageTokens: reservedMessageTokens,
-      ...(pressure
+      ...(refresh
         ? {
             foregroundContextRefresh: {
               kind: "foreground_context_refresh" as const,
-              reason: "context_pressure" as const,
+              reason: journalNeedsRebuild ? "journal_proof" as const : "context_pressure" as const,
               status: "pending" as const,
               modelId: requestedModelId,
               maximumContextCharacters,

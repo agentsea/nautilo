@@ -176,6 +176,7 @@ export const reflectionRestoreEvidenceTables = new Set([
   "public.room_events",
   "public.room_journal_batches",
   "public.reflection_records",
+  "public.room_journal_verified_payloads",
   "public.reflection_record_publications",
   "public.reflection_record_dependencies",
 ]);
@@ -499,12 +500,14 @@ export const DATA_TABLES = [
   // Room-owned derived journal. Restore batches before events because
   // room_events.source_batch_id is a required FK.
   "public.room_journal_state",
+  "public.room_journal_revisions",
   "public.room_journal_batches",
   "public.room_journal_owner_retirements",
   "public.room_journal_model_recoveries",
   // Native events reference their Reflection Record and can reference a crypto object.
   // Both identity tables can be restored before any Journal projections.
   "public.reflection_records",
+  "public.room_journal_verified_payloads",
   "public.crypto_objects",
   "public.room_events",
   "public.room_journal_event_isolations",

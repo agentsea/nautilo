@@ -8,7 +8,7 @@ import { BaseCallbackHandler } from "@langchain/core/callbacks/base";
 import { CallbackManager } from "@langchain/core/callbacks/manager";
 import { isInteropZodSchema } from "@langchain/core/utils/types";
 import { toJsonSchema } from "@langchain/core/utils/json_schema";
-import { log, getCurrentTurnId } from "@nautilo/logger";
+import { debug, log, getCurrentTurnId } from "@nautilo/logger";
 import { ServerProviderCredentialsDeniedError, assertCanUseServerProviderCredentials } from "@nautilo/trust";
 import { getCachedServerModelConfigRow, kickServerModelConfigRefresh } from "@nautilo/db";
 import { causalHumanForExecution } from "../runtime/causal-human-context";
@@ -475,7 +475,11 @@ async function invokeModelWithAttemptSupervisor(
 ): Promise<AIMessage> {
   const turnId = getCurrentTurnId();
   const key = !isolatedProgress && turnId?.trim() ? (agentId ? turnContextKey(turnId, agentId) : turnId) : undefined;
+  let invokedAt: number | undefined;
   const supervisor = new ModelAttemptSupervisor(attemptPolicy, {
+    onFirstProgress: () => {
+      if (invokedAt !== undefined) debug(`[foreground-model] phase=first_progress duration_ms=${performance.now() - invokedAt}`);
+    },
     ...(llmCallConfig?.signal ? { parentSignal: llmCallConfig.signal } : {}),
     isVisibleOutput: () => !isolatedProgress && hasAssistantVisibleOutputForCurrentTurn(agentId),
     onTimeout: (outcome) => {
@@ -524,6 +528,8 @@ async function invokeModelWithAttemptSupervisor(
 
   try {
     const metadata = (llmCallConfig as Record<string, unknown> | undefined)?.["metadata"] as Record<string, unknown> | undefined;
+    invokedAt = performance.now();
+    debug("[foreground-model] phase=invoke");
     const invokePromise = model.invoke(messages, {
       ...llmCallConfig,
       ...(localProgress ? { callbacks: CallbackManager.configure(llmCallConfig.callbacks, [localProgress])! } : {}),
@@ -543,6 +549,7 @@ async function invokeModelWithAttemptSupervisor(
     }
     return response;
   } finally {
+    if (invokedAt !== undefined) debug(`[foreground-model] phase=end duration_ms=${performance.now() - invokedAt}`);
     if (key) clearModelAttemptProgressSinkByKey(key, attemptPolicy.attemptId);
     supervisor.dispose();
   }
@@ -934,7 +941,7 @@ async function invokeScopedChatModelWithFallback(
     /** Restricted research only: recover a rejected context on this same model. */
     recoverContext?: RecoverPreparedContext;
     /** Trusted live fence run at the final direct or marketplace provider-attempt seam. */
-    beforeProviderDispatch?: (signal?: AbortSignal) => Promise<void>;
+    beforeProviderDispatch?: (signal?: AbortSignal, messages?: readonly BaseMessage[]) => Promise<void>;
     /** Injectable Surplus transport for hermetic lane acceptance. */
     surplusFetchImpl?: typeof fetch;
   },
@@ -1261,7 +1268,7 @@ async function invokeScopedChatModelWithFallback(
                 ...(invokeOptions?.beforeProviderDispatch === undefined ? {} : {
                   beforeProviderDispatch: async () => {
                     try {
-                      await invokeOptions.beforeProviderDispatch!(invocationConfig?.signal);
+                      await invokeOptions.beforeProviderDispatch!(invocationConfig?.signal, attemptMessages);
                     } catch (error) {
                       throw new ForegroundFundingRecheckError(error);
                     }
@@ -1357,8 +1364,10 @@ async function invokeScopedChatModelWithFallback(
           log(`[nautilo/agent] Attempting model: ${currentModelId}`);
           const model = await createUniversalModel(currentModelId, {
             maxTokens,
-            // A transport retry after dispatch can duplicate a charge under the same durable attempt.
-            ...(invokeOptions?.sameModelRetryMode === "none" ? { maxRetries: 0 } : {}),
+            // SDK retries bypass Agent-owned admission and cannot recheck a live dispatch guard.
+            ...(invokeOptions?.sameModelRetryMode === "none" || invokeOptions?.beforeProviderDispatch !== undefined
+              ? { maxRetries: 0 }
+              : {}),
             // Foreground attempts are supervised above. `null` deliberately
             // suppresses the provider wrapper's unrelated 120s default; an
             // explicit caller absolute remains owned by the supervisor.
@@ -1419,7 +1428,7 @@ async function invokeScopedChatModelWithFallback(
                 },
                 beforeProviderDispatch: async () => {
                   try {
-                    await invokeOptions.beforeProviderDispatch!(invocationConfig?.signal);
+                    await invokeOptions.beforeProviderDispatch!(invocationConfig?.signal, attemptMessages);
                   } catch (error) {
                     throw new ForegroundFundingRecheckError(error);
                   }

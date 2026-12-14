@@ -1,6 +1,9 @@
 import { HumanMessage, type BaseMessage } from "@langchain/core/messages";
 import { randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
+import { debug } from "@nautilo/logger";
 import {
+  bindForegroundJournalReceipt,
   bindModelInputExposure,
   foregroundJournalMetadata,
   resultReceipt,
@@ -40,6 +43,8 @@ import type {
 export { ROOM_JOURNAL_CONTEXT_HEADER };
 
 export interface RoomJournalContext {
+  /** Persisted ordinary Journal text requires its current Room-bound proof. */
+  readonly representation?: "ordinary" | "protected";
   rollup: RoomEventRollupView | null;
   events: Array<EffectiveRoomEvent & { nativeRecordRef?: string }>;
 }
@@ -587,10 +592,18 @@ export async function buildTranscriptContext(
     opts.scope.kind === "room"
       ? deps.readRoomTranscript(opts.scope)
       : deps.readSubagentTranscript(opts.scope);
-  const journalPromise: Promise<RoomJournalContext> =
-    opts.scope.kind === "room" && deps.readRoomJournal
-      ? deps.readRoomJournal(opts.scope)
-      : Promise.resolve({ rollup: null, events: [] });
+  const journalPromise = (async (): Promise<{ journal: RoomJournalContext; stamp: string | null | undefined }> => {
+    if (opts.scope.kind !== "room" || deps.readRoomJournal === undefined) {
+      return { journal: { rollup: null, events: [] }, stamp: undefined };
+    }
+    const started = performance.now();
+    const stamp = opts.recordContext?.representation === "ordinary"
+      ? await opts.recordContext.readOrdinaryJournalStamp?.()
+      : undefined;
+    const journal = stamp === null ? { rollup: null, events: [] } : await deps.readRoomJournal(opts.scope);
+    debug(`[foreground-journal] phase=load outcome=${stamp === null ? "denied" : "loaded"} rollups=${Number(journal.rollup !== null)} events=${journal.events.length} duration_ms=${performance.now() - started}`);
+    return { journal, stamp };
+  })();
   const roomPolicyPromise: Promise<ResolvedServerContextConfig | undefined> =
     opts.scope.kind === "room"
       ? deps.readRoomContextPolicy?.() ?? Promise.resolve(undefined)
@@ -629,7 +642,10 @@ export async function buildTranscriptContext(
     }
     return slot === undefined ? hit : { ...hit, snippet: slot.marker };
   });
-  let journal = journalResult.value;
+  let { journal } = journalResult.value;
+  const { stamp } = journalResult.value;
+  let validatedStamp: string | undefined;
+  let nativeJournal = false;
   const roomPolicy = policyResult.value;
   const transcriptBlock = renderTranscriptBlock(hits, opts);
   const passiveRecallEnabled = roomPolicy?.passiveRecallEnabled ?? true;
@@ -677,25 +693,50 @@ export async function buildTranscriptContext(
             ? {}
             : { clock: deps.foregroundContextClock }),
         });
+    debug(`[foreground-journal] phase=recall outcome=${selectionResult.selection.status} duration_ms=${selectionResult.durationMilliseconds}`);
   }
   if (opts.scope.kind === "room") {
     const rollup = journal.rollup;
+    const roomId = opts.scope.roomId;
+    const unboundJournalAllowed = journal.representation !== "ordinary" && stamp === undefined;
+    // Protected construction already used its own Room-bound authority.
+    const roomEvents = opts.recordContext?.representation === "ordinary"
+      ? journal.events.filter(event => event.roomId === roomId)
+      : journal.events;
     const reopenRollup = rollup && (rollup.id !== undefined || rollup.modelExposureDependencies !== undefined
       || rollup.modelExposureDependency !== undefined);
-    const nativeEvents = journal.events.flatMap((event, index) => {
+    const nativeEvents = roomEvents.flatMap((event, index) => {
       const prior = event.modelExposureDependency;
       const ref = event.nativeRecordRef ?? (prior?.kind === "record" ? prior.recordRef : undefined);
       return ref !== undefined && event.status === "active" && (!prior || prior.kind === "record")
         ? [{ index, ref, ...(prior && { prior }) }]
         : [];
     });
+    const legacyEvents = opts.recordContext?.representation === "ordinary"
+      ? roomEvents.flatMap((event, index) => {
+          const source = event.modelExposureDependency;
+          return event.status === "active" && event.nativeRecordRef === undefined
+              && source?.kind === "source" && source.sourceKind === "journal_event"
+            ? [{ index, source }]
+            : [];
+        })
+      : [];
     const validation = await validateForegroundJournal(opts.recordContext,
-      reopenRollup ? [rollup.modelExposureDependency] : [], nativeEvents);
+      reopenRollup ? [rollup.modelExposureDependency] : [], nativeEvents, {
+        allowNativeRecords: nativeEvents.length === roomEvents.filter(event => event.status === "active").length,
+        legacyEvents: legacyEvents.map(event => event.source),
+        ...(typeof stamp === "string" ? { expectedStamp: stamp } : {}),
+      });
+    validatedStamp = validation.stamp;
+    nativeJournal = validation.native;
     const openedByIndex = new Map(nativeEvents.map((event, index) => [event.index, validation.records[index]]));
+    const legacyByIndex = new Map(legacyEvents.map((event, index) => [event.index, validation.legacyEvents[index]]));
     journal = {
-      rollup: reopenRollup && !validation.rollups[0] ? null : rollup,
-      events: journal.events.flatMap((event, index) => {
-        if (event.nativeRecordRef === undefined && event.modelExposureDependency?.kind !== "record") return [event];
+      rollup: (reopenRollup ? !validation.rollups[0] : !unboundJournalAllowed) ? null : rollup,
+      events: roomEvents.flatMap((event, index) => {
+        if (event.nativeRecordRef === undefined && event.modelExposureDependency?.kind !== "record") {
+          return (legacyByIndex.get(index) ?? unboundJournalAllowed) ? [event] : [];
+        }
         const opened = openedByIndex.get(index);
         return opened && opened.statement === event.statement
           ? [{ ...event, modelExposureDependency: opened.dependency }]
@@ -703,6 +744,7 @@ export async function buildTranscriptContext(
       }),
     };
   }
+  const budgetStarted = performance.now();
   let projectionFacts: ForegroundContextProjectionFactsV1 | undefined;
   const block =
     opts.scope.kind === "room"
@@ -837,27 +879,45 @@ export async function buildTranscriptContext(
     ? packed.records.slice(0, projectionFacts?.recordPackedCount ?? 0)
         .flatMap(record => record.modelExposureDependency ?? [])
     : [];
-  const reopenInputs = [
-    ...journalInputs.filter(input => input?.kind === "record"
-      || (input?.kind === "source" && input.sourceKind === "journal_rollup"))
-      .flatMap(input => input ?? []),
-    ...recordInputs,
-  ];
-  const journalMetadata = foregroundJournalMetadata(reopenInputs);
-  const narrativeMessage = (content: string): HumanMessage =>
-    bindModelInputExposure(new HumanMessage({
+  const reopenJournal = journalInputs.flatMap(input =>
+    input?.kind === "record" || (input?.kind === "source" && (input.sourceKind === "journal_rollup"
+      || (input.sourceKind === "journal_event" && opts.recordContext?.representation === "ordinary")))
+      ? [input] : []);
+  const journalMetadata = foregroundJournalMetadata(reopenJournal, recordInputs);
+  const renderedRecordRefs = new Set(reopenJournal.flatMap(input => input.kind === "record" ? [input.recordRef] : []));
+  const eventStatements = new Map(journal.events.flatMap(event => {
+    const dependency = event.modelExposureDependency;
+    return dependency?.kind === "record" && renderedRecordRefs.has(dependency.recordRef)
+      ? [[dependency.recordRef, event.statement] as const] : [];
+  }));
+  if (opts.scope.kind === "room") {
+    debug(`[foreground-journal] phase=budget_render journal_inputs=${reopenJournal.length} recall_inputs=${recordInputs.length} journal_characters=${projectionFacts?.journalCharacters ?? 0} duration_ms=${performance.now() - budgetStarted}`);
+  }
+  // Journal and recall sections precede transcript slots, so only the first
+  // narrative message can carry their rendered text or observations.
+  let firstNarrative = true;
+  const narrativeMessage = (content: string): HumanMessage => {
+    const carriesMemo = firstNarrative;
+    firstNarrative = false;
+    const message = bindModelInputExposure(new HumanMessage({
       content,
-      response_metadata: journalMetadata,
+      response_metadata: carriesMemo ? journalMetadata : {},
       additional_kwargs: {
         nautilo_transient_context: true,
-        ...(projectionFacts?.journalCharacters || reopenInputs.length
-          ? { nautilo_journal_requires_reopen: reopenInputs.length > 0 }
+        ...(carriesMemo && (projectionFacts?.journalCharacters || reopenJournal.length || recordInputs.length)
+          ? { nautilo_journal_requires_reopen: reopenJournal.length > 0 || recordInputs.length > 0 }
           : {}),
-        ...(opts.scope.kind === "room"
-          ? { nautilo_room_context_budgeted: true }
-          : {}),
+        ...(opts.scope.kind === "room" ? { nautilo_room_context_budgeted: true } : {}),
       },
     }), narrativeExposure);
+    return carriesMemo && opts.scope.kind === "room"
+      ? bindForegroundJournalReceipt(message, opts.scope.roomId, {
+          ...(validatedStamp === undefined ? {} : { stamp: validatedStamp }),
+          native: nativeJournal,
+          eventStatements,
+        })
+      : message;
+  };
   if (slots.length === 0) return block ? [narrativeMessage(block)] : [];
   const body = block ?? "";
   const represented = slots.flatMap((slot) => {
@@ -920,6 +980,8 @@ export function buildProtectedRoomTranscriptContext(
 export async function buildProtectedRoomHybridContext(input: Readonly<{
   readonly hits: readonly RoomHistoryHit[];
   readonly journal: RoomJournalContext;
+  /** Binds the rendered projection to the already-authorized Room. */
+  readonly roomId?: string;
   readonly currentHumanText: string;
   readonly recordContext?: ForegroundRecordContextPort;
   readonly modelId?: string;
@@ -938,7 +1000,7 @@ export async function buildProtectedRoomHybridContext(input: Readonly<{
   return buildTranscriptContext({
     scope: {
       kind: "room",
-      roomId: "protected-invocation",
+      roomId: input.roomId ?? "protected-invocation",
       ownerId: "protected-invocation",
       ...(input.foregroundAgentId === undefined ? {} : { agentId: input.foregroundAgentId }),
       ...(input.activeTurnAfterMessageId === undefined
