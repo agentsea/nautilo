@@ -38,6 +38,7 @@ import {
   type DurableOrganizerProposalCheckpoint,
 } from "@nautilo/reflection";
 import type {
+  ForegroundRecordContextItemV1,
   ForegroundRecordContextPort,
 } from "@nautilo/reflection/foreground";
 import {
@@ -1561,43 +1562,84 @@ export async function createProductionReflectionMemoryRuntime(
   const foregroundRecordContextPortForRoom = (
     roomId: string,
   ): ForegroundRecordContextPort => {
-    const resolve = (): Promise<ForegroundRecordContextPort | null> => getExternalRoomPolicy(roomId).then((policy) => policy ? null : bindings.evidence.resolveRoom(roomId)).then((room) =>
-      room === null
-        ? null
-        : createForegroundRecordContextPort({
-            bindingRef: bindingRef(room.namespaceId, input.selection),
-            representation: input.selection.selectedRepresentation,
-            search,
-            ...(input.selection.selectedRepresentation !== "ordinary" ? {} : {
-              reopenOrdinaryRecord: async (recordRef: string) => {
-                const context = await contextForRecord(recordRef);
-                if (context === null || context.opened.lifecycle !== "current") return null;
-                const invocation = await bindings.search.resolve(bindingRef(room.namespaceId, input.selection));
-                if (invocation === null || (await eligibility.check({
-                  recordRef, invocationAudience: invocation.invocationAudience,
-                })).status !== "eligible") return null;
-                return {
-                  recordRef: context.opened.recordRef,
-                  statement: context.opened.semantic.statement,
-                  lifecycle: context.opened.lifecycle,
-                  structuralHeight: context.opened.structuralHeight,
-                  modelExposureDependency: {
-                    kind: "record" as const,
-                    recordRef: context.opened.recordRef,
-                    observedProcessingGeneration: context.opened.processingGeneration,
-                    terminalAuthorityLeafHandles: context.opened.semantic.terminalAuthorityLeafHandles,
-                  },
-                };
-              },
-            }),
-          })
-    );
-    return Object.freeze({
+    const resolveRoom = async () => await getExternalRoomPolicy(roomId)
+      ? null
+      : bindings.evidence.resolveRoom(roomId);
+    type SearchInvocation = Awaited<ReturnType<typeof bindings.search.resolve>>;
+    const reopenRecord = async (
+      recordRef: string,
+      resolveInvocation: () => Promise<SearchInvocation>,
+    ): Promise<ForegroundRecordContextItemV1 | null> => {
+      const context = await contextForRecord(recordRef);
+      if (context === null || context.opened.lifecycle !== "current") return null;
+      const invocation = await resolveInvocation();
+      if (invocation === null || (await eligibility.check({
+        recordRef, invocationAudience: invocation.invocationAudience,
+      })).status !== "eligible") return null;
+      return {
+        recordRef: context.opened.recordRef,
+        statement: context.opened.semantic.statement,
+        lifecycle: context.opened.lifecycle,
+        structuralHeight: context.opened.structuralHeight,
+        modelExposureDependency: {
+          kind: "record",
+          recordRef: context.opened.recordRef,
+          observedProcessingGeneration: context.opened.processingGeneration,
+          terminalAuthorityLeafHandles: context.opened.semantic.terminalAuthorityLeafHandles,
+        },
+      };
+    };
+    const resolve = async (): Promise<ForegroundRecordContextPort | null> => {
+      const room = await resolveRoom();
+      if (room === null) return null;
+      const searchBindingRef = bindingRef(room.namespaceId, input.selection);
+      return createForegroundRecordContextPort({
+        bindingRef: searchBindingRef,
+        representation: input.selection.selectedRepresentation,
+        search,
+        ...(input.selection.selectedRepresentation !== "ordinary" ? {} : {
+          reopenOrdinaryRecord: (recordRef) =>
+            reopenRecord(recordRef, () => bindings.search.resolve(searchBindingRef)),
+        }),
+      });
+    };
+    const port: ForegroundRecordContextPort = {
       representation: input.selection.selectedRepresentation,
       ...(input.selection.selectedRepresentation !== "ordinary" ? {} : {
         reopenOrdinaryRecord: async (recordRef: string) => {
           const port = await resolve();
           return port?.reopenOrdinaryRecord?.(recordRef) ?? null;
+        },
+        beginOrdinaryJournalValidation() {
+          const readInvocation = async () => {
+            const room = await resolveRoom();
+            return room === null ? null : bindings.search.resolve(bindingRef(room.namespaceId, input.selection));
+          };
+          let invocation: Promise<SearchInvocation> | undefined;
+          const reopen = (recordRef: string) => reopenRecord(recordRef, () => invocation ??= readInvocation());
+          return {
+            ...port,
+            async reopenOrdinaryRecords(recordRefs) {
+              const results = new Map<string, ForegroundRecordContextItemV1 | null>();
+              const distinctRefs = [...new Set(recordRefs)];
+              // Keep one pass from occupying all five connections in the direct DB pool.
+              const concurrentReopens = 4;
+              for (let start = 0; start < distinctRefs.length; start += concurrentReopens) {
+                const batch = distinctRefs.slice(start, start + concurrentReopens);
+                const opened = await Promise.all(batch.map(reopen));
+                batch.forEach((ref, index) => results.set(ref, opened[index] ?? null));
+              }
+              if (!invocation) return results;
+              // Room membership can change while unrelated Records are opening.
+              const checked = await invocation;
+              const current = await readInvocation();
+              if (!checked || !current || checked.readBindingRef !== current.readBindingRef
+                || checked.invocationAudienceCommitment !== current.invocationAudienceCommitment) {
+                return new Map();
+              }
+              return results;
+            },
+          };
         },
       }),
       async select(
@@ -1625,7 +1667,8 @@ export async function createProductionReflectionMemoryRuntime(
         };
         return port.selectStructural(request);
       },
-    });
+    };
+    return Object.freeze(port);
   };
   return {
     async previewSingleSummary(tx, recordRef, generation) {

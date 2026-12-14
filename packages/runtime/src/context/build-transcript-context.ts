@@ -2,9 +2,7 @@ import { HumanMessage, type BaseMessage } from "@langchain/core/messages";
 import { randomUUID } from "node:crypto";
 import {
   bindModelInputExposure,
-  checkJournalRollup,
   foregroundJournalMetadata,
-  reopenJournalRecord,
   resultReceipt,
   resultVersion,
   getModelTokenLimit,
@@ -13,6 +11,7 @@ import {
   type ModelInputExposure,
   type RunAgentTranscriptMessage,
   unionModelInputExposures,
+  validateForegroundJournal,
 } from "@nautilo/agent";
 import {
   MAX_ROOM_CONTEXT_PERCENT_DEFAULT,
@@ -680,26 +679,29 @@ export async function buildTranscriptContext(
         });
   }
   if (opts.scope.kind === "room") {
-    const events: RoomJournalContext["events"] = [];
-    let rollup = journal.rollup;
-    if (rollup && (rollup.id !== undefined || rollup.modelExposureDependencies !== undefined
-      || rollup.modelExposureDependency !== undefined)
-      && !await checkJournalRollup(opts.recordContext, rollup.modelExposureDependency)) {
-      rollup = null;
-    }
-    for (const event of journal.events) {
+    const rollup = journal.rollup;
+    const reopenRollup = rollup && (rollup.id !== undefined || rollup.modelExposureDependencies !== undefined
+      || rollup.modelExposureDependency !== undefined);
+    const nativeEvents = journal.events.flatMap((event, index) => {
       const prior = event.modelExposureDependency;
       const ref = event.nativeRecordRef ?? (prior?.kind === "record" ? prior.recordRef : undefined);
-      if (ref === undefined) {
-        events.push(event);
-        continue;
-      }
-      if (event.status !== "active" || (prior && prior.kind !== "record")) continue;
-      const opened = await reopenJournalRecord(opts.recordContext, ref, prior);
-      if (!opened || opened.statement !== event.statement) continue;
-      events.push({ ...event, modelExposureDependency: opened.dependency });
-    }
-    journal = { rollup, events };
+      return ref !== undefined && event.status === "active" && (!prior || prior.kind === "record")
+        ? [{ index, ref, ...(prior && { prior }) }]
+        : [];
+    });
+    const validation = await validateForegroundJournal(opts.recordContext,
+      reopenRollup ? [rollup.modelExposureDependency] : [], nativeEvents);
+    const openedByIndex = new Map(nativeEvents.map((event, index) => [event.index, validation.records[index]]));
+    journal = {
+      rollup: reopenRollup && !validation.rollups[0] ? null : rollup,
+      events: journal.events.flatMap((event, index) => {
+        if (event.nativeRecordRef === undefined && event.modelExposureDependency?.kind !== "record") return [event];
+        const opened = openedByIndex.get(index);
+        return opened && opened.statement === event.statement
+          ? [{ ...event, modelExposureDependency: opened.dependency }]
+          : [];
+      }),
+    };
   }
   let projectionFacts: ForegroundContextProjectionFactsV1 | undefined;
   const block =

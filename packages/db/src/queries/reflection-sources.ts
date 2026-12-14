@@ -1,4 +1,4 @@
-import { and, eq, exists, inArray, sql } from "drizzle-orm";
+import { and, eq, exists, inArray, sql, type SQL } from "drizzle-orm";
 import { alias, QueryBuilder } from "drizzle-orm/pg-core";
 import type { DirectDatabase } from "../config/direct-database";
 import { profiles } from "../schema/profiles";
@@ -188,7 +188,38 @@ export async function findReflectionRollupSourceWith(
   roomId: string,
   namespaceId: string,
 ) {
-  const rows = await db
+  const rows = await selectReflectionRollupSources(
+    db,
+    eq(roomEventRollups.id, rollupId),
+    roomId,
+    namespaceId,
+  ).limit(2);
+  return rows.length === 1 ? rows[0]! : null;
+}
+
+/** Read ordinary rollups by indexed IDs through the same Room and Namespace. */
+export async function findReflectionRollupSourcesWith(
+  db: ReflectionSourceReader,
+  rollupIds: readonly string[],
+  roomId: string,
+  namespaceId: string,
+) {
+  if (rollupIds.length === 0) return [];
+  return await selectReflectionRollupSources(
+    db,
+    inArray(roomEventRollups.id, rollupIds),
+    roomId,
+    namespaceId,
+  );
+}
+
+function selectReflectionRollupSources(
+  db: ReflectionSourceReader,
+  ids: SQL,
+  roomId: string,
+  namespaceId: string,
+) {
+  return db
     .select({
       id: roomEventRollups.id,
       roomId: roomEventRollups.roomId,
@@ -201,12 +232,10 @@ export async function findReflectionRollupSourceWith(
     .from(roomEventRollups)
     .innerJoin(rooms, eq(rooms.id, roomEventRollups.roomId))
     .where(and(
-      eq(roomEventRollups.id, rollupId),
+      ids,
       eq(roomEventRollups.roomId, roomId),
       eq(rooms.namespaceId, namespaceId),
-    ))
-    .limit(2);
-  return rows.length === 1 ? rows[0]! : null;
+    ));
 }
 
 /** Legacy journal rows have exact coordinates but no retained author proof. */
@@ -216,7 +245,38 @@ export async function findReflectionLegacyJournalEventSourceWith(
   roomId: string,
   namespaceId: string,
 ) {
-  const rows = await db
+  const rows = await selectReflectionLegacyJournalEventSources(
+    db,
+    eq(roomEvents.id, eventId),
+    roomId,
+    namespaceId,
+  ).limit(2);
+  return rows.length === 1 ? rows[0]! : null;
+}
+
+/** Read legacy Journal events by indexed IDs in the exact Room and Namespace. */
+export async function findReflectionLegacyJournalEventSourcesWith(
+  db: ReflectionSourceReader,
+  eventIds: readonly string[],
+  roomId: string,
+  namespaceId: string,
+) {
+  if (eventIds.length === 0) return [];
+  return await selectReflectionLegacyJournalEventSources(
+    db,
+    inArray(roomEvents.id, eventIds),
+    roomId,
+    namespaceId,
+  );
+}
+
+function selectReflectionLegacyJournalEventSources(
+  db: ReflectionSourceReader,
+  ids: SQL,
+  roomId: string,
+  namespaceId: string,
+) {
+  return db
     .select({
       id: roomEvents.id,
       roomId: roomEvents.roomId,
@@ -230,11 +290,9 @@ export async function findReflectionLegacyJournalEventSourceWith(
     .from(roomEvents)
     .innerJoin(rooms, eq(rooms.id, roomEvents.roomId))
     .where(and(
-      eq(roomEvents.id, eventId),
+      ids,
       eq(roomEvents.roomId, roomId),
       eq(rooms.namespaceId, namespaceId),
       eq(roomEvents.projectionKind, "legacy"),
-    ))
-    .limit(2);
-  return rows.length === 1 ? rows[0]! : null;
+    ));
 }
