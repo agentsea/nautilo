@@ -125,6 +125,7 @@ export interface ModelAttemptSupervisorOptions {
   readonly parentSignal?: AbortSignal;
   readonly now?: () => number;
   readonly isVisibleOutput?: () => boolean;
+  readonly onFirstProgress?: () => void;
   readonly onTimeout: (outcome: Extract<ModelAttemptTerminalOutcome, { kind: "timeout" }>) => Error;
 }
 
@@ -192,6 +193,7 @@ export class ModelAttemptSupervisor implements ModelAttemptProgressSink {
     if (this.settled || attemptId !== this.attemptId) return false;
     if (!this.sawMeaningfulProgress) {
       this.sawMeaningfulProgress = true;
+      this.options.onFirstProgress?.();
       if (this.firstProgressTimer) clearTimeout(this.firstProgressTimer);
       this.firstProgressTimer = undefined;
     }

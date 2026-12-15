@@ -40,6 +40,7 @@ import {
   REVIEWED_MAIN_2026_11_30_SOURCE_ALARMS,
   SUPERSEDED_MAIN_2026_11_30_SOURCE_ALARM_LOCATORS,
 } from "../../baseline/reviewed-main-2026-11-30-source-alarms";
+import { FOREGROUND_JOURNAL_TIMING_ALARMS } from "../../baseline/reviewed-foreground-journal-timing";
 import { REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS } from "../../baseline/reviewed-memory-recovery-source-alarms";
 import {
   REVIEWED_TRUSTED_DEVELOPMENT_ENVIRONMENT_SOURCE_ALARMS,
@@ -412,7 +413,7 @@ describe("source alarm review closure", () => {
       .concat(REVIEWED_TASK_FOUNDATION_SOURCE_ALARMS)
       .filter((review) => !SUPERSEDED_PAID_SERVICE_FUNDING_SOURCE_ALARM_LOCATORS.has(review.locator))
       .concat(REVIEWED_PAID_SERVICE_FUNDING_SOURCE_ALARMS)
-      .concat(REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS)
+      .concat(REVIEWED_MEMORY_RECOVERY_SOURCE_ALARMS, FOREGROUND_JOURNAL_TIMING_ALARMS)
       .filter((review) => !SUPERSEDED_TRUSTED_DEVELOPMENT_ENVIRONMENT_SOURCE_ALARM_LOCATORS.has(review.locator))
       .concat(REVIEWED_TRUSTED_DEVELOPMENT_ENVIRONMENT_SOURCE_ALARMS)
       .filter((review) =>

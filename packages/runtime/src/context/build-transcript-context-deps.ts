@@ -256,7 +256,7 @@ export function defaultBuildTranscriptContextDeps(
         .where(eq(roomJournalState.roomId, scope.roomId));
       // fail closed while an edit-triggered full rebuild is pending.
       if (state?.rebuildRequestedAt != null) {
-        return { rollup: null, events: [] };
+        return { representation: "ordinary", rollup: null, events: [] };
       }
       const rebuildNotPending = () =>
         notExists(
@@ -385,6 +385,7 @@ export function defaultBuildTranscriptContextDeps(
             : {}),
       }));
       return {
+        representation: "ordinary",
         rollup: rollupRow
           ? {
               throughEventSequence: through,

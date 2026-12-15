@@ -218,11 +218,14 @@ describe("D425 — disposable source-clone restore compatibility", () => {
     expect(rule!.reason).toContain("intentional");
   });
 
-  test("the two D425 rules are the ONLY intentionalSkip entries", () => {
+  test("only local Journal proof state, relay tokens and maintenance state are discarded", () => {
     const skips = RESTORE_MIGRATIONS
       .filter((r) => r.intentionalSkip === true)
       .map((r) => r.table);
-    expect(skips).toEqual(["public.relay_tokens", "public.server_maintenance"]);
+    expect(skips).toEqual([
+      "public.room_journal_revisions", "public.room_journal_verified_payloads",
+      "public.relay_tokens", "public.server_maintenance",
+    ]);
   });
 });
 

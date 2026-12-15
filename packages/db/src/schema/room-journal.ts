@@ -1125,3 +1125,21 @@ export type RoomJournalCryptoPublication =
   typeof roomJournalCryptoPublications.$inferSelect;
 export type NewRoomJournalCryptoPublication =
   typeof roomJournalCryptoPublications.$inferInsert;
+
+/** A verified immutable ordinary payload is never an audience grant. */
+export const roomJournalVerifiedPayloads = pgTable("room_journal_verified_payloads", {
+  recordId: text("record_id").primaryKey().references(() => reflectionRecords.recordId, { onDelete: "cascade" }),
+  representationGeneration: integer("representation_generation").notNull(),
+  publicationProcessingGeneration: integer("publication_processing_generation").notNull(),
+}, table => [
+  check("room_journal_verified_generation_positive", sql`${table.representationGeneration} > 0`),
+  check("room_journal_verified_processing_positive", sql`${table.publicationProcessingGeneration} > 0`),
+  productPolicy("room_journal_verified_payloads"),
+]).enableRLS();
+
+/** Separate from worker leases. Updated in the transaction changing a Journal input. */
+export const roomJournalRevisions = pgTable("room_journal_revisions", {
+  roomId: uuid("room_id").primaryKey().references(() => rooms.id, { onDelete: "cascade" }),
+  revision: uuid("revision").notNull().defaultRandom(),
+  sourceTransaction: text("source_transaction"),
+}, () => [productPolicy("room_journal_revisions")]).enableRLS();

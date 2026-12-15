@@ -7,6 +7,7 @@ import { StrictShadowEnforcementError } from "@nautilo/lattice-bridge";
 import {
   createNautiloGraph,
   streamForegroundGraph,
+  iterateWithForegroundJournalReceipts,
   defaultPostModelDeps,
   deleteEphemeralCheckpointThread,
   selectPromptBriefMemories,
@@ -154,7 +155,11 @@ export function forkVoiceExecutionContext(
 /**
  * fork-on-busy path: checkpoint on `forkThreadId`, transcript on parent thread id.
  */
-export async function* forkLanggraphExecutor(
+export async function* forkLanggraphExecutor(...args: Parameters<typeof runForkLanggraphExecutor>): AsyncGenerator<ServerEvent> {
+  yield* iterateWithForegroundJournalReceipts(runForkLanggraphExecutor(...args));
+}
+
+async function* runForkLanggraphExecutor(
   input: Record<string, unknown>,
   jobId: string,
   laneKey: string | null,

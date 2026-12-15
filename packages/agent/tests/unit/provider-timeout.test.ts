@@ -124,6 +124,23 @@ describe("provider invocation timeout race", () => {
 });
 
 describe("D563 ModelAttemptSupervisor", () => {
+  test("reports the first meaningful progress once per matching attempt", () => {
+    let calls = 0;
+    const supervisor = new ModelAttemptSupervisor(policy(), {
+      onTimeout: timeoutError, onFirstProgress: () => { calls++; },
+    });
+    try {
+      supervisor.start();
+      expect(supervisor.reportMeaningfulProgress("earlier-attempt")).toBe(false);
+      expect(calls).toBe(0);
+      supervisor.reportMeaningfulProgress("attempt-current");
+      supervisor.reportMeaningfulProgress("attempt-current");
+      expect(calls).toBe(1);
+    } finally {
+      supervisor.dispose();
+    }
+  });
+
   test("times out when no meaningful progress arrives", async () => {
     await withFakeTimers(async (timers) => {
       const supervisor = new ModelAttemptSupervisor(policy(), { onTimeout: timeoutError });

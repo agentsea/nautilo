@@ -8,6 +8,7 @@ import {
   beginServiceLlmAttempt,
   createDirectDb,
   ensureDatabase,
+  getSharedDirectDb,
   eq,
   inArray,
   llmUsageEvents,
@@ -1019,7 +1020,7 @@ describe("manual Journal recovery on PostgreSQL", () => {
       await rewriteNativeRecordRepresentation(f, exposed.id,
         scenario === "changed" ? "Revised after the model answered" : exposed.statement, now);
       const publisher = await createNativeStenographerExtractionPublisher({
-        db, selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
+        db: getSharedDirectDb(), selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
         commitmentKey: COMMITMENT_KEY, semanticCommitmentKey: COMMITMENT_KEY,
       });
       const published = publisher.publishExtraction({

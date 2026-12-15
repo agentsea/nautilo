@@ -70,6 +70,16 @@ export interface ForegroundRecordContextPort {
   readonly representation: "ordinary" | "protected";
   /** Scope shared reads to one render or dispatch pass. Each pass starts fresh. */
   beginOrdinaryJournalValidation?(): ForegroundRecordContextPort;
+  /** Fresh, Room-bound evidence. Null withholds the Journal until a safe rebuild. */
+  readOrdinaryJournalStamp?(): Promise<string | null>;
+  /** Only native Journal inputs. Undefined delegates unsupported shapes to the full reader. */
+  validateNativeJournalRecords?(input: {
+    ancestors: readonly Extract<DurableModelExposureDependency, { kind: "record" }>[];
+    events: readonly string[];
+  }): Promise<{
+    ancestors: readonly boolean[];
+    events: readonly (ForegroundRecordContextItemV1 | null)[];
+  } | undefined>;
   checkOrdinaryJournalValidationIsCurrent?(): Promise<boolean>;
   /** Historical ancestry only. Never authorizes rendering a retired event. */
   checkRetiredJournalPredecessor?(record: Extract<DurableModelExposureDependency, { kind: "record" }>): Promise<boolean>;

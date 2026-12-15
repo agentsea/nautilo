@@ -252,6 +252,7 @@ export function createForegroundContextRebuilder(input: Readonly<{
           : { acceptedHumanMessageIds: acceptedHumanMessages.map((entry) => entry.messageId) }),
         execute: async (hits) => {
           const rebuilt = await buildProtectedRoomHybridContext({
+            roomId: input.roomId,
             hits: imageAssistanceHistory(hits),
             journal: input.protectedTurn?.journal ?? { rollup: null, events: [] },
             currentHumanText,

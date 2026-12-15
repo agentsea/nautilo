@@ -5,9 +5,10 @@
 // Enrollment resume and optional Reflection diagnostics emit fixed-string warnings.
 // Journal extraction logs the Room UUID and unreadable-event count. The seven offline migration finalizers write only generated migration SQL.
 // Retiring the legacy artifact script runner removes its audit log write and warning.
+// Foreground timing diagnostics emit only fixed phase names, outcomes, counts and durations.
 export const SOURCE_ALARM_BASELINE = {
-  "count": 3380,
-  "sha256": "349aa11787813211fe8952103f3d0506aaa2ea9a1744ae388ad8ab222548b177"
+  "count": 3390,
+  "sha256": "0854416cec2f43985c04be04108933e063cb7439f4f83bb0b49b4e521ba1acd8"
 } as const;
 
 // The complete immutable migration tree includes the reviewed protected-Task
@@ -36,11 +37,12 @@ export const SOURCE_ALARM_BASELINE = {
 // Migration 0429 holds legacy projections for source and ownership checks.
 // 0432 rechecks incomplete native Journal audiences on upgrade and restore.
 // 0430 scopes reattachment wakeups. 0431 fences pre-cutoff application binaries.
+// 0433–0435 add product-only Journal revisions, payload verification and transactional invalidation.
 export const MIGRATION_TREE_BASELINE = {
-  "migrations": 433,
-  "snapshots": 404,
-  "tip": 432,
-  "sha256": "cb526e2ebf09fb9816b599d6a9ba43001c960973c3372fc863a04e45cf1b8798"
+  "migrations": 436,
+  "snapshots": 407,
+  "tip": 435,
+  "sha256": "e7dd6e1650083fb07093961b7119d93d54a833828ce6a198f9cd79f911d5e406"
 } as const;
 
 /**
@@ -131,13 +133,14 @@ export const MIGRATION_TREE_BASELINE = {
 // by root and generation. The other 74 additions are disposable fixtures.
 // Fourteen more fixture sites cover message guards, transitions, legacy events and cross-page cycles.
 // The cycle scheduler updates only the existing wait, retry and timing metadata.
+// Verified native payload insertion records only the Record ID and two generations.
 export const DATABASE_WRITER_BASELINE = {
-  "count": 1903,
-  "insert": 602,
+  "count": 1904,
+  "insert": 603,
   "update": 1062,
   "delete": 219,
   "unresolved": 20,
-  "sha256": "22f06f6f59d16486205a102a799967d731f5c88b3f433df33d5ac9a32aeb0597"
+  "sha256": "b64ed5849d01c64660240658e5d4c15eeb40cf8d62ec42b0bbd6fd4b6c997094"
 } as const;
 
 /**

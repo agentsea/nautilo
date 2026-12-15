@@ -1,13 +1,15 @@
-import { and, eq, exists, inArray, sql, type SQL } from "drizzle-orm";
+import { and, eq, exists, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { alias, QueryBuilder } from "drizzle-orm/pg-core";
 import type { DirectDatabase } from "../config/direct-database";
+import { reflectionAuthorityCutoffs } from "../schema/reflection-records";
+import { moderationEffectiveHumanActorIdsSql, reflectionRoomAuthorityAvailableSql } from "./moderation-admission";
 import { profiles } from "../schema/profiles";
 import { actors } from "../schema/trust";
 import { users } from "../schema/users";
 import { memories } from "../schema/memories";
 import { memoryNamespaces } from "../schema/memory-namespaces";
 import { rooms } from "../schema/rooms";
-import { roomEventRollups, roomEvents } from "../schema/room-journal";
+import { roomEventRollups, roomEvents, roomJournalRevisions, roomJournalState } from "../schema/room-journal";
 import { sessionMessages, sessions } from "../schema/sessions";
 
 /** Read surface shared by a pool database and an already-held transaction. */
@@ -295,4 +297,58 @@ function selectReflectionLegacyJournalEventSources(
       eq(rooms.namespaceId, namespaceId),
       eq(roomEvents.projectionKind, "legacy"),
     ));
+}
+
+/**
+ * Read the Journal and both authority boundaries in one statement. The native
+ * proof admits only an exact audience. Include every matching Access Room so a
+ * duplicate cannot substitute for the one used by a particular projection.
+ * A timed cutoff must take effect even if no process has expanded it yet.
+ */
+export async function readOrdinaryJournalStampWith(db: ReflectionSourceReader, roomId: string): Promise<string | null> {
+  const root = alias(rooms, "journal_root");
+  const access = alias(rooms, "journal_access");
+  const rootVersion = alias(roomJournalRevisions, "journal_root_version");
+  const accessVersion = alias(roomJournalRevisions, "journal_access_version");
+  const accessCutoff = alias(reflectionAuthorityCutoffs, "journal_access_cutoff");
+  const effective = moderationEffectiveHumanActorIdsSql(sql`${root.humanActorIds}`, sql`${root.id}`);
+  const rows = await db.select({
+    room: rooms.id,
+    namespace: rooms.namespaceId,
+    revision: roomJournalRevisions.revision,
+    generation: roomJournalState.rebuildGeneration,
+    root: root.id,
+    rootRevision: rootVersion.revision,
+    audience: effective,
+    members: moderationEffectiveHumanActorIdsSql(sql`${rooms.humanActorIds}`, sql`${rooms.id}`),
+    access: access.namespaceId,
+    accessRevision: accessVersion.revision,
+    due: sql<boolean>`coalesce(${reflectionAuthorityCutoffs.nextBoundaryAt} <= statement_timestamp(), false)
+      OR coalesce(${accessCutoff.nextBoundaryAt} <= statement_timestamp(), false)`,
+  })
+    .from(rooms)
+    .innerJoin(root, and(
+      eq(root.id, sql`coalesce(${rooms.parentRoomId}, ${rooms.id})`),
+      eq(root.namespaceId, rooms.namespaceId), isNull(root.parentRoomId),
+    ))
+    .leftJoin(roomJournalState, eq(roomJournalState.roomId, rooms.id))
+    .leftJoin(roomJournalRevisions, eq(roomJournalRevisions.roomId, rooms.id))
+    .leftJoin(rootVersion, eq(rootVersion.roomId, root.id))
+    .leftJoin(reflectionAuthorityCutoffs, eq(reflectionAuthorityCutoffs.terminalLeafHandle, sql`${root.namespaceId}::text`))
+    .leftJoin(access, and(
+      eq(access.kind, "access"), isNull(access.parentRoomId), isNull(access.archivedAt),
+      sql`${access.humanActorIds} @> ${effective} AND ${access.humanActorIds} <@ ${effective}`,
+    ))
+    .leftJoin(accessVersion, eq(accessVersion.roomId, access.id))
+    .leftJoin(accessCutoff, eq(accessCutoff.terminalLeafHandle, sql`${access.namespaceId}::text`))
+    .where(and(
+      eq(rooms.id, roomId), isNull(rooms.archivedAt), isNull(root.archivedAt),
+      isNull(roomJournalState.rebuildRequestedAt),
+      sql`not public.reflection_has_disabled_session_owner(${root.namespaceId}::text)`,
+      reflectionRoomAuthorityAvailableSql(sql`${rooms.id}`, sql`${rooms.humanActorIds}`),
+      reflectionRoomAuthorityAvailableSql(sql`${root.id}`, sql`${root.humanActorIds}`),
+    ))
+    .orderBy(access.id);
+  if (!rows.length || rows.some(row => row.due)) return null;
+  return JSON.stringify(rows);
 }

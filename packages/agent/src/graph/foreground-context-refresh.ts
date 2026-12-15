@@ -7,6 +7,7 @@ import type {
   NautiloState,
 } from "../agent/state";
 import { estimateTokenCount } from "../utils/history-manager";
+import { iterateWithForegroundJournalReceipts } from "../memory/foreground-journal";
 
 export interface ForegroundGraph {
   streamEvents(input: unknown, config?: Record<string, unknown>): AsyncIterable<unknown>;
@@ -273,11 +274,22 @@ export function foregroundContextRefreshInput(
  * context segments. The caller persists each yielded segment event before
  * this generator can observe the segment's settled checkpoint and rebuild.
  */
-export async function* streamForegroundGraph(
+export function streamForegroundGraph(
   graph: ForegroundGraph,
   input: unknown,
   config: Record<string, unknown>,
   options: StreamForegroundGraphOptions = {},
+): AsyncGenerator<unknown, ForegroundGraphOutcome, void> {
+  return iterateWithForegroundJournalReceipts(runForegroundGraph(graph, input, config, options), {
+    canRebuild: options.rebuildForegroundContext !== undefined,
+  });
+}
+
+async function* runForegroundGraph(
+  graph: ForegroundGraph,
+  input: unknown,
+  config: Record<string, unknown>,
+  options: StreamForegroundGraphOptions,
 ): AsyncGenerator<unknown, ForegroundGraphOutcome, void> {
   const signal = abortSignal(config, options);
   const configuredRecursionLimit = typeof config["recursionLimit"] === "number"

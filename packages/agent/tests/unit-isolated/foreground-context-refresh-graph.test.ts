@@ -44,6 +44,16 @@ mock.module("@nautilo/trust", () => ({
 mock.module("../../src/utils/resolve-fallback-policy", () => ({
   resolveFallbackPolicy: async () => ({ enabled: false, chain: [] }),
 }));
+const actualModelCache = await import("../../src/utils/model-context-cache");
+const projectModelCache = actualModelCache.projectPreparedMessagesForModelCache;
+let changeAttemptProjection: ((messages: BaseMessage[]) => BaseMessage[]) | undefined;
+mock.module("../../src/utils/model-context-cache", () => ({
+  ...actualModelCache,
+  projectPreparedMessagesForModelCache: (...args: Parameters<typeof projectModelCache>) => {
+    const projected = projectModelCache(...args);
+    return changeAttemptProjection?.(projected) ?? projected;
+  },
+}));
 const { configureRuntimeModelCatalog, resetRuntimeModelCatalog } = await import(
   "../../src/config/model-catalog/runtime-catalog"
 );
@@ -51,6 +61,13 @@ configureRuntimeModelCatalog({ catalogPointerUrl: null });
 
 const { createNautiloGraph } = await import("../../src/agent/graph");
 const { streamForegroundGraph } = await import("../../src/graph/foreground-context-refresh");
+const {
+  ROOM_JOURNAL_CONTEXT_HEADER,
+  bindForegroundJournalReceipt,
+  foregroundJournalMetadata,
+  iterateWithForegroundJournalReceipts,
+  setForegroundJournalResolver,
+} = await import("../../src/memory/foreground-journal");
 const { getCapabilityFundingSession } = await import("../../src/runtime/capability-funding");
 const { __setStubModelForTests: setStubModel } = await import("../../src/providers/universal");
 const { _resetAgentTurnContextsForTests } = await import("../../src/runtime/turn-context");
@@ -215,10 +232,12 @@ const activeRuns: Array<{ controller: AbortController; settled: Promise<void> }>
 
 function drainGraph(...[graph, input, config, options]: Parameters<typeof streamForegroundGraph>): Promise<void> {
   const controller = new AbortController();
+  const requestedSignal = config["signal"];
   const run = (async () => {
     for await (const _event of streamForegroundGraph(graph, input, {
       ...config,
-      signal: controller.signal,
+      signal: requestedSignal instanceof AbortSignal
+        ? AbortSignal.any([controller.signal, requestedSignal]) : controller.signal,
     }, options)) {
       // Exercise every production graph event, including checkpoint completion.
     }
@@ -237,6 +256,7 @@ async function abortAndDrainGraphRuns(): Promise<void> {
 
 beforeEach(() => {
   unexpectedIo.length = 0;
+  changeAttemptProjection = undefined;
   process.env["NAUTILO_TEST_MODE"] = "stub";
   setStubModel(null);
   clearToolCatalog();
@@ -926,6 +946,227 @@ test("approval checkpoint resume preserves the admitted canonical call id and ex
   expect(assertCallRepresentationsMatch(resumedCall)).toEqual([parkedCallId]);
   expect(resumedMessages.filter((message) =>
     ToolMessage.isInstance(message) && message.tool_call_id === parkedCallId)).toHaveLength(1);
+});
+
+function observedJournal(text: string, stamp: string): HumanMessage {
+  return bindForegroundJournalReceipt(new HumanMessage({
+    content: `${ROOM_JOURNAL_CONTEXT_HEADER}${text}`,
+    additional_kwargs: {
+      nautilo_transient_context: true,
+      nautilo_room_context_budgeted: true,
+      nautilo_journal_requires_reopen: true,
+    },
+    response_metadata: foregroundJournalMetadata([{
+      kind: "source", sourceKind: "journal_rollup", logicalSourceRef: "journal-rollup:journal",
+      observedRevision: stamp, observedContentFingerprint: stamp, terminalAuthorityLeafHandle: "room-namespace",
+    }]),
+  }), "refresh-room", { native: true, stamp, eventStatements: new Map() });
+}
+
+test.each(["omit all", "strip observations", "strip one of two"] as const)(
+  "rejects guarded Journal inputs changed by provider projection (%s)",
+  async (change) => {
+    installStepTool(() => { throw new Error("Unexpected tool invocation"); });
+    let stamps = 0;
+    let sends = 0;
+    setForegroundJournalResolver(() => ({
+      representation: "ordinary",
+      async readOrdinaryJournalStamp() { stamps++; return "current"; },
+      async select() { throw new Error("Unexpected passive recall"); },
+    }));
+    try {
+      const model: ChatModel = {
+        bindTools: () => model,
+        invoke: async () => {
+          sends++;
+          return new AIMessage("Unexpected provider call");
+        },
+      };
+      setStubModel(model);
+      const graph = createNautiloGraph(new MemorySaver(), policy);
+      const request = new HumanMessage({ id: "accepted-journal-projection", content: "Continue with the Room Journal." });
+      const originalText = `${ROOM_JOURNAL_CONTEXT_HEADER}Original decision`;
+      changeAttemptProjection = messages => messages.flatMap(message => {
+        if (message.content !== originalText) return [message];
+        if (change === "omit all") return [];
+        const content = change === "strip observations" ? originalText : "Original decision";
+        return [new HumanMessage({ content })];
+      });
+      const run = iterateWithForegroundJournalReceipts((async function* () {
+        yield await drainGraph(graph, {
+          ...graphInput(request),
+          messages: [observedJournal("Original decision", "current"),
+            ...(change === "strip one of two" ? [observedJournal("Separate decision", "current")] : []), request],
+        }, { configurable: { thread_id: "foreground-journal-projection" }, recursionLimit: 200, version: "v2" });
+      })());
+      await Promise.resolve(expect(run.next()).rejects.toThrow("Foreground Journal provider input changed"));
+      expect(sends).toBe(0);
+      expect(stamps).toBe(0);
+    } finally {
+      setForegroundJournalResolver(undefined);
+    }
+  },
+);
+
+test("cancelling while a tool continuation checks the Journal prevents a second send", async () => {
+  const calls: string[] = [];
+  const cancellation = new AbortController();
+  const cancelled = new Error("Cancelled during continuation Journal proof");
+  let releaseStamp!: () => void;
+  let enteredStamp!: () => void;
+  const atContinuationStamp = new Promise<void>(resolve => { enteredStamp = resolve; });
+  const resumeStamp = new Promise<void>(resolve => { releaseStamp = resolve; });
+  installStepTool(() => {
+    calls.push("tool");
+    return "Current result";
+  });
+  setForegroundJournalResolver(() => ({
+    representation: "ordinary",
+    async readOrdinaryJournalStamp() {
+      if (calls.length === 0) calls.push("initial stamp");
+      else {
+        calls.push("continuation stamp");
+        enteredStamp();
+        await resumeStamp;
+      }
+      return "current";
+    },
+    async select() { throw new Error("Unexpected passive recall"); },
+  }));
+  try {
+    const model: ChatModel = {
+      bindTools: () => model,
+      invoke: async () => {
+        calls.push("provider");
+        return providerStepResponse("assistant-journal-continuation", "journal-tool", 1, "");
+      },
+    };
+    setStubModel(model);
+    const graph = createNautiloGraph(new MemorySaver(), policy);
+    const request = new HumanMessage({ id: "accepted-journal-continuation", content: "Run the Room tool." });
+    const run = iterateWithForegroundJournalReceipts((async function* () {
+      yield await drainGraph(graph, {
+        ...graphInput(request), messages: [observedJournal("Original decision", "current"), request],
+      }, {
+        configurable: { thread_id: "foreground-journal-cancellation" }, recursionLimit: 200, version: "v2",
+        signal: cancellation.signal,
+      });
+    })());
+    const settled = run.next().catch((error: unknown) => error);
+    await Promise.race([atContinuationStamp, settled.then(result => {
+      throw new Error("Graph ended before the continuation Journal check", { cause: result });
+    })]);
+    cancellation.abort(cancelled);
+    releaseStamp();
+    expect(await settled).toMatchObject({ message: cancelled.message });
+    expect(calls).toEqual(["initial stamp", "provider", "tool", "continuation stamp"]);
+  } finally {
+    releaseStamp();
+    setForegroundJournalResolver(undefined);
+  }
+});
+
+test("same-model retry checks current Journal authority before reentering the provider", async () => {
+  installStepTool(() => { throw new Error("Unexpected tool invocation"); });
+  const calls: string[] = [];
+  let stamp = "original";
+  setForegroundJournalResolver(() => ({
+    representation: "ordinary",
+    async readOrdinaryJournalStamp() { calls.push(`stamp:${stamp}`); return stamp; },
+    async select() { throw new Error("Unexpected passive recall"); },
+  }));
+  try {
+    const model: ChatModel = {
+      bindTools: () => model,
+      invoke: async () => {
+        calls.push("provider");
+        stamp = "revoked";
+        throw Object.assign(new Error("Service temporarily unavailable"), { status: 503 });
+      },
+    };
+    setStubModel(model);
+    const graph = createNautiloGraph(new MemorySaver(), policy);
+    const request = new HumanMessage({ id: "accepted-journal-retry", content: "Continue with the Room Journal." });
+    const run = iterateWithForegroundJournalReceipts((async function* () {
+      yield await drainGraph(graph, {
+        ...graphInput(request),
+        messages: [observedJournal("Original decision", stamp), request],
+      }, { configurable: { thread_id: "foreground-journal-retry" }, recursionLimit: 200, version: "v2" });
+    })());
+    await Promise.resolve(expect(run.next()).rejects.toThrow("Foreground Journal authority changed"));
+    expect(calls).toEqual(["stamp:original", "provider", "stamp:revoked"]);
+  } finally {
+    setForegroundJournalResolver(undefined);
+  }
+});
+
+test("approval resume rebuilds Journal bytes from the current source before calling the provider", async () => {
+  const executionOrder: string[] = [];
+  installStepTool(() => {
+    executionOrder.push("approved tool");
+    return "approved result";
+  }, "confirm");
+  const approvalPolicy: PolicyResolver = {
+    ...policy,
+    checkToolAccess: async () => ({
+      type: "require_approval",
+      route: { type: "prove_it", approvers: ["refresh-owner"] },
+    }),
+  };
+  let stamp = "original";
+  setForegroundJournalResolver(() => ({
+    representation: "ordinary",
+    async readOrdinaryJournalStamp() { executionOrder.push("stamp"); return stamp; },
+    async select() { throw new Error("Unexpected passive recall"); },
+  }));
+  try {
+    const request = new HumanMessage({ id: "accepted-journal", content: "Run the approved step." });
+    const model: ChatModel = {
+      bindTools: () => model,
+      invoke: async (messages) => {
+        const initial = messages.some(message => HumanMessage.isInstance(message)
+          && message.content === `${ROOM_JOURNAL_CONTEXT_HEADER}original text`);
+        if (initial) {
+          executionOrder.push("original prompt");
+          return providerStepResponse("assistant-journal", "journal-approval-call", 1, "");
+        }
+        expect(messages.some(message => HumanMessage.isInstance(message)
+          && message.content === `${ROOM_JOURNAL_CONTEXT_HEADER}rebuilt text`)).toBe(true);
+        executionOrder.push("rebuilt prompt");
+        return new AIMessage({ id: "journal-final", content: "Approved step completed." });
+      },
+    };
+    setStubModel(model);
+    const graph = createNautiloGraph(new MemorySaver(), approvalPolicy, {
+      matchCommandApproval: async () => null,
+      matchCapabilityApproval: async () => null,
+    });
+    const config = {
+      configurable: { thread_id: "foreground-journal-approval-resume" },
+      recursionLimit: 200,
+      version: "v2",
+    };
+    for await (const _ of iterateWithForegroundJournalReceipts((async function* () {
+      yield await drainGraph(graph, {
+        ...graphInput(request),
+        threadId: 1,
+        messages: [observedJournal("original text", stamp), request],
+      }, config);
+    })())) { /* The first graph invocation parks while retaining its checkpoint. */ }
+    expect(executionOrder).toEqual(["stamp", "original prompt"]);
+    stamp = "current";
+    await drainGraph(graph, new Command({ resume: { approved: true, verb: "once" } }), config, {
+      async rebuildForegroundContext({ state, request: refresh }) {
+        expect(refresh.reason).toBe("journal_proof");
+        executionOrder.push("rebuild");
+        return [observedJournal("rebuilt text", stamp), ...state.messages.filter(message =>
+          message.additional_kwargs["nautilo_transient_context"] !== true)];
+      },
+    });
+    expect(executionOrder).toEqual(["stamp", "original prompt", "approved tool", "rebuild", "stamp", "rebuilt prompt"]);
+  } finally {
+    setForegroundJournalResolver(undefined);
+  }
 });
 
 test("legacy approval checkpoint resumes its original provider-shaped call exactly once", async () => {

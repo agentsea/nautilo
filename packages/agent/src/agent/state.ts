@@ -49,7 +49,7 @@ export type TrustedExecutionEntrypoint =
 /** Content-free coordination metadata for one safe foreground context rebuild. */
 export interface ForegroundContextRefreshRequest {
   readonly kind: "foreground_context_refresh";
-  readonly reason: "visible_assistant_text" | "context_pressure";
+  readonly reason: "visible_assistant_text" | "context_pressure" | "journal_proof";
   readonly status: "pending" | "ready";
   readonly modelId: string;
   readonly maximumContextCharacters: number;

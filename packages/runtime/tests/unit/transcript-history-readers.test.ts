@@ -412,6 +412,7 @@ describe("defaultBuildTranscriptContextDeps (bounded context)", () => {
       ownerId: "owner-1",
     });
     expect(journal).toEqual({
+      representation: "ordinary",
       rollup: { throughEventSequence: 7, content: "Earlier journal" },
       events: [
         {
@@ -482,7 +483,7 @@ describe("defaultBuildTranscriptContextDeps (bounded context)", () => {
       roomId: "r1",
       ownerId: "owner-1",
     });
-    expect(journal).toEqual({ rollup: null, events: [] });
+    expect(journal).toEqual({ representation: "ordinary", rollup: null, events: [] });
     expect(calls()).toBe(1);
   });
 
