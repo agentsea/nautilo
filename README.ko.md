@@ -146,7 +146,3 @@ $NAUTILO는 Bankr 커뮤니티에서 시작되었습니다. 커뮤니티는 토�
 Nautilo를 만드는 회사인 Kentauros, Inc.는 현재 DEX Screener 프로필을 비롯한 토큰의 대외 정보 관리를 맡고 있습니다. 프로젝트에 배정된 거래 수수료는 이제 Kentauros의 회사 Safe 지갑으로 직접 들어옵니다. 커뮤니티가 올바른 토큰을 식별할 수 있도록 [토큰 컨트랙트 주소](https://hoodscan.co/token/0xddd4947010496b500abe96ab0965c38584413ba3)를 [@nautiloapp](https://x.com/nautiloapp)에서 공개합니다.
 
 **토큰은 커뮤니티가 만들었습니다. Kentauros가 만든 것이 아니며, Kentauros는 ICO를 진행하지 않았습니다.**
-
-#### MindSwapper를 쓰고 $NAUTILO를 돌려받으세요.
-
-[MindSwapper](https://mindswapper.ai/)를 사용하고 지갑을 연결하면 사용량에 따라 $NAUTILO 보상을 자동으로 받을 수 있습니다. 토큰을 구매할 필요는 없습니다. 테스트하는 동안은 소액 지급부터 시작합니다. 모든 것이 원활하게 작동하는 것을 확인하면 지급액을 늘릴 예정입니다.
