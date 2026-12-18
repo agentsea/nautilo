@@ -146,7 +146,3 @@ $NAUTILO est né dans la communauté Bankr, qui a créé le jeton et affecté un
 Kentauros, Inc., l’entreprise derrière Nautilo, a depuis repris la gestion de la présence publique du jeton, notamment de son profil DEX Screener. La part des frais de transaction allouée au projet est désormais versée directement à la trésorerie Safe de Kentauros. Nous publions l’[adresse du contrat du jeton](https://hoodscan.co/token/0xddd4947010496b500abe96ab0965c38584413ba3) via [@nautiloapp](https://x.com/nautiloapp) pour permettre à notre communauté d’identifier le bon jeton.
 
 **Le jeton a été créé par la communauté. Kentauros ne l’a pas créé et n’a pas réalisé d’ICO.**
-
-#### Utilisez MindSwapper. Recevez des $NAUTILO en retour.
-
-Utilisez [MindSwapper](https://mindswapper.ai/) et connectez un portefeuille pour recevoir automatiquement des récompenses en $NAUTILO selon votre utilisation. Aucun achat de jetons requis. Nous commençons par de petits versements pendant les tests. Ils augmenteront quand nous saurons que tout fonctionne bien.
