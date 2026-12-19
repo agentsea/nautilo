@@ -6,13 +6,14 @@ import {
 } from "@mdxeditor/lexical";
 import { registerPlainText } from "@mdxeditor/lexical-plain-text";
 import { applyHtmlRegionTexts, buildHtmlTextModel, deleteHtmlTextBlock, type HtmlDeletableBlockKind, type HtmlElementTarget, type HtmlTextModel, type HtmlTextRegion } from "./html-text-model";
+import { htmlClipboardRuns } from "./html-clipboard";
 import { insertHtmlTextBreak } from "./html-text-breaks";
 import { htmlPageLinkTargets, prepareHtmlPageLinkTarget } from "./html-page-links";
 import { HtmlTextDocumentHistory, type HtmlTextHistoryView } from "./html-text-history";
 import { HtmlSourceInlineNode, inlineAppearance, $appendHtmlRegionRuns, $reconcileHtmlRegion } from "./html-text-inline-node";
 import { HtmlFormattingToolbar, type HtmlFormattingMark, type HtmlFormattingSelection, type HtmlLinkDialogState } from "./html-formatting-toolbar";
 import { describeHtmlFormatting, emptyHtmlFormattingSelection, mapHtmlSourceOwners } from "./html-formatting-selection";
-import { applyHtmlFormatting, htmlFormattingLinkRange, insertHtmlTextAfterAnnotation, normalizeHtmlLinkUrl, type HtmlFormattingAction } from "./html-text-formatting";
+import { applyHtmlFormatting, htmlFormattingLinkRange, insertHtmlTextAfterAnnotation, normalizeHtmlLinkUrl, pasteHtmlRuns, type HtmlFormattingAction } from "./html-text-formatting";
 import { $htmlTextSelectionOffsets, $htmlTextSelectionAtOffsets, captureHtmlDomSelection, type HtmlTextSelectionOffsets } from "./html-text-selection";
 
 import { HtmlDocumentFind } from "./html-document-find";
@@ -543,9 +544,28 @@ export function HtmlTextEditor({ value, onChange, onSave, history: sharedHistory
       const target = captureTarget();
       if (!target) return;
       const whiteSpace = frameWindow.getComputedStyle(target.element).whiteSpace;
-      const clipboardText = event.clipboardData.getData("text/plain") || event.clipboardData.getData("text/uri-list");
+      const flatten = whiteSpace === "normal" || whiteSpace === "nowrap";
+      const plain = event.clipboardData.getData("text/plain");
+      const html = event.clipboardData.getData("text/html");
+      if (html) {
+        try {
+          const runs = htmlClipboardRuns(html, plain, flatten);
+          if (runs?.length) {
+            event.preventDefault(); event.stopPropagation();
+            const { fresh, region } = freshRegion(emittedSource.current, target);
+            const result = pasteHtmlRuns(fresh, region, target.offsets.anchor, target.offsets.focus, runs);
+            installFormatting(result.source, target, result);
+            return;
+          }
+        } catch (caught) {
+          event.preventDefault(); event.stopPropagation();
+          setError(caught instanceof Error ? caught.message : "Could not paste linked text.");
+          return;
+        }
+      }
+      const clipboardText = plain || event.clipboardData.getData("text/uri-list");
       if (!clipboardText) return;
-      const text = whiteSpace === "normal" || whiteSpace === "nowrap" ? clipboardText.replace(/\r\n?|\n/g, " ") : clipboardText;
+      const text = flatten ? clipboardText.replace(/\r\n?|\n/g, " ") : clipboardText;
       event.preventDefault(); event.stopPropagation();
       if (insertAfterAnnotation(text)) return;
       // Inserting plain text at the DOM range avoids raw node insertion moving

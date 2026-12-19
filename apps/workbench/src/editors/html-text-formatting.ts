@@ -1,5 +1,6 @@
 import { parse, type DefaultTreeAdapterMap } from "parse5";
 import { hasUrlAlteringChars, isSafeUrl } from "@nautilo/office-core/url";
+import type { HtmlClipboardRun } from "./html-clipboard";
 import type { HtmlTextModel, HtmlTextRegion, HtmlTextRun } from "./html-text-model";
 
 type Node = DefaultTreeAdapterMap["node"];
@@ -319,4 +320,73 @@ export function applyHtmlFormatting(model: HtmlTextModel, currentSource: string,
     }
     return { ok: true, source: applyPatches(currentSource, patches), anchor: request.anchor === request.focus ? from : request.anchor, focus: request.anchor === request.focus ? to : request.focus };
   } catch (error) { return { ok: false, reason: error instanceof Error ? error.message : "This formatting change could not be mapped safely to the HTML source." }; }
+}
+
+/** Exit a destination citation or link before inserting another link. */
+function clipboardInsertion(source: string, run: HtmlTextRun, left: string, right: string, html: string): Patch[] {
+  const path = run.inlinePath ?? [];
+  if (run.href && !path.some(owner => owner.tagName === "a")) {
+    throw new Error("This entire block is a link. Paste into a different paragraph.");
+  }
+  const split = path.findIndex(owner => ["a", "sup", "sub"].includes(owner.tagName));
+  const replace = (middle: string) => ({
+    start: run.startOffset, end: run.endOffset, text: escapeText(left) + middle + escapeText(right),
+  });
+  if (split < 0) return [replace(html)];
+
+  const { elements } = textNodesAndElements(source);
+  const wrappers = path.slice(split).map(owner => {
+    const element = elements.get(owner.sourceStartOffset!);
+    if (!element?.sourceCodeLocation?.startTag || !element.sourceCodeLocation.endTag) {
+      throw new Error("This link has no safe source boundary.");
+    }
+    return element;
+  });
+  const outer = wrappers[0].sourceCodeLocation!;
+  const before = !left && wrappers.every((element, index) => element.sourceCodeLocation!.startTag!.endOffset ===
+    (wrappers[index + 1]?.sourceCodeLocation?.startOffset ?? run.startOffset));
+  const after = !right && wrappers.every((element, index) => element.sourceCodeLocation!.endTag!.startOffset ===
+    (wrappers[index + 1]?.sourceCodeLocation?.endOffset ?? run.endOffset));
+  if (before || after) {
+    const at = before ? outer.startOffset : outer.endOffset;
+    const insert = { start: at, end: at, text: html };
+    return left + right === run.text ? [insert] : [insert, replace("")];
+  }
+
+  // A paste inside a link splits its contents. Keep named targets on the
+  // original half so links elsewhere still point to exactly one element.
+  const close = wrappers.map(element => `</${element.tagName}>`).reverse().join("");
+  const reopen = wrappers.map(element =>
+    openingTag(source, element, element.tagName === "a" ? { id: null, name: null } : { id: null })).join("");
+  return [replace(close + html + reopen)];
+}
+
+/** Replace the selected text and its clipboard links in a single source edit. */
+export function pasteHtmlRuns(model: HtmlTextModel, region: HtmlTextRegion, anchor: number, focus: number,
+  runs: HtmlClipboardRun[]) {
+  const from = Math.min(anchor, focus), to = Math.max(anchor, focus);
+  if (model.blockedReason || !model.regions.includes(region) || from < 0 || to > region.text.length ||
+    !safeBoundary(region.text, from) || !safeBoundary(region.text, to)) throw new Error("Select the text again before pasting.");
+  const insertion = runAtOffset(region, from);
+  if (!insertion) throw new Error("This area has no safe insertion point.");
+  let caret = from;
+  const html = runs.map(run => {
+    caret += run.text.length;
+    const href = run.href && normalizeHtmlLinkUrl(run.href);
+    const text = escapeText(run.text);
+    const linked = href ? `<a href="${escapeAttribute(href)}">${text}</a>` : text;
+    return run.superscript ? `<sup>${linked}</sup>` : linked;
+  }).join("");
+
+  const patches: Patch[] = [];
+  let position = 0;
+  for (const run of region.runs) {
+    const start = Math.max(0, from - position), end = Math.min(run.text.length, to - position);
+    position += run.text.length;
+    if (run !== insertion && start >= end) continue;
+    const left = run.text.slice(0, start), right = run.text.slice(end);
+    if (run === insertion) patches.push(...clipboardInsertion(model.source, run, left, right, html));
+    else patches.push({ start: run.startOffset, end: run.endOffset, text: escapeText(left + right) });
+  }
+  return { source: applyPatches(model.source, patches), anchor: caret, focus: caret };
 }
