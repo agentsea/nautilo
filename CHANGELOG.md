@@ -7,6 +7,8 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Preserve ordinary links and superscript citations when pasting paragraphs into the HTML editor.
+
 - Genies prepare long Room conversations faster by checking compacted Journal
   history in batches. They recheck access before each model attempt and
   withhold affected Journal entries while edited or deleted messages are rebuilt.
