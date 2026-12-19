@@ -1,6 +1,5 @@
 #!/usr/bin/env bun
 /** Prepare one native architecture candidate's digest-bound release audit inputs. */
-import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseExactImageAuditToolManifest } from "./exact-image-audit-tools.ts";
@@ -12,6 +11,7 @@ import {
 } from "./runtime-image-evidence.ts";
 import {
   assertVulnerabilityDatabaseIdentity,
+  sha256File,
   type VulnerabilityDatabaseIdentityV1,
 } from "./vulnerability-db-identity.ts";
 import {
@@ -77,10 +77,6 @@ async function checked(command: string, args: readonly string[], environment: Re
   return stdout.trim();
 }
 
-function sha256(path: string): string {
-  return createHash("sha256").update(readFileSync(path)).digest("hex");
-}
-
 function canonicalTimestamp(value: unknown, label: string): string {
   if (typeof value !== "string") throw new Error(`${label} is missing`);
   const parsed = new Date(value);
@@ -94,7 +90,7 @@ function grypeBuiltAt(source: unknown): string | undefined {
   return match?.[1];
 }
 
-export function databaseIdentityFromCaches(grypeCacheDirectory: string, trivyCacheDirectory: string): VulnerabilityDatabaseIdentityV1 {
+export async function databaseIdentityFromCaches(grypeCacheDirectory: string, trivyCacheDirectory: string): Promise<VulnerabilityDatabaseIdentityV1> {
   const grypeImportPath = join(grypeCacheDirectory, "6", "import.json");
   const grypeDatabasePath = join(grypeCacheDirectory, "6", "vulnerability.db");
   const trivyMetadataPath = join(trivyCacheDirectory, "db", "metadata.json");
@@ -114,14 +110,14 @@ export function databaseIdentityFromCaches(grypeCacheDirectory: string, trivyCac
         schemaVersion: grype.client_version,
         ...(builtAt === undefined ? {} : { builtAt }),
         path: grypeDatabasePath,
-        sha256: sha256(grypeDatabasePath),
+        sha256: await sha256File(grypeDatabasePath),
       },
       trivy: {
         provider: "Aqua Security Trivy vulnerability database",
         schemaVersion: String(trivy.Version),
         updatedAt: canonicalTimestamp(trivy.UpdatedAt, "Trivy UpdatedAt"),
         path: trivyDatabasePath,
-        sha256: sha256(trivyDatabasePath),
+        sha256: await sha256File(trivyDatabasePath),
       },
     },
   };
@@ -143,7 +139,7 @@ async function main(): Promise<void> {
   await checked(grype, ["db", "update"], { GRYPE_DB_CACHE_DIR: args.grypeCacheDirectory });
   await checked(trivy, ["image", "--download-db-only", "--cache-dir", args.trivyCacheDirectory]);
 
-  const databaseIdentity = databaseIdentityFromCaches(args.grypeCacheDirectory, args.trivyCacheDirectory);
+  const databaseIdentity = await databaseIdentityFromCaches(args.grypeCacheDirectory, args.trivyCacheDirectory);
   const inspected = JSON.parse(await checked("docker", ["image", "inspect", args.image])) as Array<Record<string, unknown>>;
   if (inspected.length !== 1) throw new Error("candidate image inspection must contain exactly one image");
   const image = inspected[0]!;
@@ -166,7 +162,7 @@ async function main(): Promise<void> {
   const manifest: RuntimeImageEvidenceManifestV1 = {
     version: 1,
     sourceSha,
-    dockerfileSha256: `sha256:${sha256(args.dockerfile)}`,
+    dockerfileSha256: `sha256:${await sha256File(args.dockerfile)}`,
     baseImages,
     architecture: args.architecture,
     image: { digest, reference: args.image, sizeBytes: image.Size as number },
