@@ -10,6 +10,7 @@ import {
   users,
   type DirectDatabase,
 } from "@nautilo/db";
+import { DurableSleepSourceOwnerDisabledError } from "@nautilo/reflection";
 import { ExactGroundedDependencyLossResolver } from "@nautilo/reflection-bridge/server";
 
 import {
@@ -34,7 +35,7 @@ describePostgres("Reflection same-room Message repair PostgreSQL path", () => {
   test.each([
     ["oversized", "stable", 0, 0],
     ["enabled", "partial_loss", 1, 1],
-    ["already disabled", "unavailable", 0, 0],
+    ["already disabled", "source_owner_disabled", 0, 0],
     ["disabled before dispatch", "unavailable", 1, 0],
   ] as const)("checks the canonical source owner and dispatch for %s", async (scenario, status, rewrites, calls) => {
     if (connectionString === undefined) throw new Error("missing integration database URL");
@@ -163,7 +164,7 @@ describePostgres("Reflection same-room Message repair PostgreSQL path", () => {
             },
           },
         });
-        const outcome = await resolver.resolve({
+        const resolution = resolver.resolve({
           claim: {
             logicalObjectRef: "record:oversized-message-parent",
             generation: 1,
@@ -200,9 +201,13 @@ describePostgres("Reflection same-room Message repair PostgreSQL path", () => {
           },
           maxVisitedRecords: 16,
         });
+        if (status === "source_owner_disabled") {
+          expect(await resolution.catch((error: unknown) => error)).toBeInstanceOf(DurableSleepSourceOwnerDisabledError);
+        } else {
+          expect((await resolution).status).toBe(status);
+        }
         expect(modelCalls).toBe(calls);
         expect(rewriteRequests).toBe(rewrites);
-        expect(outcome.status).toBe(status);
         throw rollback;
       });
     } catch (error) {

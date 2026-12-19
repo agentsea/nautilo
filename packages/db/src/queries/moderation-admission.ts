@@ -27,3 +27,20 @@ export function moderationBanAbsentSql(userId: SQL, roomId?: SQL): SQL<boolean> 
 export function moderationEffectiveHumanActorIdsSql(candidateIds: SQL, roomId: SQL): SQL<string[]> {
   return sql<string[]>`public.moderation_effective_humans(${candidateIds}, ${roomId})`;
 }
+
+/**
+ * Reflection can outlive a membership edit. A stale denormalized audience
+ * must not authorize a fresh projection, even during import or cascades.
+ * Apply moderation to the verified set separately, at the time of use.
+ */
+export function reflectionRoomAuthorityAvailableSql(roomId: SQL, candidateIds: SQL): SQL<boolean> {
+  return sql<boolean>`(
+    SELECT coalesce(bool_and(member_user.disabled_at IS NULL), true)
+      AND coalesce(array_agg(member_actor.id ORDER BY member_actor.id), '{}'::uuid[])
+        = ARRAY(SELECT candidate FROM unnest(${candidateIds}) AS candidates(candidate) ORDER BY candidate)
+    FROM room_members AS membership
+    JOIN actors AS member_actor ON member_actor.id = membership.actor_id AND member_actor.kind = 'user'
+    JOIN users AS member_user ON member_user.id = member_actor.owner_id
+    WHERE membership.room_id = ${roomId}
+  )`;
+}

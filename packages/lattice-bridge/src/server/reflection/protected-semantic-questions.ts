@@ -122,9 +122,13 @@ export function createProtectedReflectionSemanticQuestions(ports: ProtectedRefle
         return prepared.status === "ready" ? {status: "ready", view: prepared.value.view} : prepared;
       } catch (error) {await entry.close().catch(() => {}); throw error;}
     },
-    async invokeOrganizer(claim, prompt, signal, modelExposureDependencies) {
+    async invokeOrganizer(claim, prompt, signal, modelExposureDependencies, assertPreparedCurrent) {
       const entry = await assertQuestion(claim, signal);
-      const invoke = () => ports.invokeOrganizer(claim, prompt, signal, modelExposureDependencies);
+      const invoke = () => ports.invokeOrganizer(claim, prompt, signal, modelExposureDependencies, async () => {
+        await assertPreparedCurrent?.();
+        await entry.assertCurrent();
+        if (entry.applying) throw unavailable();
+      });
       return entry.question!.value.runModel?.(invoke) ?? invoke();
     },
     async applyProposal(application) {
@@ -164,13 +168,19 @@ export function createProtectedReflectionSemanticQuestions(ports: ProtectedRefle
     },
   };
   if (ports.modelLaneReadiness !== undefined) semantic.modelLaneReadiness = signal => ports.modelLaneReadiness!(signal);
-  if (ports.invokeOrganizerBatch !== undefined) semantic.invokeOrganizerBatch = async (claims, prompt, signal, modelExposureDependencies) => {
+  if (ports.invokeOrganizerBatch !== undefined) semantic.invokeOrganizerBatch = async (claims, prompt, signal, modelExposureDependencies, assertPreparedCurrent) => {
     if (claims.length === 0 || new Set(claims).size !== claims.length) throw unavailable();
     const current = [] as Entry[];
     for (const claim of claims) current.push(await assertQuestion(claim, signal));
     // Each grant was checked separately. Do not abort siblings or invalidate their
     // answers because another question expires after this shared disclosure.
-    let invoke = () => ports.invokeOrganizerBatch!(claims, prompt, signal, modelExposureDependencies);
+    let invoke = () => ports.invokeOrganizerBatch!(claims, prompt, signal, modelExposureDependencies, async () => {
+      await assertPreparedCurrent?.();
+      for (const entry of current) {
+        await entry.assertCurrent();
+        if (entry.applying) throw unavailable();
+      }
+    });
     for (const entry of current) {
       const previous = invoke;
       invoke = () => entry.question!.value.runModel?.(previous) ?? previous();

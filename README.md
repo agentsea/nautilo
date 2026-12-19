@@ -165,7 +165,3 @@ $NAUTILO began with the Bankr community, who created the token and allocated a s
 Kentauros, Inc., the company behind Nautilo, has since taken over management of the token’s public presence, including its DEX Screener profile. The project’s allocated trading fees now go directly to Kentauros’s company Safe treasury. We publish the [token’s contract address](https://hoodscan.co/token/0xddd4947010496b500abe96ab0965c38584413ba3) through [@nautiloapp](https://x.com/nautiloapp) so our community can identify the correct token.
 
 **The token was community-created. Kentauros did not create it or conduct an ICO.**
-
-#### Use MindSwapper. Get $NAUTILO back.
-
-Use [MindSwapper](https://mindswapper.ai/) and connect a wallet to receive automatic $NAUTILO rewards for your usage. No token purchase required. We’re starting with small payouts while we test. Bigger ones once we know everything’s working smoothly.

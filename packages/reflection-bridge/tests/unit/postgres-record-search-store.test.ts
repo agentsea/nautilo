@@ -95,6 +95,8 @@ describe("authority-filtered exact Record search SQL", () => {
       sql.indexOf("eligible_coordinates AS MATERIALIZED"),
       sql.indexOf("compatible_projections AS MATERIALIZED"),
     );
+    expect(eligibility).toContain("authority.cutoff_processing_state = 'current'");
+    expect(eligibility).toContain("public.reflection_authority_is_fresh(");
     expect(eligibility).not.toContain("embedding");
     expect(eligibility).not.toContain("<=>");
     expect(sql.indexOf("eligible_coordinates AS MATERIALIZED")).toBeLessThan(

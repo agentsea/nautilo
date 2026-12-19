@@ -106,6 +106,19 @@ describe("Server release evidence gate", () => {
     }
   });
 
+  test("requires digest-bound proof of CPAN::Meta::YAML absence on both architectures", () => {
+    for (const architecture of ["amd64", "arm64"] as const) {
+      for (const perlModules of [undefined, { cpanMetaYamlPresent: true }]) {
+        const fixture = copiedFixture(architecture);
+        const native = JSON.parse(readFileSync(fixture.nativeProbe, "utf8")) as { probe: Record<string, unknown> };
+        native.probe.perlModules = perlModules;
+        writeFileSync(fixture.nativeProbe, JSON.stringify(native));
+        expect(() => evaluateReleaseArchitectureEvidence(fixture.directory, fixture.nativeProbe))
+          .toThrow(/Perl module probe|CPAN::Meta::YAML is absent/);
+      }
+    }
+  });
+
   test("requires linkage coverage for every shipped browser library on both architectures", () => {
     const libraries = ["libEGL.so", "libGLESv2.so", "libvk_swiftshader.so", "libvulkan.so.1"];
     for (const architecture of ["amd64", "arm64"] as const) {

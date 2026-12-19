@@ -3,6 +3,7 @@ import {
   isNotNull, isNull, memoryRecoveryDeferredItems, memoryRecoveryRuns, or, sql, type DirectDatabase,
   type PostgresJsBridgeExecutor,
 } from "@nautilo/db";
+import { reflectionExecution } from "./reflection-recovery-progress";
 import { RECOVERY_LOCK_TIMEOUT_MS, isRetryableContention } from "./memory-recovery-contention";
 import type { MemoryRecoveryLaneResult, MemoryRecoveryRun } from "@nautilo/types";
 
@@ -13,7 +14,7 @@ type Transaction = Parameters<Parameters<DirectDatabase["transaction"]>[0]>[0];
 type Assessed = Extract<MemoryRecoveryLaneResult, { state: "assessed" }>;
 type Recover = (input: {
   db: Transaction; executor: PostgresJsBridgeExecutor; authorizedBy: string; now: Date; observedThrough: Date;
-  modelId: string;
+  modelId: string; requestId: string;
   page: { after: string | null; limit: number; onCandidate(cursor: string): void };
 }) => Promise<MemoryRecoveryLaneResult & { nextCursor?: string }>;
 
@@ -132,7 +133,7 @@ export function createManualMemoryRecovery(options: {
             : await tx.transaction(async savepoint => {
               const assessment = await options.recover[processor]({
                 db: savepoint, executor: createPostgresJsCanonicalBridgeExecutor(savepoint),
-                authorizedBy: row.authorizedBy, now, observedThrough: row.observedThrough, modelId,
+                requestId: row.id, authorizedBy: row.authorizedBy, now, observedThrough: row.observedThrough, modelId,
                 page: { after, limit, onCandidate(cursor) {
                   if (revisit && revisit.candidate !== cursor) throw moved;
                   candidate = cursor;
@@ -223,10 +224,19 @@ export function createManualMemoryRecovery(options: {
     processNextPage,
     start() { started = true; schedule(0); },
     async stop() { started = false; clearTimeout(timer); await processing; },
-    async latest(includeProgress = false): Promise<MemoryRecoveryRun | null> {
+    async latest(includeProgress = false, includeExecution = false): Promise<MemoryRecoveryRun | null> {
       const [row] = await options.db().select().from(memoryRecoveryRuns)
         .orderBy(desc(memoryRecoveryRuns.observedThrough), desc(memoryRecoveryRuns.id)).limit(1);
-      return row ? report(row, includeProgress) : null;
+      if (!row) return null;
+      const receipt = report(row, includeProgress);
+      if (includeExecution) {
+        const admitted = row.reflection ?? row.progress?.reflection;
+        if (admitted?.state === "assessed" && admitted.queued > 0) {
+          const progress = await reflectionExecution(options.db(), row.id, row.observedThrough, admitted.queued);
+          if (progress) receipt.reflectionExecution = progress;
+        }
+      }
+      return receipt;
     },
     async request(input: { requestId: string; authorizedBy: string; now: Date }): Promise<MemoryRecoveryRun> {
       await options.assertAvailable();

@@ -1,6 +1,7 @@
 import {
   and,
   eq,
+  sql,
   reflectionRecordAuthorityAlternatives,
   reflectionRecordAuthorityProjections,
   reflectionRecordPayloadRepresentationHeads,
@@ -86,6 +87,7 @@ export class PostgresProtectedReflectionSearchMetadata {
               reflectionRecords.recordId,
             ),
             eq(reflectionRecordAuthorityProjections.current, true),
+            sql`public.reflection_authority_is_fresh(${reflectionRecordAuthorityProjections.recordId}, ${reflectionRecordAuthorityProjections.projectionGeneration})`,
           ),
         )
         .innerJoin(
@@ -112,7 +114,7 @@ export class PostgresProtectedReflectionSearchMetadata {
       || row.record_id !== claim.recordRef
       || row.lifecycle !== "current"
       || row.disposition !== "available"
-      || row.processing_state !== "current"
+      || row.cutoff_processing_state !== "current"
       || typeof row.producer_policy_version !== "string"
       || row.producer_policy_version.length === 0
       || typeof row.crypto_object_id !== "string"

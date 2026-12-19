@@ -23,7 +23,7 @@ import {PostgresAuthorityProjectionStore,
   PostgresRecordProductStore,
   PostgresSemanticWorkStore, createHmacRecordSemanticCommitmentPort,
   createHmacAuthorityProjectionCheckpointPort, readAuthorityReconciliationContinuation, sealedAuthorityReconciliationContinuation,
-  reconcileRecordAuthority, verifyRecordProductPostgresHandle,
+  reconcileDueRecordAuthority, reconcileRecordAuthority, verifyRecordProductPostgresHandle,
   type ProtectedAuthorityRepublisherPort, type ClaimedProtectedRecordPublication, type RecordProductPostgresHandle, type RecordProductPostgresExecutor, type ProtectedRecordRetirement} from "@nautilo/reflection-bridge/server";
 import type {DurableSleepClaim, DurableSleepReadinessResult} from "@nautilo/reflection/durable";
 import {createHumanProductTransactionContext} from "../routes/human-message-product-store";
@@ -508,13 +508,22 @@ export async function createProductionReflectionAuthorityMaintenance(input: Read
         const connection = operation.held.product;
         const bound = await verifyRecordProductPostgresHandle({query: connection.query.bind(connection),
           transaction: use => use(connection)});
+        const held = new PostgresAuthorityProjectionStore(bound);
+        await held.assertProtectedAttachments(request.recordRef, request.expectedProjectionGeneration, operation.plaintext);
         attachment = await request.attach({cryptoObjectId: operation.objectId, authorizeCommit: operation.authorizeCommit,
-          projections: new PostgresAuthorityProjectionStore(bound)});
+          projections: held});
       }});
     try {
       const result = await recipients.runCurrentReflectionAuthority({requestId: prepared.snapshot.requestId,
         recipientGeneration: prepared.snapshot.recipientGeneration, recipientKeyId: prepared.snapshot.recipient.recipientKeyId,
-        claimId, responseBytes: prepared.acceptedMaterial.responseBytes, claims, reflectionObjects: storage.objects,
+        claimId, responseBytes: prepared.acceptedMaterial.responseBytes, claims,
+        reflectionObjects: {
+          ...storage.objects,
+          validateRecordPayload: async operation => {
+            await storage.objects.validateRecordPayload(operation);
+            await projections.assertProtectedAttachments(request.recordRef, request.expectedProjectionGeneration, operation.plaintext);
+          },
+        },
         resolveCurrentIssuer: storage.resolveCurrentIssuer, signal, deadlineAt: deadline,
         ...(saved === null ? {} : {reconciliationBinding: saved.binding})});
       if (result.status !== "executed" || attachment === undefined) return unavailable;
@@ -917,7 +926,7 @@ export async function createProductionReflectionAuthorityMaintenance(input: Read
       return true;
     },
     readPendingInputBindings,
-    async maintain(operation: Readonly<{limit: number; signal?: AbortSignal}>) {
+    async maintain(operation: Readonly<{limit: number; signal?: AbortSignal; assertCurrent?: () => Promise<void>}>) {
       const signal = operation.signal === undefined ? shutdown.signal : AbortSignal.any([operation.signal, shutdown.signal]);
       signal.throwIfAborted();
       if (!Number.isSafeInteger(operation.limit) || operation.limit < 1 || operation.limit > BACKGROUND_AUTHORIZATION_REPOSITORY_MAX_BATCH) {
@@ -925,6 +934,18 @@ export async function createProductionReflectionAuthorityMaintenance(input: Read
       }
       recipients.sweep();
       await recoverSavedPage(operation.limit, signal);
+      await reconcileDueRecordAuthority({
+        limit: operation.limit, signal, representation: "protected",
+        assertCurrent: operation.assertCurrent ?? (() => Promise.resolve(signal.throwIfAborted())),
+        maxOperations: BACKGROUND_AUTHORIZATION_REPOSITORY_MAX_BATCH,
+        retryAt: () => new Date(now() + REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.scanIntervalMilliseconds),
+      }, {
+        selection: {selectedRepresentation: "protected", migrationGeneration: 1},
+        sourceAuthority: new CanonicalRoomNamespaceSourceAuthority(),
+        accessAudiences: createCanonicalRecordAccessAudience({db: input.db}),
+        projections, commitments,
+        protectedRepublisher: {republishExact: request => reproject(request, signal), retire: objectId => retire(objectId, signal)},
+      });
       await recoverSemanticPage(operation.limit, signal);
       await settleUnusedSemanticPage(operation.limit, signal);
       await settleCompletedSemanticPage(operation.limit, signal);
@@ -984,6 +1005,7 @@ export async function createProductionReflectionAuthorityMaintenance(input: Read
       const continuation = lease === undefined ? undefined : readAuthorityReconciliationContinuation(lease, commitments);
       try {
         const result = await reconcileRecordAuthority({recordRef: claim.recordRef, sourceChangeGeneration: current.sourceChangeGeneration,
+          ...(lease === undefined ? {} : {leaseToken: lease.leaseToken}),
           workBindingRef: `semantic:${claim.recordRef}:${claim.generation}`, maxOperations: BACKGROUND_AUTHORIZATION_REPOSITORY_MAX_BATCH,
           ...(continuation === undefined ? {} : {continuation})}, {
           selection: {selectedRepresentation: "protected", migrationGeneration: 1},

@@ -68,8 +68,27 @@ export type ForegroundRecordSelectionResult =
 
 export interface ForegroundRecordContextPort {
   readonly representation: "ordinary" | "protected";
+  /** Scope shared reads to one render or dispatch pass. Each pass starts fresh. */
+  beginOrdinaryJournalValidation?(): ForegroundRecordContextPort;
+  /** Fresh, Room-bound evidence. Null withholds the Journal until a safe rebuild. */
+  readOrdinaryJournalStamp?(): Promise<string | null>;
+  /** Only native Journal inputs. Undefined delegates unsupported shapes to the full reader. */
+  validateNativeJournalRecords?(input: {
+    ancestors: readonly Extract<DurableModelExposureDependency, { kind: "record" }>[];
+    events: readonly string[];
+  }): Promise<{
+    ancestors: readonly boolean[];
+    events: readonly (ForegroundRecordContextItemV1 | null)[];
+  } | undefined>;
+  checkOrdinaryJournalValidationIsCurrent?(): Promise<boolean>;
+  /** Historical ancestry only. Never authorizes rendering a retired event. */
+  checkRetiredJournalPredecessor?(record: Extract<DurableModelExposureDependency, { kind: "record" }>): Promise<boolean>;
+  readOrdinaryJournalSource?(source: Extract<DurableModelExposureDependency, { kind: "source" }>): Promise<readonly DurableModelExposureDependency[] | null>;
+  /** Results follow the input order, including null for unavailable sources. */
+  readOrdinaryJournalSources?(sources: readonly Extract<DurableModelExposureDependency, { kind: "source" }>[]): Promise<readonly (readonly DurableModelExposureDependency[] | null)[]>;
   /** Canonical ordinary reopen used for native Journal rows as well as search hits. */
   reopenOrdinaryRecord?(recordRef: string): Promise<ForegroundRecordContextItemV1 | null>;
+  reopenOrdinaryRecords?(recordRefs: readonly string[]): Promise<ReadonlyMap<string, ForegroundRecordContextItemV1 | null>>;
   select(input: Readonly<{
     readonly query: string;
     readonly limit: number;
@@ -194,14 +213,19 @@ export function buildForegroundRecordQueryV1(input: Readonly<{
   return prior.length === 0 ? boundedCurrent : `${boundedCurrent}${separator}${prior}`;
 }
 
+/** Original character spans retained around the Room budget elision. */
+export function foregroundTextSpans(length: number, maxChars: number) {
+  if (length <= maxChars) return { head: length, tail: 0 };
+  const available = Math.max(0, maxChars - BUDGET_ELISION_MARKER.length);
+  return { head: Math.ceil(available / 2), tail: Math.floor(available / 2) };
+}
+
 function clampText(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
   if (maxChars <= BUDGET_ELISION_MARKER.length) {
     return BUDGET_ELISION_MARKER.trim().slice(0, Math.max(0, maxChars));
   }
-  const available = maxChars - BUDGET_ELISION_MARKER.length;
-  const head = Math.ceil(available / 2);
-  const tail = Math.floor(available / 2);
+  const { head, tail } = foregroundTextSpans(text.length, maxChars);
   return `${text.slice(0, head)}${BUDGET_ELISION_MARKER}${
     tail > 0 ? text.slice(-tail) : ""
   }`;

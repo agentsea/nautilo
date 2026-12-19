@@ -1,0 +1,6 @@
+ALTER TABLE "reflection_record_semantic_work" ADD COLUMN "last_recovery_request_id" uuid;--> statement-breakpoint
+ALTER TABLE "reflection_record_semantic_work" ADD COLUMN "last_recovery_generation" integer;--> statement-breakpoint
+CREATE INDEX "idx_reflection_work_recovery_request" ON "reflection_record_semantic_work" USING btree ("last_recovery_request_id") WHERE "reflection_record_semantic_work"."last_recovery_request_id" is not null;--> statement-breakpoint
+ALTER TABLE "reflection_record_semantic_work" ADD CONSTRAINT "reflection_work_recovery_request_coherent" CHECK (("reflection_record_semantic_work"."last_recovery_request_id" is null and "reflection_record_semantic_work"."last_recovery_generation" is null)
+        or ("reflection_record_semantic_work"."last_recovery_request_id" is not null and "reflection_record_semantic_work"."last_recovery_generation" is not null
+          and "reflection_record_semantic_work"."last_recovery_generation" > 0 and "reflection_record_semantic_work"."last_recovery_generation" <= "reflection_record_semantic_work"."generation"));

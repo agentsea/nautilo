@@ -85,7 +85,7 @@ describe("M308 personal encryption coverage aggregates", () => {
     expect(record).toContain("head.current_representation_generation");
     expect(record).toContain("publication.state = 'complete'");
     expect(record).toContain("authority.current = true");
-    expect(record).toContain("authority.processing_state = 'current'");
+    expect(record).toContain("authority.cutoff_processing_state = 'current'");
   });
 
   test("does not count an event protected while its current rollup is plaintext", () => {

@@ -5,7 +5,7 @@ import {acquireEncryptionConsumptionFence, createPostgresJsCanonicalBridgeConnec
   reflectionRecordPayloadRepresentationHeads, reflectionRecordPayloadRepresentations, reflectionRecords,
   objectCryptoAccessHeads, objectCryptoNamespaceEnvelopes, rooms,
   type PostgresJsBridgeConnection} from "@nautilo/db";
-import {sql, moderationEffectiveHumanActorIdsSql} from "@nautilo/db";
+import {sql, moderationEffectiveHumanActorIdsSql, reflectionRoomAuthorityAvailableSql} from "@nautilo/db";
 import type {LatticeCrypto} from "@nautilo/lattice-crypto";
 import {BACKGROUND_REFLECTION_MAX_NAMESPACES_V2, type BackgroundNamespaceAuthorityV2, type BackgroundReflectionWorkDescriptorV2} from "@nautilo/lattice-crypto/background";
 import {cryptoTypedDb, executeTypedCryptoQuery} from "../storage/postgres-lattice-storage.ts";
@@ -49,15 +49,19 @@ export async function readPostgresReflectionAuthoritySourcePlan(input: Readonly<
     || !sameStrings(c.exactAccessNamespaceIds, sorted(c.exactAccessNamespaceIds))) return null;
   const projections = await executeTypedCryptoQuery(input.product, cryptoTypedDb.select({
     generation: reflectionRecordAuthorityProjections.projectionGeneration,
-    source: reflectionRecordAuthorityProjections.sourceChangeGeneration,
+    source_change_generation: sql<number>`greatest(${reflectionRecordAuthorityProjections.sourceChangeGeneration}, (
+      select max(receipt.source_change_generation) from ${reflectionRecordAuthorityReconciliations} receipt
+      where receipt.record_id = ${reflectionRecordAuthorityProjections.recordId}
+    ))`.as("source_change_generation"),
     state: reflectionRecordAuthorityProjections.processingState,
     disposition: reflectionRecords.disposition,
   }).from(reflectionRecordAuthorityProjections).innerJoin(reflectionRecords,
     eq(reflectionRecords.recordId, reflectionRecordAuthorityProjections.recordId))
-    .where(and(eq(reflectionRecords.recordId, c.recordRef), eq(reflectionRecordAuthorityProjections.current, true))).limit(2));
+    .where(and(eq(reflectionRecords.recordId, c.recordRef), eq(reflectionRecordAuthorityProjections.current, true),
+      sql`public.reflection_authority_is_fresh(${reflectionRecordAuthorityProjections.recordId}, ${reflectionRecordAuthorityProjections.projectionGeneration})`)).limit(2));
   const projection = projections[0];
   if (projections.length !== 1 || projection === undefined || projection.disposition !== "available"
-    || projection.source_change_generation !== c.sourceChangeGeneration || !["current", "dirty", "reconciling"].includes(projection.processing_state)
+    || projection.source_change_generation !== c.sourceChangeGeneration || !["current", "dirty", "reconciling"].includes(projection.cutoff_processing_state)
     || (projection.projection_generation !== c.expectedProjectionGeneration && projection.projection_generation !== c.expectedProjectionGeneration + 1)) return null;
   const closure = await executeTypedCryptoQuery(input.product, cryptoTypedDb.select({namespace: reflectionRecordAuthorityClosure.terminalLeafHandle})
     .from(reflectionRecordAuthorityClosure).where(and(eq(reflectionRecordAuthorityClosure.recordId, c.recordRef),
@@ -113,7 +117,8 @@ export async function readPostgresReflectionAuthoritySourcePlan(input: Readonly<
   const roomNamespaces = sorted([...leaves, ...c.exactAccessNamespaceIds, ...envelopes.map(entry => entry.namespace_id)]);
   const query = cryptoTypedDb.select({roomId: rooms.id, namespaceId: rooms.namespaceId,
     kind: rooms.kind, humans: rooms.humanActorIds, effective_human_actor_ids: moderationEffectiveHumanActorIdsSql(sql`${rooms.humanActorIds}`, sql`${rooms.id}`).as("effective_human_actor_ids"), archived: rooms.archivedAt})
-    .from(rooms).where(and(inArray(rooms.namespaceId, roomNamespaces), isNull(rooms.parentRoomId))).orderBy(asc(rooms.id));
+    .from(rooms).where(and(inArray(rooms.namespaceId, roomNamespaces), isNull(rooms.parentRoomId),
+      reflectionRoomAuthorityAvailableSql(sql`${rooms.id}`, sql`${rooms.humanActorIds}`))).orderBy(asc(rooms.id));
   const roomRows = await executeTypedCryptoQuery(input.product, input.lock === true ? query.for("update") : query);
   const byNamespace = new Map(roomRows.map(row => [row.namespace_id, row]));
   if (roomRows.length !== roomNamespaces.length || byNamespace.size !== roomNamespaces.length

@@ -1,5 +1,7 @@
 /** Exercise the Journal and Reflection model adapters with a local wire fixture. */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import type { DirectDatabase } from "@nautilo/db";
+import { DurableSleepOrganizationUnavailableError, type DurableSleepClaim, type InvokePreparedOrganizerBatch } from "@nautilo/reflection";
 import { installPersonalLlmAttemptOwner } from "../../../agent/src/usage/personal-llm-attempt-owner";
 import { installSurplusCatalogFixture } from "../../../agent/tests/helpers/surplus-catalog-fixture";
 import { resetSurplusModelCatalog } from "../../../agent/src/providers/surplus-catalog";
@@ -25,6 +27,7 @@ const directBegins: Array<Record<string, unknown>> = [];
 const actualDb = await import("@nautilo/db");
 mock.module("@nautilo/db", () => ({
   ...actualDb,
+  resolveModelAttemptReplaySafety: async () => ({ decision: "allow" }),
   beginSurplusLlmAttempt: async (input: Record<string, unknown>) => { surplusBegins.push(input); },
   settleSurplusLlmAttempt: async (input: Record<string, unknown>) => { surplusSettlements.push(input); },
   attachSurplusRequestReceipt: async (input: Record<string, unknown>) => { surplusReceipts.push(input); },
@@ -46,12 +49,21 @@ mock.module("../../../agent/src/utils/model-health", () => ({
   getHealthyModels: () => [],
 }));
 
+const namespaceId = "44c58725-01ef-4ddb-84ad-fb53fbc26e28";
+const actualTrust = await import("@nautilo/trust");
+mock.module("@nautilo/trust", () => ({
+  ...actualTrust,
+  findRoomByNamespaceId: async () => ({ roomId: "synthetic-room", humanActorIds: [] }),
+  getRoomWithAccess: async () => ({ namespaceId, humanActorIds: [], isPublicNamespaceBoundary: false }),
+}));
+const { PostgresCurrentRecordPublicationBinding, PostgresSemanticWorkStore } = await import("@nautilo/reflection-bridge/server");
+const { createProductionReflectionMemoryRuntime } = await import("../../src/reflection/production-reflection-memory");
 const { MemoryProviderOutcomeUnknownError } = await import("@nautilo/agent");
 const { createRoomSideModelInvoker } = await import("../../src/stenographer/model-invoker");
 
 const priorFetch = globalThis.fetch;
 const priorEnv = Object.fromEntries([
-  "OPENAI_API_KEY", "VENICE_API_KEY", "SURPLUS_API_KEY", "NAUTILO_TEST_MODE",
+  "OPENAI_API_KEY", "VENICE_API_KEY", "SURPLUS_API_KEY", "NAUTILO_TEST_MODE", "NAUTILO_SKIP_VENICE_REFRESH",
 ].map((key) => [key, process.env[key]]));
 let uninstallAttemptOwner: (() => void) | undefined;
 
@@ -124,6 +136,7 @@ function invoker(lane: Lane, fetchImpl: typeof fetch, beforeProviderDispatch?: (
 
 beforeAll(async () => {
   process.env["OPENAI_API_KEY"] = "synthetic-openai-key";
+  process.env["NAUTILO_SKIP_VENICE_REFRESH"] = "1";
   process.env["VENICE_API_KEY"] = "synthetic-venice";
   process.env["SURPLUS_API_KEY"] = "synthetic-surplus-key";
   delete process.env["NAUTILO_TEST_MODE"];
@@ -213,6 +226,74 @@ describe("Journal and Reflection Surplus billing boundary", () => {
       expect(surplusSettlements[0]).toMatchObject({ outcome: "unknown", costState: "pending" });
       expect(directBegins).toEqual([]);
     });
+  }
+});
+
+describe("ordinary Reflection batches at provider dispatch", () => {
+  for (const route of ["direct", "Surplus"] as const) {
+    for (const revoked of ["permission", "inputs", "lease", "payer"] as const) {
+      test(`${route} blocks dispatch after a change to ${revoked} during routing`, async () => {
+        preferSurplus = route === "Surplus";
+        const transport = wire("success");
+        globalThis.fetch = transport.fetchImpl;
+        const routed = () => directBegins.length + surplusBegins.length > 0;
+        const claims: DurableSleepClaim[] = ["first", "second"].map(recordRef => ({
+          recordRef, logicalObjectRef: recordRef, generation: 1, changeReason: "created",
+          stage: "organization", leaseToken: `lease-${recordRef}`,
+        }));
+        const exposure = claims.map(({ recordRef }) => ({
+          kind: "record" as const, recordRef, observedProcessingGeneration: 1,
+          terminalAuthorityLeafHandles: [namespaceId],
+        }));
+        const origin = spyOn(PostgresCurrentRecordPublicationBinding.prototype, "readOrigin")
+          .mockResolvedValue(`journal:namespace:${namespaceId}:ordinary:v1`);
+        const current = spyOn(PostgresSemanticWorkStore.prototype, "isClaimCurrent")
+          .mockImplementation(async claim => !(routed() && revoked === "lease" && claim === claims[1]));
+        let invoke!: InvokePreparedOrganizerBatch;
+        try {
+          await createProductionReflectionMemoryRuntime({
+            db: { $client: { unsafe: async (query: string) => {
+              if (!query.includes("current_user")) throw new Error("unexpected database access");
+              return [{ current_role: "nautilo", session_role: "nautilo" }];
+            } } } as unknown as DirectDatabase,
+            selection: { selectedRepresentation: "ordinary", migrationGeneration: 1 },
+            commitmentKey: new Uint8Array(32).fill(7),
+            maintenanceGate: { isAcceptingWork: async () => true },
+            resolveModelId: () => MODEL_ID,
+            bindSemanticDataOperations({ work, ordinary, invokePreparedOrganizerBatch }) {
+              invoke = invokePreparedOrganizerBatch;
+              return { work, semantic: ordinary };
+            },
+            admitMemoryModel: async request => ({
+              binding: { version: 1, kind: "service", role: "memoryReflection", modelId: MODEL_ID,
+                inputCommitment: `hmac-sha256:${"A".repeat(43)}` },
+              modelId: MODEL_ID, humanUserId: null,
+              assertCurrent: async () => {
+                await request.assertCurrent();
+                if (routed() && revoked === "payer") throw new DurableSleepOrganizationUnavailableError();
+              },
+              assertExposure: async dependencies => {
+                expect(dependencies).toEqual(exposure);
+                if (routed() && revoked === "inputs") throw new DurableSleepOrganizationUnavailableError();
+              },
+            }),
+          });
+          const failure = await invoke(claims, "Synthetic batch", undefined, exposure, async () => {
+            if (routed() && revoked === "permission") throw new DurableSleepOrganizationUnavailableError();
+          }).catch((error: unknown) => error);
+          expect(failure).toBeInstanceOf(DurableSleepOrganizationUnavailableError);
+          expect(transport.calls).toHaveLength(0);
+          expect(directBegins).toHaveLength(preferSurplus ? 0 : 1);
+          expect(surplusBegins).toHaveLength(preferSurplus ? 1 : 0);
+          expect([...directSettlements, ...surplusSettlements]).toMatchObject([
+            { outcome: "failed", costState: "actual", actualCostUsd: 0 },
+          ]);
+        } finally {
+          origin.mockRestore();
+          current.mockRestore();
+        }
+      });
+    }
   }
 });
 

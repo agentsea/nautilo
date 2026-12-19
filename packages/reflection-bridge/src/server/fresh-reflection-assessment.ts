@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, reflectionRecordSemanticWork as work, sql } from "@nautilo/db";
+import { unsettledReflectionReconciliationsSql, and, eq, inArray, isNull, reflectionRecordSemanticWork as work, sql } from "@nautilo/db";
 import { executeTypedRecordProductQuery, recordProductTypedDb as productDb } from "./product-postgres";
 import { createHash, randomUUID } from "node:crypto";
 import { readFreshReflectionCoverage } from "./fresh-reflection-coverage";
@@ -37,12 +37,13 @@ export async function readFreshReflectionAssessmentFence(
         AND cardinality(e.source_message_ids) BETWEEN 1 AND 256 AND e.crypto_object_id IS NULL
         AND p.plaintext_payload_bytes IS NOT NULL AND p.crypto_object_id IS NULL AND p.created_at <= $2
         AND room.archived_at IS NULL AND room.updated_at <= $2 AND r.updated_at <= $2 AND h.updated_at <= $2
-        AND a.processing_state='current' AND a.unavailable_reason IS NULL AND a.updated_at <= $2
+        AND a.cutoff_processing_state='current'
+        AND public.reflection_authority_is_fresh(a.record_id, a.projection_generation) AND a.unavailable_reason IS NULL AND a.updated_at <= $2
         AND NOT EXISTS (SELECT 1 FROM reflection_record_payload_representation_heads other
           WHERE other.record_id=r.record_id AND other.representation<>'ordinary')
         AND NOT EXISTS (SELECT 1 FROM reflection_record_authority_blocks b WHERE b.record_id=r.record_id)
         AND NOT EXISTS (SELECT 1 FROM reflection_record_publications q WHERE q.record_id=r.record_id AND q.state<>'complete')
-        AND NOT EXISTS (SELECT 1 FROM reflection_record_authority_reconciliations q WHERE q.record_id=r.record_id AND q.state<>'complete')
+        AND NOT EXISTS (SELECT 1 FROM (${unsettledReflectionReconciliationsSql}) q WHERE q.record_id=r.record_id)
       FOR SHARE OF r,e,room,h,p,a NOWAIT
     ), sources AS MATERIALIZED (
       SELECT m.id,m.session_id,m.edit_revision,m.summary_revision,m.fingerprint,
@@ -203,6 +204,7 @@ export async function closeSettledSunsetQuarantines(
   unsafe: ReadonlySet<string>,
   observedThrough: Date,
   now: Date,
+  requestId?: string,
 ): Promise<number> {
   const targets = family.filter((row) => row.state === "quarantined");
   if (targets.length === 0 || family.length > 8) return 0;
@@ -249,7 +251,7 @@ export async function closeSettledSunsetQuarantines(
   const pending = await tx.query(
     `SELECT 1 WHERE
     EXISTS (SELECT 1 FROM reflection_record_publications WHERE record_id=ANY($1::text[]) AND state<>'complete')
-    OR EXISTS (SELECT 1 FROM reflection_record_authority_reconciliations WHERE record_id=ANY($1::text[]) AND state<>'complete')`,
+    OR EXISTS (SELECT 1 FROM (${unsettledReflectionReconciliationsSql}) pending WHERE pending.record_id=ANY($1::text[]))`,
     [ids],
   );
   if (pending.length || !(await readFreshReflectionPaidCharge(tx, binding, observedThrough))) return 0;
@@ -291,6 +293,10 @@ export async function closeSettledSunsetQuarantines(
       .set({
         state: "complete",
         completedGeneration: work.generation,
+        ...(requestId === undefined ? {} : {
+          lastRecoveryRequestId: requestId,
+          lastRecoveryGeneration: work.generation,
+        }),
         completionOutcome: "record_lifecycle_obsolete",
         quarantineRound: 0,
         claimGeneration: null,

@@ -129,6 +129,34 @@ describe("Postgres current Record publication binding", () => {
     expect(originStatement).toContain('"origin_publication_binding_ref"');
   });
 
+  test("only internal proof work can resolve the original ordinary binding during reconciliation", async () => {
+    for (const state of ["dirty", "reconciling", "unavailable", "purged"]) {
+      const handle = await verifyRecordProductPostgresHandle(connectionFor((statement) => {
+        if (statement.includes('from "reflection_record_payload_representation_heads"')) {
+          return [{current_representation_generation: 1, crypto_object_id: null, disposition: "available"}];
+        }
+        if (isOriginQuery(statement) || isCurrentPublicationQuery(statement)) {
+          return [{publication_binding_ref: ORDINARY_ORIGIN_BINDING}];
+        }
+        if (isOriginAgreementQuery(statement)) return [];
+        if (statement.includes('from "reflection_record_authority_projections"')) {
+          expect(statement).toContain("public.reflection_authority_is_fresh(");
+          return [{projection_generation: 1, source_change_generation: 1, processing_state: state}];
+        }
+        throw new Error("Unexpected authority query");
+      }));
+      const reader = new PostgresCurrentRecordPublicationBinding(handle, {
+        selectedRepresentation: "ordinary", migrationGeneration: 1,
+      });
+      expect(await reader.read("record:one")).toBeNull();
+      const internal = await reader.readForAuthorityProof("record:one");
+      if (state === "dirty" || state === "reconciling") {
+        expect(internal?.authorityProjectionGeneration).toBeNull();
+        expect(internal?.originPublicationBindingRef).toBe(ORDINARY_ORIGIN_BINDING);
+      } else expect(internal).toBeNull();
+    }
+  });
+
   test("resolves an ordinary publication without decoding its ordering timestamp", async () => {
     let originStatement = "";
     const handle = await verifyRecordProductPostgresHandle(connectionFor((statement) => {

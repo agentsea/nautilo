@@ -493,6 +493,35 @@ async function runCheckpointOwnerBoundary(input: Readonly<{
 }
 
 describe("Reflection semantic data operation port", () => {
+  for (const [mode, expected] of [
+    ["plain", ["ordinary"]],
+    ["fallback", ["without_protected_head", "protected"]],
+    ["strict", ["protected"]],
+    ["full", ["protected"]],
+  ] as const) {
+    test(`${mode} scans only admitted permission work without a semantic claim`, async () => {
+      const calls: string[] = [];
+      const ports = bindReflectionSemanticDataOperationPort({
+        policy: policyBinding({policy: POLICIES[mode]}),
+        work: workPort({next: async () => {throw new Error("unexpected semantic claim");}}),
+        ordinary: semanticPort({calls, label: "ordinary"}),
+        async reconcileOrdinaryAuthority(operation) {
+          await operation.assertCurrent();
+          calls.push(operation.representation);
+        },
+        protected: {
+          ...semanticPort({calls, label: "protected"}),
+          async maintain(operation) {
+            await operation.assertCurrent?.();
+            calls.push("protected");
+          },
+        },
+      });
+      await ports.maintain?.({limit: 1});
+      expect(calls).toEqual([...expected]);
+    });
+  }
+
   test("Plain routes Organizer checkpoint reads and saves through policy revalidation", async () => {
     const selected = claim("plain-checkpoint", "organization");
     const calls: string[] = [];
@@ -1224,6 +1253,49 @@ describe("Reflection semantic data operation port", () => {
     expect(calls).not.toContain("paid");
   });
 
+  for (const representation of ["ordinary", "protected"] as const) for (const revoked of ["policy", "second attempt"] as const) {
+    test(`prepared ${representation} batch checks the original ${revoked} again at dispatch`, async () => {
+      const calls: string[] = [];
+      const policy = policyBinding({ policy: representation === "ordinary" ? POLICIES.plain : POLICIES.full });
+      const batch = [claim("first", "organization"), claim("second", "organization")];
+      const queue = [...batch];
+      const ordinary = semanticPort({ calls, label: "ordinary", includeBatch: true });
+      let routed = false;
+      ordinary.openOrganizationAttempt = async current => ({
+        async assertCurrent() {
+          if (routed && revoked === "second attempt" && current === batch[1]) throw new Error("permission changed");
+        },
+        publish: publish => publish(),
+        close: async () => {},
+      });
+      ordinary.loadOrganizerView = async current => organizerView(current);
+      const dispatch: NonNullable<DurableSleepSemanticPort["invokeOrganizerBatch"]> = async (_batch, _prompt, _signal, _dependencies, assertCurrent) => {
+        routed = true;
+        if (revoked === "policy") policy.token++;
+        await assertCurrent!();
+        calls.push("sent");
+        return "answers";
+      };
+      ordinary.invokeOrganizerBatch = dispatch;
+      const ports = bindReflectionSemanticDataOperationPort({
+        policy,
+        work: workPort({ next: async () => ({ status: "claimed", claim: queue.shift()!,
+          executionRepresentation: representation, maximumStage: "organization" }) }),
+        ordinary, protected: { ensureAuthority: ordinary.ensureAuthority, semantic: ordinary },
+        invokePreparedOrganizerBatch: dispatch,
+      });
+      for (const current of batch) {
+        await ports.work.claimNext();
+        await ports.semantic.openOrganizationAttempt!(current);
+        await ports.semantic.loadOrganizerView(current);
+      }
+      const error = await ports.semantic.invokeOrganizerBatch!(batch, "prompt").catch((cause: unknown) => cause);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe(revoked === "policy" ? "policy changed" : "permission changed");
+      expect(calls).not.toContain("sent");
+    });
+  }
+
   test("production-shaped protected prepared batches enter the live semantic wrapper", async () => {
     const calls: string[] = [];
     const a = claim("private-a", "organization"), b = claim("private-b", "organization");
@@ -1246,8 +1318,15 @@ describe("Reflection semantic data operation port", () => {
       calls.push("protected:live-model-wrapper");
       return paid(claims, prompt, signal, exposure);
     };
+    const policy = policyBinding({policy: POLICIES.full, calls});
+    protectedSemantic.invokeOrganizer = async (current, prompt, signal, exposure, assertCurrent) => {
+      calls.push("protected:single");
+      policy.token++;
+      await assertCurrent!();
+      return paid([current], prompt, signal, exposure);
+    };
     const ports = bindReflectionSemanticDataOperationPort({
-      policy: policyBinding({policy: POLICIES.full, calls}),
+      policy,
       work: workPort({next: async () => ({status: "claimed", claim: queue.shift()!,
         executionRepresentation: "protected", maximumStage: "organization"})}),
       ordinary: semanticPort({calls, label: "ordinary"}),
@@ -1266,6 +1345,11 @@ describe("Reflection semantic data operation port", () => {
     expect(calls.filter(value => value === "protected:live-model-wrapper")).toHaveLength(1);
     expect(calls.filter(value => value.startsWith("paid:"))).toEqual(["paid:private-a,private-b"]);
     expect(forwardedExposure).toEqual(exposure);
+    const denied = await ports.semantic.invokeOrganizer(a, "prompt", undefined, exposure).catch((error: unknown) => error);
+    expect(denied).toBeInstanceOf(Error);
+    expect((denied as Error).message).toBe("policy changed");
+    expect(calls).toContain("protected:single");
+    expect(calls.filter(value => value.startsWith("paid:"))).toEqual(["paid:private-a,private-b"]);
     await first.close("cancelled"); await second.close("cancelled");
   });
 

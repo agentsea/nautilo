@@ -1,3 +1,4 @@
+import { JournalProofCapacityExceeded } from "../../src/server/journal-proof-graph";
 import {DurableRecordSemanticReadiness} from "../../src/server/durable-semantic-readiness";
 import { describe, expect, test } from "bun:test";
 
@@ -6,6 +7,7 @@ import type { AuthorityLeafAlternatives } from "@nautilo/reflection/authority";
 import { ProjectedAuthorityEligibility } from "../../src/server/authority-eligibility";
 import {
   readAuthorityReconciliationContinuation,
+  reconcileDueRecordAuthority,
   reconcileRecordAuthority,
   sealedAuthorityReconciliationContinuation,
 } from "../../src/server/authority-reconciliation";
@@ -93,6 +95,109 @@ describe("authority projection reconciliation", () => {
       alternatives: [audience(["a", "b"], true), audience(["a", "d"])],
     },
   ];
+
+  test("withholds an old audience until permission-only reconciliation publishes the latest cause", async () => {
+    const value = harness(leaves);
+    expect((await finish("ordinary", value)).status).toBe("applied");
+    const eligibility = new ProjectedAuthorityEligibility(value);
+    const check = (human: string) => eligibility.check({
+      recordRef: "record", invocationAudience: audience([human]),
+    });
+    expect((await check("d")).status).toBe("eligible");
+    const first = { changeRef: "leave", terminalAuthorityLeafHandle: "one", sourceChangeGeneration: 3 };
+    await value.projections.admitSourceChange(first);
+    expect((await check("d")).status).toBe("unavailable");
+    expect((await check("a")).status).toBe("unavailable");
+    const [lease] = await value.projections.claimDueReconciliations(1);
+    if (!lease) throw new Error("missing permission work");
+    expect((await value.projections.readCurrent("record"))?.processingState).toBe("reconciling");
+    expect((await check("a")).status).toBe("unavailable");
+    // Independent leaves can have the same local revision.
+    await value.projections.admitSourceChange({ ...first, changeRef: "join", terminalAuthorityLeafHandle: "two" });
+    expect((await value.projections.admitSourceChange(first)).replayed).toBe(true);
+    expect(await reconcileRecordAuthority({
+      ...lease, workBindingRef: "old", maxOperations: 100,
+    }, value.ports)).toEqual({ status: "stale" });
+    expect(await value.projections.deferReconciliation({
+      ...lease, terminal: false, nextAttemptAt: new Date(0),
+    })).toBe("conflict");
+    const resolved: string[] = [];
+    const ports = {
+      ...value.ports,
+      sourceAuthority: {resolve: async (handle: string) => {
+        resolved.push(handle);
+        return {status: "available" as const, leaf: {
+          terminalAuthorityLeafHandle: handle,
+          alternatives: [audience(["a", "e"]), audience(["a", "b"])],
+        }};
+      }},
+    };
+    const turn = () => reconcileDueRecordAuthority({
+      representation: "ordinary", limit: 1, maxOperations: 100,
+      assertCurrent: async () => {}, retryAt: () => new Date(0),
+    }, ports);
+    await turn();
+    await turn();
+    expect(resolved).toEqual(["one", "two"]);
+    expect(await value.projections.readCurrent("record")).toMatchObject({
+      processingState: "current", sourceChangeGeneration: 4, projectionGeneration: 3,
+    });
+    expect((await check("a")).status).toBe("eligible");
+    expect((await check("d")).status).toBe("unavailable");
+    expect((await check("e")).status).toBe("eligible");
+    expect((await eligibility.check({
+      recordRef: "record", invocationAudience: audience(["b", "e"]),
+    })).status).toBe("unavailable");
+    expect(value.protectedRepublisher.publications).toHaveLength(0);
+  });
+
+  test("losing a lease or changing authority during resolution cannot publish or disclose", async () => {
+    const value = harness(leaves);
+    await finish("ordinary", value);
+    const eligibility = new ProjectedAuthorityEligibility({
+      projections: value.projections,
+      accessAudiences: {
+        resolveOrCreateExact: ids => value.accessAudiences.resolveOrCreateExact(ids),
+        async readExactSet(ids) {
+          const resolved = await value.accessAudiences.readExactSet(ids);
+          await value.projections.admitSourceChange({
+            changeRef: "race", terminalAuthorityLeafHandle: "one", sourceChangeGeneration: 3,
+          });
+          return resolved;
+        },
+      },
+    });
+    expect(await eligibility.check({recordRef: "record", invocationAudience: audience(["a"])}))
+      .toEqual({status: "unavailable", reason: "not_eligible"});
+    const [first] = await value.projections.claimDueReconciliations(1);
+    if (!first) throw new Error("missing first lease");
+    await value.projections.deferReconciliation({...first, terminal: false, nextAttemptAt: new Date(0)});
+    const [second] = await value.projections.claimDueReconciliations(1);
+    if (!second) throw new Error("missing replacement lease");
+    expect((await reconcileRecordAuthority({...first, workBindingRef: "stale", maxOperations: 100}, value.ports)).status).toBe("stale");
+    expect((await reconcileRecordAuthority({...second, workBindingRef: "live", maxOperations: 100}, value.ports)).status).toBe("applied");
+  });
+
+  test("permission-only repair waits for the protected device and resumes without ordinary publication", async () => {
+    const value = harness(leaves);
+    await finish("protected", value);
+    await value.projections.admitSourceChange({
+      changeRef: "change", terminalAuthorityLeafHandle: "one", sourceChangeGeneration: 3,
+    });
+    const turn = () => reconcileDueRecordAuthority({
+      representation: "protected", limit: 1, maxOperations: 100,
+      assertCurrent: async () => {}, retryAt: () => new Date(0),
+    }, {...value.ports, selection: {selectedRepresentation: "protected", migrationGeneration: 1}});
+    value.protectedRepublisher.failNext = true;
+    await turn();
+    expect(await value.projections.readCurrent("record")).toMatchObject({
+      processingState: "dirty", projectionGeneration: 2, representationGeneration: 5,
+    });
+    await turn();
+    expect(await value.projections.readCurrent("record")).toMatchObject({
+      processingState: "current", projectionGeneration: 3, representationGeneration: 6, protectedAuthorityCurrent: true,
+    });
+  });
 
   test("installs one complete ordinary generation and supports public subset eligibility", async () => {
     const value = harness(leaves);
@@ -257,6 +362,26 @@ describe("authority projection reconciliation", () => {
     expect((await value.projections.readCurrent("record"))?.processingState).toBe("dirty");
   });
 
+  test.each(["stale", "blocked"] as const)("only a %s projection CAS can request a cutoff check", async status => {
+    const value = harness(leaves);
+    await value.projections.admitSourceChange({
+      changeRef: "overlap", terminalAuthorityLeafHandle: "one", sourceChangeGeneration: 2,
+    });
+    const deferred: unknown[] = [];
+    value.projections.applyProjectionCas = async () => status;
+    value.projections.deferReconciliation = async input => {
+      deferred.push(input);
+      return "conflict";
+    };
+    await reconcileDueRecordAuthority({
+      limit: 1, representation: "ordinary", maxOperations: 100,
+      assertCurrent: async () => {}, retryAt: () => new Date(0),
+    }, value.ports);
+    expect(deferred).toHaveLength(1);
+    expect(deferred[0]).toMatchObject({ failureCode: "mapping_conflict", terminal: true });
+    expect(Object.hasOwn(deferred[0] as object, "staleProjection")).toBe(status === "stale");
+  });
+
   test("leases resumable work and quarantines only at the bounded retry ceiling", async () => {
     const value = harness(leaves);
     await value.projections.admitSourceChange({
@@ -335,6 +460,7 @@ describe("authority projection reconciliation", () => {
         value.ports.commitments,
       );
       result = await reconcileRecordAuthority({
+        leaseToken: claimed.leaseToken,
         recordRef: claimed.recordRef,
         sourceChangeGeneration: claimed.sourceChangeGeneration,
         workBindingRef: "large-work",
@@ -396,6 +522,7 @@ describe("authority projection reconciliation", () => {
         value.ports.commitments,
       );
       result = await reconcileRecordAuthority({
+        leaseToken: claimed.leaseToken,
         recordRef: claimed.recordRef,
         sourceChangeGeneration: claimed.sourceChangeGeneration,
         workBindingRef: "device-wait-work",
@@ -571,6 +698,19 @@ describe("shared logical receipt protected augmentation", () => {
       changeReason: "created", stage: "authority", leaseToken: "lease"} as never)).toEqual({status: "ready"});
     expect(value.protectedRepublisher.publications).toHaveLength(1);
     expect(await value.projections.readCurrent("record")).toMatchObject({projectionGeneration: 2, protectedAuthorityCurrent: true});
+  });
+
+  test("a Journal proof over budget fails closed without misclassifying the source as corrupt", async () => {
+    const value = harness(leaves);
+    const apply = value.projections.applyProjectionCas.bind(value.projections);
+    value.projections.applyProjectionCas = async input => {
+      if (input.alternatives.length) throw new JournalProofCapacityExceeded();
+      return apply(input);
+    };
+    expect(await finish("ordinary", value, 50)).toEqual({ status: "unavailable", reason: "representation_capacity_exceeded" });
+    expect(await value.projections.readCurrent("record")).toMatchObject({
+      unavailableReason: "representation_capacity_exceeded", alternatives: [],
+    });
   });
 
   test("retains the fixed target across a crypto-complete/product-attach crash after ordinary completion", async () => {

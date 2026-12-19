@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { beginPersonalLlmAttempt, settlePersonalLlmAttempt, beginServiceLlmAttempt, settleServiceLlmAttempt, beginServerLlmAttempt, settleServerLlmAttempt, type SettlePersonalLlmAttemptInput } from "@nautilo/db";
-import { warn } from "@nautilo/logger";
+import { debug, warn } from "@nautilo/logger";
 import { estimateCostFromPrice, resolveModelPrice, PRICING_VERSION } from "../config/model-pricing";
 import { getUsageContext, normalizeUsageRoomId, runWithUsageContext } from "./usage-context";
 import type { ExtractedUsage } from "./usage-callback";
@@ -164,7 +164,11 @@ export async function runPersonalLlmAttempt<T>(input: {
   beforeProviderDispatch?: (() => void | Promise<void>) | undefined;
   invoke: () => Promise<T>;
 }, deps: PersonalAttemptDependencies = defaultDependencies): Promise<T> {
+  const started = performance.now();
   const context = getUsageContext();
+  const reportFunding = () => {
+    if (context?.callType === "chat") debug(`[foreground-model] phase=funding duration_ms=${performance.now() - started}`);
+  };
   const funding = context?.funding;
   const isMemoryWork = context && ["memory_review", "room_stenographer", "room_reflection", "room_event_compaction"].includes(context.callType);
   const isServerImageAssistance = context?.callType === "image_assistance" && funding?.kind === "server";
@@ -176,9 +180,11 @@ export async function runPersonalLlmAttempt<T>(input: {
       await input.assertStillAuthorized();
       input.signal?.throwIfAborted();
     }
+    reportFunding();
     if (input.beforeProviderDispatch) {
       input.signal?.throwIfAborted();
       await input.beforeProviderDispatch();
+      input.signal?.throwIfAborted();
     }
     return input.invoke();
   }
@@ -277,6 +283,7 @@ export async function runPersonalLlmAttempt<T>(input: {
       await input.assertStillAuthorized();
       input.signal?.throwIfAborted();
     }
+    reportFunding();
     if (input.beforeProviderDispatch) {
       await runWithUsageContext(
         { ...context, trackedAttemptId: id },

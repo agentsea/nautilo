@@ -23,19 +23,18 @@ export class ProjectedAuthorityEligibility implements AuthorityEligibilityPort {
     this.#accessAudiences = input.accessAudiences;
   }
 
-  async check(input: AuthorityEligibilityRequest): Promise<AuthorityEligibilityResult> {
+  async check(input: AuthorityEligibilityRequest & {
+    readonly expectedProjectionGeneration?: number;
+  }): Promise<AuthorityEligibilityResult> {
     const current = await this.#projections.readCurrent(input.recordRef);
     if (current === null) return { status: "unavailable", reason: "not_eligible" };
-    const blocked = await this.#projections.isImmediatelyBlocked({
-      recordRef: input.recordRef,
-      terminalAuthorityLeafHandles: current.terminalAuthorityLeafHandles,
-    });
-    if (blocked !== null) return { status: "unavailable", reason: "not_eligible" };
     if (
       current.recordLifecycle === "sunset"
       || current.recordDisposition !== "available"
-      || current.processingState === "unavailable"
-      || current.processingState === "purged"
+      || current.processingState !== "current"
+      || current.terminalAuthorityLeafHandles.length === 0
+      || (input.expectedProjectionGeneration !== undefined
+        && current.projectionGeneration !== input.expectedProjectionGeneration)
     ) return { status: "unavailable", reason: "not_eligible" };
 
     const logical: EffectiveAudienceAlternative[] = [];
@@ -59,7 +58,8 @@ export class ProjectedAuthorityEligibility implements AuthorityEligibilityPort {
         includesPublicBoundary: alternative.includesPublicBoundary,
       });
     }
-    if (invocationAudienceIsEligible(input.invocationAudience, logical)) {
+    if (invocationAudienceIsEligible(input.invocationAudience, logical)
+      && await this.#projections.canDisclose(new Map([[input.recordRef, current.projectionGeneration]]))) {
       return { status: "eligible" };
     }
     return { status: "unavailable", reason: "not_eligible" };

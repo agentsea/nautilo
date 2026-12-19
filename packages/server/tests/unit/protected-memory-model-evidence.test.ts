@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import type { DurableRecordEnvelope } from "@nautilo/reflection/durable";
-import type { PersonalMemoryEvidencePort } from "@nautilo/reflection-bridge/server";
+import { classifyPersonalMemoryEvidence, type PersonalMemoryEvidencePort } from "@nautilo/reflection-bridge/server";
 import {
   getCurrentProtectedMemoryEvidence,
+  invokeProtectedMemoryRewrite,
   runWithProtectedMemoryEvidence,
 } from "../../src/lib/protected-memory-model-evidence";
 
@@ -83,3 +84,43 @@ describe("protected Memory model evidence scope", () => {
       }));
   });
 });
+
+for (const revoke of ["question", "evidence", "neither"] as const) {
+  test(`protected rewrite preserves the personal payer and checks ${revoke} revocation at dispatch`, async () => {
+    const dependencies = [source];
+    let routed = false, wires = 0;
+    const evidence: PersonalMemoryEvidencePort = {
+      readRecord: async () => null,
+      readSource: async dependency => dependency.logicalSourceRef === source.logicalSourceRef
+        ? {status: "current", audienceHumanIds: ["human-a"], includesPublicBoundary: false,
+          kind: "human", authorHumanId: "human-a"} : null,
+      readAudience: async () => ({humanIds: ["human-a"], includesPublicBoundary: false}),
+    };
+    const result = invokeProtectedMemoryRewrite({
+      evidence, audience: {humanRefs: ["human-a"], includesPublicBoundary: false},
+      rewrite: {remainingSupportStatements: ["support"], modelExposureDependencies: dependencies,
+        assertEvidenceCurrent: async () => !routed || revoke !== "evidence"},
+      assertQuestionCurrent: async () => {if (routed && revoke === "question") throw new Error("grant revoked");},
+      claim: {logicalObjectRef: "record", recordRef: "record", generation: 1, stage: "organization",
+        changeReason: "created", leaseToken: "lease"},
+      prompt: "rewrite", signal: undefined,
+      model: {
+        invokeBatch: async () => {throw new Error("unexpected batch");},
+        async invoke(_claim, _prompt, _signal, exposure, beforeDispatch) {
+          expect(exposure).toBe(dependencies);
+          expect(await classifyPersonalMemoryEvidence({dependencies: exposure, ports: getCurrentProtectedMemoryEvidence()!,
+            budget: {maxVisitedRecords: 10, maxTraversalWork: 20}})).toEqual({kind: "human", humanUserId: "human-a"});
+          routed = true;
+          await beforeDispatch!();
+          wires++;
+          return "answer";
+        },
+      },
+    });
+    if (revoke === "neither") expect(await result).toBe("answer");
+    else expect(await result.catch((error: unknown) => error)).toBeInstanceOf(Error);
+    expect(routed).toBe(true);
+    expect(wires).toBe(revoke === "neither" ? 1 : 0);
+    expect(getCurrentProtectedMemoryEvidence()).toBeUndefined();
+  });
+}

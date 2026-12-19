@@ -61,7 +61,7 @@ function connectionFor(input: Readonly<{
           disposition: "available",
           representation_generation: 3,
           crypto_object_id: "crypto:record:3",
-          processing_state: "current",
+          cutoff_processing_state: "current",
           access_namespace_id: NAMESPACE,
         };
         return (input.duplicateMetadata ? [row, row] : [row]) as unknown as readonly Row[];

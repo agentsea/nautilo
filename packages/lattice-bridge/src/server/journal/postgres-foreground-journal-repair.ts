@@ -380,6 +380,7 @@ async function loadRecordAuthoritySnapshot(input: Readonly<{
       .where(and(
         eq(reflectionRecordAuthorityProjections.recordId, input.recordRef),
         eq(reflectionRecordAuthorityProjections.current, true),
+        sql`public.reflection_authority_is_fresh(${reflectionRecordAuthorityProjections.recordId}, ${reflectionRecordAuthorityProjections.projectionGeneration})`,
       )).limit(2));
   if (projections.length === 0) {
     throw new ForegroundAuthorityConvergingError(
@@ -393,13 +394,13 @@ async function loadRecordAuthoritySnapshot(input: Readonly<{
   }
   const projection = projections[0]!;
   if (
-    projection.processing_state === "dirty"
-    || projection.processing_state === "reconciling"
+    projection.cutoff_processing_state === "dirty"
+    || projection.cutoff_processing_state === "reconciling"
   ) throw new ForegroundAuthorityConvergingError(
     "Reflection Record authority is converging",
   );
   if (
-    projection.processing_state !== "current"
+    projection.cutoff_processing_state !== "current"
     || projection.disposition !== "available"
   ) throw new ForegroundProductChangedError(
     "Reflection Record authority is unavailable",
@@ -1255,6 +1256,7 @@ async function restoreRecordOrdinaryInTransaction(input: Readonly<{
     }).from(reflectionRecordAuthorityProjections).where(and(
       eq(reflectionRecordAuthorityProjections.recordId, input.source.recordRef),
       eq(reflectionRecordAuthorityProjections.current, true),
+      sql`public.reflection_authority_is_fresh(${reflectionRecordAuthorityProjections.recordId}, ${reflectionRecordAuthorityProjections.projectionGeneration})`,
     )).limit(2);
     if (
       projections.length !== 1

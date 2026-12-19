@@ -4,6 +4,9 @@ import type { ColdProofStore } from "../../src/server/cold-authority-proof";
 import type { DurableSleepClaim } from "@nautilo/reflection/durable";
 import type { EffectiveAudienceAlternative } from "@nautilo/reflection/authority";
 import { advanceColdAuthorityProof, type ColdProofCells, type ColdProofObservation, type ColdProofServices } from "../../src/server/cold-authority-proof";
+import { readColdProofSources, readColdRollup } from "../../src/server/postgres-cold-proof-sources";
+import { stenographerJournalRollupObservationFingerprint } from "../../src/server/postgres-ordinary-stenographer-publisher";
+import type { RecordProductPostgresExecutor, RecordProductPostgresRow, RecordProductPostgresScalar } from "../../src/server/product-postgres";
 
 const audience = { humanRefs: ["human"], includesPublicBoundary: false };
 const access = { accessNamespaceId: "access", accessRoomId: "accessroom", humanRefs: ["human"] };
@@ -189,6 +192,85 @@ test("a current historical projection cannot conceal missing original source evi
   const f = fixture([node("root", { exposures:[expose("old")] }), historical]);
   expect(await f.finish()).toBe("unavailable");
   expect(f.installed.size).toBe(0);
+});
+test.each(["healthy", "edited message", "blocked record", "stale generation", "cycle", "legacy checkpoint"] as const)(
+  "cold proof checkpoints each rollup input and proves its exact Records and messages: %s", async mode => {
+    const rollup = (id: string) => ({ sourceKind: "journal_rollup", logicalSourceRef: "journal-rollup:" + id,
+      terminalAuthorityLeafHandle: "leaf", observedRevision: "1", observedContentFingerprint: id,
+      ...(mode === "legacy checkpoint" ? {} : { originRoomId: "room" }) });
+    const message = { sourceKind: "message", logicalSourceRef: "message:1", terminalAuthorityLeafHandle: "leaf" };
+    const inner = rollup("inner");
+    const outer = rollup("outer");
+    const f = fixture([node("root", { sources: [outer] }), node("child", { sources: [message] })]);
+    if (mode === "blocked record") f.graph.delete("child");
+    const opened: string[] = [];
+    f.cells.source = async source => {
+      opened.push(source.logicalSourceRef);
+      if (source.logicalSourceRef === outer.logicalSourceRef) {
+        return { stamp: "outer", inputs: { sources: [inner], exposures: [] } };
+      }
+      if (source.logicalSourceRef === inner.logicalSourceRef) {
+        return { stamp: "inner", inputs: {
+          sources: mode === "cycle" ? [outer] : [{ ...message, logicalSourceRef: "message:2" }],
+          exposures: [expose("child", mode === "stale generation" ? 2 : 1)],
+        } };
+      }
+      return mode === "edited message" && source.logicalSourceRef === "message:2" ? null : "valid";
+    };
+    expect(await f.finish(1)).toBe(mode === "healthy" ? "installed" : mode === "legacy checkpoint" ? "changed" : "unavailable");
+    expect([...f.installed.keys()]).toEqual(mode === "healthy" ? ["root"] : []);
+    if (mode === "healthy") {
+      expect(opened).toEqual([outer.logicalSourceRef, inner.logicalSourceRef, "message:2", "message:1"]);
+      expect([...f.opened.keys()]).toEqual(["root", "child"]);
+    }
+  },
+);
+test("a rollup fingerprint alone cannot grant authority", async () => {
+  const f = fixture([node("root", { sources: [{ sourceKind: "journal_rollup", logicalSourceRef: "journal-rollup:1",
+    terminalAuthorityLeafHandle: "leaf", originRoomId: "room" }] })]);
+  f.cells.source = async () => "valid row stamp";
+  expect(await f.finish()).toBe("unavailable");
+  expect(f.installed.size).toBe(0);
+});
+test("only an exact ordinary rollup can lend its scoped inputs to a cold proof", async () => {
+  const leaf = "00000000-0000-4000-8000-000000000001";
+  const room = "00000000-0000-4000-8000-000000000002";
+  const id = "00000000-0000-4000-8000-000000000003";
+  const record = { ...expose("hidden", 2), terminalAuthorityLeafHandles: [leaf] };
+  const message = { sourceKind: "message", logicalSourceRef: "message:7", terminalAuthorityLeafHandle: leaf,
+    observedRevision: "3", observedContentFingerprint: "digest" };
+  const deps = [{ kind: "source" as const, ...message }, record];
+  const rollup = { sourceKind: "journal_rollup", logicalSourceRef: "journal-rollup:" + id,
+    terminalAuthorityLeafHandle: leaf, originRoomId: room, observedRevision: "through:1:version:v1",
+    observedContentFingerprint: stenographerJournalRollupObservationFingerprint({
+      rollupId: id, throughEventSequence: 1, content: "history", compactorVersion: "v1", modelExposureDependencies: deps,
+    }) };
+  let inputs = JSON.stringify(deps);
+  const tx: RecordProductPostgresExecutor = {
+    query<Row extends RecordProductPostgresRow>(sql: string, args?: readonly RecordProductPostgresScalar[]) {
+      let rows: RecordProductPostgresRow[];
+      if (sql.includes("FROM room_event_rollups")) {
+        expect(sql).toContain("e.crypto_object_id IS NULL");
+        expect(sql).toContain("FOR SHARE OF e");
+        expect(args?.slice(0, 3)).toEqual([[id], room, leaf]);
+        rows = [{id, inputs, through: 1, content: "history", version: "v1"}];
+      } else {
+        expect(args?.[1]).toBe(false);
+        rows = [{ idx: 0, stamp: "tuple", revision: rollup.observedRevision, payload: null }];
+      }
+      return Promise.resolve(rows as Row[]);
+    },
+  };
+  expect(await readColdRollup(tx, rollup)).toEqual({
+    stamp: "tuple", inputs: { sources: [{ ...message, originRoomId: room }], exposures: [record] },
+  });
+  expect(await readColdProofSources(tx, [rollup], "messages")).toEqual([null]);
+  expect(await readColdRollup(tx, { ...rollup, observedRevision: "stale" })).toBeNull();
+  expect(await readColdRollup(tx, { ...rollup, observedContentFingerprint: "stale" })).toBeNull();
+  inputs = JSON.stringify([{ ...record, terminalAuthorityLeafHandles: [room] }]);
+  expect(await readColdRollup(tx, rollup)).toBeNull();
+  inputs = "[]";
+  expect(await readColdRollup(tx, rollup)).toBeNull();
 });
 test("final installation rejects a changed source or record before any partial proof escapes", async () => {
   for (const change of ["access", "record"]) {

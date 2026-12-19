@@ -146,7 +146,3 @@ $NAUTILO は Bankr コミュニティから生まれました。コミュニテ�
 Nautilo を開発する Kentauros, Inc. は現在、DEX Screener のプロフィールを含む、トークンの対外的な情報発信を管理しています。プロジェクトに割り当てられた取引手数料は、Kentauros の企業用 Safe ウォレットに直接入金されます。コミュニティの皆さんが正しいトークンを識別できるよう、[トークンのコントラクトアドレス](https://hoodscan.co/token/0xddd4947010496b500abe96ab0965c38584413ba3)を [@nautiloapp](https://x.com/nautiloapp) で公開しています。
 
 **トークンを作ったのはコミュニティです。Kentauros が作ったものではなく、Kentauros は ICO を実施していません。**
-
-#### MindSwapper を使って、$NAUTILO を受け取ろう。
-
-[MindSwapper](https://mindswapper.ai/) を使い、ウォレットを接続すると、利用に応じて $NAUTILO の報酬を自動で受け取れます。トークンの購入は不要です。テスト中は少額の報酬から始めています。すべてが順調に動くと確認できたら、報酬額を増やしていきます。

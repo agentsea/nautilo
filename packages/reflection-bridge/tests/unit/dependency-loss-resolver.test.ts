@@ -1125,6 +1125,79 @@ describe("exact grounded dependency loss", () => {
     expect(rewrites).toBe(0);
   });
 
+  test.each([
+    "verified", "unrelated exposure", "ambiguous", "redirected", "revoked", "changed", "wrong payload",
+    "blocked predecessor", "changed generation",
+  ] as const)("revalidates structural replacement without opening retired exposure (%s)", async scenario => {
+    let dispatching = false;
+    let calls = 0;
+    const reads: string[] = [];
+    const exposure = (recordRef: string) => ({
+      kind: "record" as const, recordRef, observedProcessingGeneration: 1,
+      terminalAuthorityLeafHandles: ["namespace:one"],
+    });
+    const resolver = new ExactGroundedDependencyLossResolver({
+      recordState: {
+        async readState(recordRef) {
+          return { status: "available",
+            disposition: dispatching && scenario === "blocked predecessor" && recordRef === "old"
+              ? "blocked" : "available",
+            lifecycle: recordRef === "old" ? "superseded" : "current",
+            processingGeneration: dispatching && scenario === "changed generation" && recordRef === "new" ? 3 : 2 };
+        },
+        async readSuccessors() {
+          return { status: "available", complete: true,
+            successorRecordRefs: scenario === "ambiguous" ? ["new", "other"]
+              : dispatching && scenario === "redirected" ? ["other"] : ["new"] };
+        },
+      },
+      eligibility: {
+        async check() {
+          return { status: dispatching && scenario === "revoked" ? "unavailable" : "eligible" };
+        },
+      } as never,
+      repository: {
+        async read({ recordRef }: { recordRef: string }) {
+          reads.push(recordRef);
+          if (recordRef !== "new") return { status: "unavailable" };
+          return { status: "available", record: {
+            ...input.record, recordRef: scenario === "wrong payload" ? "other" : recordRef,
+            processingGeneration: 2, structuralHeight: 0,
+            semantic: { ...input.record.semantic, sourceDependencies: [], childRecordRefs: [],
+              statement: dispatching && scenario === "changed" ? "Edited" : "Current support" },
+          } };
+        },
+      } as never,
+      source: { async readExact() { throw new Error("unexpected source"); } },
+      invalidation: { async admit() { throw new Error("unexpected invalidation"); } },
+      statements: {
+        async rewrite(request) {
+          dispatching = true;
+          if (!await request.assertEvidenceCurrent(input.binding.invocationAudience)) {
+            return { status: "unavailable" };
+          }
+          expect(request.remainingSupportStatements).toEqual(["Current support"]);
+          expect(request.modelExposureDependencies).toEqual([
+            { ...exposure("new"), observedProcessingGeneration: 2 },
+          ]);
+          calls++;
+          return { status: "available", statement: "Rewritten from current support.", modelCalls: 1 };
+        },
+      },
+    });
+    const decision = await resolver.resolve({ ...input, record: { ...input.record, semantic: {
+      ...input.record.semantic, childRecordRefs: ["old"], sourceDependencies: [],
+      modelExposureDependencies: [exposure("old"), ...(scenario === "unrelated exposure" ? [exposure("sibling")] : [])],
+    } } });
+    expect(reads).not.toContain("old");
+    if (scenario === "unrelated exposure") expect(reads).toContain("sibling");
+    if (["revoked", "changed", "redirected", "blocked predecessor", "changed generation"].includes(scenario)) {
+      expect(dispatching).toBe(true);
+    }
+    expect(calls).toBe(scenario === "verified" ? 1 : 0);
+    expect(decision.status).toBe(scenario === "verified" ? "partial_loss" : "unavailable");
+  });
+
   test("replaces terminal child support through a unique obsolete successor chain", async () => {
     let rewriteInput: unknown;
     const reads: unknown[] = [];
@@ -2051,4 +2124,118 @@ describe("exact grounded dependency loss", () => {
     })).toEqual({ status: "unavailable" });
     expect(reads).toBe(0);
   });
+});
+
+test("a group rollup proof still requires each direct Journal Record to be eligible", async () => {
+  const message = { ...dependency, sourceKind: "message", logicalSourceRef: "message:1" };
+  const rollup = {
+    kind: "source" as const, sourceKind: "journal_rollup", logicalSourceRef: "journal-rollup:prior",
+    terminalAuthorityLeafHandle: "namespace:one", observedRevision: "through:1:version:v1",
+    observedContentFingerprint: "sha256:rollup",
+  };
+  const direct = ["prior", "other"].map(recordRef => ({
+    kind: "record" as const, recordRef, observedProcessingGeneration: 1,
+    terminalAuthorityLeafHandles: ["namespace:one"],
+  }));
+  const record = { ...input.record, structuralHeight: 0, semantic: {
+    ...input.record.semantic, childRecordRefs: [], sourceDependencies: [message],
+    producer: { producerRef: "stenographer", policyVersion: "v1" },
+    sourceOwnedKind: "journal_event:decision", observedLogicalObjectRef: input.record.recordRef,
+    modelExposureDependencies: [rollup, ...direct],
+  } };
+  let proof: "rollups_verified" | "fallback" = "rollups_verified";
+  const checked: string[] = [];
+  let denied = false;
+  const resolver = new ExactGroundedDependencyLossResolver({
+    repository: { async read({ recordRef }: { recordRef: string }) {
+      return { status: "available", record: { ...input.record, recordRef } };
+    } } as never,
+    eligibility: { async check({ recordRef }: { recordRef: string }) {
+      checked.push(recordRef);
+      return { status: denied && recordRef === "other" ? "unavailable" : "eligible" };
+    } } as never,
+    source: { async readExact({ dependency }) {
+      return dependency.sourceKind === "message"
+        ? { status: "verified", kind: "message" } : { status: "unavailable", reason: "outside_binding" };
+    } },
+    replacementAuthority: {
+      async verifyJournal() { return proof; },
+      async ensureCurrentAuthority() { return { status: "unavailable" }; },
+    },
+    invalidation: { async admit() { throw new Error("unexpected source invalidation"); } },
+    statements: { async rewrite() { throw new Error("unexpected Journal rewrite"); } },
+  });
+  expect(await resolver.resolve({ ...input, record })).toEqual({ status: "stable" });
+  expect(checked).toEqual(["prior", "other"]);
+  checked.length = 0;
+  denied = true;
+  expect(await resolver.resolve({ ...input, record })).toEqual({ status: "journal_repair_required" });
+  expect(checked).toEqual(["prior", "other"]);
+  proof = "fallback";
+  expect(await resolver.resolve({ ...input, record })).toEqual({ status: "unavailable" });
+});
+
+test("native joint verification is limited to unchanged messages and the fenced owner", async () => {
+  const message = { ...dependency, sourceKind: "message", logicalSourceRef: "message:1" };
+  const { authorityBearing, ...uncited } = { ...message, logicalSourceRef: "message:2" };
+  const native = { ...input.record, structuralHeight: 0, semantic: {
+    ...input.record.semantic, childRecordRefs: [], sourceDependencies: [message],
+    producer: { producerRef: "stenographer", policyVersion: "v1" },
+    sourceOwnedKind: "journal_event:decision", observedLogicalObjectRef: input.record.recordRef,
+    modelExposureDependencies: [
+      { kind: "record" as const, recordRef: "prior", observedProcessingGeneration: 1,
+        terminalAuthorityLeafHandles: ["namespace:one"] },
+      { kind: "source" as const, ...uncited },
+    ],
+  } };
+  const calls: string[] = [];
+  let changed = false;
+  let proof: "verified" | "invalid" | "fallback" | "capacity" = "verified";
+  const resolver = new ExactGroundedDependencyLossResolver({
+    repository: { async read() { calls.push("cold"); return { status: "unavailable" }; } } as never,
+    eligibility: {} as never,
+    source: { async readExact({ dependency }) {
+      calls.push(dependency.logicalSourceRef);
+      if (changed && dependency.logicalSourceRef === "message:2") return { status: "changed" };
+      return { status: "verified", kind: "message" };
+    } },
+    replacementAuthority: {
+      async verifyJournal() { calls.push("joint"); return proof; },
+      async ensureCurrentAuthority() { throw new Error("unexpected individual repair"); },
+    },
+    invalidation: { async admit() { calls.push("invalidated"); } },
+    statements: { async rewrite() { throw new Error("unexpected model request"); } },
+  });
+  const request = { ...input, record: native, assertCurrent: async () => { calls.push("fence"); } };
+  expect(await resolver.resolve(request)).toEqual({ status: "stable" });
+  expect(calls).toEqual(["message:1", "message:2", "fence", "joint"]);
+  calls.length = 0;
+  const rollup = { ...request, record: { ...native, semantic: { ...native.semantic,
+    modelExposureDependencies: [{ ...uncited, kind: "source" as const,
+      sourceKind: "journal_rollup", logicalSourceRef: "journal-rollup:prior" }],
+  } } };
+  expect(await resolver.resolve(rollup)).toEqual({ status: "stable" });
+  expect(calls).toEqual(["message:1", "fence", "joint"]);
+  calls.length = 0;
+  proof = "capacity";
+  expect(await resolver.resolve(request)).toEqual({ status: "journal_capacity_exceeded" });
+  expect(calls).toEqual(["message:1", "message:2", "fence", "joint"]);
+  calls.length = 0;
+  proof = "invalid";
+  expect(await resolver.resolve(request)).toEqual({ status: "journal_repair_required" });
+  expect(calls).toEqual(["message:1", "message:2", "fence", "joint"]);
+  calls.length = 0;
+  proof = "fallback";
+  expect(await resolver.resolve(request)).toEqual({ status: "unavailable" });
+  expect(calls).toContain("cold");
+  proof = "verified";
+  calls.length = 0;
+  changed = true;
+  expect((await resolver.resolve(request)).status).not.toBe("stable");
+  expect(calls).not.toContain("joint");
+  expect(calls.filter(s => s === "invalidated")).toHaveLength(1);
+  calls.length = 0;
+  changed = false;
+  await resolver.resolve({ ...request, claim: { ...input.claim, recordRef: "other" } });
+  expect(calls).not.toContain("joint");
 });

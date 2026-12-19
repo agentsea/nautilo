@@ -28,6 +28,7 @@ function fixture(options: {
   noChange?: boolean;
   beforePrepare?: () => Promise<void>;
   apply?: ProtectedReflectionSemanticQuestionValue["applyProposal"];
+  duringRouting?: (revoke: (id: string) => void) => void;
   afterModel?: (revoke: (id: string) => void) => void;
   attach?: (signal: AbortSignal) => Promise<void>;
   result?: "executed" | "reconciliation_required";
@@ -84,7 +85,9 @@ function fixture(options: {
       prepared.push(result); return result;
     },
     invokeOrganizer: () => Promise.resolve(JSON.stringify({operation: "no_change"})),
-    invokeOrganizerBatch: (claims, prompt, _signal, dependencies) => {
+    invokeOrganizerBatch: async (claims, prompt, _signal, dependencies, beforeDispatch) => {
+      options.duringRouting?.(id => revoked.add(id));
+      await beforeDispatch!();
       exposures.push(dependencies); batches.push(claims.map(current => current.recordRef)); prompts.push(prompt);
       options.afterModel?.(id => revoked.add(id));
       return Promise.resolve(JSON.stringify({answers: claims.map((_, index) => ({question: `Q${index + 1}`, proposal: {operation: "no_change"}}))}));
@@ -110,6 +113,15 @@ describe("protected Reflection question lifecycle glue", () => {
     expect(f.events).toContain("pause:waiting:12000"); expect(f.events).toContain("attach:a"); expect(f.events).toContain("attach:b");
     for (const value of f.prepared) expect(() => value.value).toThrow();
     expect(f.rawBytes.every(bytes => bytes.every(byte => byte === 0))).toBe(true);
+  });
+
+  test("revoking the second grant during routing prevents the entire wire", async () => {
+    let routed = false;
+    const f = fixture({duringRouting: revoke => {routed = true; revoke("b");}});
+    await runDurableHierarchySleep({semantic: f.semantic, work: f.work([claim("a"), claim("b")]), now: () => 1000,
+      budget: {hierarchy, maxWorkItems: 2}});
+    expect(routed).toBe(true);
+    expect(f.batches).toEqual([]);
   });
 
   test("revocation after the shared model call discards only that answer", async () => {

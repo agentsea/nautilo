@@ -15,7 +15,7 @@ export interface MemoryStatusRoutesDeps {
     workId: string; headTurnId: string; authorizedBy: string; now: Date;
   }): Promise<"queued" | "already_requested" | "blocked">;
   recovery: {
-    latest(includeProgress?: boolean): Promise<MemoryRecoveryRun | null>;
+    latest(includeProgress?: boolean, includeExecution?: boolean): Promise<MemoryRecoveryRun | null>;
     request(input: { requestId: string; authorizedBy: string; now: Date }): Promise<MemoryRecoveryRun>;
   };
   getCapabilities?: typeof getUserCapabilities;
@@ -83,7 +83,8 @@ export function memoryStatusRoutes(app: FastifyInstance, deps: MemoryStatusRoute
     if (!await authorize(request, reply, "read_server_settings")) return;
     try {
       const includeProgress = (request.query as { progress?: string }).progress === "1";
-      return reply.send({ run: memoryRecoveryRunSchema.nullable().parse(await deps.recovery.latest(includeProgress)) });
+      return reply.send({ run: memoryRecoveryRunSchema.nullable().parse(await deps.recovery.latest(includeProgress,
+        (request.query as { execution?: string }).execution === "1")) });
     } catch {
       return reply.code(503).send({ error: "Memory recovery status unavailable" });
     }

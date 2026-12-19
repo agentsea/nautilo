@@ -85,16 +85,19 @@ export function resolveMemoryReviewModelId(input: {
 /** M271 — explicit Reflection/Sleep selection, otherwise inherit Stenographer. */
 export function resolveReflectionModelId(input: {
   serverConfiguredModelId: string | null | undefined;
-  resolvedStenographerModelId: string;
+  /** A worker can defer checking the inherited model until it actually needs it. */
+  resolvedStenographerModelId: string | (() => string);
   serverSurplus?: ServerSurplusRoleOptions;
 }): string {
   const reflection = input.serverConfiguredModelId?.trim() ?? "";
-  return reflection.length > 0
-    ? resolveModelRole("stenographer", {
-        configuredId: reflection,
-        serverSurplus: input.serverSurplus ?? {},
-      })
-    : input.resolvedStenographerModelId;
+  if (reflection.length > 0) {
+    return resolveModelRole("stenographer", {
+      configuredId: reflection,
+      serverSurplus: input.serverSurplus ?? {},
+    });
+  }
+  const inherited = input.resolvedStenographerModelId;
+  return typeof inherited === "function" ? inherited() : inherited;
 }
 
 function extractText(message: BaseMessage): string {

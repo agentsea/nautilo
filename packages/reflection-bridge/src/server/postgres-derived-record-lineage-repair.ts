@@ -13,6 +13,7 @@ import {
   notExists,
   or,
   reflectionRecordAuthorityReconciliations,
+  unsettledReflectionReconciliation,
   reflectionRecordPayloadRepresentationHeads,
   reflectionRecordPublications,
   reflectionRecords,
@@ -45,6 +46,7 @@ export async function repairBlockedDerivedRecordLineage(input: Readonly<{
   now: Date;
   observedThrough: Date;
   authorizedBy: string;
+  requestId?: string;
   page?: Readonly<{ after: string | null; limit: number; onCandidate?(cursor: string): void }>;
 }>): Promise<DerivedRecordLineageRepairResult> {
   assertVerifiedRecordProductPostgresHandle(input.handle);
@@ -117,7 +119,7 @@ export async function repairBlockedDerivedRecordLineage(input: Readonly<{
         reflectionRecordAuthorityReconciliations.recordId,
         reflectionRecords.recordId,
       ),
-      ne(reflectionRecordAuthorityReconciliations.state, "complete"),
+      unsettledReflectionReconciliation,
     ));
     const eligibility = and(
       eq(reflectionRecords.recordId, reflectionRecordSemanticWork.recordId),
@@ -184,6 +186,10 @@ export async function repairBlockedDerivedRecordLineage(input: Readonly<{
       .orderBy(asc(reflectionRecordSemanticWork.recordId)).for("update"));
     const queued = await executeTypedRecordProductQuery(tx,
       recordProductTypedDb.update(reflectionRecordSemanticWork).set({
+        ...(input.requestId && {
+          lastRecoveryRequestId: input.requestId,
+          lastRecoveryGeneration: reflectionRecordSemanticWork.generation,
+        }),
         recoverAfter: now,
         updatedAt: now,
       }).from(reflectionRecords).where(and(

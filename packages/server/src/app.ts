@@ -54,7 +54,7 @@ import { createHmacProtectedStenographerRecordCommitmentPort, createHmacRecordSe
 import { createProductionProtectedStenographerComposition } from "./background/stenographer-composition";
 import { createEventFeed } from "@nautilo/event-feed";
 import type { ServerEvent } from "@nautilo/types";
-import { moderationAccessAllowedSql, sql, users, createEventFeedStorage, createEventFeedPreferenceStore, listArtifactFeedRecipientUserIds } from "@nautilo/db";
+import { moderationAccessAllowedSql, readOrdinaryJournalStampWith, sql, users, createEventFeedStorage, createEventFeedPreferenceStore, listArtifactFeedRecipientUserIds } from "@nautilo/db";
 import { eventFeedRoutes } from "./routes/event-feed";
 import { eventFeedPreferenceRoutes } from "./routes/event-feed-preferences";
 import { publishEventFeedChanged } from "./realtime/ws-publisher";
@@ -1956,7 +1956,7 @@ export async function createApp(options?: CreateAppOptions) {
     const cachedModelConfig = getCachedServerModelConfigRow();
     return resolveReflectionModelId({
       serverConfiguredModelId: cachedModelConfig?.reflectionModel,
-      resolvedStenographerModelId: resolveStenographerModel(),
+      resolvedStenographerModelId: resolveStenographerModel,
     });
   };
   const automaticMemoryRecovery = createAutomaticMemoryRecovery({
@@ -2229,7 +2229,7 @@ export async function createApp(options?: CreateAppOptions) {
         commitmentKey: getReflectionCommitmentKey(),
         maintenanceGate,
         resolveStageAdmission: signal => resolveReflectionSemanticStageAdmission(reflectionPolicy, signal, true),
-        bindSemanticDataOperations: ({work, ordinary, embedding, sourceInvalidation, invokePreparedOrganizerBatch}) => {
+        bindSemanticDataOperations: ({work, ordinary, reconcileOrdinaryAuthority, embedding, sourceInvalidation, invokePreparedOrganizerBatch}) => {
           let protectedPromise: Promise<DurableSleepSemanticPort> | undefined;
           const resolveProtected = () => {
             if (protectedPromise !== undefined) return protectedPromise;
@@ -2243,7 +2243,7 @@ export async function createApp(options?: CreateAppOptions) {
                 selection: {...recordRepositorySelection, selectedRepresentation: "protected"}, commitmentKey,
                 operation: authority, readiness: {ensureAuthority: authority.ensureAuthority, ensureSearchProjection: search.ensureSearchProjection},
                 model: {readiness: signal => ordinary.modelLaneReadiness?.(signal) ?? Promise.resolve({status: "ready"}),
-                  invoke: (claim, prompt, signal, dependencies) => invokePreparedOrganizerBatch([claim], prompt, signal, dependencies), invokeBatch: invokePreparedOrganizerBatch},
+                  invoke: (claim, prompt, signal, dependencies, assertPreparedCurrent) => invokePreparedOrganizerBatch([claim], prompt, signal, dependencies, assertPreparedCurrent), invokeBatch: invokePreparedOrganizerBatch},
                 resolveParentConflict: operation => ordinary.resolveParentConflict(operation), sourceInvalidation,
                 nextRetryAt: () => Date.now() + REFLECTION_SEMANTIC_RUNTIME_POLICY_V1.scanIntervalMilliseconds,
               });
@@ -2268,12 +2268,12 @@ export async function createApp(options?: CreateAppOptions) {
             ),
             resolveParentConflict: async operation => (await resolveProtected()).resolveParentConflict(operation),
             resolveDependencyLoss: async operation => (await resolveProtected()).resolveDependencyLoss(operation),
-            invokeOrganizer: async (claim, prompt, signal, dependencies) => (await resolveProtected()).invokeOrganizer(claim, prompt, signal, dependencies),
-            invokeOrganizerBatch: async (claims, prompt, signal, dependencies) => (await resolveProtected()).invokeOrganizerBatch!(claims, prompt, signal, dependencies),
+            invokeOrganizer: async (claim, prompt, signal, dependencies, assertPreparedCurrent) => (await resolveProtected()).invokeOrganizer(claim, prompt, signal, dependencies, assertPreparedCurrent),
+            invokeOrganizerBatch: async (claims, prompt, signal, dependencies, assertPreparedCurrent) => (await resolveProtected()).invokeOrganizerBatch!(claims, prompt, signal, dependencies, assertPreparedCurrent),
             applyProposal: async operation => (await resolveProtected()).applyProposal(operation),
             modelLaneReadiness: signal => ordinary.modelLaneReadiness?.(signal) ?? Promise.resolve({status: "ready"}),
           };
-          return bindReflectionSemanticDataOperationPort({policy: reflectionPolicy, work, ordinary, invokePreparedOrganizerBatch,
+          return bindReflectionSemanticDataOperationPort({policy: reflectionPolicy, work, ordinary, reconcileOrdinaryAuthority, invokePreparedOrganizerBatch,
             protected: {ensureAuthority: (claim, signal) => semantic.ensureAuthority(claim, signal), semantic,
               releaseWaitingSemantic: async (claim, stage, failure) => (await reflectionAuthority()).releaseWaitingSemantic(claim, stage, failure), maintain: async operation => (await reflectionAuthority()).maintain(operation)}});
         },
@@ -2444,27 +2444,62 @@ export async function createApp(options?: CreateAppOptions) {
     let bound: ReturnType<
       Awaited<ReturnType<typeof reflectionRuntime>>["foregroundRecordContextPortForRoom"]
     > | undefined;
-    return {
+    const resolve = async () => {
+      const runtime = await reflectionRuntime();
+      bound ??= runtime.foregroundRecordContextPortForRoom(roomId);
+      return bound;
+    };
+    const port: NonNullable<typeof bound> = {
       get representation() {
         return recordRepositorySelection.selectedRepresentation;
       },
-      async select(request) {
+      async reopenOrdinaryRecord(recordRef) {
+        return (await resolve()).reopenOrdinaryRecord?.(recordRef) ?? null;
+      },
+      async checkRetiredJournalPredecessor(record) {
         const runtime = await reflectionRuntime();
-        bound ??= runtime.foregroundRecordContextPortForRoom(roomId);
-        return bound.select(request);
+        return await runtime.readRetiredJournalPredecessor(record, roomId) !== null;
+      },
+      readOrdinaryJournalSource(source) {
+        return memoryEvidence.readForegroundJournalSource(roomId, source);
+      },
+      async readOrdinaryJournalStamp() {
+        if (recordRepositorySelection.selectedRepresentation !== "ordinary") return null;
+        const stamp = await readOrdinaryJournalStampWith(getServerDirectDb(), roomId);
+        return recordRepositorySelection.selectedRepresentation === "ordinary" ? stamp : null;
+      },
+      beginOrdinaryJournalValidation() {
+        const sourcePass = memoryEvidence.beginForegroundJournalValidation(roomId);
+        let recordPass: ReturnType<typeof resolve> | undefined;
+        const resolvePass = () => recordPass ??= resolve().then((owner) =>
+          owner.beginOrdinaryJournalValidation?.() ?? owner);
+        return {
+          ...port,
+          readOrdinaryJournalSources: (sources) => sourcePass.readSources(sources),
+          checkOrdinaryJournalValidationIsCurrent: () => sourcePass.isCurrent(),
+          async validateNativeJournalRecords(input) {
+            return (await resolvePass()).validateNativeJournalRecords?.(input);
+          },
+          async reopenOrdinaryRecords(recordRefs) {
+            return (await resolvePass()).reopenOrdinaryRecords?.(recordRefs) ?? new Map();
+          },
+        };
+      },
+      async select(request) {
+        return (await resolve()).select(request);
       },
       async selectStructural(request) {
-        const runtime = await reflectionRuntime();
-        bound ??= runtime.foregroundRecordContextPortForRoom(roomId);
-        if (bound.selectStructural === undefined) return {
+        const owner = await resolve();
+        if (owner.selectStructural === undefined) return {
           status: "unavailable" as const,
           representation: "protected" as const,
           queryEmbeddingStatus: "unavailable" as const,
           reason: "incompatible_projection" as const,
         };
-        return bound.selectStructural(request);
+        return owner.selectStructural(request);
       },
     };
+    return port;
   });
   const uninstallAuthoredMemorySemanticChangeSink =
     installAuthoredMemorySemanticChangeSink(async (change) => {
@@ -2830,7 +2865,7 @@ export async function createApp(options?: CreateAppOptions) {
     },
   });
   memoryStatusRoutes(app, { ...memoryReviewRuntime, recovery: {
-    latest: includeProgress => manualMemoryRecovery.latest(includeProgress),
+    latest: (progress, execution) => manualMemoryRecovery.latest(progress, execution),
     request: input => manualMemoryRecovery.request(input),
   } });
   stenographerStatusRoutes(app, {

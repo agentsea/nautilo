@@ -77,6 +77,20 @@ describe("resolveReflectionModelId", () => {
       serverSurplus,
     })).toBe(SURPLUS_ONLY_MODEL);
   });
+  test("an unavailable Stenographer only prevents inherited Reflection selection", () => {
+    const failure = new Error("Stenographer unavailable");
+    const resolveInherited = () => { throw failure; };
+    expect(resolveReflectionModelId({
+      serverConfiguredModelId: SURPLUS_ONLY_MODEL,
+      resolvedStenographerModelId: resolveInherited,
+      serverSurplus,
+    })).toBe(SURPLUS_ONLY_MODEL);
+    expect(() => resolveReflectionModelId({
+      serverConfiguredModelId: " ",
+      resolvedStenographerModelId: resolveInherited,
+      serverSurplus,
+    })).toThrow(failure);
+  });
   test("uses an explicit Reflection model", () => {
     expect(resolveReflectionModelId({
       serverConfiguredModelId: " openai:gpt-5.5-2026-04-23 ",

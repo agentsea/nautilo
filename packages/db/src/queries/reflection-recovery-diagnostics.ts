@@ -2,6 +2,7 @@ import { and, asc, count, eq, gt, gte, isNull, lte, ne, not, notExists, exists, 
 import { QueryBuilder } from "drizzle-orm/pg-core";
 import { parseMemoryOperationBinding, type MemoryOperationBinding } from "@nautilo/types";
 import { getSharedDirectDb, type DirectDatabase } from "../config/direct-database";
+import { unsettledReflectionReconciliation } from "./reflection-reconciliation";
 import { llmUsageEvents } from "../schema/llm-usage";
 import {
   reflectionRecordAuthorityReconciliations, reflectionRecordPublications, reflectionRecords, reflectionRecordSemanticWork,
@@ -23,6 +24,7 @@ export type ReflectionRecoveryDiagnostics = Readonly<{
     stalePlan: number;
     unavailableSource: number;
     capacity: number;
+    journalCapacity: number;
     unknown: number;
   };
 }>;
@@ -46,7 +48,7 @@ export function retiredReflectionProviderOutcomeSql() {
       eq(publication.recordId, work.recordId), ne(publication.state, "complete"),
     ))),
     notExists(qb.select({ id: reconciliation.recordId }).from(reconciliation).where(and(
-      eq(reconciliation.recordId, work.recordId), ne(reconciliation.state, "complete"),
+      eq(reconciliation.recordId, work.recordId), unsettledReflectionReconciliation,
     ))),
   )}) is true`;
 }
@@ -233,6 +235,11 @@ export async function readReflectionRecoveryDiagnostics(
       work.failureDetail,
       "publication_budget_exhausted",
     )})`.mapWith(Number),
+    journalCapacity: sql<number>`count(*) filter (where ${and(
+      eq(work.stage, "organization"), eq(work.changeReason, "dependency_lost"),
+      eq(work.failureCode, "candidate_unavailable"), eq(work.failureDetail, "candidate_topology_capacity_exceeded"),
+      sql`${work.recoverAfter} = 'infinity'::timestamptz`,
+    )})`.mapWith(Number),
     unknown: sql<number>`count(*) filter (where ${eq(
       work.failureCode,
       "unexpected_failure",
@@ -245,6 +252,7 @@ export async function readReflectionRecoveryDiagnostics(
     stalePlan: diagnosticCount(reasons?.stalePlan),
     unavailableSource: diagnosticCount(reasons?.unavailableSource),
     capacity: diagnosticCount(reasons?.capacity),
+    journalCapacity: diagnosticCount(reasons?.journalCapacity),
     unknown: diagnosticCount(reasons?.unknown),
   };
   return {

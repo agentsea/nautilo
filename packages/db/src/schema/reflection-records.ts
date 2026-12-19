@@ -1064,6 +1064,9 @@ export const reflectionRecordSemanticWork = pgTable(
     /** Generation-scoped keyed commitments to the omitted coordinate and the exact retained question. */
     narrowedOrganizerQuestion: jsonb("narrowed_organizer_question")
       .$type<{ generation: number; omitted: string; question: string }>(),
+    /** Progress only. A later generation is never proof that this request finished. */
+    lastRecoveryRequestId: uuid("last_recovery_request_id"),
+    lastRecoveryGeneration: integer("last_recovery_generation"),
     /** Latest operator-authorized fresh computation after an ambiguous wire
      * outcome. The canonical claim-time admission still derives and verifies
      * the new server-keyed input commitment before any provider dispatch. */
@@ -1124,6 +1127,12 @@ export const reflectionRecordSemanticWork = pgTable(
         and ${table.completedGeneration} >= 0
         and ${table.completedGeneration} <= ${table.generation}
         and (${table.claimGeneration} is null or ${table.claimGeneration} > 0)`,
+    ),
+    check(
+      "reflection_work_recovery_request_coherent",
+      sql`(${table.lastRecoveryRequestId} is null and ${table.lastRecoveryGeneration} is null)
+        or (${table.lastRecoveryRequestId} is not null and ${table.lastRecoveryGeneration} is not null
+          and ${table.lastRecoveryGeneration} > 0 and ${table.lastRecoveryGeneration} <= ${table.generation})`,
     ),
     check(
       "reflection_record_semantic_work_reason_closed_v2",
@@ -1316,6 +1325,8 @@ export const reflectionRecordSemanticWork = pgTable(
       "reflection_record_semantic_work_due_starts_authority",
       sql`${table.state} <> 'due' or ${table.stage} = 'authority_projection'`,
     ),
+    index("idx_reflection_work_recovery_request").on(table.lastRecoveryRequestId)
+      .where(sql`${table.lastRecoveryRequestId} is not null`),
     index("idx_reflection_work_waiting_proof").on(table.waitingProofTarget)
       .where(sql`${table.waitingProofTarget} is not null`),
     index("idx_reflection_record_semantic_work_due").on(
@@ -1459,7 +1470,9 @@ export const reflectionRecordAuthorityProjections = pgTable(
       .references(() => reflectionRecords.recordId, { onDelete: "cascade" }),
     projectionGeneration: integer("projection_generation").notNull(),
     sourceChangeGeneration: integer("source_change_generation").notNull(),
-    processingState: text("processing_state", {
+    // Required on every authority read and grant. Legacy servers must fail
+    // before treating an unexpanded current projection as permission.
+    processingState: text("cutoff_processing_state", {
       enum: ["current", "dirty", "reconciling", "unavailable", "purged"],
     }).notNull(),
     unavailableReason: text("unavailable_reason", {
@@ -1470,6 +1483,8 @@ export const reflectionRecordAuthorityProjections = pgTable(
         "representation_capacity_exceeded",
       ],
     }),
+    // A scheduling hint for an exact missing edge. It never grants access.
+    missingAttachmentKey: bytea("missing_attachment_key"),
     audienceSetCommitment: bytea("audience_set_commitment"),
     current: boolean("current").notNull().default(false),
     computedAt: timestamp("computed_at", { withTimezone: true })
@@ -1482,6 +1497,10 @@ export const reflectionRecordAuthorityProjections = pgTable(
   },
   (table) => [
     primaryKey({ columns: [table.recordId, table.projectionGeneration] }),
+    index("idx_reflection_missing_attachment").on(table.missingAttachmentKey)
+      .where(sql`${table.current} and ${table.missingAttachmentKey} is not null`),
+    check("reflection_missing_attachment_key_size",
+      sql`${table.missingAttachmentKey} is null or octet_length(${table.missingAttachmentKey}) = 32`),
     uniqueIndex("uq_reflection_record_authority_projection_current")
       .on(table.recordId)
       .where(sql`${table.current} = true`),
@@ -1573,6 +1592,9 @@ export const reflectionRecordAuthorityAlternatives = pgTable(
         sql.raw(String(REFLECTION_RECORD_BYTE_LIMITS.authorityCommitment))
       }`,
     ),
+    index("idx_reflection_authority_alternative_reverse").on(
+      table.accessNamespaceId, table.recordId, table.projectionGeneration,
+    ),
     index("idx_reflection_record_authority_alternative_eligibility").on(
       table.accessNamespaceId,
       table.includesPublicBoundary,
@@ -1614,6 +1636,36 @@ export const reflectionRecordAuthorityChanges = pgTable(
       table.sourceChangeGeneration,
     ),
     productPolicy("reflection_record_authority_changes"),
+  ],
+).enableRLS();
+
+/**
+ * One durable reverse-index cursor per terminal. Pending rows deny the
+ * unexpanded suffix. A retained, idle row also serializes new publications
+ * with the next mutation, including when no previous closure existed.
+ */
+export const reflectionAuthorityCutoffs = pgTable(
+  "reflection_authority_cutoffs",
+  {
+    terminalLeafHandle: text("terminal_leaf_handle").primaryKey(),
+    pendingSince: timestamp("pending_since", { withTimezone: true }),
+    expandedThrough: text("expanded_through"),
+    requestedGeneration: integer("requested_generation").notNull().default(1),
+    nextBoundaryAt: timestamp("next_boundary_at", { withTimezone: true }),
+    changeTransaction: text("change_transaction"),
+    // The opaque leaf alone cannot prove that a particular Memory is still attached.
+    requiresAttachmentCheck: boolean("requires_attachment_check").notNull().default(false),
+  },
+  (table) => [
+    portableId("reflection_authority_cutoff_leaf_portable", table.terminalLeafHandle),
+    check("reflection_authority_cutoff_cursor_coherent",
+      sql`${table.pendingSince} is not null or ${table.expandedThrough} is null`),
+    check("reflection_authority_cutoff_generation_positive", sql`${table.requestedGeneration} > 0`),
+    index("idx_reflection_authority_cutoffs_pending").on(table.pendingSince, table.terminalLeafHandle)
+      .where(sql`${table.pendingSince} is not null`),
+    index("idx_reflection_authority_cutoffs_boundary").on(table.nextBoundaryAt, table.terminalLeafHandle)
+      .where(sql`${table.nextBoundaryAt} is not null`),
+    productPolicy("reflection_authority_cutoffs"),
   ],
 ).enableRLS();
 
@@ -1925,6 +1977,7 @@ export const REFLECTION_RECORD_TABLES = Object.freeze([
   reflectionRecordAuthorityProjections,
   reflectionRecordAuthorityAlternatives,
   reflectionRecordAuthorityChanges,
+  reflectionAuthorityCutoffs,
   reflectionRecordAuthorityReconciliations,
   reflectionRecordAuthorityBlocks,
   reflectionRecordSearchProjections,

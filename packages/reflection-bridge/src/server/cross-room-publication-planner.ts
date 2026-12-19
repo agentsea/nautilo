@@ -722,7 +722,10 @@ OrganizerCrossRoomPublicationFencePort {
       return { status: "current", predecessorAudience: "different" };
     }
     const projection = await this.ports.authority.readCurrent(predecessor.recordRef);
-    if (projection === null || projection.alternatives.length !== 1) {
+    if (projection?.processingState !== "current"
+      || projection.recordDisposition !== "available"
+      || projection.projectionGeneration !== predecessor.authorityGeneration
+      || projection.alternatives.length !== 1) {
       return {
         status: "stale",
         failureDetail: "publication_authority_fence_stale",

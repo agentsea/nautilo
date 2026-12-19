@@ -36,7 +36,7 @@ describe("protected Reflection search metadata", () => {
             disposition: "available",
             representation_generation: 4,
             crypto_object_id: "object:four",
-            processing_state: "current",
+            cutoff_processing_state: "current",
             access_namespace_id: "namespace:one",
           }];
         }
@@ -84,7 +84,7 @@ describe("protected Reflection search metadata", () => {
       disposition: "available",
       representation_generation: 4,
       crypto_object_id: "object:four",
-      processing_state: "current",
+      cutoff_processing_state: "current",
       access_namespace_id: "namespace:one",
     };
     const product = {
@@ -111,7 +111,7 @@ describe("protected Reflection search metadata", () => {
             disposition: "available",
             representation_generation: 4,
             crypto_object_id: "object:four",
-            processing_state: "current",
+            cutoff_processing_state: "current",
             access_namespace_id: "namespace:one",
           }];
         }

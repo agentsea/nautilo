@@ -122,7 +122,7 @@ describe("exact-Room Organizer PostgreSQL store", () => {
     expect(sql).toContain("publication.publication_binding_ref = $9");
     expect(sql).toContain("publication.state = 'complete'");
     expect(sql).toContain("record.lifecycle = 'current'");
-    expect(sql).toContain("authority.processing_state = 'current'");
+    expect(sql).toContain("authority.cutoff_processing_state = 'current'");
     expect(sql).toContain("successor.predecessor_record_id = record.record_id");
     expect(sql).toContain("record.record_id <> $10");
     expect(sql).toContain("score >= $12::real");
@@ -515,7 +515,7 @@ describe("exact-Room Organizer PostgreSQL store", () => {
       expect(sql).toContain("native_receipt.target_crypto_object_id = current_payload.crypto_object_id");
       expect(sql).toContain("native_receipt.state = 'complete' LIMIT 2");
       expect(sql).toContain("AS native_receipts) = 1");
-      expect(sql).toContain("authority.processing_state = 'current'");
+      expect(sql).toContain("authority.cutoff_processing_state = 'current'");
       expect(sql).toContain("record.lifecycle = 'current'");
       const parameter = /publication.publication_binding_ref = \$(\d+)/u.exec(statement);
       expect(parameters[Number(parameter![1]) - 1]).toBe(base.publicationBindingRef);

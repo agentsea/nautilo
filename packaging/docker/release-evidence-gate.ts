@@ -129,6 +129,8 @@ export function evaluateReleaseArchitectureEvidence(evidenceDirectory: string, n
   if (nativeImage.reference !== manifest.image.reference || nativeImage.sizeBytes !== manifest.image.sizeBytes || !Array.isArray(nativeImage.repoDigests) || !nativeImage.repoDigests.includes(manifest.image.reference)) {
     fail("native probe image identity does not match manifest");
   }
+  const perlModules = record(probe.perlModules, "Perl module probe");
+  if (perlModules.cpanMetaYamlPresent !== false) fail("native probe must verify that CPAN::Meta::YAML is absent");
   if (encryptionInventory.typescriptVersion !== REQUIRED_RUNTIME_TYPESCRIPT_VERSION) {
     fail(`native TypeScript runtime probe must report ${REQUIRED_RUNTIME_TYPESCRIPT_VERSION}`);
   }

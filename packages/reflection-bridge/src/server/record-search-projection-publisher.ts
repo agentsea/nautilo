@@ -10,6 +10,7 @@ import {
   type RecordSearchProjectionMutationResult,
 } from "@nautilo/reflection/search";
 
+import type { AuthorityEligibilityPort } from "./authority-contracts";
 import type { SameRoomSemanticBindingPort } from "./durable-semantic-composition";
 import type { RecordSearchCommitmentPort } from "./record-search-composition";
 import type { RecordRepositoryPort } from "./contracts";
@@ -21,6 +22,7 @@ implements RecordSearchProjectionMutationPort {
   constructor(private readonly ports: Readonly<{
     repository: RecordRepositoryPort;
     bindings: SameRoomSemanticBindingPort;
+    eligibility: AuthorityEligibilityPort;
     commitments: Pick<RecordSearchCommitmentPort, "roomAnchor">;
     embedding: RecordEmbeddingPort;
     projections: PostgresRecordSearchProjectionStore;
@@ -63,6 +65,11 @@ implements RecordSearchProjectionMutationPort {
     ) return { status: "rejected", reason: "record_unavailable" };
     const binding = await this.ports.bindings.resolve(opened.record);
     if (binding.status !== "available") return { status: "rejected", reason: "record_unavailable" };
+    const eligible = async () => (await this.ports.eligibility.check({
+      recordRef: input.recordRef,
+      invocationAudience: binding.binding.invocationAudience,
+    })).status === "eligible";
+    if (!await eligible()) return { status: "rejected", reason: "record_unavailable" };
     const roomAnchorCommitment = this.ports.commitments.roomAnchor(binding.binding.roomAnchorRef);
     const embedded = await this.ports.embedding.embed({
       purpose: "record.statement_embedding",
@@ -83,6 +90,7 @@ implements RecordSearchProjectionMutationPort {
     } catch {
       return { status: "rejected", reason: "invalid_projection" };
     }
+    if (!await eligible()) return { status: "rejected", reason: "record_unavailable" };
     const result = expectedProjectionGeneration === undefined
       ? await this.ports.projections.publish(projection, roomAnchorCommitment)
       : await this.ports.projections.replace({ expectedProjectionGeneration, projection, roomAnchorCommitment });

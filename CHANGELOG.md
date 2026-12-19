@@ -13,6 +13,15 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
   without authentication accepts any key. A base URL with a query or a
   fragment, or one that ends in `?` or `#`, is refused.
 
+- Genies prepare long Room conversations faster by checking compacted Journal
+  history in batches. They recheck access before each model attempt and
+  withhold affected Journal entries while edited or deleted messages are rebuilt.
+
+- Update the server's pinned headless Chrome runtime to stable 159.0.8154.59
+  on Linux AMD64 and ARM64, preserving complete browser payloads and licenses.
+
+- Reflection checks shared Journal history in dependency order and reuses verified evidence. Access changes hide affected memories while permissions are rechecked. Administrators can see how many jobs from the latest recovery finished and which are still waiting.
+
 - Genie no longer offers the legacy script runner for Workspace artifacts.
 
 - Stenographer can publish healthy Journal updates when an unrelated historical event is damaged. Administrators can see how many events were isolated. Reflection parks work that requires a disabled account and rechecks access before resuming.

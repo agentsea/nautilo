@@ -2840,6 +2840,34 @@ describe("durable hierarchy Sleep state machine", () => {
     });
   });
 
+  test("holds oversized Journal proofs without redispatch or billing and continues unrelated work", async () => {
+    const events: string[] = [];
+    const oversized = claim("record:large-journal", "organization", 4, "dependency_lost");
+    const other = claim("record:independent", "organization", 1, "dependency_lost");
+    const work = workHarness([oversized, other], events);
+    const holds: Parameters<DurableSleepWorkPort["defer"]>[0][] = [];
+    work.port.defer = async input => {
+      holds.push(input);
+      return { status: "quarantined" };
+    };
+    const semantic = semanticHarness(events);
+    semantic.resolveDependencyLoss = async ({ claim: owner }) => owner === oversized
+      ? { status: "unavailable", failureCode: "candidate_unavailable", failureDetail: "candidate_topology_capacity_exceeded" }
+      : { status: "not_applicable" };
+    const result = await runDurableHierarchySleep({
+      work: work.port, semantic, budget: { hierarchy: hierarchyBudget, maxWorkItems: 3 },
+    });
+    expect(holds).toEqual([{
+      claim: oversized, failureCode: "candidate_unavailable", failureDetail: "candidate_topology_capacity_exceeded",
+      stableCapacityHold: true,
+    }]);
+    expect(events).toEqual(["claim:record:large-journal", "claim:record:independent", "authority", "complete"]);
+    expect(result).toMatchObject({
+      claimed: 2, quarantined: 1, completed: 1, paused: 0, deferred: 0, usage: { modelCalls: 0 },
+      failures: { candidate_unavailable: 1 }, failureDetails: { candidate_topology_capacity_exceeded: 1 },
+    });
+  });
+
   test("rejects a malformed dependency-loss grant retry timestamp", async () => {
     const currentTime = 1_000;
     const events: string[] = [];

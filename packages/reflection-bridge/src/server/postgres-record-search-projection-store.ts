@@ -5,7 +5,7 @@ import {
   type RecordEmbeddingV1,
   type RecordSearchProjectionV1,
 } from "@nautilo/reflection/search";
-import { eq, reflectionRecordSearchProjections } from "@nautilo/db";
+import { and, eq, reflectionRecordSearchProjections, sql } from "@nautilo/db";
 
 import {
   assertVerifiedRecordProductPostgresHandle,
@@ -153,12 +153,22 @@ async function recordAcceptsProjection(
 ): Promise<boolean> {
   const rows = await transaction.query(
     `SELECT 1 AS accepted
-       FROM reflection_records
-      WHERE record_id = $1
-        AND processing_generation = $2
-        AND disposition = 'available'
-        AND lifecycle <> 'sunset'
-      FOR SHARE`,
+       FROM reflection_records r
+       JOIN reflection_record_authority_projections p ON p.record_id = r.record_id AND p.current
+      WHERE r.record_id = $1
+        AND r.processing_generation = $2
+        AND r.disposition = 'available'
+        AND r.lifecycle <> 'sunset'
+        AND p.cutoff_processing_state = 'current'
+        AND public.reflection_authority_is_fresh(p.record_id, p.projection_generation)
+        AND NOT EXISTS (
+          SELECT 1 FROM reflection_record_authority_blocks b
+           WHERE b.record_id = p.record_id OR b.terminal_leaf_handle IN (
+             SELECT c.terminal_leaf_handle FROM reflection_record_authority_closure c
+              WHERE c.record_id = p.record_id AND c.closure_generation = p.projection_generation
+           )
+        )
+      FOR SHARE OF r, p`,
     [projection.recordRef, projection.recordProcessingGeneration],
   );
   if (rows.length > 1) throw new Error("Duplicate Record identity");
@@ -260,7 +270,21 @@ export class PostgresRecordSearchProjectionStore {
         embedding: reflectionRecordSearchProjections.embedding,
       })
         .from(reflectionRecordSearchProjections)
-        .where(eq(reflectionRecordSearchProjections.recordId, recordRef)));
+        .where(and(eq(reflectionRecordSearchProjections.recordId, recordRef),
+          sql`exists (
+            select 1 from reflection_record_authority_projections p
+            join reflection_records r on r.record_id = p.record_id
+            where p.record_id = ${reflectionRecordSearchProjections.recordId} and p.current
+              and p.cutoff_processing_state = 'current' and r.disposition = 'available' and r.lifecycle <> 'sunset'
+              and public.reflection_authority_is_fresh(p.record_id, p.projection_generation)
+              and not exists (
+                select 1 from reflection_record_authority_blocks b
+                 where b.record_id = p.record_id or b.terminal_leaf_handle in (
+                   select c.terminal_leaf_handle from reflection_record_authority_closure c
+                    where c.record_id = p.record_id and c.closure_generation = p.projection_generation
+                 )
+              )
+          )`)));
     if (rows.length > 1) throw new Error("Duplicate Record search projection");
     const row = rows[0];
     if (row === undefined) return null;

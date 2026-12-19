@@ -322,9 +322,8 @@ export interface DurableSleepWorkPort {
      * Drop only its saved proposal and hold this generation for a fresh,
      * explicitly authorized computation. */
     readonly requiresFreshCalculation?: true;
-    /** The exact saved proposal is deterministically over the publication
-     * capacity. Preserve it as a stable hold until a new generation changes
-     * the qualifying input; ordinary quarantine recovery must not replay it. */
+    /** The saved proposal or exact Journal history exceeds capacity. Hold
+     * this generation until the qualifying input or recovery policy changes. */
     readonly stableCapacityHold?: true;
   }): Promise<DurableSleepDeferralResult>;
   /** Coalesced admission is adapter-owned and monotonically generation-aware. */
@@ -505,6 +504,9 @@ export type DurableOrganizerProposalCheckpoint = Readonly<
     "proposal" | "applicationPlanToken" | "modelExposureDependencies" | "applicationPlanTokens">
 >;
 
+/** Keep the prepared questions' permission checks alive across provider routing. */
+export type InvokePreparedOrganizerBatch = NonNullable<DurableSleepSemanticPort["invokeOrganizerBatch"]>;
+
 export interface DurableSleepSemanticPort {
   /** Optional recovery for a validated, already-produced Organizer result. */
   organizerCheckpoints?: Readonly<{
@@ -579,6 +581,7 @@ export interface DurableSleepSemanticPort {
     prompt: string,
     signal?: AbortSignal,
     modelExposureDependencies?: readonly DurableModelExposureDependency[],
+    assertPreparedCurrent?: () => Promise<void>,
   ): Promise<string>;
   /**
    * Optional production batching seam. Claims are already independently
@@ -589,6 +592,7 @@ export interface DurableSleepSemanticPort {
     prompt: string,
     signal?: AbortSignal,
     modelExposureDependencies?: readonly DurableModelExposureDependency[],
+    assertPreparedCurrent?: () => Promise<void>,
   ): Promise<string>;
   /** Publishes or replays one immutable deterministic application. */
   applyProposal(input: {
@@ -2110,7 +2114,8 @@ export async function runDurableHierarchySleep(input: {
         });
         if (resolution.status === "unavailable") {
           attemptOutcome = "unavailable";
-          await deferClaim(claim, resolution.failureCode, resolution.failureDetail);
+          await deferClaim(claim, resolution.failureCode, resolution.failureDetail, false,
+            resolution.failureCode === "candidate_unavailable" && resolution.failureDetail === "candidate_topology_capacity_exceeded");
           continue;
         }
         if (resolution.status === "waiting") {

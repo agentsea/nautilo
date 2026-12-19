@@ -564,6 +564,7 @@ describe("ReflectionSemanticWorker", () => {
         failures: { embedding_unavailable: 1 },
         failureDetails: { candidate_projection_stale: 1 },
       }),
+      proofDiagnostics: () => ({ schedule: { pages: 2 }, journal: { edges: 7 } }),
       onHealth: (event) => health.push(event),
       logger: {
         info: (message, fields) => logged.push({ level: "info", message, fields }),
@@ -596,6 +597,7 @@ describe("ReflectionSemanticWorker", () => {
       level: "info",
       message: "[reflection] semantic poll completed",
       fields: {
+        proofTotals: { schedule: { pages: 2 }, journal: { edges: 7 } },
         bootstrapAdmitted: 0,
         claimed: 2,
         completed: 1,

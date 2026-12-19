@@ -16,6 +16,7 @@ import {
   getSharedDirectDb,
   moderationAccessAllowedSql,
   moderationEffectiveHumanActorIdsSql,
+  reflectionRoomAuthorityAvailableSql,
   moderationBanAbsentSql,
   agentDb,
   getSharedDirectAgentDb,
@@ -617,6 +618,23 @@ export async function getRoomWithAccessWith(
   isPublicNamespaceBoundary: boolean;
   externalContext?: boolean;
 } | null> {
+  return readRoomAccess(db, roomId, requesterActorId, false);
+}
+
+/** The repair worker reads only the canonical, active top-level audience. */
+export function getReflectionRoomWithAccess(
+  roomId: string,
+  db: Pick<DirectDatabase, "select"> = getSharedDirectDb(),
+) {
+  return readRoomAccess(db, roomId, undefined, true);
+}
+
+async function readRoomAccess(
+  db: Pick<DirectDatabase, "select">,
+  roomId: string,
+  requesterActorId: string | undefined,
+  reflection: boolean,
+) {
   if (!roomId) return null;
   const boundary = createNamespaceBoundaryProjection();
   const [row] = await db
@@ -636,6 +654,19 @@ export async function getRoomWithAccessWith(
     .leftJoin(boundary.externalBoundaryRoom, boundary.externalBoundaryJoin)
     .where(and(
       eq(boundary.sourceRoom.id, roomId),
+      reflection ? and(
+        isNull(boundary.sourceRoom.parentRoomId),
+        isNull(boundary.sourceRoom.archivedAt),
+        reflectionRoomAuthorityAvailableSql(sql`${boundary.sourceRoom.id}`, sql`${boundary.sourceRoom.humanActorIds}`),
+        // A private subthread may have a smaller roster. It inherits the
+        // top-level Namespace, but a second independent root is ambiguous.
+        sql`NOT EXISTS (
+          SELECT 1 FROM rooms AS sibling
+          WHERE sibling.namespace_id = ${boundary.sourceRoom.namespaceId}
+            AND sibling.id <> ${boundary.sourceRoom.id}
+            AND sibling.parent_room_id IS DISTINCT FROM ${boundary.sourceRoom.id}
+        )`,
+      ) : undefined,
       requesterActorId === undefined ? undefined : sql`EXISTS (
         SELECT 1 FROM room_members AS requester_membership
         JOIN actors AS requester_actor ON requester_actor.id = requester_membership.actor_id
@@ -966,9 +997,8 @@ export async function findRecordAccessRoomByExactHumanActorSet(
 }
 
 /**
- * M173 — reverse of {@link getRoomWithAccess}: a Namespace (1:1 with a Room,
- * REL-NSP-RMS) → its Room. `rooms.namespace_id` is unique, so this is a single
- * indexed lookup. Returns `null` when no room backs the namespace.
+ * Reverse of {@link getRoomWithAccess}. Subthreads share their parent’s
+ * Namespace. Only the top-level Room can represent that shared terminal.
  */
 export async function findRoomByNamespaceId(
   namespaceId: string,
@@ -989,7 +1019,7 @@ export async function findRoomByNamespaceIdWith(
       humanActorIds: rooms.humanActorIds,
     })
     .from(rooms)
-    .where(eq(rooms.namespaceId, namespaceId))
+    .where(and(eq(rooms.namespaceId, namespaceId), isNull(rooms.parentRoomId)))
     .limit(1);
   if (!row) return null;
   return {

@@ -15,6 +15,7 @@ import {
   inArray,
   namespaces,
   roomEventRollups,
+  roomJournalState,
   roomMembers,
   rooms,
   sessionMessages,
@@ -23,6 +24,8 @@ import {
 } from "@nautilo/db";
 import { bootstrapTestDbInstance } from "@nautilo/db/testing";
 import { ensureSession } from "@nautilo/agent";
+import { stenographerJournalRollupObservationFingerprint } from "@nautilo/reflection-bridge/server";
+import type { ForegroundRecordContextPort } from "@nautilo/reflection/foreground";
 import type { RoomHistoryHit } from "../../src/conductor/history-search";
 import { buildForegroundHistoryMessages } from "../../src/context/foreground-history";
 
@@ -50,6 +53,13 @@ let firstAcceptedMessageId = 0;
 let triggerMessageId = 0;
 let acceptedReplyMessageId = 0;
 let throughMessageIdInclusive = 0;
+const rollupId = randomUUID();
+const journalDecision = "JOURNAL DECISION RETAINED DURING BOUNDED REFRESH";
+const compactorVersion = `foreground-refresh-${marker}`;
+const journalInputs = () => [{
+  kind: "record" as const, recordRef: marker, observedProcessingGeneration: 1,
+  terminalAuthorityLeafHandles: [namespaceId],
+}];
 const currentPairCount = 51;
 const acceptedReplyText = "YES INCLUDE THE COMMITTED FIXTURES";
 
@@ -298,13 +308,19 @@ beforeAll(async () => {
     });
   }
 
+  await db.insert(roomJournalState).values({
+    roomId, extractorVersion: "fixture", historicalBackfillStatus: "not_needed",
+    createdAt: new Date(baseTime), updatedAt: new Date(baseTime),
+  });
   await db.insert(roomEventRollups).values({
+    id: rollupId,
     roomId,
+    modelExposureDependencies: journalInputs(),
     throughEventSequence: 1,
-    content: "JOURNAL DECISION RETAINED DURING BOUNDED REFRESH",
+    content: journalDecision,
     sourceEventCount: 1,
     modelId: "integration-fixture",
-    compactorVersion: `foreground-refresh-${marker}`,
+    compactorVersion,
     createdAt: new Date(baseTime),
   });
 });
@@ -445,7 +461,8 @@ describe("foreground context refresh durable transcript", () => {
 
   test("bounds a huge tool result while retaining the Room journal", async () => {
     const maximumContextCharacters = 800;
-    const messages = await buildForegroundHistoryMessages({
+    const read = (recordContext?: ForegroundRecordContextPort) => buildForegroundHistoryMessages({
+      ...(recordContext && { recordContext }),
       roomId,
       transcriptOwnerId: ownerId,
       agentId,
@@ -456,6 +473,30 @@ describe("foreground context refresh durable transcript", () => {
       throughMessageIdInclusive,
       foregroundExecutionId: executionId,
       maximumContextCharacters,
+    });
+
+    const unverified = await read();
+    expect(messageText(unverified[0]!.content)).not.toContain(journalDecision);
+    const messages = await read({
+      representation: "ordinary",
+      async select() {
+        return { status: "available", representation: "ordinary", queryEmbeddingStatus: "available", candidateCount: 0, records: [] };
+      },
+      async readOrdinaryJournalSource(source) {
+        expect(source.terminalAuthorityLeafHandle).toBe(namespaceId);
+        expect(source.logicalSourceRef).toBe("journal-rollup:" + rollupId);
+        expect(source.observedContentFingerprint).toBe(stenographerJournalRollupObservationFingerprint({
+          rollupId, throughEventSequence: 1, content: journalDecision, compactorVersion,
+          modelExposureDependencies: journalInputs(),
+        }));
+        return journalInputs();
+      },
+      async reopenOrdinaryRecord(recordRef) {
+        return recordRef === marker ? {
+          recordRef, lifecycle: "current", structuralHeight: 1, statement: journalDecision,
+          modelExposureDependency: journalInputs()[0]!,
+        } : null;
+      },
     });
 
     expect(messages).toHaveLength(1);

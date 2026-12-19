@@ -19,6 +19,8 @@ import {
   createHmacOrdinarySourceFingerprintPort,
   reflectionMessageSourceFingerprint,
 } from "@nautilo/runtime";
+import { PgDialect } from "drizzle-orm/pg-core";
+import type { SQL } from "drizzle-orm";
 
 import { createPersonalMemoryEvidencePort } from "../../src/lib/personal-memory-evidence-port";
 
@@ -54,7 +56,10 @@ function sourceDependency(input: Readonly<{
   });
 }
 
-function queryResult<Row>(rows: readonly Row[]): unknown {
+function queryResult<Row>(
+  rows: readonly Row[],
+  onWhere?: (predicate: SQL) => void,
+): unknown {
   const chain: unknown = new Proxy({}, {
     get(_target, property) {
       if (property === "then") {
@@ -62,6 +67,12 @@ function queryResult<Row>(rows: readonly Row[]): unknown {
           resolve: (value: readonly Row[]) => unknown,
           reject: (reason: unknown) => unknown,
         ) => Promise.resolve(rows).then(resolve, reject);
+      }
+      if (property === "where") {
+        return (predicate: SQL) => {
+          onWhere?.(predicate);
+          return chain;
+        };
       }
       return () => chain;
     },
@@ -410,6 +421,145 @@ describe("personal Memory evidence source port", () => {
       includesPublicBoundary: false,
       kind: "unknown",
     });
+  });
+
+  test("batches exact subthread Journal sources and rechecks audience at the end of the pass", async () => {
+    const subthreadId = "20000000-0000-4000-8000-000000000022";
+    const secondEventId = "70000000-0000-4000-8000-000000000017";
+    const ancestry = [sourceDependency({
+      sourceKind: "message",
+      logicalSourceRef: "message:40",
+      revision: "1",
+      fingerprint: "sha256:ancestor",
+    })];
+    const rollup = {
+      id: ROLLUP_ID,
+      throughEventSequence: 12,
+      content: "current rollup",
+      compactorVersion: "v2",
+      modelExposureDependencies: ancestry,
+    };
+    const rollupDependency = sourceDependency({
+      sourceKind: "journal_rollup",
+      logicalSourceRef: `journal-rollup:${ROLLUP_ID}`,
+      revision: "through:12:version:v2",
+      fingerprint: stenographerJournalRollupObservationFingerprint({
+        ...rollup,
+        rollupId: rollup.id,
+      }),
+    });
+    const event = {
+      id: EVENT_ID,
+      sequence: 15,
+      kind: "decision",
+      statement: "A prior decision",
+      status: "active",
+      projectionKind: "legacy",
+    } as const;
+    const eventDependency = sourceDependency({
+      sourceKind: "journal_event",
+      logicalSourceRef: `journal-event:${EVENT_ID}`,
+      revision: "sequence:15:status:active",
+      fingerprint: stenographerJournalEventObservationFingerprint({
+        ...event,
+        eventId: event.id,
+      }),
+    });
+    const responses: (readonly unknown[])[] = [
+      [{ id: subthreadId }],
+      [ACTOR_ROW],
+      [rollup],
+      [event],
+      [{ ...event, statement: "edited since the first read" }],
+      [{ id: subthreadId }],
+      [{ ...ACTOR_ROW, disabledAt: new Date(0) }],
+      [{ id: subthreadId }],
+      [{ ...ACTOR_ROW, disabledAt: new Date(0) }],
+      [{ id: subthreadId }],
+      [{ ...ACTOR_ROW, disabledAt: new Date(0) }],
+    ];
+    const dialect = new PgDialect();
+    const predicates: ReturnType<PgDialect["sqlToQuery"]>[] = [];
+    const db = {
+      select() {
+        const rows = responses.shift();
+        if (rows === undefined) throw new Error("unexpected database read");
+        return queryResult(rows, (predicate) => {
+          predicates.push(dialect.sqlToQuery(predicate));
+        });
+      },
+    } as unknown as DirectDatabase;
+    const accessRequests: string[] = [];
+    let denials = 0;
+    const value = port({
+      db,
+      onDisabledOwner: () => { denials++; },
+      rooms: {
+        ...roomQueries(),
+        async getRoomWithAccess(roomId) {
+          accessRequests.push(roomId);
+          return roomId === subthreadId ? {
+            namespaceId: NAMESPACE_ID,
+            humanActorIds: ["actor-1"],
+            isPublicNamespaceBoundary: false,
+            externalContext: false,
+          } : null;
+        },
+      },
+    });
+
+    const validate = value.beginForegroundJournalValidation(subthreadId);
+    expect(await validate.isCurrent()).toBe(true);
+    expect(await validate.readSources([
+      { ...eventDependency, logicalSourceRef: `journal-event:${secondEventId}` },
+      rollupDependency,
+      { ...eventDependency, logicalSourceRef: `journal-event:${EVENT_ID.replaceAll("-", "")}` },
+      { ...rollupDependency, observedRevision: "through:11:version:v2" },
+      { ...rollupDependency, terminalAuthorityLeafHandle: SHARED_NAMESPACE_ID },
+      { ...eventDependency, logicalSourceRef: "journal-event:bad" },
+    ])).toEqual([null, ancestry, [], null, null, null]);
+    expect(await validate.readSources([eventDependency])).toEqual([null]);
+    expect(accessRequests).toEqual([subthreadId]);
+
+    expect(await validate.isCurrent()).toBe(false);
+    expect(accessRequests).toEqual([subthreadId, subthreadId]);
+    expect(denials).toBe(1);
+
+    const nextPass = value.beginForegroundJournalValidation(subthreadId);
+    expect(await nextPass.readSources([
+      rollupDependency,
+      eventDependency,
+    ])).toEqual([null, null]);
+    expect(await nextPass.isCurrent()).toBe(true);
+    expect(accessRequests).toEqual([subthreadId, subthreadId, subthreadId, subthreadId]);
+    expect(denials).toBe(3);
+    expect(responses).toEqual([]);
+    expect(predicates[0]?.sql).toContain('"rooms"."archived_at" is null');
+    expect(predicates[0]?.params).toEqual([subthreadId, ROOM_ID, NAMESPACE_ID, "subthread"]);
+    expect(predicates[2]?.sql).toContain('"room_event_rollups"."id" in ($1)');
+    expect(predicates[2]?.sql).toContain('"room_event_rollups"."room_id" = $2');
+    expect(predicates[2]?.sql).toContain('"rooms"."namespace_id" = $3');
+    expect(predicates[2]?.params).toEqual([ROLLUP_ID, subthreadId, NAMESPACE_ID]);
+    expect(predicates[3]?.sql).toContain('"room_events"."id" in ($1, $2)');
+    expect(predicates[3]?.sql).toContain('"room_events"."room_id" = $3');
+    expect(predicates[3]?.sql).toContain('"rooms"."namespace_id" = $4');
+    expect(predicates[3]?.sql).toContain('"room_events"."projection_kind" = $5');
+    expect(predicates[3]?.params).toEqual([secondEventId, EVENT_ID, subthreadId, NAMESPACE_ID, "legacy"]);
+  });
+
+  test("invalidates the foreground Journal pass when it observes a protected selection", async () => {
+    let representation: "ordinary" | "protected" = "ordinary";
+    const value = port({ db: database(), selected: () => selection(representation) });
+    const pass = value.beginForegroundJournalValidation(ROOM_ID);
+    representation = "protected";
+    expect(await pass.readSources([sourceDependency({
+      sourceKind: "journal_event",
+      logicalSourceRef: `journal-event:${EVENT_ID}`,
+      revision: "sequence:15:status:active",
+      fingerprint: "sha256:example",
+    })])).toEqual([null]);
+    representation = "ordinary";
+    expect(await pass.isCurrent()).toBe(false);
   });
 
   test("requires the canonical keyed Memory fingerprint and returns only retained Memory ancestry", async () => {

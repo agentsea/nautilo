@@ -38,7 +38,7 @@ import {
 } from "@nautilo/runtime";
 
 import {attachReflectionShadowSibling} from "./attach-shadow-sibling";
-import {runWithProtectedMemoryEvidence} from "../lib/protected-memory-model-evidence";
+import {invokeProtectedMemoryRewrite, runWithProtectedMemoryEvidence} from "../lib/protected-memory-model-evidence";
 
 class ExpandedReflectionInputsRequired extends Error {}
 class PendingReflectionInputsRequired extends Error {}
@@ -739,8 +739,13 @@ export function createProductionProtectedReflectionSemantics(input: ProductionPr
               source: sources, invalidation: input.sourceInvalidation, statements: {async rewrite(rewrite) {
                 const result = await runDependencyLossRewrite({
                   remainingSupportStatements: rewrite.remainingSupportStatements,
-                  invoke: async (prompt, modelSignal) => {if (checkQuestionCurrent === undefined) throw unavailable(); await checkQuestionCurrent();
-                    return input.model.invoke(claim, prompt, modelSignal);}, signal: executionSignal});
+                  invoke: async (prompt, modelSignal) => {
+                    return invokeProtectedMemoryRewrite({evidence, rewrite, audience: loss.binding.invocationAudience,
+                      assertQuestionCurrent: async () => {
+                        if (checkQuestionCurrent === undefined) throw unavailable();
+                        await checkQuestionCurrent();
+                      }, model: input.model, claim, prompt, signal: modelSignal});
+                  }, signal: executionSignal});
                 return result.ok ? {status: "available", statement: result.statement, modelCalls: result.attempts} : {status: "unavailable"};
               }}}).resolve(loss)}});
           let view: DurableSleepOrganizerView;
@@ -968,8 +973,8 @@ export function createProductionProtectedReflectionSemantics(input: ProductionPr
   };
   return createProtectedReflectionSemanticQuestions({
     ...input.readiness, resolveParentConflict: input.resolveParentConflict,
-    invokeOrganizer: (claim, prompt, signal, dependencies) => input.model.invoke(claim, prompt, signal, dependencies),
-    invokeOrganizerBatch: (claims, prompt, signal, dependencies) => input.model.invokeBatch(claims, prompt, signal, dependencies),
+    invokeOrganizer: (claim, prompt, signal, dependencies, assertPreparedCurrent) => input.model.invoke(claim, prompt, signal, dependencies, assertPreparedCurrent),
+    invokeOrganizerBatch: (claims, prompt, signal, dependencies, assertPreparedCurrent) => input.model.invokeBatch(claims, prompt, signal, dependencies, assertPreparedCurrent),
     ...(input.model.readiness === undefined ? {} : {modelLaneReadiness: (signal?: AbortSignal) => input.model.readiness!(signal)}),
     async assertClaimCurrent(claim, signal) {signal?.throwIfAborted(); if (!await work.isClaimCurrent(claim)) throw unavailable(); signal?.throwIfAborted();},
     prepareQuestion,

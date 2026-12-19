@@ -1,4 +1,5 @@
 import { reconcileJournalIsolations } from "./postgres-journal-isolation";
+import { writeVerifiedForegroundJournalPayloads } from "./postgres-foreground-journal-payload-proof";
 import { classifyCompactionTrigger, EVENT_COMPACTION_COUNT_TRIGGER, type RoomEventKind } from "@nautilo/reflection";
 import type { DurableModelExposureDependency } from "@nautilo/reflection/durable";
 import { stenographerOrdinaryOutputFingerprint } from "@nautilo/lattice-bridge";
@@ -45,6 +46,7 @@ import {
   type OrdinaryStenographerExtractionHistory,
 } from "./postgres-ordinary-stenographer-journal";
 import {
+  assertStenographerRecordPayloadBinding,
   buildStenographerRecordPublication,
   type StenographerMessageBinding,
 } from "./stenographer-record-publication";
@@ -810,6 +812,11 @@ export class PostgresOrdinaryStenographerRecordPublisher {
                 input.modelExposureDependencies,
             }),
       });
+      assertStenographerRecordPayloadBinding(publication.record, {
+        eventId, roomId: input.claim.roomId, namespaceId, kind: insert.kind, status: "active",
+        sourceMessageIds: insert.sourceMessageIds, extractorVersion: input.extractorVersion,
+        publicationGeneration: rebuildGeneration + 1,
+      });
       const payloadBytes = encodeDurableRecordEnvelope(publication.record);
       const requestCommitment = this.options.commitment.commit(
         payloadBytes,
@@ -875,6 +882,11 @@ export class PostgresOrdinaryStenographerRecordPublisher {
           createdAt: input.now,
           nativeAttachedAt: input.now,
         }));
+    }
+    if (input.modelExposureDependencies !== undefined) {
+      await writeVerifiedForegroundJournalPayloads(tx, recordIds.map(recordId => ({
+        recordId, publicationProcessingGeneration: rebuildGeneration + 1,
+      })));
     }
     let ordinaryOutputFingerprint: Uint8Array | null = null;
     if (input.ordinaryFallbackReason !== undefined) {

@@ -207,7 +207,17 @@ implements CurrentRecordPublicationBindingPort {
     );
   }
 
-  async read(recordRef: string): Promise<CurrentRecordPublicationBinding | null> {
+  read(recordRef: string): Promise<CurrentRecordPublicationBinding | null> {
+    return this.#read(recordRef, false);
+  }
+
+  /** Internal ordinary proof traversal only. The origin is provenance, never a grant. */
+  readForAuthorityProof(recordRef: string): Promise<CurrentRecordPublicationBinding | null> {
+    if (this.selection.selectedRepresentation !== "ordinary") return Promise.resolve(null);
+    return this.#read(recordRef, true);
+  }
+
+  async #read(recordRef: string, proofOnly: boolean): Promise<CurrentRecordPublicationBinding | null> {
     return this.handle.transaction(async (tx) => {
       const [headRows, originPublicationBindingRef] = await Promise.all([
         executeTypedRecordProductQuery(tx,
@@ -285,7 +295,10 @@ implements CurrentRecordPublicationBindingPort {
             reflectionRecordAuthorityProjections.projectionGeneration,
           source_change_generation:
             reflectionRecordAuthorityProjections.sourceChangeGeneration,
-          processing_state: reflectionRecordAuthorityProjections.processingState,
+          processing_state: sql<string>`case when ${reflectionRecordAuthorityProjections.processingState} <> 'current'
+            or public.reflection_authority_is_fresh(
+            ${reflectionRecordAuthorityProjections.recordId}, ${reflectionRecordAuthorityProjections.projectionGeneration}
+          ) then ${reflectionRecordAuthorityProjections.processingState} else 'dirty' end`.as("processing_state"),
         })
           .from(reflectionRecordAuthorityProjections)
           .where(and(
@@ -294,6 +307,11 @@ implements CurrentRecordPublicationBindingPort {
           ))
           .limit(2));
       const projection = projections.length === 1 ? projections[0]! : null;
+      // Origin alone can bootstrap a missing projection. It cannot revive a
+      // previously materialized audience after an access change.
+      if (projections.length > 0 && projection?.processing_state !== "current"
+        && !(proofOnly && (projection?.processing_state === "dirty"
+          || projection?.processing_state === "reconciling"))) return null;
       if (
         projection === null
         || projection.processing_state !== "current"

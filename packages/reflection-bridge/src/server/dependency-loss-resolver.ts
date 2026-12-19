@@ -86,6 +86,9 @@ export interface DeclaredInheritedMemorySourceReadPort {
  * that projection; an unavailable result never grants read authority.
  */
 export interface ExactReplacementAuthorityReadinessPort {
+  /** Only "verified" covers direct Records. "rollups_verified" covers
+   * rollup sources alone. Neither grants text for a rewrite or provider call. */
+  verifyJournal?(): Promise<"verified" | "rollups_verified" | "fallback" | "invalid" | "capacity" | Extract<DurableSleepReadinessResult, { status: "waiting" }>>;
   /** Prove an exact retired exposure only by traversing the current Journal owner. */
   ensureHistoricalJournalInput?(input: Readonly<{
     ownerProcessingGeneration: number;
@@ -483,7 +486,9 @@ implements GroundedDependencyLossPort {
       );
       if (readBindingRef === null) return { status: "unavailable" };
       const opened = await this.ports.repository.read({ recordRef: currentRecordRef, readBindingRef });
-      if (opened.status !== "available") return { status: "unavailable" };
+      if (opened.status !== "available" || opened.record.recordRef !== currentRecordRef) {
+        return { status: "unavailable" };
+      }
       if (
         currentProcessingGeneration !== undefined
         && (
@@ -836,6 +841,22 @@ implements GroundedDependencyLossPort {
       if (current.status === "lost") { lost += 1; continue; }
       if (current.replaced) lost += 1;
       retainRecord(current.record, true);
+      const recordState = this.ports.recordState;
+      if (recordState && priorExposure?.kind === "record" && current.record.recordRef !== childRecordRef) {
+        // The structural child and its prior exposure identify the same input.
+        // The retired body is outside the new grant. Retain only the verified
+        // successor, and fence its lineage as well as its body before dispatch.
+        const priorIdentity = `record\0${childRecordRef}`;
+        exposureIdentities.add(priorIdentity);
+        evidenceRevalidations.set(priorIdentity, async () => {
+          const resolved = await resolveCurrentDependencyInputRef({
+            recordState, recordRef: childRecordRef, maxVisitedRecords: input.maxVisitedRecords,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+          });
+          return resolved.status === "current" && resolved.recordRef === current.record.recordRef
+            && resolved.processingGeneration === current.record.processingGeneration;
+        });
+      }
     }
 
     for (const dependency of input.record.semantic.sourceDependencies) {
@@ -852,12 +873,38 @@ implements GroundedDependencyLossPort {
       if (current === "lost") lost += 1;
     }
 
+    // First verify the origin's own messages, including uncited ones. Only
+    // a no-change decision can omit opening every individual Record body.
+    const verifier = this.ports.replacementAuthority;
+    let journalProof: "verified" | "rollups_verified" | "fallback" = "fallback";
+    const checkedSources = new Set<string>();
+    if (currentNativeEvent && !lost && verifier?.verifyJournal && input.claim.recordRef === input.record.recordRef
+      && input.record.semantic.modelExposureDependencies?.some(dep => dep.kind === "record" || dep.sourceKind === "journal_rollup")) {
+      for (const exposure of input.record.semantic.modelExposureDependencies) {
+        if (exposure.kind !== "source" || exposure.sourceKind === "journal_rollup" || exposureIdentities.has(`source\0${exposure.sourceKind}\0${exposure.logicalSourceRef}`)) continue;
+        const current = await retainSource({ ...exposure, authorityBearing: true }, false);
+        checkedSources.add(exposure.logicalSourceRef);
+        if (current === "unavailable") return { status: "unavailable" };
+        if (current === "lost") lost++;
+      }
+      if (!lost) {
+        input.signal?.throwIfAborted();
+        await input.assertCurrent?.();
+        const proof = await verifier.verifyJournal();
+        if (typeof proof !== "string") return proof;
+        if (proof === "capacity") return { status: "journal_capacity_exceeded" };
+        if (proof === "invalid") return { status: "journal_repair_required" };
+        journalProof = proof;
+      }
+    }
+
     for (const exposure of input.record.semantic.modelExposureDependencies ?? []) {
       const identity = exposure.kind === "record"
         ? `record\0${exposure.recordRef}`
         : `source\0${exposure.sourceKind}\0${exposure.logicalSourceRef}`;
       if (exposureIdentities.has(identity)) continue;
       if (exposure.kind === "record") {
+        if (journalProof === "verified") continue;
         const current = await retainExactRecordExposure(exposure);
         if (typeof current !== "string") return current;
         if (current === "unavailable") return { status: "unavailable" };
@@ -865,6 +912,11 @@ implements GroundedDependencyLossPort {
         if (current === "excluded") recomputeWithoutHistoricalExposure = true;
         continue;
       }
+      // A rollup is neither a message nor text available for a rewrite.
+      // Only a successful native proof verified its full input graph.
+      if (exposure.sourceKind === "journal_rollup"
+        && (journalProof === "verified" || journalProof === "rollups_verified")) continue;
+      if (checkedSources.has(exposure.logicalSourceRef)) continue;
       const current = await retainSource({ ...exposure, authorityBearing: true }, false);
       if (current === "unavailable") return { status: "unavailable" };
       if (current === "lost") lost += 1;

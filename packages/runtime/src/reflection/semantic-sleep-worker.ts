@@ -56,6 +56,8 @@ export interface ReflectionSemanticWorkerDeps {
     oldestDueAt: Date | null;
   }>>;
   runSleep?: typeof runDurableHierarchySleep;
+  /** Local counters only. Never use them as completion or billing evidence. */
+  proofDiagnostics?(): Readonly<{ schedule: Readonly<Record<string, number>>; journal: Readonly<Record<string, number>> }>;
   onHealth?(event: ReflectionSemanticWorkerHealthEvent): void;
   logger?: {
     info(message: string, fields?: Record<string, unknown>): void;
@@ -857,6 +859,10 @@ export class ReflectionSemanticWorker {
     fields: Record<string, unknown>,
   ): void {
     try {
+      if (this.deps.proofDiagnostics) {
+        try { fields["proofTotals"] = this.deps.proofDiagnostics(); }
+        catch { /* Diagnostics must not suppress normal poll reporting. */ }
+      }
       this.logger[level](message, fields);
     } catch {
       // Logging is an observation seam, not part of semantic correctness.

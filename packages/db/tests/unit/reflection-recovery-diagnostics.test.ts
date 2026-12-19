@@ -6,6 +6,7 @@ import {
   classifyReflectionHeldProviderEvidence,
   readReflectionRecoveryDiagnostics,
 } from "../../src/queries/reflection-recovery-diagnostics";
+import { unsettledReflectionReconciliation, unsettledReflectionReconciliationsSql } from "../../src/queries/reflection-reconciliation";
 import type { MemoryOperationBinding } from "@nautilo/types";
 
 const settled = {
@@ -21,6 +22,24 @@ const settled = {
 };
 
 describe("Reflection recovery diagnostics", () => {
+  test("raw and typed recovery gates exclude only resolved ordinary cutoff conflicts", () => {
+    const query = new PgDialect().sqlToQuery(unsettledReflectionReconciliation);
+    expect(query.params).toEqual([]);
+    expect(unsettledReflectionReconciliationsSql).toContain(query.sql);
+    const where = query.sql.replaceAll('"', "").replaceAll(/\s+/g, " ");
+    for (const fence of [
+      "state = 'quarantined'", "failure_code = 'mapping_conflict'", "next_attempt_at IS NULL",
+      "target_crypto_object_id IS NULL", "former_crypto_object_id IS NULL", "IS NOT TRUE",
+      "winning_check.source_change_generation > reflection_record_authority_reconciliations.source_change_generation",
+      "winning_check.expected_projection_generation = reflection_record_authority_reconciliations.expected_projection_generation",
+      "winning_check.state = 'complete'", "current_check.state = 'complete'",
+      "current_check.source_change_generation = current_audience.source_change_generation",
+      "current_check.expected_projection_generation + 1 = current_audience.projection_generation",
+      "current_audience.cutoff_processing_state = 'current'", "public.reflection_authority_is_fresh",
+      "representation = 'ordinary'", "representation = 'protected'",
+    ]) expect(where).toContain(fence);
+  });
+
   test("calls a terminal hold result-missing only for exact settled success-only wires", () => {
     expect(classifyReflectionHeldProviderEvidence([settled], "anthropic:test"))
       .toBe("provider_succeeded_result_missing");
@@ -106,6 +125,13 @@ describe("Reflection recovery diagnostics", () => {
         const kind = keys.includes("binding") ? "held"
           : keys.includes("exactSettledSuccesses") ? "evidence"
           : keys.includes("invalidSelection") ? "reasons" : "resume";
+        if (kind === "reasons") {
+          const capacity = new PgDialect().sqlToQuery(fields["journalCapacity"] as SQL);
+          expect(capacity.params).toEqual([
+            "organization", "dependency_lost", "candidate_unavailable", "candidate_topology_capacity_exceeded",
+          ]);
+          expect(capacity.sql).toContain("'infinity'::timestamptz");
+        }
         let predicate: SQL | undefined;
         let joined: SQL | undefined;
         const chain = {
@@ -136,7 +162,7 @@ describe("Reflection recovery diagnostics", () => {
               }
               if (kind === "reasons") return Promise.resolve([{
                 embeddingUnavailable: 391, invalidSelection: 7, missingAuthority: 8, stalePlan: 9,
-                unavailableSource: 10, capacity: 12, unknown: 13,
+                unavailableSource: 10, capacity: 12, unknown: 13, journalCapacity: 14,
               }]).then(resolve, reject);
               return Promise.resolve([{ count: 11 }]).then(resolve, reject);
             } catch (error) {
@@ -165,7 +191,7 @@ describe("Reflection recovery diagnostics", () => {
       resumedFromSavedProposal: 11,
       quarantinedByReason: {
         embeddingUnavailable: 391, invalidSelection: 7, missingAuthority: 8, stalePlan: 9, unavailableSource: 10,
-        capacity: 12, unknown: 13,
+        capacity: 12, unknown: 13, journalCapacity: 14,
       },
     });
     expect(limits).toEqual([100, 100]);

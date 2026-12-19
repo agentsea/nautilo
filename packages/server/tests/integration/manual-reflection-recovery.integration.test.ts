@@ -1,3 +1,4 @@
+import { reflectionExecution } from "../../src/lib/reflection-recovery-progress";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import {
@@ -13,11 +14,14 @@ import {
   readReflectionAssessmentReasons,
   readReflectionRecoveryDiagnostics,
   queryReflectionAdminStatus,
+  REFLECTION_FRESH_ASSESSMENT_PARKED_AT,
   reflectionRecordDependencies,
   reflectionRecordFreshAssessments,
   reflectionSummaryRecoveries,
   reflectionRecordAuthorityProjections,
   reflectionRecordAuthorityClosure,
+  reflectionRecordAuthorityBlocks,
+  reflectionRecordAuthorityDependencies,
   reflectionRecordAuthorityAlternatives,
   reflectionRecordAuthorityReconciliations,
   reflectionRecordPayloadRepresentationHeads,
@@ -118,6 +122,111 @@ test("Reflection diagnostics find the last matching wire beyond the driver param
     throw rollbackFixture;
   }).catch((error: unknown) => error);
   expect(rollback).toBe(rollbackFixture);
+});
+
+test("a replacement generation, unknown provider outcome and repeated lease cannot count as finished", async () => {
+  const rollback = new Error("roll back request tracking fixtures");
+  const result = await db.transaction(async tx => {
+    const requestId = randomUUID();
+    const now = new Date();
+    const observed = new Date(now.getTime() - 1000);
+    for (const [generation, completionOutcome] of [[1,"completed"], [2,"completed"], [1,"provider_outcome_unknown"]] as const) {
+      const recordId = randomUUID();
+      await tx.insert(reflectionRecords).values({
+        recordId, lifecycle: "current", structuralHeight: 0, producerPolicyVersion: "test", processingGeneration: generation,
+      });
+      await tx.insert(reflectionRecordSemanticWork).values({
+        recordId, generation, completedGeneration: generation, stage: "organization", changeReason: "created",
+        lastRecoveryRequestId: requestId, lastRecoveryGeneration: 1, attemptCount: 3,
+        state: "complete", completionOutcome, startedAt: now, completedAt: now, dueSince: now,
+      });
+    }
+    expect(await reflectionExecution(tx, requestId, observed, 3)).toEqual({
+      total: 3, completed: 1, replaced: 1, held: 1, waiting: 0, readyInputs: 0, requiredInputs: 0,
+      retryScheduled: 0, nextRetryAt: null, lastProgressAt: now.toISOString(),
+    });
+    expect(await reflectionExecution(tx, requestId, observed, 4)).toBeUndefined();
+    const recordId = randomUUID();
+    await tx.insert(reflectionRecords).values({
+      recordId, lifecycle: "current", structuralHeight: 0, producerPolicyVersion: "test", processingGeneration: 1,
+    });
+    await tx.insert(reflectionRecordSemanticWork).values({
+      recordId, generation: 1, stage: "authority_projection", changeReason: "created",
+      lastRecoveryRequestId: requestId, lastRecoveryGeneration: 1, state: "due", dueSince: now,
+      waitingReason: "source_owner_disabled", nextAttemptAt: new Date(now.getTime() + 60_000),
+    });
+    expect(await reflectionExecution(tx, requestId, observed, 4)).toMatchObject({
+      held: 2, waiting: 0, retryScheduled: 0, nextRetryAt: null,
+    });
+    const nextRetryAt = new Date(now.getTime() + 60_000);
+    await tx.update(reflectionRecordSemanticWork).set({
+      waitingReason: "provider", nextAttemptAt: nextRetryAt,
+    }).where(eq(reflectionRecordSemanticWork.recordId, recordId));
+    expect(await reflectionExecution(tx, requestId, observed, 4)).toMatchObject({
+      held: 1, waiting: 0, retryScheduled: 1, nextRetryAt: nextRetryAt.toISOString(),
+    });
+    await tx.update(reflectionRecordSemanticWork).set({
+      waitingReason: "provider", nextAttemptAt: new Date(0),
+    }).where(eq(reflectionRecordSemanticWork.recordId, recordId));
+    expect(await reflectionExecution(tx, requestId, observed, 4)).toMatchObject({ retryScheduled: 0, nextRetryAt: null });
+    // A compatibility date alone does not prove a runnable grant.
+    await tx.update(reflectionRecordSemanticWork).set({
+      waitingReason: null, nextAttemptAt: new Date(REFLECTION_FRESH_ASSESSMENT_PARKED_AT),
+    }).where(eq(reflectionRecordSemanticWork.recordId, recordId));
+    expect(await reflectionExecution(tx, requestId, observed, 4)).toMatchObject({ held: 2, retryScheduled: 0 });
+    const paused = randomUUID();
+    await tx.insert(reflectionRecords).values({
+      recordId: paused, lifecycle: "current", structuralHeight: 0, producerPolicyVersion: "test", processingGeneration: 1,
+    });
+    await tx.insert(reflectionRecordSemanticWork).values({
+      recordId: paused, generation: 1, stage: "organization", changeReason: "created",
+      lastRecoveryRequestId: requestId, lastRecoveryGeneration: 1, state: "checkpointed", dueSince: now,
+      waitingReason: "provider", nextAttemptAt: nextRetryAt,
+    });
+    expect(await reflectionExecution(tx, requestId, observed, 5)).toMatchObject({
+      held: 2, waiting: 0, retryScheduled: 1, nextRetryAt: nextRetryAt.toISOString(),
+    });
+    throw rollback;
+  }).catch((error: unknown) => error);
+  expect(result).toBe(rollback);
+});
+
+test("current projections with blocked records or leaves do not report permission progress", async () => {
+  const rollback = new Error("roll back blocked input fixtures");
+  const result = await db.transaction(async tx => {
+    const requestId = randomUUID();
+    const parent = randomUUID();
+    const direct = randomUUID();
+    const indirect = randomUUID();
+    const leaf = randomUUID();
+    const now = new Date();
+    await tx.insert(reflectionRecords).values([parent, direct, indirect].map(recordId => ({
+      recordId, lifecycle: "current" as const, structuralHeight: 0, producerPolicyVersion: "test", processingGeneration: 1,
+    })));
+    await tx.insert(reflectionRecordSemanticWork).values({
+      recordId: parent, generation: 1, stage: "authority_projection", changeReason: "created",
+      lastRecoveryRequestId: requestId, lastRecoveryGeneration: 1, state: "due", dueSince: now,
+      waitingReason: "authority", nextAttemptAt: now,
+    });
+    for (const dependencyRecordId of [direct, indirect]) {
+      await tx.insert(reflectionRecordAuthorityDependencies).values({ recordId: parent, dependencyRecordId });
+      await tx.insert(reflectionRecordAuthorityProjections).values({
+        recordId: dependencyRecordId, projectionGeneration: 1, sourceChangeGeneration: 1,
+        processingState: "current", current: true, computedAt: now,
+      });
+      await tx.insert(reflectionRecordAuthorityClosure).values({
+        recordId: dependencyRecordId, closureGeneration: 1, terminalLeafHandle: dependencyRecordId === direct ? randomUUID() : leaf,
+      });
+    }
+    const progress = () => reflectionExecution(tx, requestId, now, 1);
+    expect(await progress()).toMatchObject({ requiredInputs: 2, readyInputs: 2, lastProgressAt: now.toISOString() });
+    await tx.insert(reflectionRecordAuthorityBlocks).values({ blockId: randomUUID(), recordId: direct, disposition: "blocked" });
+    expect(await progress()).toMatchObject({ requiredInputs: 2, readyInputs: 1 });
+    await tx.insert(reflectionRecordAuthorityBlocks).values({ blockId: randomUUID(), terminalLeafHandle: leaf, disposition: "purged" });
+    expect(await progress()).toMatchObject({ requiredInputs: 2, readyInputs: 0, lastProgressAt: null });
+    throw rollback;
+  }).catch((error: unknown) => error);
+  expect(result).toBe(rollback);
 });
 
 test("diagnoses only stale Reflection records that lost a dependency and their paid result", async () => {
@@ -278,6 +387,16 @@ test.each([
       .returning({ id: actors.id });
     if (!actor) throw new Error("missing room member");
     await tx.insert(roomMembers).values({ roomId, actorId: actor.id, roomRole: "admin", joinedAt: started });
+    const accessNamespace = randomUUID();
+    if (covered) {
+      const accessRoom = randomUUID();
+      await tx.insert(serverAdmission).values({ userId: sourceOwnerId, admitted: true });
+      await tx.update(rooms).set({ humanActorIds: [actor.id] }).where(eq(rooms.id, roomId));
+      await tx.insert(namespaces).values({ id: accessNamespace, scope: "private", label: "Fixture access" });
+      await tx.insert(rooms).values({ id: accessRoom, namespaceId: accessNamespace, kind: "access", type: "private",
+        graphThreadId: `room:${accessRoom}`, ownerId: sourceOwnerId, humanActorIds: [actor.id], label: "Fixture access" });
+      await tx.insert(roomMembers).values({ roomId: accessRoom, actorId: actor.id, roomRole: "admin", joinedAt: started });
+    }
     await tx.insert(sessions).values({ id: sessionId, ownerId: sourceOwnerId, roomId, threadId: sessionId });
     const [message] = await tx.insert(sessionMessages).values({
       sessionId, role: incomplete ? "assistant" : "user", content: source, externalAuthorship: scenario === "external user",
@@ -317,6 +436,9 @@ test.each([
       await tx.insert(reflectionRecordAuthorityProjections).values({ recordId, projectionGeneration: 1,
         sourceChangeGeneration: 1, processingState: "current", current: true, audienceSetCommitment: audienceCommitment,
         computedAt: started, updatedAt: started });
+      await tx.insert(reflectionRecordAuthorityClosure).values({
+        recordId, closureGeneration: 1, terminalLeafHandle: namespaceId, createdAt: started,
+      });
       await tx.insert(roomEvents).values({ id: recordId, recordId, roomId, sequence: index + 1, kind: "fact",
         status: "active", statement: null, projectionKind: "native", nativeAttachedAt: started, createdAt: started,
         sourceMessageIds: [message.id], batchLocalOrdinal: index, sourceBatchId: batchId, extractorVersion: "test" });
@@ -325,16 +447,6 @@ test.each([
         acceptedModelBindingGeneration: 1, completionOutcome: recordId === target ? "provider_outcome_unknown" : "already_covered",
         dueSince: started, startedAt: started, createdAt: started, completedAt: started,
         updatedAt: recordId === sibling && scenario === "changed sibling" ? afterCutoff : started });
-    }
-    const accessNamespace = randomUUID();
-    if (covered) {
-      const accessRoom = randomUUID();
-      await tx.insert(serverAdmission).values({ userId: sourceOwnerId, admitted: true });
-      await tx.update(rooms).set({ humanActorIds: [actor.id] }).where(eq(rooms.id, roomId));
-      await tx.insert(namespaces).values({ id: accessNamespace, scope: "private", label: "Fixture access" });
-      await tx.insert(rooms).values({ id: accessRoom, namespaceId: accessNamespace, kind: "access", type: "private",
-        graphThreadId: `room:${accessRoom}`, ownerId: sourceOwnerId, humanActorIds: [actor.id], label: "Fixture access" });
-      await tx.insert(roomMembers).values({ roomId: accessRoom, actorId: actor.id, roomRole: "admin", joinedAt: started });
     }
     const addCoveringParent = async (children: readonly string[]) => {
       const parent = `organizer-record:${randomBytes(32).toString("hex")}`;
@@ -393,7 +505,8 @@ test.each([
     const before = await workRow(target);
     const settledSibling = await workRow(sibling);
     const originalCharges = await charges();
-    const click = () => requestManualReflectionRecovery({ db: tx, executor, authorizedBy: operatorId, modelId,
+    const requestId = randomUUID();
+    const click = () => requestManualReflectionRecovery({ db: tx, executor, authorizedBy: operatorId, modelId, requestId,
       observedThrough: cutoff, now: new Date(cutoff.getTime() + 2) });
     await click();
     const after = await workRow(target);
@@ -420,6 +533,10 @@ test.each([
       expect(await receipts()).toEqual(approved);
 
       if (scenario === "paid") {
+        expect(after[0]?.nextAttemptAt?.toISOString()).toBe(REFLECTION_FRESH_ASSESSMENT_PARKED_AT);
+        expect(await reflectionExecution(tx, requestId, cutoff, 1)).toMatchObject({
+          total: 1, completed: 0, held: 0, retryScheduled: 0, nextRetryAt: null,
+        });
         const [receipt] = approved;
         if (!receipt) throw new Error("missing immutable assessment");
         expect(await tx.transaction(inner => inner.insert(reflectionRecordFreshAssessments).values({
@@ -584,7 +701,7 @@ test("a recovery click wakes only observed unpaid native Journal leaves for sour
       extractorVersion: "test", status: "completed",
     });
     const kinds = ["eligible", "organizer", "missingEvent", "resolved", "changed", "diagnosed",
-      "bound", "reserved", "pendingAuthority", "afterCutoff"] as const;
+      "bound", "reserved", "pendingAuthority", "afterCutoff", "workerConflict", "savedCrypto"] as const;
     await tx.execute(sql`SELECT set_config('nautilo.stenographer_writer_version', '2', true)`);
     const byKind = new Map<typeof kinds[number], string>();
     for (const [index, kind] of kinds.entries()) {
@@ -620,11 +737,58 @@ test("a recovery click wakes only observed unpaid native Journal leaves for sour
         sourceChangeGeneration: 1, state: "pending", nextAttemptAt: observed,
       });
     }
+    const requestId = randomUUID();
     const request = () => requestManualReflectionRecovery({
-      db: tx, executor, modelId, now: clicked, observedThrough: observed, authorizedBy: owner.id,
+      requestId, db: tx, executor, modelId, now: clicked, observedThrough: observed, authorizedBy: owner.id,
     });
+    // Two overlapping permission changes share the same projection. Only the
+    // automatically cancelled ordinary receipt can become harmless history.
+    const checked = [byKind.get("eligible")!, byKind.get("workerConflict")!, byKind.get("savedCrypto")!];
+    const receipts = reflectionRecordAuthorityReconciliations;
+    const projections = reflectionRecordAuthorityProjections;
+    for (const recordId of checked) {
+      await tx.insert(reflectionRecordPayloadRepresentations).values({
+        recordId, representation: "ordinary", representationGeneration: 1, plaintextPayloadBytes: randomBytes(1),
+      });
+      await tx.insert(reflectionRecordPayloadRepresentationHeads).values({
+        recordId, representation: "ordinary", currentRepresentationGeneration: 1,
+      });
+      await tx.insert(projections).values({
+        recordId, projectionGeneration: 1, sourceChangeGeneration: 1, processingState: "current", current: true,
+      });
+      await tx.insert(reflectionRecordAuthorityClosure).values({
+        recordId, closureGeneration: 1, terminalLeafHandle: namespace.id,
+      });
+    }
+    await tx.execute(sql`SELECT public.invalidate_reflection_authority(${namespace.id}, 3, 2)`);
+    await tx.update(receipts).set({
+      state: "quarantined", failureCode: "mapping_conflict", nextAttemptAt: deadline,
+    }).where(eq(receipts.recordId, byKind.get("workerConflict")!));
+    await tx.update(receipts).set({
+      state: "crypto_complete", targetCryptoObjectId: randomUUID(), targetRepresentationGeneration: 2,
+    }).where(eq(receipts.recordId, byKind.get("savedCrypto")!));
+    await tx.execute(sql`SELECT public.invalidate_reflection_authority(${namespace.id}, 3, 3)`);
+    expect((await request()).queued).toBe(0);
+    await tx.update(projections).set({ current: false }).where(inArray(projections.recordId, checked));
+    for (const recordId of checked) {
+      await tx.insert(projections).values({
+        recordId, projectionGeneration: 2, sourceChangeGeneration: 3, processingState: "current", current: true,
+      });
+      await tx.insert(reflectionRecordAuthorityClosure).values({
+        recordId, closureGeneration: 2, terminalLeafHandle: namespace.id,
+      });
+    }
+    await tx.update(receipts).set({ state: "complete", completedAt: clicked })
+      .where(and(inArray(receipts.recordId, checked), eq(receipts.sourceChangeGeneration, 3)));
     expect((await request()).queued).toBe(1);
     expect((await request()).queued).toBe(0);
+    expect(await tx.select({ state: receipts.state }).from(receipts)
+      .where(and(inArray(receipts.recordId, checked), eq(receipts.sourceChangeGeneration, 2))))
+      .toEqual(checked.map(() => ({ state: "quarantined" })));
+    expect(await reflectionExecution(tx, requestId, observed, 1)).toMatchObject({
+      total: 1, completed: 0, replaced: 0, held: 0, lastProgressAt: null,
+    });
+    expect(await reflectionExecution(tx, randomUUID(), observed, 1)).toBeUndefined();
     const result = await tx.select().from(reflectionRecordSemanticWork)
       .where(inArray(reflectionRecordSemanticWork.recordId, [...byKind.values()]));
     for (const row of result) {
@@ -1622,19 +1786,72 @@ test.each([
     const roomMembershipChanged = scenario === "room membership changed during dispatch check";
     const concurrentMutation = scenario === "source edited during dispatch check"
       || scenario === "source deleted during dispatch check" || disabledDuringDispatch !== undefined || roomMembershipChanged;
+    const target = randomUUID(), sibling = randomUUID(), leaf = randomUUID();
+    const start = new Date(), observed = new Date(+start + 10000);
+    const key = randomBytes(32);
+    const commitments = createHmacRecordSearchCommitmentPort(key);
+    const recordIds = [leaf, target, sibling];
+    const installAuthority = async (tx: PostgresJsCanonicalTransaction) => {
+      for (const id of recordIds) {
+        const height = id === leaf ? 0 : 1;
+        await tx
+          .insert(reflectionRecords)
+          .values({
+            recordId: id,
+            lifecycle: "current",
+            structuralHeight: height,
+            producerPolicyVersion: "test",
+            processingGeneration: 1,
+            createdAt: start,
+            updatedAt: start,
+          });
+        await tx
+          .insert(reflectionRecordAuthorityProjections)
+          .values({
+            recordId: id,
+            projectionGeneration: 1,
+            sourceChangeGeneration: 1,
+            processingState: "current",
+            current: true,
+            audienceSetCommitment: randomBytes(32),
+            computedAt: start,
+            updatedAt: start,
+          });
+        await tx.insert(reflectionRecordAuthorityClosure).values({
+          recordId: id, closureGeneration: 1, terminalLeafHandle: namespace, createdAt: start,
+        });
+      }
+      const executor = createPostgresJsCanonicalBridgeExecutor(tx);
+      const handle = await verifyRecordProductPostgresHandle({
+        query: executor.query.bind(executor), transaction: use => use(executor),
+      });
+      const searchProjections = new PostgresRecordSearchProjectionStore(handle);
+      const dimensions = RECORD_SEARCH_POLICY_V1.embeddingDimensions;
+      expect(await searchProjections.publish({
+        recordRef: target,
+        recordProcessingGeneration: 1,
+        projectionVersion: RECORD_SEARCH_POLICY_V1.projectionVersion,
+        projectionGeneration: 1,
+        embedding: {
+          provenance: { provider: "openai", canonicalModel: "text-embedding-3-small",
+            dimensions, contractVersion: RECORD_SEARCH_POLICY_V1.embeddingContractVersion },
+          vector: Array.from({ length: dimensions }, (_, index) => index === 0 ? 1 : 0),
+        },
+      }, commitments.roomAnchor(room))).toBe("published");
+    };
+    // Publication takes the source cutoff lock. Concurrent writers must see
+    // committed fixture projections, just as they would during dispatch.
     const committedMessage = concurrentMutation
-      ? await db.transaction(tx => insertSingletonSummarySource(tx, sourceIds, text))
+      ? await db.transaction(async tx => {
+          const id = await insertSingletonSummarySource(tx, sourceIds, text);
+          await installAuthority(tx);
+          return id;
+        })
       : undefined;
     const result = await createPostgresJsCanonicalBridgeConnection(db)
       .transaction(async (tx, executor) => {
-        const target = randomUUID(),
-          sibling = randomUUID(),
-          leaf = randomUUID();
-        const start = new Date(),
-          observed = new Date(+start + 10000);
         let now = new Date(+observed + 1);
-        const key = randomBytes(32),
-          modelId = "openai:regression";
+        const modelId = "openai:regression";
         const binding = {
           version: 1,
           kind: "service",
@@ -1643,6 +1860,7 @@ test.each([
           inputCommitment: `hmac-sha256:${randomBytes(32).toString("base64url")}`,
         } as const;
         const messageId = committedMessage ?? await insertSingletonSummarySource(tx, sourceIds, text);
+        if (!concurrentMutation) await installAuthority(tx);
         const source = {
           sourceKind: "message",
           logicalSourceRef: `message:${messageId}`,
@@ -1664,17 +1882,6 @@ test.each([
         let targetRecord: DurableRecordEnvelope | undefined;
         for (const id of [leaf, target, sibling]) {
           const height = id === leaf ? 0 : 1;
-          await tx
-            .insert(reflectionRecords)
-            .values({
-              recordId: id,
-              lifecycle: "current",
-              structuralHeight: height,
-              producerPolicyVersion: "test",
-              processingGeneration: 1,
-              createdAt: start,
-              updatedAt: start,
-            });
           const record: DurableRecordEnvelope = {
             recordRef: id,
             lifecycle: "current",
@@ -1717,18 +1924,6 @@ test.each([
               recordId: id,
               representation: "ordinary",
               currentRepresentationGeneration: 1,
-            });
-          await tx
-            .insert(reflectionRecordAuthorityProjections)
-            .values({
-              recordId: id,
-              projectionGeneration: 1,
-              sourceChangeGeneration: 1,
-              processingState: "current",
-              current: true,
-              audienceSetCommitment: randomBytes(32),
-              computedAt: start,
-              updatedAt: start,
             });
           if (id === leaf) continue;
           await tx
@@ -1908,20 +2103,7 @@ test.each([
           if (!targetRecord) throw new Error("missing replacement Record fixture");
           const record = targetRecord;
           const selection = { selectedRepresentation: "ordinary", migrationGeneration: 1 } as const;
-          const commitments = createHmacRecordSearchCommitmentPort(key);
           const searchProjections = new PostgresRecordSearchProjectionStore(handle);
-          const dimensions = RECORD_SEARCH_POLICY_V1.embeddingDimensions;
-          expect(await searchProjections.publish({
-            recordRef: target,
-            recordProcessingGeneration: record.processingGeneration,
-            projectionVersion: RECORD_SEARCH_POLICY_V1.projectionVersion,
-            projectionGeneration: 1,
-            embedding: {
-              provenance: { provider: "openai", canonicalModel: "text-embedding-3-small",
-                dimensions, contractVersion: RECORD_SEARCH_POLICY_V1.embeddingContractVersion },
-              vector: Array.from({ length: dimensions }, (_, index) => index === 0 ? 1 : 0),
-            },
-          }, commitments.roomAnchor(room))).toBe("published");
           const bindingRef = `journal:namespace:${namespace}:ordinary:v1`;
           const workBinding = {
             readBindingRef: bindingRef,
@@ -2067,6 +2249,7 @@ test.each([
       .finally(async () => {
         if (committedMessage === undefined) return;
         await db.transaction(async tx => {
+          await tx.update(reflectionRecords).set({disposition: "purged"}).where(inArray(reflectionRecords.recordId, recordIds));
           await tx.delete(sessionMessages).where(eq(sessionMessages.id, committedMessage));
           await tx.delete(sessions).where(eq(sessions.id, session));
           await tx.delete(rooms).where(eq(rooms.id, room));

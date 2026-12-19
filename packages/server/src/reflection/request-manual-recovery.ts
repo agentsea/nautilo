@@ -21,6 +21,7 @@ const MANUAL_REFUSAL_RECOVERY_PAGE_LIMIT = 256;
 
 export interface RequestManualReflectionRecoveryInput {
   readonly db: Pick<DirectDatabase, "select" | "selectDistinct" | "execute">;
+  readonly requestId?: string;
   readonly executor: PostgresJsBridgeExecutor;
   readonly now: Date;
   readonly observedThrough: Date;
@@ -137,6 +138,7 @@ export async function requestManualReflectionRecovery(
         handle,
         now: input.now,
         observedThrough: input.observedThrough,
+        ...(input.requestId && { requestId: input.requestId }),
         authorizedBy: operator.id,
         ...(input.page === undefined
           ? {}
@@ -187,6 +189,7 @@ export async function requestManualReflectionRecovery(
         ...(input.previewSingleSummary && {previewSingleSummary: input.previewSingleSummary}),
         authorizedAt: input.observedThrough,
         observedThrough: input.observedThrough,
+        ...(input.requestId && { requestId: input.requestId }),
         authorizedBy: operator.id,
         modelId: input.modelId,
         ...(remaining === undefined
@@ -252,6 +255,7 @@ export async function requestManualReflectionRecovery(
         now: input.now,
         authorizedAt: input.observedThrough,
         observedThrough: input.observedThrough,
+        ...(input.requestId && { requestId: input.requestId }),
         authorizedBy: operator.id,
         modelId: input.modelId,
         provenRefusedRecordRefs: proof.recordRefs,

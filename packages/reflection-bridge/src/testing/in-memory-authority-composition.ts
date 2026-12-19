@@ -151,6 +151,19 @@ export class InMemoryAuthorityProjectionStore implements AuthorityProjectionStor
     return Promise.resolve(value === undefined ? null : structuredClone(value));
   }
 
+  canDisclose(generations: ReadonlyMap<string, number>): Promise<boolean> {
+    for (const [ref, generation] of generations) {
+      const p = this.#current.get(ref);
+      if (p?.processingState !== "current" || p.projectionGeneration !== generation
+        || p.recordLifecycle === "sunset" || p.recordDisposition !== "available"
+        || this.#blocksByRecord.has(ref)
+        || p.terminalAuthorityLeafHandles.some(handle => this.#blocksByLeaf.has(handle))) {
+        return Promise.resolve(false);
+      }
+    }
+    return Promise.resolve(true);
+  }
+
   isImmediatelyBlocked(input: Readonly<{
     recordRef: string;
     terminalAuthorityLeafHandles?: readonly string[];
@@ -221,22 +234,21 @@ export class InMemoryAuthorityProjectionStore implements AuthorityProjectionStor
     let dirtyRecordCount = 0;
     for (const recordRef of this.#reverse.get(input.terminalAuthorityLeafHandle) ?? []) {
       const current = this.#current.get(recordRef);
-      if (current === undefined) continue;
+      if (current === undefined || current.processingState === "purged") continue;
+      const generation = Math.max(current.sourceChangeGeneration + 1, input.sourceChangeGeneration);
       this.#pendingSourceGeneration.set(
         recordRef,
-        Math.max(this.#pendingSourceGeneration.get(recordRef) ?? 0, input.sourceChangeGeneration),
+        generation,
       );
-      if (current.processingState !== "dirty") {
-        const { unavailableReason: _, ...repairable } = current;
-        this.#current.set(recordRef, { ...repairable, processingState: "dirty" });
-        dirtyRecordCount += 1;
-      }
-      const workKey = `${recordRef}:${input.sourceChangeGeneration}`;
+      const { unavailableReason: _, ...repairable } = current;
+      this.#current.set(recordRef, { ...repairable, processingState: "dirty", sourceChangeGeneration: generation });
+      dirtyRecordCount += 1;
+      const workKey = `${recordRef}:${generation}`;
       for (const work of this.#work.values()) {
         if (
           work.recordRef === recordRef
-          && work.sourceChangeGeneration < input.sourceChangeGeneration
-          && work.state === "pending"
+          && work.sourceChangeGeneration < generation
+          && (work.state === "pending" || work.state === "leased")
         ) {
           work.state = "quarantined";
           work.failureCode = "mapping_conflict";
@@ -246,7 +258,7 @@ export class InMemoryAuthorityProjectionStore implements AuthorityProjectionStor
         this.#work.set(workKey, {
           recordRef,
           expectedProjectionGeneration: current.projectionGeneration,
-          sourceChangeGeneration: input.sourceChangeGeneration,
+          sourceChangeGeneration: generation,
           state: "pending",
           attemptCount: 0,
         });
@@ -262,6 +274,10 @@ export class InMemoryAuthorityProjectionStore implements AuthorityProjectionStor
     const key = `${input.recordRef}:${input.sourceChangeGeneration}`;
     const receipt = this.#receipts.get(key);
     const transition = input.protectedTransition;
+    const work = this.#work.get(key);
+    if (work?.state === "quarantined" || (work?.state === "leased"
+      && (input.leaseToken !== work.leaseToken || (work.leaseExpiresAt?.getTime() ?? 0) <= Date.now()))
+      || (input.leaseToken !== undefined && work?.state !== "leased")) return "stale";
     const attachOnly = current !== undefined && current.projectionGeneration === input.expectedProjectionGeneration + 1
       && current.sourceChangeGeneration === input.sourceChangeGeneration && current.processingState === "current"
       && equalBytes(current.audienceSetCommitment, input.audienceSetCommitment);
@@ -297,6 +313,8 @@ export class InMemoryAuthorityProjectionStore implements AuthorityProjectionStor
       if (this.#current.get(input.recordRef) !== current || (this.#pendingSourceGeneration.get(input.recordRef) ?? 0) > input.sourceChangeGeneration) return "stale";
       if (await this.isImmediatelyBlocked({recordRef: input.recordRef, terminalAuthorityLeafHandles: current.terminalAuthorityLeafHandles}) !== null) return "blocked";
     }
+    await input.assertCurrent?.();
+    if (this.#current.get(input.recordRef) !== current) return "stale";
     const generation = attachOnly ? current.projectionGeneration : current.projectionGeneration + 1;
     const next: CurrentAuthorityProjection = {
       recordRef: input.recordRef,
@@ -417,7 +435,7 @@ export class InMemoryAuthorityProjectionStore implements AuthorityProjectionStor
         (exact === undefined
           || (entry.recordRef === exact.recordRef
             && entry.sourceChangeGeneration === exact.sourceChangeGeneration))
-        && entry.attemptCount < 8
+        && (entry.attemptCount < 8 || entry.state === "leased")
         && (entry.state === "pending"
           || (entry.state === "leased"
             && (entry.leaseExpiresAt?.getTime() ?? 0) <= now))
@@ -427,8 +445,8 @@ export class InMemoryAuthorityProjectionStore implements AuthorityProjectionStor
         || left.recordRef.localeCompare(right.recordRef))
       .slice(0, limit)
       .map((entry) => {
+        if (entry.state !== "leased") entry.attemptCount += 1;
         entry.state = "leased";
-        entry.attemptCount += 1;
         entry.leaseToken = `authority-lease-${this.#nextLease}`;
         this.#nextLease += 1;
         entry.leaseExpiresAt = new Date(now + 2 * 60 * 1_000);
@@ -467,6 +485,7 @@ export class InMemoryAuthorityProjectionStore implements AuthorityProjectionStor
       entry === undefined
       || entry.state !== "leased"
       || entry.leaseToken !== input.leaseToken
+      || (entry.leaseExpiresAt?.getTime() ?? 0) <= Date.now()
       || !Number.isFinite(input.nextAttemptAt.getTime())
     ) return Promise.resolve("conflict");
     const checkpointOnly = input.sealedCheckpoint !== undefined

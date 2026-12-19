@@ -306,7 +306,7 @@ describe("M308 personal encryption coverage on PostgreSQL", () => {
           await tx.execute(sql`
             INSERT INTO reflection_record_authority_projections (
               record_id, projection_generation, source_change_generation,
-              processing_state, audience_set_commitment, current
+              cutoff_processing_state, audience_set_commitment, current
             ) VALUES (
               ${recordId}, 1, 1, 'current', decode(repeat('55', 32), 'hex'), true
             )

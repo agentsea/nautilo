@@ -124,6 +124,18 @@ export interface DumpRow {
  */
 export const RESTORE_MIGRATIONS: RestoreMigration[] = [
   {
+    table: "public.room_journal_revisions",
+    skipCopy: true,
+    intentionalSkip: true,
+    reason: "Restore intentionally replaces transaction-local Journal revisions with fresh revisions.",
+  },
+  {
+    table: "public.room_journal_verified_payloads",
+    skipCopy: true,
+    intentionalSkip: true,
+    reason: "Restore intentionally discards Journal proofs to recheck payloads and source evidence.",
+  },
+  {
     table: "public.server_moderation_policy",
     skipCopy: true,
     reason: "Restore saved moderation and joining policy over the migration-seeded singleton.",

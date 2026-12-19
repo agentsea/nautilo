@@ -62,7 +62,7 @@ describe("protected Organizer metadata", () => {
       representation_generation: coordinate.payloadRepresentationGeneration,
       crypto_object_id: "object:record:selected",
       projection_generation: coordinate.authorityProjectionGeneration,
-      processing_state: "current",
+      cutoff_processing_state: "current",
       access_namespace_id: NAMESPACE_ID,
     }], statements).resolveRecord({
       recordRef: coordinate.recordRef,
@@ -99,7 +99,7 @@ describe("protected Organizer metadata", () => {
       representation_generation: coordinate.payloadRepresentationGeneration,
       crypto_object_id: "object:record:selected",
       projection_generation: coordinate.authorityProjectionGeneration,
-      processing_state: "current",
+      cutoff_processing_state: "current",
       access_namespace_id: NAMESPACE_ID,
     };
     expect(await metadata([current], []).resolveRecord({
@@ -133,7 +133,7 @@ describe("protected Organizer metadata", () => {
       representation_generation: coordinate.payloadRepresentationGeneration,
       crypto_object_id: "object:record:selected",
       projection_generation: coordinate.authorityProjectionGeneration,
-      processing_state: "current",
+      cutoff_processing_state: "current",
       access_namespace_id: NAMESPACE_ID,
     };
     expect(await metadata([stale], []).resolveRecord({

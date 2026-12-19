@@ -1,3 +1,4 @@
+import { setForegroundJournalResolver } from "@nautilo/agent";
 import type { ForegroundRecordContextPort } from "@nautilo/reflection/foreground";
 
 export type ForegroundRecordContextPortForRoom = (
@@ -14,10 +15,12 @@ export function installForegroundRecordContextPortFactory(
     throw new Error("foreground_record_context_factory_already_installed");
   }
   installedFactory = factory;
+  setForegroundJournalResolver(factory);
 }
 
 export function uninstallForegroundRecordContextPortFactory(): void {
   installedFactory = undefined;
+  setForegroundJournalResolver(undefined);
 }
 
 /** Foreground main/fork executors only; background paths never consult it. */

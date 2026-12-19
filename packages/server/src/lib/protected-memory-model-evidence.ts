@@ -1,6 +1,7 @@
+import type { EffectiveAudienceAlternative } from "@nautilo/reflection/authority";
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { DurableModelExposureDependency } from "@nautilo/reflection/durable";
-import type { PersonalMemoryEvidencePort } from "@nautilo/reflection-bridge/server";
+import { DurableSleepOrganizationUnavailableError, type DurableSleepClaim, type DurableModelExposureDependency } from "@nautilo/reflection/durable";
+import type { DurableOrganizerModelPort, GroundedDependencyStatementPort, PersonalMemoryEvidencePort } from "@nautilo/reflection-bridge/server";
 
 type Scope = Readonly<{
   readonly ports: readonly PersonalMemoryEvidencePort[];
@@ -68,4 +69,27 @@ export function getCurrentProtectedMemoryEvidence():
   PersonalMemoryEvidencePort | undefined {
   const current = storage.getStore();
   return current === undefined ? undefined : combine(current.ports);
+}
+
+/** A successor rewrite discloses only its remaining supports, including on repair. */
+export async function invokeProtectedMemoryRewrite(input: {
+  evidence: PersonalMemoryEvidencePort;
+  rewrite: Parameters<GroundedDependencyStatementPort["rewrite"]>[0];
+  audience: EffectiveAudienceAlternative;
+  assertQuestionCurrent: () => Promise<void>;
+  model: DurableOrganizerModelPort;
+  claim: DurableSleepClaim;
+  prompt: string;
+  signal: AbortSignal | undefined;
+}): Promise<string> {
+  const assertCurrent = async () => {
+    input.signal?.throwIfAborted();
+    if (!await input.rewrite.assertEvidenceCurrent(input.audience)) {
+      throw new DurableSleepOrganizationUnavailableError();
+    }
+    await input.assertQuestionCurrent();
+  };
+  await assertCurrent();
+  return runWithProtectedMemoryEvidence(input.evidence, () =>
+    input.model.invoke(input.claim, input.prompt, input.signal, input.rewrite.modelExposureDependencies, assertCurrent));
 }

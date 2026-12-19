@@ -1,3 +1,4 @@
+import { foregroundJournalDispatchGuard } from "../memory/foreground-journal";
 import { projectToolResults } from "../tools/result-reader/result-projection";
 import { isExternalRoomState, prepareExternalRoomTextContext } from "../tools/external-room-policy";
 import { getCapabilityFundingSession } from "../runtime/capability-funding";
@@ -384,6 +385,7 @@ export async function agentNode(
     if (included) actualPreparedMessages = candidate;
     log(`[research-note-draft] event=${included ? "included" : "omitted_budget"} task=${state.currentTaskId} task_run=${state.currentTaskRunId} model=${requestedModelId} message_tokens=${candidateTokens} allowance_tokens=${allowance}`);
   }
+  const journalGuard = foregroundJournalDispatchGuard(state.roomId, actualPreparedMessages);
   const { response: providerResponse, modelUsed } = await runWithUsageContext(
     {
       callType: usageCallType,
@@ -414,6 +416,12 @@ export async function agentNode(
           useOpenAIResponsesApi: true,
           modelFallbackMode: state.modelFallbackMode ?? "agent_chain",
           preparedStableSystemPrefixLength: state.preparedStableSystemPrefixLength ?? 0,
+          ...(journalGuard === undefined ? {} : {
+            beforeProviderDispatch: async (_signal, messages) => {
+              if (messages === undefined) throw new Error("Foreground Journal provider input unavailable");
+              await journalGuard(messages);
+            },
+          }),
           providerCacheRoomId: state.roomId ?? null,
           ...(foregroundChatFundingSession === undefined
             ? {}

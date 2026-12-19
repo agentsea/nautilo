@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { getTableName } from "drizzle-orm";
-import { getTableConfig } from "drizzle-orm/pg-core";
+import { getTableConfig, PgDialect } from "drizzle-orm/pg-core";
 
 import {
   REFLECTION_RECORD_BYTE_LIMITS,
@@ -55,6 +55,7 @@ const EXPECTED_TABLE_NAMES = [
   "reflection_record_authority_projections",
   "reflection_record_authority_alternatives",
   "reflection_record_authority_changes",
+  "reflection_authority_cutoffs",
   "reflection_record_authority_reconciliations",
   "reflection_record_authority_blocks",
   "reflection_record_search_projections",
@@ -228,6 +229,27 @@ describe("Reflection durable Record schema", () => {
       .toContain("reserved_crypto_object_id");
   });
 
+  test("recovery progress keeps the exact original generation even when work advances", () => {
+    const table = reflectionRecordSemanticWork;
+    const config = getTableConfig(table);
+    expect(table.lastRecoveryRequestId.getSQLType()).toBe("uuid");
+    expect(table.lastRecoveryGeneration.getSQLType()).toBe(table.generation.getSQLType());
+    expect(table.lastRecoveryRequestId.notNull).toBe(false);
+    expect(table.lastRecoveryGeneration.notNull).toBe(false);
+    const guard = config.checks.find(item => item.name === "reflection_work_recovery_request_coherent")!;
+    const index = config.indexes.find(item => item.config.name === "idx_reflection_work_recovery_request")!;
+    const dialect = new PgDialect();
+    const check = dialect.sqlToQuery(guard.value).sql.replaceAll('"reflection_record_semantic_work".', "")
+      .replaceAll(/\s+/gu, " ");
+    expect(check).toBe('("last_recovery_request_id" is null and "last_recovery_generation" is null)'
+      + ' or ("last_recovery_request_id" is not null and "last_recovery_generation" is not null'
+      + ' and "last_recovery_generation" > 0 and "last_recovery_generation" <= "generation")');
+    expect(dialect.sqlToQuery(index.config.where!).sql).toEndWith('"last_recovery_request_id" is not null');
+    const migration = readFileSync(new URL("../../src/migrations/0428_reflection_recovery_progress.sql", import.meta.url), "utf8");
+    expect(migration).toContain('USING btree ("last_recovery_request_id") WHERE');
+    expect(migration).not.toMatch(/REFERENCES|CREATE TABLE|UPDATE |DELETE /u);
+  });
+
   test("separates closure, immutable projection generations, work, and blocks", () => {
     expect(columnNames(reflectionRecordSourceDependencyIndex)).toEqual([
       "source_dependency_commitment",
@@ -245,6 +267,8 @@ describe("Reflection durable Record schema", () => {
       "accepted_model_binding",
       "accepted_model_binding_generation",
       "narrowed_organizer_question",
+      "last_recovery_request_id",
+      "last_recovery_generation",
       "manual_recovery_id",
       "manual_recovery_source_generation",
       "manual_recovery_authorized_by",

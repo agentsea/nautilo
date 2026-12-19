@@ -16,6 +16,7 @@ import {
   roomJournalBatches,
   roomJournalCryptoPublications,
   roomJournalModelRecoveries,
+  roomJournalRevisions,
   roomJournalState,
   type StenographerCompactionAcceptedPlan,
 } from "../schema/room-journal";
@@ -102,7 +103,13 @@ export async function requestRoomJournalRebuildInTx(
   }).onConflictDoUpdate({
     target: roomJournalState.roomId,
     set: {
-      rebuildGeneration: sql`${roomJournalState.rebuildGeneration} + 1`,
+      // The Message revision trigger may already have fenced this logical edit.
+      // Keep the canonical timestamp and preserve the missing-state upsert.
+      rebuildGeneration: sql`${roomJournalState.rebuildGeneration} + CASE WHEN EXISTS (
+        SELECT 1 FROM ${roomJournalRevisions}
+        WHERE ${roomJournalRevisions.roomId} = ${roomJournalState.roomId}
+          AND ${roomJournalRevisions.sourceTransaction} = pg_current_xact_id()::text
+      ) THEN 0 ELSE 1 END`,
       rebuildRequestedAt: requestedAt,
       rebuildTargetMessageId: null,
       leaseToken: null,
