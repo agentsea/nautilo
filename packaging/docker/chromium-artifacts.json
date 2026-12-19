@@ -1,20 +1,20 @@
 {
   "schemaVersion": 1,
-  "version": "159.0.8154.59",
+  "version": "159.0.8154.112",
   "targets": {
     "linux/amd64": {
-      "url": "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.59/linux64/chrome-headless-shell-linux64.zip",
-      "sha256": "175781202ddace36fc99c5f7ea3d610bb43a6e0bebe318ac61fd4480b0d3f693",
-      "size": 131910365,
+      "url": "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/linux64/chrome-headless-shell-linux64.zip",
+      "sha256": "698e182d4e1144476a76e1453057a7cd8b4a5532270ff8813942df620b02a802",
+      "size": 131970436,
       "archiveRoot": "chrome-headless-shell-linux64",
-      "executableSha256": "b133931445d6038cf0a929f82b9b8f10b67904366df54d294c09affcdd0bda61"
+      "executableSha256": "a8b58fe0879807d121e7e969032a896f890492a4a2ca125918cee67bff6665f9"
     },
     "linux/arm64": {
-      "url": "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.59/linux-arm64/chrome-headless-shell-linux-arm64.zip",
-      "sha256": "d5ab64c278bdc6902aa45101a5b35901436e6f1334c4792a5272a1f1976f1359",
-      "size": 130026028,
+      "url": "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/linux-arm64/chrome-headless-shell-linux-arm64.zip",
+      "sha256": "c9133d3f2ab193c266b6b5611e65d30813c8168896e15d00440df4030757bd00",
+      "size": 130065932,
       "archiveRoot": "chrome-headless-shell-linux-arm64",
-      "executableSha256": "268cc8364093c63960c9e0fb4abb9d7b88bb061ab04d5e1faf18f859ca07a662"
+      "executableSha256": "0a0ae9cdeed19e69c21ff4a5df6c499531f949a2ee4e514fe26ad8071ccfd19b"
     }
   }
 }

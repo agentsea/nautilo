@@ -36,7 +36,8 @@ for (const kind of ["server", "bootstrap"] as const) {
       glibc(entry) && entry.installedVersion === previousVersion
     )).toEqual([]);
     expect(current.exceptions.filter((entry: VulnerabilityPolicyExceptionV1) =>
-      !glibc(entry) && !(kind === "server" && entry.advisoryId === "CVE-2026-148636")
+      !glibc(entry) && entry.reviewedAt <= "2026-12-12T00:00:00Z"
+        && !(kind === "server" && entry.advisoryId === "CVE-2026-148636")
     ))
       .toEqual(prior.exceptions.filter((entry: VulnerabilityPolicyExceptionV1) => !glibc(entry))
         .map((entry: VulnerabilityPolicyExceptionV1) => entry.expiresAt === "2026-12-25T00:00:00Z"

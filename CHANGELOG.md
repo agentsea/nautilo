@@ -13,7 +13,7 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
   history in batches. They recheck access before each model attempt and
   withhold affected Journal entries while edited or deleted messages are rebuilt.
 
-- Update the server's pinned headless Chrome runtime to stable 159.0.8154.59
+- Update the server's pinned headless Chrome runtime to stable 159.0.8154.112
   on Linux AMD64 and ARM64, preserving complete browser payloads and licenses.
 
 - Reflection checks shared Journal history in dependency order and reuses verified evidence. Access changes hide affected memories while permissions are rechecked. Administrators can see how many jobs from the latest recovery finished and which are still waiting.
