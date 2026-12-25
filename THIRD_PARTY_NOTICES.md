@@ -165,7 +165,7 @@ compact where every listed member shares the same version and license.
 | [docx](https://github.com/dolanmiu/docx) / [Wafflebase Docs](https://github.com/wafflebase/wafflebase) | 9.6.1 / owned 0.6.9 | dolanmiu / Wafflebase | MIT / Apache-2.0 | Server document creation and editing. |
 | [CodeMirror](https://github.com/codemirror) language/state/view packages | language 6.12.3; state 6.6.0; view 6.43.1; format-specific packages in `bun.lock` | CodeMirror | MIT | Workbench editor. |
 | [Lexical](https://github.com/facebook/lexical) packages via [MDXEditor](https://github.com/mdx-editor/editor) | 0.35.0 / 4.0.4 | Meta / MDXEditor | MIT / MIT | Workbench Markdown and HTML text editors. |
-| [parse5](https://github.com/inikulin/parse5) | 8.0.1 | parse5 contributors | MIT | Workbench HTML text source mapping and inert edit previews. |
+| [parse5](https://github.com/inikulin/parse5) | 8.1.1 | parse5 contributors | MIT | Workbench HTML text source mapping and inert edit previews. |
 | [assistant-ui](https://github.com/assistant-ui/assistant-ui) packages | core 0.2.20; React/Markdown 0.14.5–0.14.26; React Lexical 0.2.4 | assistant-ui | MIT | Workbench. |
 | [remark-breaks](https://github.com/remarkjs/remark-breaks) / [mdast-util-newline-to-break](https://github.com/syntax-tree/mdast-util-newline-to-break) | 4.0.0 / 2.0.0 | unified collective | MIT | Workbench human message rendering. |
 | [Shiki](https://github.com/shikijs/shiki) engine, languages, and themes | 4.0.2 | Shiki | MIT | Workbench syntax highlighting. |
@@ -589,6 +589,6 @@ authorization of the copyright holder.
 The exact upstream package notice also describes a separately distributed MCP
 server. Workbench does not package or invoke that binary.
 
-Board engine HTML parsing additionally bundles parse5 8.0.1 (MIT) and entities
-8.0.0 (BSD-2-Clause). Complete copyright and license texts are retained in
+Board engine HTML parsing additionally bundles parse5 8.1.1 (MIT) and entities
+9.0.0 (BSD-2-Clause). Complete copyright and license texts are retained in
 `packages/office-board/NOTICE.md`. Board app activation is separate from engine intake.
