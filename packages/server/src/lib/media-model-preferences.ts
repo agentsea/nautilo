@@ -1,5 +1,5 @@
 import {
-  listOrderedMediaGenerationModels, listSpeechModels, resolveCatalogModel,
+  listOrderedMediaGenerationModels, listSpeechModels, resolveCatalogModel, VENICE_MEDIA_MODELS,
 } from "@nautilo/agent";
 import { getCachedServerModelConfigRow } from "@nautilo/db";
 import type { MediaCapabilityRole, PersonalCapabilityPreferences, TaskFundingBinding } from "@nautilo/types";
@@ -40,9 +40,15 @@ export async function resolvePersonalMediaModel(
   preferences: PersonalCapabilityPreferences, deps?: ModelFundingDeps,
   validateFunding: (binding: TaskFundingBinding) => Promise<void> = async () => {},
 ) {
+  const explicit = configuredId?.trim();
+  // Reference video needs caller-supplied media, so it cannot be a general video default.
+  if (role === "videoGeneration" && explicit === `venice:${VENICE_MEDIA_MODELS.seedanceReference}`) {
+    await validateFunding(await resolveMediaFunding(humanUserId, explicit, "video", deps));
+    return { modelId: explicit, preferenceRevision: preferences.revision };
+  }
   const config = getCachedServerModelConfigRow();
   const stored = role === "speech" ? config?.speechModel : config?.[`${mediaFamilyForRole(role)}Model`];
-  const selected = configuredId?.trim() || preferences.overrides[role] || stored?.trim()
+  const selected = explicit || preferences.overrides[role] || stored?.trim()
     || (role === "imageGeneration" && stored == null ? process.env["NAUTILO_IMAGE_MODEL"]?.trim() : undefined);
   const models = personalMediaModels(role);
   if (selected) {

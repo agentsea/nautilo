@@ -16,6 +16,10 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
   conversation before the next model call. If it cannot verify the history,
   it asks you to check saved results before continuing.
 
+- Genies can request Seedance videos with Workspace references and see that
+  both text and reference videos support 1080p, including at 4:3. Each paid
+  clip still gets its own price and approval.
+
 - Preserve ordinary links and superscript citations when pasting paragraphs into the HTML editor.
 
 - Genies prepare long Room conversations faster by checking compacted Journal
