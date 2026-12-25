@@ -9,8 +9,11 @@
     "@langchain/openai",
     "body-parser",
     "cross-spawn",
+    "domutils",
     "hono",
+    "htmlparser2",
     "jose",
+    "parse5",
     "proxy-addr",
     "qs"
   ],
@@ -20,6 +23,21 @@
     "ws": "8.23.0"
   },
   "reviewedExceptions": [
+    {
+      "kind": "root-override",
+      "name": "domutils",
+      "reason": "Use the patched DOM utilities with the matching modern parser and retain DOM parsing and selector compatibility tests."
+    },
+    {
+      "kind": "root-override",
+      "name": "htmlparser2",
+      "reason": "Keep DOM parsing on the supported parser family that accepts patched DOM utilities."
+    },
+    {
+      "kind": "root-override",
+      "name": "parse5",
+      "reason": "Use the supported patched HTML parser consistently across the production and contributor closures."
+    },
     {
       "kind": "runtime-only-override",
       "name": "ws",

@@ -212,13 +212,28 @@
     },
     {
       "kind": "root-override",
+      "name": "domutils",
+      "reason": "Use the patched DOM utilities with the matching modern parser and retain DOM parsing and selector compatibility tests."
+    },
+    {
+      "kind": "root-override",
       "name": "hono",
       "reason": "Keep the shipped MCP HTTP transport on the audited patched Hono release."
     },
     {
       "kind": "root-override",
+      "name": "htmlparser2",
+      "reason": "Keep DOM parsing on the supported parser family that accepts patched DOM utilities."
+    },
+    {
+      "kind": "root-override",
       "name": "jose",
       "reason": "Keep server authentication on the repository-approved JOSE version."
+    },
+    {
+      "kind": "root-override",
+      "name": "parse5",
+      "reason": "Use the supported patched HTML parser consistently across the production and contributor closures."
     },
     {
       "kind": "root-override",

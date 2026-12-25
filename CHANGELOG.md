@@ -7,6 +7,8 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Update HTML parsing dependencies and track exact open Debian findings for server qualification.
+
 - If room history changes while a Genie runs a tool, Nautilo refreshes the
   conversation before the next model call. If it cannot verify the history,
   it asks you to check saved results before continuing.
