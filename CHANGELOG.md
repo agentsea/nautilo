@@ -7,6 +7,9 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Genies keep the exact tool rejection when room history changes during a
+  request, so they can explain or correct it without rerunning the tool.
+
 - Update HTML parsing dependencies and track exact open Debian findings for server qualification.
 
 - If room history changes while a Genie runs a tool, Nautilo refreshes the

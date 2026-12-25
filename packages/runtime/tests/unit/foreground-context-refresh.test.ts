@@ -162,6 +162,43 @@ describe("foreground narrative continuation", () => {
     expect(result.source.retainedMessages).toBeUndefined();
   });
 
+  test("Journal recovery keeps persisted refusals exact until the next ordinary rebuild", async () => {
+    const input = transition();
+    const [accepted, call] = input.state.messages;
+    if (!accepted || !call) throw new Error("Expected the request and tool call");
+    const refusal = new ToolMessage({ content: "Approval denied", status: "error", tool_call_id: "call" });
+    const oldHistory = new HumanMessage({ content: "old", additional_kwargs: {
+      nautilo_transient_context: true, nautilo_room_context_budgeted: true,
+    } });
+    const receipts = new ForegroundContextReceipts(10);
+    receipts.recordRows([{ id: "11", role: "assistant" }, { id: "12", role: "tool" }]);
+    const cuts: Array<number | undefined> = [];
+    const rebuild = createForegroundContextRebuilder({ roomId: "room", ownerId: "owner", agentId: "agent", receipts }, {
+      readHistory: async args => {
+        cuts.push(args.throughMessageIdInclusive);
+        return [new HumanMessage({ content: args.throughMessageIdInclusive === 10 ? "fresh" : "settled",
+          additional_kwargs: oldHistory.additional_kwargs })];
+      },
+    });
+    const result = await rebuild({
+      state: { ...input.state, messages: [oldHistory, accepted, call, refusal], approvalDenied: true },
+      request: { ...input.request, reason: "journal_proof", retainToolFeedback: true },
+    });
+    if (Array.isArray(result)) throw new Error("expected source-aware rebuild");
+    expect(result.messages.map(message => message.content)).toEqual(["fresh", accepted.content, call.content, refusal.content]);
+    expect(result.messages.at(-1)).toBe(refusal);
+    expect(result.source.retainedMessages).toEqual([call, refusal]);
+    expect(result.source.throughMessageIdInclusive).toBe(10);
+    const settled = await rebuild({
+      state: { ...input.state, messages: result.messages, foregroundContextRefreshSource: result.source },
+      request: input.request,
+    });
+    if (Array.isArray(settled)) throw new Error("expected source-aware rebuild");
+    expect(cuts).toEqual([10, 12]);
+    expect(settled.messages.map(message => message.content)).toEqual([accepted.content, "settled"]);
+    expect(settled.source.retainedMessages).toBeUndefined();
+  });
+
   test("real rebuilder carries the latest durable receipt through more than fifty fitting updates", async () => {
     const updateCount = 64;
     const accepted = new HumanMessage({

@@ -54,6 +54,8 @@ export interface ForegroundContextRefreshRequest {
   readonly modelId: string;
   readonly maximumContextCharacters: number;
   readonly projectionFingerprint: string;
+  /** Keep settled rejection replies paired with their calls while replacing stale history. */
+  readonly retainToolFeedback?: true;
 }
 
 /** Runtime-stamped source needed to rebuild the accepted foreground request once. */
