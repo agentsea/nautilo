@@ -277,7 +277,10 @@ test("the scope-bearing PIN modal escapes the clipped footer inside its Workbenc
   const input = inputs[0];
   expect(view.getByTestId("clipped-footer").contains(input)).toBe(false);
   expect(view.getByTestId("admitted-workspace").querySelector("[data-workbench-portals]")?.contains(input)).toBe(true);
-  expect(input.disabled).toBe(false); expect(document.activeElement).toBe(input);
+  expect(input.disabled).toBe(false);
+  // Focus is established by PinDialog's passive effect, after the heading
+  // mounts. Await that effect and compare identities without dumping the DOM.
+  await waitFor(() => expect(document.activeElement === input).toBe(true));
   expect(view.getByText("Development tools · revision 3")).toBeTruthy();
   expect(view.getByText("/path/to/tools · read, create and modify files")).toBeTruthy();
   await verifyPin(view);
