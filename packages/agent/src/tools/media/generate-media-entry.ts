@@ -35,11 +35,13 @@ export const GenerateVideoSchema = z.object({
     "seedance-2-5-text-to-video-basic",
     "seedance-2-5-reference-to-video-basic",
     "minimax-h3-enhanced-text-to-video",
-  ]).optional().describe("Omit to use the server default. Each explicit model accepts only its documented settings."),
+  ]).optional().describe("Use seedance-2-5-reference-to-video-basic for Workspace references and seedance-2-5-text-to-video-basic for Seedance without references. Omit for the server default."),
   prompt: z.string().trim().min(1).max(15_000),
   durationSeconds: z.number().int().optional(),
-  aspectRatio: z.enum(ratios).optional(),
-  resolution: z.enum(["480p", "720p", "1080p", "768P", "2K"]).optional(),
+  aspectRatio: z.enum(ratios).optional()
+    .describe('Seedance supports "4:3" with "1080p". Preserve the requested ratio.'),
+  resolution: z.enum(["480p", "720p", "1080p", "768P", "2K"]).optional()
+    .describe('Seedance text and reference videos accept 480p, 720p and 1080p. 720p is the default. Use "1080p" for Full HD. MiniMax H3 accepts 768P or 2K.'),
   audio: z.boolean().optional().describe("Seedance only; MiniMax H3 manages audio."),
   referenceImages: referencePaths.max(30).optional()
     .describe("Seedance reference execution only. For prepare, add images in the opened workcard instead."),
@@ -71,7 +73,7 @@ function invalidVideoPreparation(message: string) {
 export function createGenerateVideoTool() {
   return new DynamicStructuredTool({
     name: "generate_video",
-    description: `Create a video with supported generation models. For ordinary text-to-video and every paid execution, set action="generate"; the server validates the exact settings, prices it, and requests Once/Deny approval. Use action="prepare" only when the user wants the Advanced/reference workcard. That no-spend call uses a useful editable prompt draft and settings without model or reference fields, then opens a workcard where the user uploads/selects, orders, and removes reference media. Never require a pre-focused file and never ask the user to type a path. When the workcard continues, call this same tool with action="generate", the completed Seedance reference model request, and authoritative ordered Workspace paths; that execution enters price-bound Once/Deny approval. Prefer Seedance 2.5 for general/latest generation; use MiniMax H3 when its 2K tier or different rendering character materially fits the request. Honor an explicit model choice; when the tradeoff matters and the user did not choose, ask. Seedance 2.5 text and reference modes support 4–30 seconds, 480p/720p/1080p, and configurable audio. Reference execution accepts up to 30 ordered Workspace images, 10 videos, and 10 MP3/WAV audio donors. Each audio/video donor must be 2–30 seconds and each kind may total at most 30 seconds; at least one image or video is still required. <Image 1>, <Video 1>, and <Audio 1> map to the first item of their ordered fields. Public Seedance may reject person-bearing reference media. MiniMax H3 supports 5–15 seconds, 768P/2K, with provider-managed audio. ${COMMON_DESCRIPTION}`,
+    description: `Seedance 2.5 text and reference videos support 1080p, including 4:3. Use resolution="1080p" for Full HD and aspectRatio="4:3" when requested. 720p is the default. Never silently lower the requested resolution. For multiple videos, request one clip at a time. Send each paid action="generate" alone, wait for its Once/Deny decision and submission result, then continue with the next requested clip after successful submission. Stop on denial. Use action="prepare" only when the user wants the Advanced/reference workcard. That no-spend call uses a useful editable prompt draft and settings without model or reference fields, then opens a workcard where the user uploads/selects, orders, and removes reference media. Never require a pre-focused file and never ask the user to type a path. When the workcard continues, call this same tool with action="generate", the completed Seedance reference model request, and authoritative ordered Workspace paths; that execution enters price-bound Once/Deny approval. Prefer Seedance 2.5 for general/latest generation; use MiniMax H3 when its 2K tier or different rendering character materially fits the request. Honor an explicit model choice; when the tradeoff matters and the user did not choose, ask. Seedance 2.5 supports 4–30 seconds, 480p/720p/1080p, and configurable audio. Reference execution accepts up to 30 ordered Workspace images, 10 videos, and 10 MP3/WAV audio donors. Each audio/video donor must be 2–30 seconds and each kind may total at most 30 seconds; at least one image or video is still required. <Image 1>, <Video 1>, and <Audio 1> map to the first item of their ordered fields. Public Seedance may reject person-bearing reference media. MiniMax H3 supports 5–15 seconds, 768P/2K, with provider-managed audio. ${COMMON_DESCRIPTION}`,
     schema: GenerateVideoSchema,
     // InvocationService intercepts this name and executes only the exact
     // checkpoint-prepared approval. A direct call has no paid authority.
