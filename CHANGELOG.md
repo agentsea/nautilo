@@ -7,6 +7,10 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- If room history changes while a Genie runs a tool, Nautilo refreshes the
+  conversation before the next model call. If it cannot verify the history,
+  it asks you to check saved results before continuing.
+
 - Preserve ordinary links and superscript citations when pasting paragraphs into the HTML editor.
 
 - Genies prepare long Room conversations faster by checking compacted Journal

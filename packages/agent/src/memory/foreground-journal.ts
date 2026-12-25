@@ -312,12 +312,26 @@ function parseRecords(inputs: readonly DurableModelExposureDependency[]): Record
   });
 }
 
+/** Only a failed live recheck can request fresh context at dispatch.
+ * Missing invocation custody and altered provider inputs remain terminal. */
+export class ForegroundJournalAuthorityChangedError extends Error {
+  override readonly name = "ForegroundJournalAuthorityChangedError";
+
+  constructor(readonly check: "scope" | "recall" | "history" | "revision") {
+    super("Foreground Journal authority changed");
+  }
+}
+
+export function canRebuildForegroundJournal(): boolean {
+  return journalInvocation.getStore()?.canRebuild === true;
+}
+
 /** Only a graph with a trusted rebuild callback can recover restored text. */
 export function foregroundJournalNeedsRebuild(
   roomId: string | null | undefined,
   messages: readonly BaseMessage[],
 ): boolean {
-  if (!journalInvocation.getStore()?.canRebuild) return false;
+  if (!canRebuildForegroundJournal()) return false;
   try {
     foregroundJournalDispatchGuard(roomId, messages);
     return false;
@@ -386,7 +400,7 @@ export function foregroundJournalDispatchGuard(
     try {
       if (port?.representation !== "ordinary"
         || journalInvocation.getStore()?.receipts !== receipts || !receipts?.size) {
-        throw new Error("Foreground Journal authority changed");
+        throw new ForegroundJournalAuthorityChangedError("scope");
       }
       if (recall.length) {
         const recallPort = port.beginOrdinaryJournalValidation?.() ?? port;
@@ -395,7 +409,7 @@ export function foregroundJournalDispatchGuard(
           || recall.some(record => !matchJournalRecord(recalled.get(record.ref), record))
           || (recallPort.checkOrdinaryJournalValidationIsCurrent
             && !await recallPort.checkOrdinaryJournalValidationIsCurrent())) {
-          throw new Error("Foreground Journal authority changed");
+          throw new ForegroundJournalAuthorityChangedError("recall");
         }
       }
       for (const { observations, receipt } of journal) {
@@ -410,12 +424,12 @@ export function foregroundJournalDispatchGuard(
           || records.some(({ ref }, index) => {
             const opened = result.records[index];
             return !opened || opened.statement !== receipt.eventStatements.get(ref);
-          })) throw new Error("Foreground Journal authority changed");
+          })) throw new ForegroundJournalAuthorityChangedError("history");
       }
       const stamped = journal.filter(entry => entry.receipt.stamp !== undefined);
       if (stamped.length) {
         const current = await port.readOrdinaryJournalStamp?.();
-        if (stamped.some(entry => entry.receipt.stamp !== current)) throw new Error("Foreground Journal authority changed");
+        if (stamped.some(entry => entry.receipt.stamp !== current)) throw new ForegroundJournalAuthorityChangedError("revision");
       }
       outcome = "current";
     } finally {
