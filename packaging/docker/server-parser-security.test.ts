@@ -169,6 +169,9 @@ test("requires supported parser patches and does not except fixable parser findi
   for (const overrides of [root.overrides, runtime.overrides]) {
     expect(overrides).toMatchObject({ parse5: "8.1.1", domutils: "4.1.2", htmlparser2: "12.0.0" });
   }
+  const writerLock = readFileSync(join(import.meta.dir, "../../packages/first-party-apps/writer/bun.lock"), "utf8");
+  expect(writerLock).toContain('"parse5@8.1.1"');
+  expect(writerLock).not.toContain('"parse5@8.0.1"');
   expect(source.exceptions.some(entry => ["parse5", "domutils"].includes(entry.packageName))).toBe(false);
   expect(patched).toHaveLength(10);
   expect(debian).toHaveLength(8);
