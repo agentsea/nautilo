@@ -6,6 +6,7 @@ import type {
   ForegroundContextRefreshSource,
   NautiloState,
 } from "../agent/state";
+import { currentBrowserDecision } from "./browser-decision";
 import { estimateTokenCount } from "../utils/history-manager";
 import { iterateWithForegroundJournalReceipts } from "../memory/foreground-journal";
 
@@ -223,6 +224,39 @@ export function foregroundContextProjectionFingerprint(
   }).join("|");
   const input = `${modelId}:${maximumContextCharacters}:${descriptor}`;
   return `${messages.length}:${createHash("sha256").update(input).digest("hex")}`;
+}
+
+/** Both preparation and the final pre-send check must respect the same
+ * safe boundary and must not refresh again without graph progress. */
+export function preparedContextRefreshRequest(
+  state: NautiloState,
+  preparedMessages: readonly BaseMessage[],
+  modelId: string,
+  maximumContextCharacters: number,
+  reason: "journal_proof" | "context_pressure",
+): ForegroundContextRefreshRequest | undefined {
+  const phase = currentBrowserDecision(state)?.phase;
+  if (state.foregroundContextRefreshEligible !== true
+    || state.foregroundContextRefresh != null
+    || state.noProgressPendingCorrection != null
+    || state.noProgressPendingStop != null
+    || state.approvalDenied === true
+    || state.modelRejectedToolCallIds?.length
+    || state.projectionRejectedToolCallIds?.length
+    || state.ordinaryContentAccessRejectedToolCallIds?.length
+    || state.researchContinuationRequired === true
+    || phase === "waiting" || phase === "observe" || phase === "decide"
+    || state.foregroundContextRefreshLastProjection === foregroundContextProjectionFingerprint(
+      state.messages, modelId, maximumContextCharacters,
+    )) return undefined;
+  return {
+    kind: "foreground_context_refresh",
+    reason,
+    status: "pending",
+    modelId,
+    maximumContextCharacters,
+    projectionFingerprint: foregroundContextProjectionFingerprint(preparedMessages, modelId, maximumContextCharacters),
+  };
 }
 
 /** Explicit carry/reset map for a settled internal refresh boundary. */

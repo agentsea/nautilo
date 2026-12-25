@@ -11,6 +11,7 @@ import {
   type FriendlyErrorCategory,
   type MdlCode,
 } from "../../src/utils/friendly-errors";
+import { ForegroundJournalAuthorityChangedError } from "../../src/memory/foreground-journal";
 import { EmptyTerminalResponseError } from "../../src/graph/empty-terminal-response";
 import { DEFAULT_GRAPH_RECURSION_LIMIT } from "../../src/graph/execution-policy";
 import { NoProgressError } from "../../src/graph/no-progress";
@@ -32,6 +33,16 @@ import {
  * upstream content.
  */
 describe("toFriendlyError — category mapping", () => {
+  test("failed Journal validation flags saved work without exposing internals or blaming the model", () => {
+    const failure = new ForegroundJournalAuthorityChangedError("revision");
+    const friendly = toFriendlyError(failure);
+    expect(friendly.detailsForLog).toContain("check=revision");
+    expect(friendly.message).toContain("room history");
+    expect(friendly.message).toContain("saved results");
+    expect(friendly.message).not.toMatch(/model|authority|revision/i);
+    expect(toFriendlyError(new Error(failure.message)).message).not.toBe(friendly.message);
+  });
+
   test("uncertain sharing does not recommend a replacement request or expose internal payloads", () => {
     const error = Object.assign(new Error("private token and content"), { name: "OrdinaryContentAccessRetryRequiredError" });
     const friendly = toFriendlyError(error);
