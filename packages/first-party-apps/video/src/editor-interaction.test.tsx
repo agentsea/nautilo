@@ -113,6 +113,15 @@ test("a clean external document refresh fences a pending import before late admi
   expect(h.writes).toHaveLength(0);
 });
 
+function clickExportMP4() {
+  const button = [...document.querySelectorAll<HTMLButtonElement>(".video-export-dialog button")]
+    .find(item => item.textContent === "Export MP4")!;
+  // The host allows scripts but blocks form submission before a submit event can fire.
+  expect(button.type).toBe("button");
+  expect(button.form).toBeNull();
+  button.click();
+}
+
 test("human export choices survive cancellation and reach native export without changing the project", async () => {
   const requests: unknown[] = [];
   const h = await receiptHarness(undefined, undefined, undefined, fixtureProject, undefined, nativeMediaStub({ exportVideo: async input => { requests.push(input); return { kind: "cancelled" }; } }));
@@ -131,14 +140,29 @@ test("human export choices survive cancellation and reach native export without 
   expect(selectors()[0]!.value).toBe("720p");
   expect(selectors()[1]!.value).toBe("custom");
   expect(selectors()[2]!.value).toBe("320");
-  await act(async () => { document.querySelector<HTMLButtonElement>('.video-export-dialog button[type="submit"]')!.click(); });
+  await act(async () => { clickExportMP4(); });
+  expect(document.querySelector(".video-export-dialog")).toBeNull();
+  expect(document.body.textContent).toContain("MP4 export cancelled");
   expect(requests).toEqual([{ document: { sha256: "base", revision: 1 }, publishToWorkspace: false, exportSettings: { resolution: "720p", quality: "custom", videoBitrateKbps: 8000, audioBitrateKbps: 320 } }]);
+  expect(h.writes).toHaveLength(0);
+});
+
+test("MP4 export reports a missing Desktop bridge and lets the user dismiss the message", async () => {
+  const h = await receiptHarness();
+  await act(async () => h.button("Export video").click());
+  await act(async () => clickExportMP4());
+  const banner = () => document.querySelector(".video-export-status");
+  expect(banner()?.getAttribute("role")).toBe("alert");
+  expect(banner()?.textContent).toContain("Nautilo Desktop");
+  await act(async () => banner()?.querySelector("button")?.click());
+  expect(banner()).toBeNull();
   expect(h.writes).toHaveLength(0);
 });
 
 test("export bridge failure reports uncertainty rather than a saved file or a safe retry", async () => {
   const h = await receiptHarness(undefined, undefined, undefined, fixtureProject, undefined, nativeMediaStub({ exportVideo: async () => { throw new Error("Response lost"); } }));
   await h.control({ action: "export-media", publishToWorkspace: false });
+  expect(document.querySelector(".video-export-status[role=alert]")?.textContent).toContain("Check the destination");
   expect(parseMediaOperationsResult(await h.control({ action: "inspect-media" }))!.export).toMatchObject({ stage: "unknown", code: "export_unconfirmed", stateChanged: "unknown", retrySafe: false });
   expect(h.writes).toHaveLength(0);
 });
@@ -191,7 +215,9 @@ test("export cancellation stays inspectable while dirty, but late native success
   expect(parseMediaOperationsResult(await h.control({ action: "inspect-media" }))!.export?.id).toBe(first.export!.id);
   await h.control({ action: "cancel-export", operationId: first.export!.id });
   expect(signal?.aborted).toBe(true);
+  expect(document.body.textContent).toContain("Cancelling export");
   await act(async () => finish({ kind: "succeeded", label: "Retained.mp4", sizeBytes: 42, warnings: [], workspace: { status: "unknown", path: "exports/Retained.mp4" } }));
+  expect(document.body.textContent).toContain("Saved Retained.mp4 to your computer (42 bytes).");
   expect(parseMediaOperationsResult(await h.control({ action: "inspect-media" }))!.export).toMatchObject({ stage: "succeeded", workspace: { status: "unknown" } });
 });
 
@@ -1236,37 +1262,42 @@ describe("mounted Video editor interactions", () => {
     host = document.createElement("div"); document.body.appendChild(host); root = createRoot(host);
     await act(async () => { root?.render(createElement(VideoApp)); await Promise.resolve(); await Promise.resolve(); });
     const exportButton = () => [...document.querySelectorAll("button")].find((button) => button.textContent === "Export video")!;
-    const confirmExport = () => document.querySelector<HTMLButtonElement>('.video-export-dialog button[type="submit"]')!.click();
     await act(async () => { exportButton().click(); });
     const publishCheckbox = document.querySelector('input[type="checkbox"]') as HTMLInputElement;
     expect(publishCheckbox.checked).toBe(false);
     expect(host.textContent).toContain("Also save a copy to Workspace");
     expect(attempts).toBe(0);
-    await act(async () => { confirmExport(); await Promise.resolve(); });
+    await act(async () => { clickExportMP4(); await Promise.resolve(); });
     expect(host.textContent).toContain("Preparing the saved snapshot for export");
     expect(host.textContent).toContain("Cancel export");
+    const meter = () => document.querySelector<HTMLProgressElement>(".video-export-status progress");
+    expect(meter()).not.toBeNull();
+    expect(meter()?.hasAttribute("value")).toBe(false);
     await act(async () => { options?.onProgress?.({ stage: "rendering", processedTimeUs: 3_000_000 }); });
     expect(host.textContent).toContain("Rendering the saved snapshot… 50%");
+    expect(meter()?.value).toBe(50);
     await act(async () => { options?.onProgress?.({ stage: "saving" }); });
     expect(host.textContent).toContain("Saving MP4");
+    expect(meter()?.hasAttribute("value")).toBe(false);
     await act(async () => { options?.onProgress?.({ stage: "publishing" }); });
     expect(host.textContent).toContain("Saving to Workspace…");
     await act(async () => { finish({ kind: "succeeded", label: "cut.mp4", sizeBytes: 1_048_576, warnings: [], workspace: { status: "published", path: "exports/cut.mp4", artifactId: "10000000-0000-4000-8000-000000000003" } }); await completed; });
     expect(host.textContent).toContain("Saved cut.mp4 to your computer (1.0 MB).");
+    expect(meter()).toBeNull();
     expect(host.textContent).toContain("Also saved to Workspace at exports/cut.mp4.");
     await act(async () => { exportButton().click(); await Promise.resolve(); });
     await act(async () => { (document.querySelector('input[type="checkbox"]') as HTMLInputElement).click(); });
-    await act(async () => { confirmExport(); await Promise.resolve(); });
+    await act(async () => { clickExportMP4(); await Promise.resolve(); });
     expect(host.textContent).toContain("Sign in again to download this project's media, then export again.");
     await act(async () => { exportButton().click(); await Promise.resolve(); });
-    await act(async () => { confirmExport(); await Promise.resolve(); });
+    await act(async () => { clickExportMP4(); await Promise.resolve(); });
     expect(host.textContent).toContain("Text does not fit in the frame. Shorten it or split it into more clips");
     expect(host.textContent).toContain("No MP4 was saved.");
     await act(async () => { exportButton().click(); await Promise.resolve(); });
-    await act(async () => { confirmExport(); await Promise.resolve(); });
+    await act(async () => { clickExportMP4(); await Promise.resolve(); });
     expect(host.textContent).toContain("Check exports/cut.mp4 in Workspace before retrying.");
     await act(async () => { exportButton().click(); await Promise.resolve(); });
-    await act(async () => { confirmExport(); await Promise.resolve(); });
+    await act(async () => { clickExportMP4(); await Promise.resolve(); });
     expect(host.textContent).toContain("Workspace publication was not confirmed; check Workspace before retrying.");
   });
 
@@ -1287,7 +1318,7 @@ describe("mounted Video editor interactions", () => {
     await act(async () => { [...document.querySelectorAll("button")].find((button) => button.textContent === "Export video")!.click(); await Promise.resolve(); });
     expect(exports).toBe(0);
     expect(document.querySelector(".video-export-dialog")?.textContent).not.toContain("Workspace");
-    await act(async () => { document.querySelector<HTMLButtonElement>('.video-export-dialog button[type="submit"]')!.click(); });
+    await act(async () => { clickExportMP4(); });
     expect(exports).toBe(1);
     expect(host.textContent).toContain("Saved film.mp4 to your computer");
   });
