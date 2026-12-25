@@ -184,8 +184,12 @@ export function createForegroundContextRebuilder(input: Readonly<{
     signal?.throwIfAborted();
     const source = state.foregroundContextRefreshSource;
     const trigger = input.receipts.triggerMessageId ?? source?.triggerMessageId;
-    const receiptCut = input.receipts.throughMessageIdInclusive;
-    const sourceCut = source?.throughMessageIdInclusive;
+    // Rejected calls and their exact replies are still the live protocol,
+    // even after persistence. Read only through the previous history cut
+    // and use the parked-segment path so these rows cannot appear twice.
+    const retainFeedback = request.reason === "journal_proof" && request.retainToolFeedback;
+    const receiptCut = retainFeedback ? undefined : input.receipts.throughMessageIdInclusive;
+    const sourceCut = source?.throughMessageIdInclusive ?? (retainFeedback ? trigger : undefined);
     const through = receiptCut === undefined
       ? sourceCut
       : sourceCut === undefined

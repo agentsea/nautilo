@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { HumanMessage, SystemMessage } from "@langchain/core/messages";
+import { HumanMessage, SystemMessage, ToolMessage } from "@langchain/core/messages";
 import {
   acceptedForegroundMessages,
   foregroundContextNarrativeAllowanceCharacters,
   foregroundContextProjectionFingerprint,
+  preparedContextRefreshRequest,
   streamForegroundGraph,
   type ForegroundGraph,
 } from "../../src/graph/foreground-context-refresh";
@@ -29,6 +30,17 @@ function readyState(): NautiloState {
     },
   });
 }
+
+test("Journal refresh preserves rejection feedback only after all tool decisions settle", () => {
+  const rejection = new ToolMessage({ content: "Rejected", tool_call_id: "rejected", status: "error" });
+  const current = state({ messages: [rejection], modelRejectedToolCallIds: ["rejected"] });
+  const refresh = (input: NautiloState) => preparedContextRefreshRequest(input, input.messages, "model", 4000, "journal_proof");
+  expect(refresh(current)?.retainToolFeedback).toBe(true);
+  expect(preparedContextRefreshRequest(current, current.messages, "model", 4000, "context_pressure")).toBeUndefined();
+  expect(refresh({ ...current, approvedToolCalls: [{ name: "read", args: {} }] })).toBeUndefined();
+  expect(refresh({ ...current, pendingApproval: [{ name: "read", args: {} }] })).toBeUndefined();
+  expect(refresh({ ...current, messages: [new HumanMessage("Next turn")] })).toBeUndefined();
+});
 
 describe("streamForegroundGraph", () => {
   test("streams, rebuilds after the settled segment, and reinvokes with an explicit reset", async () => {
