@@ -7,6 +7,9 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Fix the unresponsive Export MP4 button in Video. The editor now shows
+  export progress, cancellation, and whether the file was saved.
+
 - Genies keep the exact tool rejection when room history changes during a
   request, so they can explain or correct it without rerunning the tool.
 
