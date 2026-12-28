@@ -7,6 +7,10 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Video now shares a single preview download across the Media Bin, timeline,
+  and player, including during splits. Split explains where to place the
+  playhead, and the playhead handle supports stepping one frame with arrow keys.
+
 - Fix the unresponsive Export MP4 button in Video. The editor now shows
   export progress, cancellation, and whether the file was saved.
 

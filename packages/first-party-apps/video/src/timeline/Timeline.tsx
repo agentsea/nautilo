@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactElement } from "react";
 import type { MediaAsset, Sequence, Track, TrackKind } from "../edl";
-import { listOrderedTracks } from "../edl";
-import { computeSequenceDurationSec } from "../timing";
+import { findClip, listOrderedTracks } from "../edl";
+import { computeSequenceDurationSec, isInsideClip } from "../timing";
 import { type ClipGesturePreview, type ClipMoveRequest, type ClipTrimLeftRequest, type ClipTrimRightRequest } from "./ClipBlock";
 import { Ruler, type TimelineRange } from "./Ruler";
 import { TimelineTrack } from "./TimelineTrack";
@@ -139,6 +139,13 @@ export function Timeline({
   const unlockedTrackLabels = orderedTracks.filter((track) => !track.locked && !track.hidden && trackIntersectsRange(track)).map(trackLabel);
   const lockedTrackLabels = orderedTracks.filter((track) => track.locked && trackIntersectsRange(track)).map(trackLabel);
   const hiddenTrackLabels = orderedTracks.filter((track) => track.hidden && trackIntersectsRange(track)).map(trackLabel);
+  const selected = selectedClipId ? findClip(sequence, selectedClipId) : undefined;
+  const splitHint = !selected ? "Select a clip to split."
+    : selected.track.locked ? "Unlock the selected track to split."
+    : selected.track.hidden ? "Show the selected track to split."
+    : !isInsideClip(selected.clip, playheadSec) ? "To split, click the ruler between the selected clip’s edges."
+    : null;
+  const showSplitHint = interactive && selected && onSplitSelected && splitHint;
   const hasSelection = rangeEnd > rangeStart ? unlockedTrackLabels.length > 0 : Boolean(selectedClipId || selectedClipIds?.size);
   const actOnClipboard = useCallback((action: TimelineClipboardAction) => {
     const done = onClipboardAction?.(action, range);
@@ -188,8 +195,9 @@ export function Timeline({
         ]} /> : null}
         <button
           type="button"
-          disabled={!interactive || !selectedClipId || !onSplitSelected}
-          title={!interactive ? "Add or generate media to begin editing." : selectedClipId && onSplitSelected ? "Split selected clip at the playhead" : "Select a clip and connect the validated split command to enable Split."}
+          disabled={!interactive || !onSplitSelected || splitHint !== null}
+          aria-describedby={showSplitHint ? "video-split-hint" : undefined}
+          title={!interactive ? "Add or generate media to begin editing." : splitHint ?? "Split selected clip at the playhead"}
           onClick={() => invokeSplitSelected(selectedClipId, onSplitSelected)}
         >
           Split
@@ -214,6 +222,7 @@ export function Timeline({
           {interactive ? `Range ${rangeStart.toFixed(2)}–${rangeEnd.toFixed(2)}s:` : "Nothing to cut yet."}
         </strong>
         <div className="video-timeline__scope-help" aria-live="polite">
+        {showSplitHint ? <strong id="video-split-hint">{splitHint}{" "}</strong> : null}
         {!interactive ? <span>Add or generate media to begin editing.</span> : <>
           {rangeStart === rangeEnd ? "joined wings — drag IN or OUT." : `affects ${unlockedTrackLabels.join(", ") || "no unlocked tracks"}. Play runs IN to OUT. Tap the playhead handle to clear the selection.`}{" "}
           {lockedTrackLabels.length > 0 ? `Excludes locked: ${lockedTrackLabels.join(", ")}.` : ""}{" "}

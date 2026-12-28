@@ -1,12 +1,9 @@
 import { useEffect, useRef, useState, type ReactElement } from "react";
-import { getNautiloApp } from "../bridge";
+import { retainPreview, previewIdentity } from "../media-preview";
+import { getNautiloApp, type NautiloVideoPreviewReady } from "../bridge";
 import type { Clip, MediaAsset } from "../edl";
 
 type Wave = { peaks: Float32Array; samplesPerSecond: number };
-type Resource = { url: string; wave?: Wave; release: () => void };
-type Entry = { users: number; controller: AbortController; ready: Promise<Resource> };
-// Only visible clips retain resources; split clips share the same source decode.
-const resources = new Map<string, Entry>();
 
 export function audioPeaks(channels: readonly Float32Array[], sampleRate: number, framesPerSecond: number): Wave {
   const length = channels[0]?.length ?? 0;
@@ -21,48 +18,13 @@ export function audioPeaks(channels: readonly Float32Array[], sampleRate: number
   return { peaks, samplesPerSecond: framesPerSecond };
 }
 
-async function openResource(asset: MediaAsset, audio: boolean, signal: AbortSignal): Promise<Resource> {
-  const bridge = getNautiloApp();
-  if (!bridge?.media) throw new Error("Preview unavailable");
-  const result = await bridge.media.openPreview(asset.lifecycle === "durable" && asset.source?.kind === "workspace-artifact" ? { mediaId: asset.id } : { ref: asset.ref }, { signal });
-  if (result.kind !== "ready") throw new Error("Preview unavailable");
-  const release = () => { void Promise.resolve(bridge.media!.closePreview(result.revokeToken)).catch(() => undefined); };
-  try {
-    signal.throwIfAborted();
-    if (!audio) return { url: result.url, release };
-    // The host streams the decode and sends only display peaks, not encoded
-    // media or full PCM. Large files never enter Web Audio's whole-file path.
-    if (!result.waveform) throw new Error("Waveform unavailable");
-    return { url: result.url, wave: { peaks: Float32Array.from(result.waveform.peaks), samplesPerSecond: result.waveform.samplesPerSecond }, release };
-  } catch (error) { release(); throw error; }
-}
-
-function retain(asset: MediaAsset, audio: boolean, rate: number): { ready: Promise<Resource>; release: () => void } {
-  const key = JSON.stringify([asset, audio, rate]);
-  let entry = resources.get(key);
-  if (!entry) {
-    const controller = new AbortController();
-    entry = { users: 0, controller, ready: openResource(asset, audio, controller.signal) };
-    resources.set(key, entry);
-  }
-  entry.users += 1;
-  const retained = entry;
-  return { ready: retained.ready, release: () => {
-    retained.users -= 1;
-    if (retained.users === 0) {
-      retained.controller.abort();
-      resources.delete(key);
-      void retained.ready.then((resource) => resource.release(), () => undefined);
-    }
-  } };
-}
-
-export function ClipMediaVisual({ clip, asset, framesPerSecond }: { clip: Clip; asset: MediaAsset | undefined; framesPerSecond: number }): ReactElement {
+export function ClipMediaVisual({ clip, asset }: { clip: Clip; asset: MediaAsset | undefined }): ReactElement {
+  const identity = asset && previewIdentity(asset);
   const container = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const video = useRef<HTMLVideoElement>(null);
   const [visible, setVisible] = useState(false);
-  const [resource, setResource] = useState<Resource | null>(null);
+  const [resource, setResource] = useState<NautiloVideoPreviewReady | null>(null);
   const [failed, setFailed] = useState(false);
   const audio = clip.kind === "audio";
   useEffect(() => {
@@ -76,18 +38,24 @@ export function ClipMediaVisual({ clip, asset, framesPerSecond }: { clip: Clip; 
     setResource(null); setFailed(false);
     if (!visible || !asset || (clip.kind !== "video" && !audio)) return;
     let active = true;
-    const lease = retain(asset, audio, framesPerSecond);
-    void lease.ready.then((value) => { if (active) setResource(value); }, () => { if (active) setFailed(true); });
+    const host = getNautiloApp()?.media;
+    if (!host) { setFailed(true); return; }
+    const lease = retainPreview(host, asset);
+    void lease.ready.then((result) => {
+      if (!active) return;
+      if (result.kind !== "ready" || (audio && !result.waveform)) { setFailed(true); return; }
+      setResource(result);
+    }, () => { if (active) setFailed(true); });
     return () => { active = false; lease.release(); };
   // Stable identity includes the source provenance, not just a reused media id.
-  }, [asset, audio, clip.kind, framesPerSecond, visible]);
+  }, [identity, audio, clip.kind, visible]);
   useEffect(() => {
     const element = video.current;
     if (element && element.readyState >= 1) element.currentTime = clip.sourceInSec ?? 0;
   }, [clip.sourceInSec, resource]);
   useEffect(() => {
     const element = canvas.current;
-    const wave = resource?.wave;
+    const wave = resource?.waveform;
     if (!element || !wave) return;
     const viewport = element.closest<HTMLElement>(".video-timeline__scroller");
     const strip = element.parentElement!;
@@ -124,7 +92,7 @@ export function ClipMediaVisual({ clip, asset, framesPerSecond }: { clip: Clip; 
     return () => { observer?.disconnect(); viewport?.removeEventListener("scroll", paint); };
   }, [resource, clip.sourceInSec, clip.durationSec]);
   return <div ref={container} className={`video-clip__media video-clip__media--${audio ? "audio" : "video"}`}>
-    {audio && resource?.wave ? <canvas ref={canvas} aria-label="Audio waveform" /> : !audio && resource ? <video ref={video} aria-label="Video thumbnail" src={resource.url} muted playsInline preload="metadata" onLoadedMetadata={(event) => { event.currentTarget.currentTime = clip.sourceInSec ?? 0; }} onError={() => setFailed(true)} /> : null}
+    {audio && resource?.waveform ? <canvas ref={canvas} aria-label="Audio waveform" /> : !audio && resource ? <video ref={video} aria-label="Video thumbnail" src={resource.url} muted playsInline preload="metadata" onLoadedMetadata={(event) => { event.currentTarget.currentTime = clip.sourceInSec ?? 0; }} onError={() => setFailed(true)} /> : null}
     {(!resource || failed) ? <span>{audio ? "♫" : "▣"} {failed ? `${audio ? "Waveform" : "Thumbnail"} unavailable` : audio ? "Audio" : "Video"}</span> : null}
   </div>;
 }

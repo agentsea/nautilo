@@ -424,6 +424,42 @@ async function save(window: Window): Promise<void> {
   });
 }
 
+test("Split guides the playhead into the selected clip and saves two contiguous halves", async () => {
+  const h = await receiptHarness();
+  const clip = document.querySelector('[aria-label="video clip clip-a"]')!;
+  await act(async () => {
+    for (const type of ["pointerdown", "pointerup"]) {
+      clip.dispatchEvent(new h.window.PointerEvent(type, { bubbles: true, pointerId: 1, clientX: 10, clientY: 10 }) as unknown as Event);
+    }
+  });
+  for (const seconds of [0, 2, 4, 5]) {
+    await h.control({ action: "seek", seconds });
+    expect(h.button("Split").disabled).toBe(true);
+    expect(document.getElementById("video-split-hint")?.textContent).toContain("click the ruler");
+    await act(async () => h.button("Split").click());
+  }
+  expect(h.writes).toEqual([]);
+  expect(document.body.textContent).not.toContain("atSec");
+  await h.control({ action: "seek", seconds: 2 });
+  await act(async () => {
+    document.querySelector('[aria-label="Move playhead"]')!.dispatchEvent(
+      new h.window.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }) as unknown as Event,
+    );
+  });
+  expect(h.button("Split").disabled).toBe(false);
+  expect(document.getElementById("video-split-hint")).toBeNull();
+  await h.control({ action: "seek", seconds: 3 });
+  await act(async () => h.button("Split").click());
+  await save(h.window);
+  const track = latestWrittenProject(h.writes).sequences[0]!.tracks.find((item) => item.id === "track-video")!;
+  expect(track.clips).toMatchObject([
+    { id: "neighbor", timelineStartSec: 0, durationSec: 2 },
+    { timelineStartSec: 2, durationSec: 1, sourceInSec: 0, sourceOutSec: 1 },
+    { timelineStartSec: 3, durationSec: 1, sourceInSec: 1, sourceOutSec: 2 },
+    { id: "following-neighbor", timelineStartSec: 4, durationSec: 2 },
+  ]);
+});
+
 test("Genie controls the mounted transport without writing and rejects stale/dirty input", async () => {
   const h = await receiptHarness();
   const before = h.current().content;

@@ -460,7 +460,7 @@ export function ClipBlock({
         <span>
           {renderStartSec.toFixed(2)}s · {renderDurationSec.toFixed(2)}s{preview ? " · Preview" : ""}
         </span>
-        {clip.kind === "video" || clip.kind === "audio" ? <ClipMediaVisual clip={clip} asset={asset} framesPerSecond={frameRateToFramesPerSecond(sequenceFrameRate(sequence))} /> : null}
+        {clip.kind === "video" || clip.kind === "audio" ? <ClipMediaVisual clip={clip} asset={asset} /> : null}
       </div>
       <ClipFadeHandles clip={clip} pixelsPerSecond={pixelsPerSecond} frameSec={sequence.frameRate.denominator / sequence.frameRate.numerator} locked={locked} />
       <div
