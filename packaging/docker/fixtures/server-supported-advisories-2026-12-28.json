@@ -1,0 +1,23 @@
+{
+  "reviewedAt": "2026-12-28T00:00:00Z",
+  "expiresAt": "2027-01-04T00:00:00Z",
+  "architectures": ["linux/amd64", "linux/arm64"],
+  "findings": [
+    ["grype", "CVE-2026-137326", "libicu76", "76.1-4", "high", "wont-fix", []],
+    ["grype", "CVE-2026-144715", "libgssapi-krb5-2", "1.21.3-5+deb13u2", "high", "not-fixed", []],
+    ["grype", "CVE-2026-144715", "libk5crypto3", "1.21.3-5+deb13u2", "high", "not-fixed", []],
+    ["grype", "CVE-2026-144715", "libkrb5-3", "1.21.3-5+deb13u2", "high", "not-fixed", []],
+    ["grype", "CVE-2026-144715", "libkrb5support0", "1.21.3-5+deb13u2", "high", "not-fixed", []],
+    ["grype", "CVE-2026-159452", "libsqlite3-0", "3.46.1-7+deb13u2", "high", "wont-fix", []]
+  ],
+  "removalFloors": {
+    "CVE-2026-137326": "78.3-3",
+    "CVE-2026-144715": "1.22.4-1",
+    "CVE-2026-159452": "3.55.0-1"
+  },
+  "sources": [
+    "https://security-tracker.debian.org/tracker/CVE-2026-137326",
+    "https://security-tracker.debian.org/tracker/CVE-2026-144715",
+    "https://security-tracker.debian.org/tracker/CVE-2026-159452"
+  ]
+}
