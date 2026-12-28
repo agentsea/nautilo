@@ -6,6 +6,7 @@ import { existsSync, readFileSync, createWriteStream, readdirSync } from "node:f
 import { isAbsolute, join, resolve, relative, sep } from "node:path";
 import { tmpdir } from "node:os";
 import type { FastifyInstance, FastifyRequest } from "fastify";
+import { JADE_VOICE, RETIRED_JESSICA_ID, replaceRetiredVoice } from "@nautilo/voice";
 import { error as logError } from "@nautilo/logger";
 import { getProfileAvatarsRoot, getArtifactsRoot, parseNautiloInstanceId } from "@nautilo/config";
 import {
@@ -81,7 +82,7 @@ type SemanticRecord = semantic.SemanticRecord;
 type ProfileConflictGroup = semantic.ProfileConflictGroup;
 
 /**
- * D425 Wave 1A — self-service portable Genie profile bundle HTTP contract.
+ * Wave 1A — self-service portable Genie profile bundle HTTP contract.
  *
  * Surface (all session-authenticated, caller's OWN personal Agent only — no
  * admin/cross-agent target surface in Wave 1A):
@@ -91,7 +92,7 @@ type ProfileConflictGroup = semantic.ProfileConflictGroup;
  *   POST /api/profile/bundle/import/stage            → raw avatar byte upload
  *   POST /api/profile/bundle/import/commit          → freshness+idempotency gate
  *
- * Security boundaries (D425 §"Portable package contract" + §"Architecture
+ * Security boundaries (§"Portable package contract" + §"Architecture
  * requirements"):
  *   - No endpoint accepts a plaintext passphrase or decrypts bundle data
  *     server-side. The CLI owns local protection; the server only emits/
@@ -119,7 +120,7 @@ const DEFAULT_PLAN_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_MAX_AVATAR_BYTES = 8 * 1024 * 1024;
 /** Internal product-row sentinel; never a portable logical Memory type. */
 const PROTECTED_MEMORY_PLACEHOLDER_TYPE = "__nautilo_encrypted_memory_v1__";
-// D425 Wave 3 — artifact selection preview pagination defaults. Pagination
+// Wave 3 — artifact selection preview pagination defaults. Pagination
 // slices the RESPONSE only; the bound snapshot holds every eligible item
 // regardless of size (large items are never silently omitted).
 const ARTIFACT_PREVIEW_DEFAULT_PAGE = 100;
@@ -162,7 +163,7 @@ export interface ProfileBundlePlan {
     readonly mimeType: string;
   } | null;
   /**
-   * D425 Wave 1B — count of `privateMemories` records the bundle carries and
+   * Wave 1B — count of `privateMemories` records the bundle carries and
    * the plan will replay on commit. A COUNT ONLY: no memory content, no
    * embeddings, no IDs, no diagnostics ever surface here. Zero when the
    * bundle omits `privateMemories` (Wave 1A behavior) or the caller did not
@@ -178,7 +179,7 @@ export interface ProfileBundlePlan {
   /** Exact-record matches already present in the target at plan time. */
   readonly privateMemoryAlreadyPresentCount: number;
   /**
-   * D425 Wave 3 — count of `privateArtifacts` records the bundle carries and
+   * Wave 3 — count of `privateArtifacts` records the bundle carries and
    * the plan will replay on commit. A COUNT ONLY: no artifact content, no
    * storage URIs, no source DB IDs, no paths ever surface here. Zero when
    * the bundle omits `privateArtifacts` (Wave 1A/1B behavior) or the caller
@@ -186,7 +187,7 @@ export interface ProfileBundlePlan {
    */
   readonly privateArtifactCount: number;
   /**
-   * D425 Wave 3 — total logical byte size of the plan's `privateArtifacts`
+   * Wave 3 — total logical byte size of the plan's `privateArtifacts`
    * (sum of `size` across entries). A TOTAL ONLY, so the CLI can warn about
    * large transfers without the server omitting any item. Zero when the
    * bundle omits `privateArtifacts` or the scope was not requested.
@@ -278,7 +279,7 @@ interface StoredPlan {
   /** Source keys neither allowed nor known-excluded (fail closed at commit). */
   readonly unknown: readonly string[];
   /**
-   * D425 Wave 1B — the source `privateMemories` records the plan will replay
+   * Wave 1B — the source `privateMemories` records the plan will replay
    * on a `source` commit. Stored server-side ONLY (never echoed in the plan
    * response, which carries a count); content is needed at commit to
    * re-embed + insert via `insertPrivateMemoryInTx`. Empty when the bundle
@@ -286,7 +287,7 @@ interface StoredPlan {
    */
   readonly privateMemories: readonly PrivateMemoryRecord[];
   /**
-   * D425 Wave 3 — the source `privateArtifacts` records the plan will replay
+   * Wave 3 — the source `privateArtifacts` records the plan will replay
    * on a `source` commit, keyed by their opaque `bytesEntry` selection token.
    * Stored server-side ONLY (never echoed verbatim in the plan response,
    * which carries a count + totals); the path/mime/size/sha are needed at
@@ -297,7 +298,7 @@ interface StoredPlan {
    */
   readonly privateArtifacts: readonly PrivateArtifactPlanEntry[];
   /**
-   * D425 Wave 3 — mutable per-plan record of artifact bytes staged to the
+   * Wave 3 — mutable per-plan record of artifact bytes staged to the
    * target spool (target-local fresh file identity), keyed by `bytesEntry`.
    * Populated by `POST /import/stage-artifact/:bytesEntry`; consumed at
    * commit. A duplicate stage for an already-staged `bytesEntry` is rejected
@@ -343,7 +344,7 @@ export function createProfileBundlePlanStore(): ProfileBundlePlanStore {
 const defaultPlanStore = createProfileBundlePlanStore();
 
 // ---------------------------------------------------------------------------
-// D425 Wave 3 — private-artifact selection preview + target staging contract
+// Wave 3 — private-artifact selection preview + target staging contract
 // ---------------------------------------------------------------------------
 //
 // Server-only slice. The CLI / API client are NOT wired here (a subsequent
@@ -498,7 +499,7 @@ export function createArtifactStageStore(): ArtifactStageStore {
 const defaultArtifactStageStore = createArtifactStageStore();
 
 // ---------------------------------------------------------------------------
-// D425 Wave 3 — durable artifact-byte crash journal + reconciler.
+// Wave 3 — durable artifact-byte crash journal + reconciler.
 //
 // The existing artifact flow finalizes durable target bytes (via
 // `writeArtifactBlob`) BEFORE the DB transaction that inserts the artifact
@@ -644,17 +645,17 @@ export interface ProfileBundleDeps {
   planStore?: ProfileBundlePlanStore;
   spoolDir?: () => string;
   maxAvatarBytes?: number;
-  /** M259 current-RBAC admission for Human-originated private Artifact import. */
+  /** Current RBAC admission for Human-originated private Artifact import. */
   assertCanWriteArtifacts?: AssertCanWriteArtifacts;
   /**
-   * D487 composition seam. Production owns create/select through the photo
+   * Photo composition seam. Production owns create/select through the photo
    * lifecycle and applies the non-photo payload in its caller-owned DB
    * transaction. Tests may inject an equivalent contract; no production
    * fallback may write avatarRef directly.
    */
   commitSourceImport?: (args: CommitSourceImportArgs) => Promise<CommitSourceImportResult>;
   /**
-   * D425 Wave 1B — list the source owner's ELIGIBLE private memory records
+   * Wave 1B — list the source owner's ELIGIBLE private memory records
    * for export. The default opens a caller-owned read transaction and runs
    * every candidate memory through `isMemoryEligibleForPrivateExportInTx`
    * (which walks every `memory_namespaces` + `memory_scopes` edge and
@@ -670,7 +671,7 @@ export interface ProfileBundleDeps {
     ownerUserId: string,
   ) => Promise<PrivateMemoryRecord[]>;
   /**
-   * D425 Wave 1B — re-embed a single source memory's content with the
+   * Wave 1B — re-embed a single source memory's content with the
    * TARGET embedding model. Called OUTSIDE the DB transaction (never inside
    * one); a throw aborts the commit before any mutation runs. Defaults to
    * `embedTextWithProvenance` from `@nautilo/agent`.
@@ -688,7 +689,7 @@ export interface ProfileBundleDeps {
     agentId: string,
   ) => Promise<ReadonlySet<string>>;
   /**
-   * D425 Wave 1B — resolve the target personal agent's canonical private
+   * Wave 1B — resolve the target personal agent's canonical private
    * namespace id (the 1:1 private Room's namespace). The default reads the
    * owner's single human actor + the default private Room for that actor +
    * agent and returns its `namespace_id`. Returns null when the target has
@@ -700,7 +701,7 @@ export interface ProfileBundleDeps {
     agentId: string,
   ) => Promise<string | null>;
   /**
-   * D425 Wave 3 — list the source owner's ELIGIBLE private artifact records
+   * Wave 3 — list the source owner's ELIGIBLE private artifact records
    * for the selection preview. The default opens a caller-owned read
    * transaction, enumerates candidate artifacts with at least one
    * `artifact_namespaces` edge, runs EVERY candidate through
@@ -717,7 +718,7 @@ export interface ProfileBundleDeps {
     ownerUserId: string,
   ) => Promise<PrivateArtifactRecord[]>;
   /**
-   * D425 Wave 3 — revalidate a single source artifact's private eligibility
+   * Wave 3 — revalidate a single source artifact's private eligibility
    * AND re-read its observed metadata (path/mime/size/sha) when its bytes
    * are opened/streamed. The default opens a read tx, runs
    * `isArtifactEligibleForPrivateExportInTx`, and re-reads the artifact row.
@@ -742,7 +743,7 @@ export interface ProfileBundleDeps {
     record: ArtifactSelectionEntry,
   ) => Promise<{ bytes: Buffer; mimeType: string } | null>;
   /**
-   * D425 Wave 3 — in-tx check for a target private-namespace path collision.
+   * Wave 3 — in-tx check for a target private-namespace path collision.
    * The default mutation calls this inside the caller tx before each
    * `insertPrivateArtifactInTx`; a non-null result makes it throw
    * `ArtifactPathCollisionError` (fail closed — never an overwrite). Tests
@@ -755,7 +756,7 @@ export interface ProfileBundleDeps {
     namespaceId: string,
   ) => Promise<boolean>;
   /**
-   * D425 Wave 3 — DURABLE finalization of staged artifact bytes to target
+   * Wave 3 — DURABLE finalization of staged artifact bytes to target
    * storage. Returns the target-local `storageUri` to hand to
    * `insertPrivateArtifactInTx`. Called BEFORE the DB tx (so the committed
    * row can only point at existing bytes); on DB-tx failure the route
@@ -769,7 +770,7 @@ export interface ProfileBundleDeps {
     mimeType: string,
   ) => Promise<string>;
   /**
-   * D425 Wave 3 — DURABLE compensation: delete finalized artifact bytes when
+   * Wave 3 — DURABLE compensation: delete finalized artifact bytes when
    * the DB tx failed AFTER `writeArtifactBlob` succeeded. Best-effort
    * (swallowed). A process crash between `writeArtifactBlob` and the tx
    * commit is covered by the durable crash journal + `reconcileArtifactJournal`
@@ -778,7 +779,7 @@ export interface ProfileBundleDeps {
    */
   deleteArtifactBlob?: (storageUri: string) => Promise<void>;
   /**
-   * D425 Wave 3 — resolve the durable target storage URI for a fresh
+   * Wave 3 — resolve the durable target storage URI for a fresh
    * `artifactId` BEFORE the durable write, so the crash journal can record
    * the storage identity in its `prepared` state (the URI must be known
    * before `writeArtifactBlob` runs). The default returns
@@ -790,13 +791,13 @@ export interface ProfileBundleDeps {
    */
   resolveArtifactStorageUri?: (artifactId: string, mimeType: string) => string;
   /**
-   * D425 Wave 3 — durable crash journal for in-flight artifact writes.
+   * Wave 3 — durable crash journal for in-flight artifact writes.
    * Defaults to a file-backed store under the artifacts root; tests inject
    * an in-memory store.
    */
   artifactJournal?: ArtifactJournalStore;
   /**
-   * D425 Wave 3 — read-only lookup used by the reconciler: for each storage
+   * Wave 3 — read-only lookup used by the reconciler: for each storage
    * URI, whether a non-deleted `artifacts` row with that `storage_uri`
    * exists. The default issues a single SELECT ... IN (...) (READ ONLY; no
    * writes outside the existing commit transaction). Tests inject a curated
@@ -806,7 +807,7 @@ export interface ProfileBundleDeps {
     storageUris: readonly string[],
   ) => Promise<ReadonlyMap<string, boolean>>;
   /**
-   * D425 Wave 3 — run one reconciliation pass over the durable journal at
+   * Wave 3 — run one reconciliation pass over the durable journal at
    * route registration. Default OFF (fire-and-forget when enabled) so the
    * existing app.ts call site and the in-memory test harness are unchanged;
    * production may opt in. The explicit exported `reconcileArtifactJournal`
@@ -839,7 +840,7 @@ export interface ApplySourceMutationArgs {
   readonly handleIntent: HandleIntent;
   readonly profileFields: Wave1AProfilePayload;
   /**
-   * D425 Wave 1B — logical private memories to insert into the target's
+   * Wave 1B — logical private memories to insert into the target's
    * canonical private namespace (`targetNamespaceId`) inside the SAME tx.
    * Empty for Wave 1A bundles (no `privateMemories` scope). Embeddings are
    * pre-computed by the caller; this seam does NO network work in-tx.
@@ -848,7 +849,7 @@ export interface ApplySourceMutationArgs {
   /** Target canonical private namespace; required iff `privateMemories` is non-empty. */
   readonly targetNamespaceId?: string | null;
   /**
-   * D425 Wave 3 — logical private artifacts to insert into the target's
+   * Wave 3 — logical private artifacts to insert into the target's
    * canonical private namespace (`targetArtifactNamespaceId`) inside the
    * SAME tx, each via `insertPrivateArtifactInTx`. Empty for Wave 1A/1B
    * bundles (no `privateArtifacts` scope). The caller pre-finalizes the
@@ -927,12 +928,12 @@ async function defaultComputeTargetStateDigest(agentId: string): Promise<string>
 
 /**
  * Apply only the non-photo portion of a source import inside a caller-owned
- * transaction. D487 deliberately keeps avatar creation and selection in the
+ * transaction. The profile importer deliberately keeps avatar creation and selection in the
  * photo-library service; this helper cannot write avatarRef. A
  * `HandleCollisionError` propagates so the route can surface a deterministic
  * 409; any other throw rolls the caller's full composed transaction back.
  *
- * D425 Wave 1B — when `args.privateMemories` is non-empty, the SAME tx also
+ * Wave 1B — when `args.privateMemories` is non-empty, the SAME tx also
  * replays each logical record through `replayPrivateMemoriesInTx` into
  * `args.targetNamespaceId` (the target personal agent's canonical private
  * namespace). That primitive acquires the namespace advisory transaction
@@ -975,7 +976,7 @@ async function defaultApplyProfileMutationInTx(
         })),
       });
     }
-    // D425 Wave 3 — insert each staged artifact via
+    // Wave 3 — insert each staged artifact via
     // `insertPrivateArtifactInTx` inside the SAME tx. The target path is
     // canonical-validated by the primitive; a target private-namespace path
     // collision fails closed (throws `ArtifactPathCollisionError`) BEFORE
@@ -1035,7 +1036,7 @@ async function resolveBundlePhotoAuthority(
 }
 
 /**
- * D487 production composition: the accepted portable profile and its photo
+ * Photo production composition: the accepted portable profile and its photo
  * selection share one DB commit. Custom media is reserved/staged first, then
  * entry creation, non-photo profile/memory/artifact writes, and selection
  * commit together. A failed outer transaction leaves no owned row and the
@@ -1109,7 +1110,7 @@ async function defaultCommitSourceImport(
 }
 
 /**
- * D425 Wave 1B default — list the source owner's ELIGIBLE private memory
+ * Wave 1B default — list the source owner's ELIGIBLE private memory
  * records for export. Opens a read transaction, enumerates candidate memory
  * ids that have at least one edge to the owner's personal-agent scope or a
  * private Room owned by the owner, then runs EVERY candidate through
@@ -1229,7 +1230,7 @@ async function defaultListPrivateMemoryRecords(
 }
 
 /**
- * D425 Wave 1B default — resolve the target personal agent's canonical
+ * Wave 1B default — resolve the target personal agent's canonical
  * private namespace id: the owner's single human actor → the default
  * private Room for (actor, agent) → that Room's `namespace_id`. Returns null
  * when the owner has no single human actor or no default private Room (the
@@ -1277,7 +1278,7 @@ async function defaultListTargetPrivateMemoryFingerprints(
 }
 
 // ---------------------------------------------------------------------------
-// D425 Wave 3 — default seams for the private-artifact surface. Production
+// Wave 3 — default seams for the private-artifact surface. Production
 // reads through the committed eligibility primitive + the artifacts root;
 // tests inject curated values so the contract is unit-testable with no DB.
 // ---------------------------------------------------------------------------
@@ -1294,7 +1295,7 @@ function readArtifactBytesAndHash(storageUri: string): {
 }
 
 /**
- * D425 Wave 3 default — list the source owner's ELIGIBLE private artifact
+ * Wave 3 default — list the source owner's ELIGIBLE private artifact
  * records for the selection preview. Opens a read tx, enumerates candidate
  * artifacts with at least one `artifact_namespaces` edge to a private Room
  * whose human set contains the owner's human actor (a deliberate superset;
@@ -1401,7 +1402,7 @@ async function defaultListPrivateArtifactRecords(
 }
 
 /**
- * D425 Wave 3 default — revalidate a single source artifact's private
+ * Wave 3 default — revalidate a single source artifact's private
  * eligibility AND re-read its observed metadata (path/mime/size/sha) when
  * its bytes are opened/streamed. The route compares the returned metadata
  * to the bound snapshot and rejects on any mismatch or ineligible result.
@@ -1491,7 +1492,7 @@ async function defaultReadArtifactBytes(
   return { bytes: hashed.bytes, mimeType: record.mimeType };
 }
 
-/** D425 Wave 3 default — in-tx target private-namespace path collision check. */
+/** Wave 3 default — in-tx target private-namespace path collision check. */
 async function defaultFindArtifactByPathInTx(
   tx: ProfileMigrationTx,
   path: string,
@@ -1516,7 +1517,7 @@ async function defaultFindArtifactByPathInTx(
 }
 
 /**
- * D425 Wave 3 default — DURABLE finalization of staged artifact bytes to
+ * Wave 3 default — DURABLE finalization of staged artifact bytes to
  * the target artifacts root. Writes `<root>/<artifactId>` and returns the
  * `file://<abs>` storage URI handed to `insertPrivateArtifactInTx`.
  */
@@ -1533,14 +1534,14 @@ async function defaultWriteArtifactBlob(
   return `file://${abs}`;
 }
 
-/** D425 Wave 3 default — DURABLE compensation: delete finalized artifact bytes. */
+/** Wave 3 default — DURABLE compensation: delete finalized artifact bytes. */
 async function defaultDeleteArtifactBlob(storageUri: string): Promise<void> {
   const abs = absPathFromStorageUri(storageUri);
   if (abs) await rm(abs, { force: true }).catch(() => {});
 }
 
 // ---------------------------------------------------------------------------
-// D425 Wave 3 — durable artifact-byte crash journal: defaults + reconciler.
+// Wave 3 — durable artifact-byte crash journal: defaults + reconciler.
 // ---------------------------------------------------------------------------
 
 const JOURNAL_SUBDIR = ".profile-bundle-artifact-journal";
@@ -1584,7 +1585,7 @@ function parseJournalRecord(raw: string): ArtifactJournalRecord | null {
 }
 
 /**
- * D425 Wave 3 default — durable, file-backed journal. Each record is one JSON
+ * Wave 3 default — durable, file-backed journal. Each record is one JSON
  * file under `<artifactsRoot>/.profile-bundle-artifact-journal/`. Writes are
  * atomic (temp file + rename). `list()` reads the directory and skips+flags
  * malformed files (the reconciler quarantines them). `remove`/`finalize` are
@@ -1663,7 +1664,7 @@ function createArtifactJournalStore(
 }
 
 /**
- * D425 Wave 3 — in-memory journal store for tests. Same contract as the
+ * Wave 3 — in-memory journal store for tests. Same contract as the
  * durable file-backed store but non-persistent: `list()` reflects
  * `prepare`/`finalize`/`remove` calls within the process. `quarantine`
  * drops the record (tests assert via `list()` that it is gone).
@@ -1703,7 +1704,7 @@ export function createInMemoryArtifactJournalStore(): ArtifactJournalStore {
 }
 
 /**
- * D425 Wave 3 default — resolve the durable target storage URI for a fresh
+ * Wave 3 default — resolve the durable target storage URI for a fresh
  * `artifactId` BEFORE the durable write. Matches `defaultWriteArtifactBlob`
  * (`file://<getArtifactsRoot()>/<artifactId>`).
  */
@@ -1715,7 +1716,7 @@ function defaultResolveArtifactStorageUri(
 }
 
 /**
- * D425 Wave 3 default — read-only lookup for the reconciler. Issues a single
+ * Wave 3 default — read-only lookup for the reconciler. Issues a single
  * SELECT against `artifacts` for the given storage URIs where `deleted_at`
  * IS NULL, returning a map of `storageUri → exists`. READ ONLY: no writes,
  * and never inside the commit transaction.
@@ -1742,7 +1743,7 @@ async function defaultArtifactRowsExistByStorageUri(
 }
 
 /**
- * D425 Wave 3 — run one reconciliation pass over the durable artifact
+ * Wave 3 — run one reconciliation pass over the durable artifact
  * journal. For each record:
  *   - validate the record shape AND that its storage URI resolves to a path
  *     inside the artifacts root (never dereference an arbitrary path);
@@ -1872,7 +1873,7 @@ function toPortableVoices(voices: NautiloProfile["voices"]): semantic.VoiceMapEn
 
 /**
  * Build the ordered semantic record set for a source profile. ID-free by
- * construction: only the D425-approved portable fields are read off the
+ * construction: only the approved portable fields are read off the
  * profile row; lifecycle/identity/timestamp columns are never touched.
  */
 function buildSemanticRecords(
@@ -2059,7 +2060,7 @@ function detectConflicts(
 
 const WAVE_1A_SUPPORTED_SCOPES: readonly PortableScope[] = ["profile", "avatar"];
 
-// D425 Wave 1B widens the supported-scope set to `privateMemories`. The codec
+// Wave 1B widens the supported-scope set to `privateMemories`. The codec
 // already defines the scope; the import path only accepts it when the bundle
 // carries it AND the caller requests it. `profile` + `avatar` remain the
 // Wave 1A set so a bundle that omits `privateMemories` behaves exactly like
@@ -2071,7 +2072,7 @@ const WAVE_1B_SUPPORTED_SCOPES: readonly PortableScope[] = [
 ];
 const PRIVATE_MEMORIES_SCOPE: PortableScope = "privateMemories";
 
-// D425 Wave 3 widens the supported-scope set further to `privateArtifacts`.
+// Wave 3 widens the supported-scope set further to `privateArtifacts`.
 // The codec already defines the scope and validates artifact records + the
 // artifactMedia manifest; the import path only accepts it when the bundle
 // carries it AND the caller requests it. A bundle that omits
@@ -2130,7 +2131,7 @@ function spoolPathFor(spoolDir: string, planToken: string): string {
 }
 
 /**
- * D425 Wave 1B — collect the bundle's `privateMemories` records in source
+ * Wave 1B — collect the bundle's `privateMemories` records in source
  * order. Only `recordKind: "memory"` records with `scope: "private"` are
  * portable (the codec guarantees this; the double-check is defense in
  * depth). Content is preserved verbatim for the commit to re-embed; no
@@ -2195,7 +2196,7 @@ function isProtectedMemoryLegacyPlaceholder(
 }
 
 /**
- * D425 Wave 3 — collect the bundle's `privateArtifacts` records in source
+ * Wave 3 — collect the bundle's `privateArtifacts` records in source
  * order as plan-bound entries keyed by their opaque `bytesEntry` selection
  * token. Only `recordKind: "artifact"` records are portable. The
  * `bytesEntry` is the opaque plan-local token that also appears 1:1 in the
@@ -2303,15 +2304,27 @@ function decodeWave1AProfileFromBundle(bundle: GenieLiveV1): {
 
   const { payload, refused, unknown } = applyWave1AProfileAllowlist(flat);
   // `name` is never in `flat` (identity-owned); avatarRef is refused by the
-  // generic primitive and handled through the D487 lifecycle. Strip name
+  // generic primitive and handled through the owned-photo lifecycle. Strip name
   // defensively in case a future record adds it.
   const { name: _name, ...profileFields } = payload;
+  // Old exports can carry the retired ID in both the slot map and legacy preferences.
+  if (profileFields.voices) {
+    profileFields.voices = Object.fromEntries(Object.entries(profileFields.voices).map(
+      ([slot, ref]) => [slot, replaceRetiredVoice(ref)],
+    ));
+  }
+  if (profileFields.voiceId === RETIRED_JESSICA_ID) {
+    profileFields.voiceId = JADE_VOICE.voiceId;
+    profileFields.voiceName = JADE_VOICE.voiceName;
+    profileFields.voices ??= {};
+    profileFields.voices["default"] ??= { ...JADE_VOICE };
+  }
   void _name;
   return { sourceName, handleIntent, profileFields, refused, unknown };
 }
 
 /**
- * D425 Wave 1A — register the self-service profile-bundle HTTP surface.
+ * Wave 1A — register the self-service profile-bundle HTTP surface.
  *
  * Every route is session-authenticated and scoped to the caller's OWN
  * personal Agent. `deps` lets tests inject a fake profile/handle/avatar/
@@ -2342,7 +2355,7 @@ export function profileBundleRoutes(
     deps?.resolveTargetPrivateNamespaceId ?? defaultResolveTargetPrivateNamespaceId;
   const listTargetPrivateMemoryFingerprints =
     deps?.listTargetPrivateMemoryFingerprints ?? defaultListTargetPrivateMemoryFingerprints;
-  // D425 Wave 3 — private-artifact seams.
+  // Wave 3 — private-artifact seams.
   const listPrivateArtifactRecords =
     deps?.listPrivateArtifactRecords ?? defaultListPrivateArtifactRecords;
   const revalidatePrivateArtifact =
@@ -2356,7 +2369,7 @@ export function profileBundleRoutes(
       defaultCommitSourceImport(args, { findArtifactByPathInTx }));
   const writeArtifactBlob = deps?.writeArtifactBlob ?? defaultWriteArtifactBlob;
   const deleteArtifactBlob = deps?.deleteArtifactBlob ?? defaultDeleteArtifactBlob;
-  // D425 Wave 3 — durable crash journal seams.
+  // Wave 3 — durable crash journal seams.
   const resolveArtifactStorageUri =
     deps?.resolveArtifactStorageUri ?? defaultResolveArtifactStorageUri;
   const artifactJournal =
@@ -2370,7 +2383,7 @@ export function profileBundleRoutes(
     deps?.artifactStageStore ?? defaultArtifactStageStore;
   const maxArtifactBytes = deps?.maxArtifactBytes ?? ARTIFACT_MAX_BYTES;
 
-  // D425 Wave 3 — optional reconciliation pass at route registration. OFF by
+  // Wave 3 — optional reconciliation pass at route registration. OFF by
   // default so the existing app.ts call site and the in-memory test harness
   // are unchanged; production may opt in via `reconcileOnRouteInit`. The
   // explicit exported `reconcileArtifactJournal` seam is the deterministic
@@ -2426,7 +2439,7 @@ export function profileBundleRoutes(
       }
       const avatarSha256 = avatarBytes ? sha256HexBuf(avatarBytes.bytes) : null;
       const records = buildSemanticRecords(profile, handle, avatarSha256);
-      // D425 Wave 1B — append the owner's ELIGIBLE private memory records
+      // Wave 1B — append the owner's ELIGIBLE private memory records
       // (the seam runs every candidate through the committed eligibility
       // primitive; shared / foreign / no-edge memories never surface). The
       // `privateMemories` scope is advertised only when at least one
@@ -2517,7 +2530,7 @@ export function profileBundleRoutes(
   );
 
   // -------------------------------------------------------------------------
-  // D425 Wave 3 — SOURCE artifact selection preview + stream.
+  // Wave 3 — SOURCE artifact selection preview + stream.
   //
   // The preview returns a paginated, COMPLETE snapshot of the caller's
   // eligible private artifacts as opaque plan-local selection tokens + logical
@@ -2834,7 +2847,7 @@ export function profileBundleRoutes(
       );
       const decoded = decodeWave1AProfileFromBundle(bundle);
 
-      // D425 Wave 1B — collect the bundle's `privateMemories` records ONLY when
+      // Wave 1B — collect the bundle's `privateMemories` records ONLY when
       // the caller requested the scope. The plan response carries a COUNT
       // (never content); the records are stored server-side for the commit to
       // re-embed + insert. When the scope was not requested (or the bundle
@@ -2860,7 +2873,7 @@ export function profileBundleRoutes(
       const privateMemoryAddedCount = privateMemoryPlanClassification.length
         - privateMemoryAlreadyPresentCount;
 
-      // D425 Wave 3 — collect the bundle's `privateArtifacts` records ONLY
+      // Wave 3 — collect the bundle's `privateArtifacts` records ONLY
       // when the caller requested the scope. The plan response carries a
       // COUNT + total bytes (never content / storage URIs / source ids); the
       // entries are stored server-side for stage (checksum/size gate) +
@@ -3003,7 +3016,7 @@ export function profileBundleRoutes(
         data = await request.file({
           // @fastify/multipart otherwise applies its 1 MiB default and
           // silently truncates a larger custom avatar before the checksum
-          // gate sees it. Raise the parser ceiling to the D425 limit; the
+          // gate sees it. Raise the parser ceiling to the bundle limit; the
           // streaming counter below remains the authoritative enforcement.
           limits: { files: 1, fileSize: maxAvatarBytes },
         });
@@ -3076,7 +3089,7 @@ export function profileBundleRoutes(
   );
 
   // -------------------------------------------------------------------------
-  // D425 Wave 3 — TARGET artifact staging. Accepts artifact bytes by their
+  // Wave 3 — TARGET artifact staging. Accepts artifact bytes by their
   // opaque `bytesEntry` selection token (the `<opaque-id>` segment of
   // `media/artifacts/<opaque-id>.bin`), verifies checksum + size against the
   // plan-bound manifest, and writes them to a TARGET-LOCAL FRESH file
@@ -3086,7 +3099,7 @@ export function profileBundleRoutes(
   // happens in the commit tx; this endpoint only stages bytes.
   // -------------------------------------------------------------------------
   app.register((scope, _opts, done) => {
-    // D425 Wave 3 (streaming slice) — register a STREAMING
+    // Wave 3 (streaming slice) — register a STREAMING
     // `application/octet-stream` parser in an ENCAPSULATED child scope so
     // it overrides any globally-registered octet-stream parser (e.g.
     // wopi.ts's buffered PutFile parser when office is enabled) ONLY for
@@ -3293,7 +3306,7 @@ export function profileBundleRoutes(
     },
     );
 
-    // D425 Wave 3 (streaming slice) — explicit plan-scoped cleanup of all
+    // Wave 3 (streaming slice) — explicit plan-scoped cleanup of all
     // staged artifact spool files + store entries. The CLI calls this on a
     // terminal manifest / decrypt / chunk error so a half-staged plan does
     // not leave orphan spool bytes behind. Best-effort: each staged file is
@@ -3471,7 +3484,7 @@ export function profileBundleRoutes(
         if (plan.avatarMedia) {
           await rm(spoolPathFor(spoolDir(), planToken), { force: true });
         }
-        // D425 Wave 3 — a target no-op discards any staged artifact spool
+        // Wave 3 — a target no-op discards any staged artifact spool
         // too; no durable bytes were finalized for the target choice.
         for (const [, s] of plan.stagedArtifacts) {
           await rm(s.stagedPath, { force: true }).catch(() => {});
@@ -3528,7 +3541,7 @@ export function profileBundleRoutes(
         });
       }
 
-      // D567 — refresh the PROFILE-WIDE exact-memory snapshot immediately
+      // refresh the PROFILE-WIDE exact-memory snapshot immediately
       // before embedding or mutation. Export spans every eligible private
       // chat/scope owned by this personal profile, so comparing only the
       // canonical insertion namespace would duplicate memories already held
@@ -3595,7 +3608,7 @@ export function profileBundleRoutes(
         }
       }
 
-      // D425 Wave 3 — prepare the private-artifact replay BEFORE the DB tx.
+      // Wave 3 — prepare the private-artifact replay BEFORE the DB tx.
       // Every plan-bound artifact must be staged (reject missing tokens fail
       // closed); staged bytes are re-verified against the plan-bound manifest
       // (checksum + size). Durable target bytes are finalized OUTSIDE the tx
@@ -3604,7 +3617,7 @@ export function profileBundleRoutes(
       // the route compensates by deleting the durable bytes. The STAGED spool
       // files are temporary and cleaned on every outcome (see
       // `cleanupArtifactStagedSpool`); the DURABLE bytes are compensated only
-      // on DB-tx failure (see `compensateArtifactBlobs`). D425 Wave 3 (this
+      // on DB-tx failure (see `compensateArtifactBlobs`). Wave 3 (this
       // slice) adds a DURABLE crash journal bracketing each durable write
       // (`prepare` → `finalize` → clear-on-commit) so a process crash between
       // finalization and tx commit no longer orphans durable bytes — the
@@ -3708,7 +3721,7 @@ export function profileBundleRoutes(
       }
 
       // --- Destructive apply (source) ---
-      // D487: custom bytes are handed to the owned-photo coordinator below;
+      // custom bytes are handed to the owned-photo coordinator below;
       // it stages/publishes deterministic media and composes entry creation,
       // the accepted non-photo import, and selection in one DB transaction.
       // No-custom-photo imports preserve the canonical target selection.
@@ -3722,12 +3735,12 @@ export function profileBundleRoutes(
         if (spoolPath) await rm(spoolPath, { force: true }).catch(() => {});
       };
       try {
-        // D425 Wave 3 — finalize durable target bytes for each staged
+        // Wave 3 — finalize durable target bytes for each staged
         // artifact BEFORE the DB tx (so the committed row can only point at
         // existing bytes). On DB-tx failure these are compensated by
         // `compensateArtifactBlobs` in the catch below.
         //
-        // D425 Wave 3 (this slice) — each durable write is bracketed by a
+        // Wave 3 (this slice) — each durable write is bracketed by a
         // DURABLE journal record so a process crash between finalize and tx
         // commit no longer leaks unreferenced bytes:
         //   1. `prepare`  — BEFORE the write, with the pre-resolved storage URI;
@@ -3812,7 +3825,7 @@ export function profileBundleRoutes(
         // survives the commit (the plan stays for replay; replay needs no
         // re-stage because the mutation does not re-run). Artifact durable
         // bytes are NOT deleted — they are now the committed target bytes.
-        // D425 Wave 3 — the tx committed, so clear every artifact journal
+        // Wave 3 — the tx committed, so clear every artifact journal
         // record (the committed row now owns the durable bytes; the
         // reconciler would retain them anyway, but clearing avoids a
         // redundant reconcile pass).

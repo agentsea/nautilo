@@ -2,7 +2,7 @@ import { describe, test, expect } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ELEVENLABS_CURATED_VOICE_IDS } from "../../src/lib/curated-voices.ts";
+import { ELEVENLABS_CURATED_VOICE_IDS } from "@nautilo/voice/curated-voices";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "src", "data");
 
@@ -18,7 +18,7 @@ describe("Genie curated data files", () => {
   });
 
   test("genie-personalities.json: unique ids, archetype + soul file fields populated", () => {
-    // D112 Phase 19.6 — every archetype must ship a hand-authored
+    // every archetype must ship a hand-authored
     // `soulFile` with the `{{NAME}}` placeholder so randomized setups
     // land with a real persona instead of `soulFile: null` (which used
     // to trigger an unsolicited `regenerate_soul` call on first turn).

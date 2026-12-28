@@ -10,6 +10,10 @@ export const AVAILABLE_VOICES = Object.freeze(
 
 export {
   ELEVENLABS_CURATED_VOICE_IDS,
+  JADE_VOICE,
+  RETIRED_JESSICA_ID,
+  resolveElevenLabsVoiceId,
+  replaceRetiredVoice,
   curatedVoiceDisplayName,
   curatedVoiceDisplayNameForId,
 } from "./curated-voices";

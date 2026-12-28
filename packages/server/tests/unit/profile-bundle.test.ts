@@ -1,5 +1,5 @@
 /**
- * D425 Wave 1A — /api/profile/bundle/* contract tests. Pure route test: the
+ * Wave 1A — /api/profile/bundle/* contract tests. Pure route test: the
  * profile/handle/avatar/digest/instance/store are all injected, so this
  * exercises the HTTP + security contract with no DB.
  */
@@ -151,7 +151,7 @@ function bundleBody(avatarSha: string | null, scopes: PortableScope[] = ["profil
 }
 
 /**
- * D425 Wave 1B — build a bundle body that carries `privateMemories` records.
+ * Wave 1B — build a bundle body that carries `privateMemories` records.
  * `memories` is the ordered list of portable memory records (content-only,
  * no IDs / no embedding) to embed in the bundle. The bundle advertises the
  * `privateMemories` scope so the import plan accepts it.
@@ -218,16 +218,16 @@ function makeHarness(opts: {
   writeAvatarBlob?: (bytes: Buffer) => Promise<string>;
   deleteAvatarBlob?: (blobId: string) => Promise<void>;
   applyProfileMutation?: (args: ApplySourceMutationArgs) => Promise<ApplySourceMutationResult>;
-  // D425 Wave 1B — export-side eligibility seam (default would hit a real DB).
+  // Wave 1B — export-side eligibility seam (default would hit a real DB).
   listPrivateMemoryRecords?: (agentId: string, ownerUserId: string) => Promise<PrivateMemoryRecord[]>;
-  // D425 Wave 1B — target re-embedding + namespace resolution seams.
+  // Wave 1B — target re-embedding + namespace resolution seams.
   embedTextWithProvenance?: (content: string) => Promise<EmbeddingWithProvenanceV1>;
   resolveTargetPrivateNamespaceId?: (ownerUserId: string, agentId: string) => Promise<string | null>;
   listTargetPrivateMemoryFingerprints?: (
     ownerUserId: string,
     agentId: string,
   ) => Promise<ReadonlySet<string>>;
-  // D425 Wave 3 — private-artifact seams (defaults would hit a real DB + disk).
+  // Wave 3 — private-artifact seams (defaults would hit a real DB + disk).
   listPrivateArtifactRecords?: (agentId: string, ownerUserId: string) => Promise<PrivateArtifactRecord[]>;
   revalidatePrivateArtifact?: (
     agentId: string,
@@ -239,7 +239,7 @@ function makeHarness(opts: {
   ) => Promise<{ bytes: Buffer; mimeType: string } | null>;
   writeArtifactBlob?: (artifactId: string, bytes: Buffer, mimeType: string) => Promise<string>;
   deleteArtifactBlob?: (storageUri: string) => Promise<void>;
-  // D425 Wave 3 — durable crash journal seams.
+  // Wave 3 — durable crash journal seams.
   resolveArtifactStorageUri?: (artifactId: string, mimeType: string) => string;
   artifactJournal?: ArtifactJournalStore;
   artifactRowsExistByStorageUri?: (
@@ -312,7 +312,7 @@ function makeHarness(opts: {
     listPrivateArtifactRecords: opts.listPrivateArtifactRecords ?? (async () => []),
     artifactSelectionStore: opts.artifactSelectionStore ?? createArtifactSelectionStore(),
     artifactStageStore: opts.artifactStageStore ?? createArtifactStageStore(),
-    // D425 Wave 3 — durable crash journal. Default to an IN-MEMORY store so
+    // Wave 3 — durable crash journal. Default to an IN-MEMORY store so
     // unit tests never write journal files to the real artifacts root; the
     // durable file-backed store is exercised via the reconciler tests that
     // inject a temp journal dir explicitly.
@@ -353,7 +353,7 @@ function makeHarness(opts: {
   };
 }
 
-describe("GET /api/profile/bundle/export (D425 Wave 1A)", () => {
+describe("GET /api/profile/bundle/export", () => {
   let h: Harness;
   afterEach(async () => {
     if (h) await h.close();
@@ -921,6 +921,42 @@ describe("POST /api/profile/bundle/import/commit", () => {
     expect(existsSync(join(h.spoolDir, planToken + "-avatar.bin"))).toBe(false);
   });
 
+  test("source import upgrades Jessica in both voice slots and legacy preferences", async () => {
+    const rec = makeMutationRecorder();
+    h = makeHarness({
+      digest: "digest-fixed",
+      writeAvatarBlob: recorderWriteAvatarBlob(rec),
+      deleteAvatarBlob: recorderDeleteAvatarBlob(rec),
+      applyProfileMutation: recorderApplyProfileMutation(rec),
+    });
+    const body = bundleBody(PNG_SHA);
+    const old = { voiceId: "cgSgspJ2msm6clMCkdW9", label: "Alias", provider: null, voiceUri: null };
+    const records = body.bundle.records;
+    records[records.findIndex(r => r.recordKind === "voices")] = {
+      recordKind: "voices",
+      voices: [
+        { slot: "default", ...old }, { slot: "en", ...old },
+        { slot: "de", ...old, voiceId: "custom", label: "Jessica" },
+      ],
+    };
+    records[records.findIndex(r => r.recordKind === "preferences")] = {
+      recordKind: "preferences", preferences: { voiceId: old.voiceId, voiceName: old.label },
+    };
+    const planned = await h.app.inject({ method: "POST", url: "/api/profile/bundle/import/plan", payload: body });
+    expect(planned.statusCode).toBe(200);
+    const { planToken } = planned.json<{ planToken: string }>();
+    await stageAvatar(h, planToken);
+    const committed = await h.app.inject({
+      method: "POST", url: "/api/profile/bundle/import/commit",
+      payload: { planToken, idempotencyKey: "voice-upgrade" },
+    });
+    expect(committed.statusCode).toBe(200);
+    const jade = { voiceId: "g7LVvkPWALzPxOQbF6OE", voiceName: "Jade" };
+    expect(rec.applyCalls[0]?.profileFields).toMatchObject({
+      ...jade, voices: { default: jade, en: jade, de: { voiceId: "custom", voiceName: "Jessica" } },
+    });
+  });
+
   test("source choice restores every voice slot without changing the default", async () => {
     const rec = makeMutationRecorder();
     h = makeHarness({
@@ -1218,12 +1254,12 @@ describe("POST /api/profile/bundle/import/commit", () => {
 });
 
 // ---------------------------------------------------------------------------
-// D425 Wave 1B — privateMemories scope (export eligibility, plan count,
+// Wave 1B — privateMemories scope (export eligibility, plan count,
 // re-embedding failure / no mutation, transaction failure / no memory rows).
 // All DB-touching seams are injected so the contract is unit-testable with no DB.
 // ---------------------------------------------------------------------------
 
-describe("D425 Wave 1B — GET /export (privateMemories)", () => {
+describe("Wave 1B — GET /export (privateMemories)", () => {
   let h: Harness;
   afterEach(async () => {
     if (h) await h.close();
@@ -1302,7 +1338,7 @@ describe("D425 Wave 1B — GET /export (privateMemories)", () => {
   });
 });
 
-describe("D425 Wave 1B — POST /import/plan (privateMemories count)", () => {
+describe("Wave 1B — POST /import/plan (privateMemories count)", () => {
   let h: Harness;
   afterEach(async () => {
     if (h) await h.close();
@@ -1441,7 +1477,7 @@ describe("D425 Wave 1B — POST /import/plan (privateMemories count)", () => {
   });
 });
 
-describe("D425 Wave 1B — POST /import/commit (privateMemories replay)", () => {
+describe("Wave 1B — POST /import/commit (privateMemories replay)", () => {
   let h: Harness;
   afterEach(async () => {
     if (h) {
@@ -1504,7 +1540,7 @@ describe("D425 Wave 1B — POST /import/commit (privateMemories replay)", () => 
       digest: "digest-fixed",
       listTargetPrivateMemoryFingerprints: async () =>
         new Set([fingerprintPrivateMemoryRecord(alreadyPresent)]),
-      resolveTargetPrivateNamespaceId: async () => "target-private-ns-d567",
+      resolveTargetPrivateNamespaceId: async () => "target-private-ns-replay",
       embedTextWithProvenance: async (content) => {
         embedCalls.push(content);
         return targetEmbedding(content.length);
@@ -1524,7 +1560,7 @@ describe("D425 Wave 1B — POST /import/commit (privateMemories replay)", () => 
     const res = await h.app.inject({
       method: "POST",
       url: "/api/profile/bundle/import/commit",
-      payload: { planToken, idempotencyKey: "d567-replay-counts" },
+      payload: { planToken, idempotencyKey: "memory-replay-counts" },
     });
     expect(res.statusCode).toBe(200);
     const body = JSON.parse(res.body) as ProfileBundleCommitSourceResponse;
@@ -1682,7 +1718,7 @@ describe("D425 Wave 1B — POST /import/commit (privateMemories replay)", () => 
 });
 
 // ---------------------------------------------------------------------------
-// D425 Wave 3 — privateArtifacts surface: source selection preview + stream,
+// Wave 3 — privateArtifacts surface: source selection preview + stream,
 // import plan count/totals, target staging, and commit finalization. All
 // DB/disk-touching seams are injected so the contract is unit-testable.
 // ---------------------------------------------------------------------------
@@ -1778,7 +1814,7 @@ async function stageArtifact(
 }
 
 /**
- * D425 Wave 3 (streaming slice) — stage artifact bytes as a RAW
+ * Wave 3 (streaming slice) — stage artifact bytes as a RAW
  * `application/octet-stream` body (the CLI's streaming path). Accepts a
  * Buffer or a Node Readable so tests can prove bounded multi-chunk streams
  * flow to the spool with no aggregate buffering.
@@ -1823,7 +1859,7 @@ async function createArtifactPlan(
   return (JSON.parse(res.body) as { planToken: string }).planToken;
 }
 
-describe("D425 Wave 3 — GET /api/profile/bundle/artifacts/preview", () => {
+describe("Wave 3 — GET /api/profile/bundle/artifacts/preview", () => {
   let h: Harness;
   afterEach(async () => {
     if (h) await h.close();
@@ -1955,7 +1991,7 @@ describe("D425 Wave 3 — GET /api/profile/bundle/artifacts/preview", () => {
   });
 });
 
-describe("D425 Wave 3 — GET /api/profile/bundle/artifacts/source/:selectionToken", () => {
+describe("Wave 3 — GET /api/profile/bundle/artifacts/source/:selectionToken", () => {
   let h: Harness;
   afterEach(async () => {
     if (h) await h.close();
@@ -2092,7 +2128,7 @@ describe("D425 Wave 3 — GET /api/profile/bundle/artifacts/source/:selectionTok
   });
 });
 
-describe("D425 Wave 3 — POST /import/plan (privateArtifacts count + totals)", () => {
+describe("Wave 3 — POST /import/plan (privateArtifacts count + totals)", () => {
   let h: Harness;
   afterEach(async () => {
     if (h) await h.close();
@@ -2180,7 +2216,7 @@ describe("D425 Wave 3 — POST /import/plan (privateArtifacts count + totals)", 
   });
 });
 
-describe("D425 Wave 3 — POST /import/stage-artifact/:opaqueId", () => {
+describe("Wave 3 — POST /import/stage-artifact/:opaqueId", () => {
   let h: Harness;
   afterEach(async () => {
     if (h) {
@@ -2293,7 +2329,7 @@ describe("D425 Wave 3 — POST /import/stage-artifact/:opaqueId", () => {
   });
 });
 
-describe("D425 Wave 3 (streaming slice) — POST /import/stage-artifact/:opaqueId raw octet-stream", () => {
+describe("Wave 3 (streaming slice) — POST /import/stage-artifact/:opaqueId raw octet-stream", () => {
   let h: Harness;
   afterEach(async () => {
     if (h) {
@@ -2400,7 +2436,7 @@ describe("D425 Wave 3 (streaming slice) — POST /import/stage-artifact/:opaqueI
   });
 });
 
-describe("D425 Wave 3 (streaming slice) — DELETE /import/stage-artifact (plan cleanup)", () => {
+describe("Wave 3 (streaming slice) — DELETE /import/stage-artifact (plan cleanup)", () => {
   let h: Harness;
   afterEach(async () => {
     if (h) {
@@ -2596,7 +2632,7 @@ function artifactRecorderResolveUri(rec: ArtifactMutationRecorder) {
   };
 }
 
-describe("D425 Wave 3 — POST /import/commit (privateArtifacts finalization)", () => {
+describe("Wave 3 — POST /import/commit (privateArtifacts finalization)", () => {
   let h: Harness;
   afterEach(async () => {
     if (h) {
@@ -2843,7 +2879,7 @@ describe("D425 Wave 3 — POST /import/commit (privateArtifacts finalization)", 
 });
 
 // ---------------------------------------------------------------------------
-// D425 Wave 3 — durable artifact-byte crash journal + reconciler.
+// Wave 3 — durable artifact-byte crash journal + reconciler.
 //
 // These tests exercise the crash window BETWEEN durable artifact finalization
 // (`writeArtifactBlob`) and the DB tx commit that inserts the artifact row.
@@ -2905,7 +2941,7 @@ function randomUUIDStr(): string {
   return `${hex(8)}-${hex(4)}-4${hex(3)}-${"89ab"[Math.floor(Math.random() * 4)]}${hex(3)}-${hex(12)}`;
 }
 
-describe("D425 Wave 3 — reconcileArtifactJournal (crash-window recovery)", () => {
+describe("Wave 3 — reconcileArtifactJournal (crash-window recovery)", () => {
   test("a failed quarantine remains retryable and is not counted as success", async () => {
     const artifactsRoot = mkdtempSync(join(tmpdir(), "pb-recon-quarantine-"));
     try {
@@ -3092,7 +3128,7 @@ describe("D425 Wave 3 — reconcileArtifactJournal (crash-window recovery)", () 
   });
 });
 
-describe("D425 Wave 3 — POST /import/commit clears the durable journal on success", () => {
+describe("Wave 3 — POST /import/commit clears the durable journal on success", () => {
   let h: Harness;
   afterEach(async () => {
     if (h) {

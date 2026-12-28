@@ -2,13 +2,10 @@
  * Anima Onboarding Wizard — Audio Pre-Recording Script
  *
  * Generates all narrator audio files via ElevenLabs API (eleven_v3 model).
- * Output: public/audio/anima-setup/{lang}/{filename}.mp3
+ * Output: packages/server/src/onboarding/audio/{lang}/{filename}.mp3
  *
- * Usage:
- *   ELEVENLABS_API_KEY=sk-... npx tsx scripts/generate-anima-audio.ts
- *   ELEVENLABS_API_KEY=sk-... npx tsx scripts/generate-anima-audio.ts --lang en
- *   ELEVENLABS_API_KEY=sk-... npx tsx scripts/generate-anima-audio.ts --lang es
- *   ELEVENLABS_API_KEY=sk-... npx tsx scripts/generate-anima-audio.ts --dry-run
+ * Set ELEVENLABS_API_KEY for generation. Preview the selected lines first:
+ *   bun packages/server/scripts/generate-anima-audio.ts --lang=en --voice=jade --dry-run
  *
  * Model: eleven_v3 (Expressive) — supports audio tags for emotion, pauses, breath.
  *
@@ -26,27 +23,28 @@
  * SSML <break> tags are NOT supported in eleven_v3. Use [pause] tags instead.
  */
 
-import { writeFile, mkdir } from "fs/promises";
-import { join } from "path";
+import { writeFile, mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { parseArgs } from "node:util";
+import { ELEVENLABS_CURATED_VOICE_IDS } from "@nautilo/voice";
 
 const MODEL_ID = "eleven_v3";
 const OUTPUT_FORMAT = "mp3_44100_128";
 const BASE_URL = "https://api.elevenlabs.io";
-const OUTPUT_DIR = join(process.cwd(), "apps", "web", "public", "audio", "anima-setup");
+const OUTPUT_DIR = join(import.meta.dir, "../src/onboarding/audio");
 
 const VOICE_SETTINGS = {
-  stability: 0.35,
+  stability: 0.5,
   similarity_boost: 0.78,
   style: 0.4,
   use_speaker_boost: true,
 };
 
 // ---------- Voice IDs ----------
-// TODO: Replace TBD IDs after running: curl -H "xi-api-key: $KEY" https://api.elevenlabs.io/v1/voices
 const VOICES = {
-  jessica: "cgSgspJ2msm6clMCkdW9",
-  carolyn: "JSWO6cw2AyFE324d5kEr",
-  beatriz: "gJlzF5JxsCvM5hQAoRyD",
+  jade: ELEVENLABS_CURATED_VOICE_IDS["jade"]!,
+  carolyn: ELEVENLABS_CURATED_VOICE_IDS["carolyn"]!,
+  beatriz: ELEVENLABS_CURATED_VOICE_IDS["beatriz"]!,
 } as const;
 
 // ---------- Narrator Script ----------
@@ -64,87 +62,87 @@ const EN_NARRATOR_LINES: ScriptLine[] = [
   {
     id: "01-language-en",
     filename: "01-language-en-half.mp3",
-    voiceId: VOICES.jessica,
+    voiceId: VOICES.jade,
     text: `[warmly] Hey! [short pause] Do you prefer English...`,
   },
   // Screen 2 — Privacy
   {
     id: "02-privacy",
     filename: "02-privacy.mp3",
-    voiceId: VOICES.jessica,
+    voiceId: VOICES.jade,
     text: `[gently] Let's get to know each other. [pause] First — [playfully] are you more of a private person... [short pause] or an open book?`,
   },
   // Screen 3 — Companion Domain
   {
     id: "03-domain",
     filename: "03-domain.mp3",
-    voiceId: VOICES.jessica,
+    voiceId: VOICES.jade,
     text: `[cheerfully] Nice. [short pause] Now — imagine me in your everyday life. [pause] Would I mostly help you with work — emails, research, documents? [short pause] Or would I be more at home — [warmly] playing music, setting the lights, keeping your life together? [pause] Or both?`,
   },
   // Screen 4 — Personality prompt (replaces mother as default)
   {
     id: "04-personality",
     filename: "04-personality.mp3",
-    voiceId: VOICES.jessica,
+    voiceId: VOICES.jade,
     text: `[gently] Now, tell me — [pause] how would you like me to be? [short pause] What kind of assistant would actually help you? [pause] [warmly] Just say it in your own words.`,
   },
   {
     id: "04-personality-thanks",
     filename: "04-personality-thanks.mp3",
-    voiceId: VOICES.jessica,
+    voiceId: VOICES.jade,
     text: `[warmly] [short pause] I hear you. I'll carry that with me.`,
   },
   {
     id: "04-personality-skip",
     filename: "04-personality-skip.mp3",
-    voiceId: VOICES.jessica,
+    voiceId: VOICES.jade,
     text: `[cheerfully] That's okay — [short pause] we'll figure it out together as we go.`,
   },
   // Screen 4b — Mother question (easter egg, gated behind motherEasterEgg config flag)
   {
     id: "04-mother",
     filename: "04-mother.mp3",
-    voiceId: VOICES.jessica,
+    voiceId: VOICES.jade,
     text: `[gently] One more thing... [long pause] and you can skip this one if you want. [pause] [softly] How do you feel about your mother?`,
   },
   {
     id: "04-mother-thanks",
     filename: "04-mother-thanks.mp3",
-    voiceId: VOICES.jessica,
+    voiceId: VOICES.jade,
     text: `[warmly] [short pause] Thank you for sharing that.`,
   },
   {
     id: "04-mother-skip",
     filename: "04-mother-skip.mp3",
-    voiceId: VOICES.jessica,
+    voiceId: VOICES.jade,
     text: `[cheerfully] No worries. [short pause] Let's keep going.`,
   },
   // Screen 5 — Compiling
   {
     id: "05-compiling",
     filename: "05-compiling.mp3",
-    voiceId: VOICES.jessica,
+    voiceId: VOICES.jade,
     text: `[playfully] Alright, give me a moment... [pause] [excited] I'm putting myself together.`,
   },
   // Screen 6 — Avatar
   {
     id: "06-avatar",
     filename: "06-avatar.mp3",
-    voiceId: VOICES.jessica,
+    voiceId: VOICES.jade,
     text: `[cheerfully] Now — what do you want me to look like? [short pause] [warmly] Pick one that speaks to you... or make your own.`,
   },
   // Screen 7 — Name
   {
     id: "07-name",
     filename: "07-name.mp3",
-    voiceId: VOICES.jessica,
+    voiceId: VOICES.jade,
     text: `[gently] I need a name. [pause] You can pick one for me... [short pause] [playfully] or let me surprise you.`,
   },
   // Screen 8 — Voice
   {
     id: "08-voice",
     filename: "08-voice.mp3",
-    voiceId: VOICES.jessica,
+    voiceId: VOICES.jade,
     text: `[excited] Last thing — [pause] what do you want me to sound like? [short pause] [playfully] Tap each one to hear me try it on.`,
   },
 ];
@@ -242,9 +240,9 @@ const EN_VOICE_SAMPLES: ScriptLine[] = [
     text: `[warmly] Hey there, [short pause] what do you think of this one?`,
   },
   {
-    id: "voice-jessica",
-    filename: "voices/jessica-sample.mp3",
-    voiceId: VOICES.jessica,
+    id: "voice-jade",
+    filename: "voices/jade-sample.mp3",
+    voiceId: VOICES.jade,
     text: `[playfully] Hey there, [short pause] what do you think of this one?`,
   },
 ];
@@ -260,11 +258,11 @@ const ES_VOICE_SAMPLES: ScriptLine[] = [
 
 // ---------- API Call ----------
 
-async function generateAudio(line: ScriptLine, lang: string): Promise<Buffer> {
+async function generateAudio(line: ScriptLine): Promise<Buffer> {
   const apiKey = process.env["ELEVENLABS_API_KEY"];
   if (!apiKey) throw new Error("ELEVENLABS_API_KEY not set");
 
-  const url = `${BASE_URL}/v1/text-to-speech/${line.voiceId}`;
+  const url = `${BASE_URL}/v1/text-to-speech/${line.voiceId}?output_format=${OUTPUT_FORMAT}`;
 
   const response = await fetch(url, {
     method: "POST",
@@ -276,7 +274,6 @@ async function generateAudio(line: ScriptLine, lang: string): Promise<Buffer> {
     body: JSON.stringify({
       text: line.text,
       model_id: MODEL_ID,
-      output_format: OUTPUT_FORMAT,
       voice_settings: VOICE_SETTINGS,
     }),
   });
@@ -300,10 +297,16 @@ function delay(ms: number): Promise<void> {
 // ---------- Main ----------
 
 async function main() {
-  const args = process.argv.slice(2);
-  const dryRun = args.includes("--dry-run");
-  const langFilter = args.find((a) => a.startsWith("--lang="))?.split("=")[1];
-
+  const { values } = parseArgs({
+    options: {
+      "dry-run": { type: "boolean" },
+      lang: { type: "string" },
+      voice: { type: "string" },
+    },
+  });
+  const { lang: langFilter, voice: voiceFilter, "dry-run": dryRun } = values;
+  if (voiceFilter !== undefined && !Object.hasOwn(VOICES, voiceFilter)) throw new Error("Unknown voice");
+  const selectedVoice = voiceFilter ? VOICES[voiceFilter as keyof typeof VOICES] : undefined;
   const allLines: Array<{ lang: string; lines: ScriptLine[] }> = [];
 
   if (!langFilter || langFilter === "en") {
@@ -314,23 +317,16 @@ async function main() {
   }
 
   let total = 0;
-  let skipped = 0;
 
   for (const { lang, lines } of allLines) {
     const langDir = join(OUTPUT_DIR, lang);
     const voicesDir = join(langDir, "voices");
-    await mkdir(langDir, { recursive: true });
-    await mkdir(voicesDir, { recursive: true });
+    if (!dryRun) await mkdir(voicesDir, { recursive: true });
 
     for (const line of lines) {
+      if (selectedVoice && line.voiceId !== selectedVoice) continue;
       const outputPath = join(langDir, line.filename);
       total++;
-
-      if (line.voiceId.startsWith("TBD")) {
-        console.log(`⏭  [${lang}] ${line.id} — skipped (voice ID is TBD)`);
-        skipped++;
-        continue;
-      }
 
       if (dryRun) {
         console.log(`🔇 [${lang}] ${line.id} → ${outputPath}`);
@@ -340,24 +336,17 @@ async function main() {
 
       console.log(`🎙  [${lang}] Generating: ${line.id}...`);
 
-      try {
-        const buffer = await generateAudio(line, lang);
-        await writeFile(outputPath, buffer);
-        console.log(
-          `   ✅ Saved: ${line.filename} (${(buffer.length / 1024).toFixed(1)}KB)`
-        );
-      } catch (err) {
-        console.error(
-          `   ❌ Failed: ${line.id} — ${(err as Error).message}`
-        );
-      }
+      const buffer = await generateAudio(line);
+      await writeFile(outputPath, buffer);
+      console.log(`   Saved: ${line.filename} (${(buffer.length / 1024).toFixed(1)}KB)`);
 
       // Rate limit: ~2 requests/second to stay within ElevenLabs limits
       await delay(600);
     }
   }
 
-  console.log(`\nDone. ${total} lines processed, ${skipped} skipped (TBD voice IDs).`);
+  if (!total) throw new Error("No lines matched the requested language and voice");
+  console.log(`\nDone. ${total} lines processed.`);
   if (dryRun) console.log("(dry run — no audio generated)");
 }
 

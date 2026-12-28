@@ -1,4 +1,5 @@
 import { agentDb as db, agents, eq, profiles, sql } from "@nautilo/db";
+import { replaceRetiredVoice } from "@nautilo/voice";
 import { resolveNautiloRootDir } from "@nautilo/config";
 import type { AvatarRef, ProfileVoices, VoiceRef } from "@nautilo/types";
 import { DEFAULT_VOICE_KEY, VOICE_LANG_KEY_REGEX } from "@nautilo/types";
@@ -14,7 +15,7 @@ import { getActiveModelCatalogSync } from "../config/model-catalog/runtime-catal
 export interface NautiloProfile {
   id: string;
   userId: string;
-  /** M132 — the Agent this Profile describes (canonical 1:1 key). */
+  /** the Agent this Profile describes (canonical 1:1 key). */
   agentId: string;
   name: string;
   soulFile: string | null;
@@ -25,7 +26,7 @@ export interface NautiloProfile {
   voiceName: string | null;
   voiceId: string | null;
   /**
-   * D261 — per-language voice map (`"default"` = primary). Canonical going
+   * per-language voice map (`"default"` = primary). Canonical going
    * forward; `voiceName`/`voiceId` are the legacy single-voice columns being
    * retired. Read `voices.default` for the primary voice.
    */
@@ -39,13 +40,13 @@ export interface NautiloProfile {
   onboardingCompleted: boolean;
   welcomeMessageSent: boolean;
   /**
-   * D141 P2 / LD-1, LD-4 — per-user default for opt-in model fallback.
+   * per-user default for opt-in model fallback.
    * Default `false`. Overridable per-agent via `agents.customization.fallback.enabled`
    * (see `resolveFallbackPolicy`).
    */
   fallbackEnabled: boolean;
   /**
-   * D141 P2 / LD-1, LD-4 — ordered list of catalog model IDs the user
+   * ordered list of catalog model IDs the user
    * has authored as their default fallback chain. `[]` by default.
    * Overridable per-agent via `agents.customization.fallback.chain`.
    */
@@ -68,7 +69,7 @@ export interface UpsertProfileInput {
   onboardingCompleted?: boolean;
   welcomeMessageSent?: boolean;
   /**
-   * M087 — IANA timezone captured by the onboarding wizard. NOT stored on
+   * IANA timezone captured by the onboarding wizard. NOT stored on
    * the `profiles` row (timezone is account-level); `upsertProfile` ignores
    * it. The `PUT /api/profile` route extracts + validates it and persists to
    * `users.timezone` so a freshly-onboarded user has a stored timezone even
@@ -81,7 +82,7 @@ export interface UpsertProfileInput {
  * Read the Profile by user. SAFE while the 1-Agent-per-Human invariant
  * holds (the only model today). If multi-Agent ships, this becomes
  * non-deterministic for a multi-Agent user — migrate such callers to
- * `getProfileByAgentId`. Tracked as M132 follow-up.
+ * `getProfileByAgentId`.
  */
 export async function getProfile(userId: string): Promise<NautiloProfile | null> {
   const rows = await db
@@ -95,7 +96,7 @@ export async function getProfile(userId: string): Promise<NautiloProfile | null>
 }
 
 /**
- * M132 — read the Profile by its canonical key (the Agent). Prefer this
+ * read the Profile by its canonical key (the Agent). Prefer this
  * wherever an `agentId` is in scope.
  */
 export async function getProfileByAgentId(agentId: string): Promise<NautiloProfile | null> {
@@ -138,7 +139,7 @@ export async function getAgentExecutionConfigById(
   return rows[0] ?? null;
 }
 
-/** M156 — the Agent's name is single-sourced on `profiles.name` (M132 1:1). */
+/** the Agent's name is single-sourced on `profiles.name` (1:1). */
 export async function getAgentDisplayNameById(agentId: string): Promise<string | null> {
   if (!agentId.trim()) return null;
   try {
@@ -154,7 +155,7 @@ export async function getAgentDisplayNameById(agentId: string): Promise<string |
 }
 
 /**
- * M169 (R1) — resolve an Agent's `@handle` from `agents.handle` by `agentId`.
+ * resolve an Agent's `@handle` from `agents.handle` by `agentId`.
  *
  * No existing helper resolves `agentId → agents.handle`: the human-handle
  * resolvers (`findLocalUserByHandle` / `findAgentUserByNormalizedHandle`) look
@@ -214,7 +215,7 @@ export async function upsertProfile(
       workLifeMode: data.workLifeMode ?? null,
       personalityPrompt: data.personalityPrompt ?? null,
       motherAnswer: data.motherAnswer ?? null,
-      // D487: profile creation starts without a selected photo. Photo changes
+      // profile creation starts without a selected photo. Photo changes
       // belong exclusively to AgentPhotoLibraryService so history, ownership,
       // optimistic concurrency, and media lifecycle cannot be bypassed here.
       avatarRef: null,
@@ -293,7 +294,7 @@ function mapProfile(row: typeof profiles.$inferSelect): NautiloProfile {
 }
 
 /**
- * D141 P2 / LD-1 — dedicated writer for the fallback fields on
+ * dedicated writer for the fallback fields on
  * `profiles`. Kept separate from `upsertProfile` to keep its blast
  * radius narrow: this updates only `fallback_enabled` and
  * `fallback_chain`, returns the updated NautiloProfile. The PATCH
@@ -307,7 +308,7 @@ function mapProfile(row: typeof profiles.$inferSelect): NautiloProfile {
  *     ensure `upsertProfile` has run first; in the standard flow
  *     this is guaranteed by the onboarding path)
  *
- * M307 — the fallback policy is Agent-owned profile state. The current UI
+ * the fallback policy is Agent-owned profile state. The current UI
  * exposes one personal Agent per Human, but writes use the canonical Agent
  * key now so the setting does not need another ownership migration later.
  */
@@ -334,7 +335,7 @@ export async function updateFallbackPolicy(
 }
 
 /**
- * D261 — validate a `voices` map key: reserved `"default"` or a BCP-47
+ * validate a `voices` map key: reserved `"default"` or a BCP-47
  * primary subtag. Throws on anything else (the strict charset also makes
  * the key safe to interpolate into the `jsonb_set` path below).
  */
@@ -347,8 +348,8 @@ export function assertValidVoiceLangKey(lang: string): void {
 }
 
 /**
- * D261 — read the speaking Agent's per-language voice map. Agent-keyed
- * (the canonical M132 key). Returns `{}` when unset or no profile.
+ * read the speaking Agent's per-language voice map. Agent-keyed
+ * (the canonical key). Returns `{}` when unset or no profile.
  */
 export async function getVoices(agentId: string): Promise<ProfileVoices> {
   const rows = await db
@@ -360,16 +361,17 @@ export async function getVoices(agentId: string): Promise<ProfileVoices> {
 }
 
 /**
- * D261 — set/replace one language slot. Atomic per-key via `jsonb_set`
+ * set/replace one language slot. Atomic per-key via `jsonb_set`
  * (no read-modify-write, so concurrent `/voices/:lang` calls don't clobber
  * each other). `lang` is the reserved `"default"` (primary) or a BCP-47 key.
  */
 export async function upsertVoiceAssignment(
   agentId: string,
   lang: string,
-  voice: VoiceRef,
+  assignment: VoiceRef,
 ): Promise<void> {
   assertValidVoiceLangKey(lang);
+  const voice = replaceRetiredVoice(assignment);
   // lang is validated to a safe charset above, so raw interpolation into the
   // jsonb path literal cannot inject. value rides as a bound jsonb param.
   const path = sql.raw(`'{${lang}}'`);
@@ -383,7 +385,7 @@ export async function upsertVoiceAssignment(
 }
 
 /**
- * D261 — remove one language slot. The primary (`"default"`) cannot be
+ * remove one language slot. The primary (`"default"`) cannot be
  * removed (only replaced via `upsertVoiceAssignment`).
  */
 export async function removeVoiceAssignment(agentId: string, lang: string): Promise<void> {

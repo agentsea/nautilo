@@ -51,6 +51,17 @@ describe("emotion-compatible catalog filter", () => {
     expect(out[0]?.source).toBe("curated");
   });
 
+  test("excludes the retired Jessica ID but keeps unrelated voices with the same name", () => {
+    const out = filterAndNormalizeSharedCatalog([
+      v3Voice({ voice_id: "cgSgspJ2msm6clMCkdW9", name: "Old alias" }),
+      v3Voice({ voice_id: "custom", name: "Jessica" }),
+      v3Voice({ voice_id: "g7LVvkPWALzPxOQbF6OE", name: "Jade - Upbeat and Natural" }),
+    ]);
+    expect(out.map(v => [v.voiceId, v.name])).toEqual([
+      ["custom", "Jessica"], ["g7LVvkPWALzPxOQbF6OE", "Jade"],
+    ]);
+  });
+
   test("keeps Carolyn's canonical name while treating her as a catalog voice", () => {
     const out = filterAndNormalizeSharedCatalog([
       v3Voice({

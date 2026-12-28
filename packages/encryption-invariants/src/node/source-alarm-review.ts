@@ -353,6 +353,13 @@ const PRE_MAIN_2026_09_03_SOURCE_ALARM_REVIEWS:
 ];
 
 export const CURRENT_SOURCE_ALARM_REVIEWS: readonly SourceAlarmReview[] = reviewedExternalRoomSourceAlarms([
+  {
+    locator: "packages/db/scripts/finalize-jessica-to-jade.ts#filesystem_write:e0c780e4234761f4:1",
+    owner: "packages/db",
+    closure: "reviewed_exclusion",
+    exclusionId: "exclusion.profile.voice-migration",
+    reason: "The offline finalizer writes fixed SQL to the generated voice migration. It reads no profile data, credentials or recordings.",
+  } satisfies SourceAlarmReview,
   ...BOLTER_PLAINTEXT_SOURCE_ALARMS,
   ...BOLTER_NATIVE_STORAGE_ALARMS,
   ...PRE_MAIN_2026_09_03_SOURCE_ALARM_REVIEWS.filter((review) =>

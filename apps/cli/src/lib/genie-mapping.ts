@@ -3,7 +3,8 @@ import type { GenieAvatarValue } from "@nautilo/api-client";
 import {
   ELEVENLABS_CURATED_VOICE_IDS,
   curatedVoiceDisplayName,
-} from "./curated-voices.ts";
+  RETIRED_JESSICA_ID,
+} from "@nautilo/voice/curated-voices";
 
 export type GenieResolvedIdentity = {
   name: string;
@@ -11,7 +12,7 @@ export type GenieResolvedIdentity = {
   defaultModel?: string | undefined;
   personality: string;
   /**
-   * D112 Phase 19.6 — pre-rendered soul-file markdown from the chosen
+   * pre-rendered soul-file markdown from the chosen
    * archetype, with {{NAME}} substituted to `name`. When present, the
    * randomized profile lands with `soulFile` already populated, which
    * (a) gives the agent a real persona on first turn instead of the
@@ -26,7 +27,8 @@ export type GenieResolvedIdentity = {
 function mapVoiceToVoiceRef(voice: string): VoiceRef | null {
   const [provider = "", local = ""] = voice.split(":", 2);
   const normalizedProvider = provider.toLowerCase();
-  const normalizedLocal = local.toLowerCase();
+  const slug = local.toLowerCase();
+  const normalizedLocal = slug === "jessica" || local === RETIRED_JESSICA_ID ? "jade" : slug;
 
   if (normalizedProvider !== "elevenlabs") return null;
 
@@ -49,7 +51,7 @@ function mapVoiceToVoiceRef(voice: string): VoiceRef | null {
   return null;
 }
 
-/** D261 — resolve setup-template voice to `voices.default` assignment. */
+/** resolve setup-template voice to `voices.default` assignment. */
 export function resolveGenieDefaultVoice(
   resolved: Pick<GenieResolvedIdentity, "voice">,
 ): VoiceRef | null {

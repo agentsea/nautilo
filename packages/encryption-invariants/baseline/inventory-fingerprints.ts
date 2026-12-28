@@ -7,8 +7,8 @@
 // Retiring the legacy artifact script runner removes its audit log write and warning.
 // Foreground timing diagnostics emit only fixed phase names, outcomes, counts and durations.
 export const SOURCE_ALARM_BASELINE = {
-  "count": 3390,
-  "sha256": "0854416cec2f43985c04be04108933e063cb7439f4f83bb0b49b4e521ba1acd8"
+  "count": 3389,
+  "sha256": "eeb1a7500bd13ac196dbe2b2d3bae2882673f5bb9172e62a78dbd8b2c2c31705"
 } as const;
 
 // The complete immutable migration tree includes the reviewed protected-Task
@@ -38,11 +38,12 @@ export const SOURCE_ALARM_BASELINE = {
 // 0432 rechecks incomplete native Journal audiences on upgrade and restore.
 // 0430 scopes reattachment wakeups. 0431 fences pre-cutoff application binaries.
 // 0433–0435 add product-only Journal revisions, payload verification and transactional invalidation.
+// 0436 replaces retired Jessica assignments in existing profile voice slots.
 export const MIGRATION_TREE_BASELINE = {
-  "migrations": 436,
-  "snapshots": 407,
-  "tip": 435,
-  "sha256": "e7dd6e1650083fb07093961b7119d93d54a833828ce6a198f9cd79f911d5e406"
+  "migrations": 437,
+  "snapshots": 408,
+  "tip": 436,
+  "sha256": "8e4a176fffa153ef54cfbf503b4af8056b7b21bef5be5eef68b81a4d36e815b9"
 } as const;
 
 /**
