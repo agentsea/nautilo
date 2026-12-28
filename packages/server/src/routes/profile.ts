@@ -15,7 +15,7 @@ import {
   type ViewerRole,
   type VoiceRef,
 } from "@nautilo/types";
-import { curatedVoiceDisplayNameForId } from "@nautilo/voice";
+import { curatedVoiceDisplayNameForId, replaceRetiredVoice } from "@nautilo/voice";
 import {
   consumePersonalSoulAttempt,
   renameAgentProfileIdentity,
@@ -59,10 +59,10 @@ import {
 export function canonicalizeProfileVoices(voices: ProfileVoices | undefined): ProfileVoices {
   return Object.fromEntries(Object.entries(voices ?? {}).map(([slot, ref]) => [
     slot,
-    {
+    replaceRetiredVoice({
       ...ref,
       voiceName: curatedVoiceDisplayNameForId(ref.voiceId) ?? ref.voiceName,
-    },
+    }),
   ]));
 }
 
@@ -153,10 +153,10 @@ export function profileRoutes(
     ((humanUserId: string, modelId: string) =>
       resolveCallerModelAvailability(humanUserId, modelId, { purpose: "chat-tools" }));
 
-  // M132 — the Profile is agent-keyed. Profile writes resolve the
+  // the Profile is agent-keyed. Profile writes resolve the
   // subject's personal Agent at the (full-priv) route layer and pass it
   // to `upsertProfile`. Doing the `actors` lookup here (not inside the
-  // agent package) keeps the D129 full-priv-in-tools lint satisfied.
+  // agent package) keeps the full-priv-in-tools lint satisfied.
   const resolveSubjectAgentId = async (request: FastifyRequest): Promise<string | null> => {
     const subjectUserId = resolveSubjectUserId(request);
     if (!subjectUserId) return null;
@@ -164,7 +164,7 @@ export function profileRoutes(
     return owned[0]?.agentId ?? null;
   };
 
-  // D112: resolves the **subject** user (owner fallback when guest), not
+  // resolves the **subject** user (owner fallback when guest), not
   // multi-user setup `viewer.*`. Prefer `GET /api/setup/status` for setup UX.
   app.get("/api/profile/status", async (request, reply) => {
     try {
@@ -199,8 +199,8 @@ export function profileRoutes(
 
       const profile = await getProfile(resolveSubjectUserId(request));
       if (!profile) return reply.code(404).send({ error: "no profile" });
-      // M125 Phase 2.1 — viewer-scoped agentId. `owned[0]` is the
-      // viewer's primary agent (deterministic post Phase 0). Pre-M125
+      // viewer-scoped agentId. `owned[0]` is the
+      // viewer's primary agent (deterministic post Phase 0). Previously,
       // every viewer got the bootstrap default agent, which surfaced
       // the operator's `agentIdentity` on alice's profile screen. One
       // findAgentsOwnedByUser call serves both `ownedAgents` and the
@@ -217,7 +217,7 @@ export function profileRoutes(
   });
 
   app.put<{ Body: UpsertProfileInput }>("/api/profile", async (request, reply) => {
-    // M128 D4-A: profile write is self-edit by construction —
+    // profile write is self-edit by construction —
     // `resolveSubjectUserId` always returns the session user's id, so
     // any authenticated caller can only edit their own profile through
     // this surface. The previous `isOwnerRequest` owner-only gate was a
@@ -263,7 +263,7 @@ export function profileRoutes(
         return reply.code(409).send({ error: "no_personal_agent" });
       }
       const subjectUserId = resolveSubjectUserId(request);
-      // M156 — when the rename arrives, the Agent's name is identity-critical:
+      // when the rename arrives, the Agent's name is identity-critical:
       // `profiles.name`, the agent-kind `actors.display_name` cache, and the
       // auto-derived `agents.handle` must commit together. Route name changes
       // through the transactional helper; non-name fields keep using the
@@ -294,7 +294,7 @@ export function profileRoutes(
           validatedDefaultModelId,
         );
       }
-      // M087 — onboarding-captured timezone persists to `users.timezone`
+      // onboarding-captured timezone persists to `users.timezone`
       // (account-level), best-effort: a failure logs but never fails the
       // profile write. Invalid values are dropped by the validator.
       const onboardingTz = validateIanaTimezone(request.body.timezone);
@@ -325,7 +325,7 @@ export function profileRoutes(
     }
   });
 
-  // M156 — set the Agent's @handle by hand. Validates format client-side
+  // set the Agent's @handle by hand. Validates format client-side
   // and again here; on Save the server returns 409 `handle_taken` if the
   // handle collides with another Agent OR a local Human. Customizing the
   // handle freezes auto-derivation (renaming no longer re-derives it).
@@ -361,7 +361,7 @@ export function profileRoutes(
   );
 
   /**
-   * D141 P2 / LD-1 — update per-user opt-in fallback policy.
+   * update per-user opt-in fallback policy.
    *
    * Owner-gated (same posture as PUT /api/profile). Body shape:
    *   { enabled: boolean; chain: string[] }
@@ -456,7 +456,7 @@ export function profileRoutes(
   app.patch<{ Body: { enabled?: unknown; chain?: unknown } }>(
     "/api/profile/fallback",
     async (request, reply) => {
-      // M128 D4-A: self-edit by construction (writes to subject = session user).
+      // self-edit by construction (writes to subject = session user).
       const humanUserId = request.sessionUserId;
       if (!humanUserId) {
         return reply.code(401).send({ error: "Authentication required" });
@@ -562,7 +562,7 @@ export function profileRoutes(
   });
 
   app.post<{ Body: Partial<SoulFileInput> }>("/api/profile/generate-soul/stream", async (request, reply) => {
-    // M128 D4-A: self-edit by construction (writes to subject = session user).
+    // self-edit by construction (writes to subject = session user).
     if (!request.sessionUserId) {
       return reply.code(401).send({ error: "Authentication required" });
     }
@@ -684,14 +684,14 @@ export function getViewerRole(request: Pick<FastifyRequest, "policyContext" | "s
   if (role == null || role === "guest" || role === "anonymous" || !request.sessionUserId) {
     return "guest";
   }
-  // M129 follow-up (M125 self-agent model) — ANY authenticated, verified
+  // Any authenticated, verified
   // user views their OWN profile as its owner. The previous check only
-  // matched the legacy slugs (owner/household/teammate), so post-M128
+  // matched the legacy slugs (owner/household/teammate), so the newer
   // canonical roles (member/admin/superuser/contributor) fell through to
   // "guest" and saw the public shell instead of their own Agent: empty
   // ownedAgents, blank soul, default name. `/api/profile` is self-scoped
   // (subject = session user), so "owner" here means "owner of their own
-  // profile". See ISSUE-M129 investigation.
+  // profile".
   return "owner";
 }
 
@@ -711,7 +711,7 @@ async function resolveOwnedAgentsForViewer(
 ): Promise<OwnedAgentSummary[]> {
   const userId = request.sessionUserId;
   if (!userId) return [];
-  // M128 unify follow-up — show the viewer their OWN Agents
+  // show the viewer their OWN Agents
   // (personal Genie), not the admin-scoped manageable-agents list.
   return findPersonalAgentsForUser(userId);
 }
@@ -727,7 +727,7 @@ async function projectProfile(
   }
 
   const agentIdentity = await resolveAgentIdentity(agentId);
-  // M156 — surface the Agent's editable @handle on the owner view.
+  // surface the Agent's editable @handle on the owner view.
   const handle = ownedAgents.find((a) => a.agentId === agentId)?.handle ?? "";
   const avatar = profile.avatar ?? SHELL_AVATAR_REF;
 
@@ -754,7 +754,7 @@ async function projectProfile(
       agentIdentity,
       handle,
       publicProfile: profile.publicProfile,
-      // D141 P2 / LD-1 — surface fallback policy on the owner view so
+      // surface fallback policy on the owner view so
       // the workbench Settings → Providers chain-editor renders the
       // current state without an extra fetch round-trip.
       fallback: {

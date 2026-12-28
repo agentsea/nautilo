@@ -34,20 +34,20 @@ Baseline debt blocks applicable release claims.
 | Scanner | Metric | Value |
 |---|---|---:|
 | source | Semantic declarations | 67 |
-| source | Alarms | 3390 |
-| source | Alarm fingerprint | `0854416cec2f43985c04be04108933e063cb7439f4f83bb0b49b4e521ba1acd8` |
-| source | Alarm baseline debt | 2040 |
-| source | Reviewed alarm exclusions | 516 |
+| source | Alarms | 3389 |
+| source | Alarm fingerprint | `eeb1a7500bd13ac196dbe2b2d3bae2882673f5bb9172e62a78dbd8b2c2c31705` |
+| source | Alarm baseline debt | 2038 |
+| source | Reviewed alarm exclusions | 517 |
 | source | Unmapped alarms | 0 |
 | source | Scan exclusions | 16 |
 | schema | Objects | 256 |
 | schema | Tables | 255 |
 | schema | Views | 1 |
 | schema | Columns | 3462 |
-| migrations | Files | 436 |
-| migrations | Snapshots | 407 |
-| migrations | Tail index | 435 |
-| migrations | Tree fingerprint | `e7dd6e1650083fb07093961b7119d93d54a833828ce6a198f9cd79f911d5e406` |
+| migrations | Files | 437 |
+| migrations | Snapshots | 408 |
+| migrations | Tail index | 436 |
+| migrations | Tree fingerprint | `8e4a176fffa153ef54cfbf503b4af8056b7b21bef5be5eef68b81a4d36e815b9` |
 | migrations | Current tables | 255 |
 | migrations | Current columns | 3456 |
 | migrations | Historical created tables | 271 |
@@ -7659,8 +7659,6 @@ These exact heuristic call sites were reviewed as alarms; their semantic payload
 | `debt.source-alarm.log.log_emitter.6505a5190b65fa09` | log | `packages/server/scripts/generate-anima-audio.ts#log_emitter:468c68ed4723a1f2:5` | packages/server | untriaged | blocks_whole_product_claim | packages/server/scripts/generate-anima-audio.ts#log_emitter:468c68ed4723a1f2:5 is a reviewed log-emitter alarm whose logged argument and structured-field payload classification remains untriaged. | packages/server/scripts/generate-anima-audio.ts#log_emitter:468c68ed4723a1f2:5 lacks executable evidence identifying the exact emitted fields, redaction contract, and plaintext-safety boundary for this log-emitter alarm. |
 | `debt.source-alarm.log.log_emitter.0c73a4348c05dc84` | log | `packages/server/scripts/generate-anima-audio.ts#log_emitter:610f2f24bde78727:1` | packages/server | untriaged | blocks_whole_product_claim | packages/server/scripts/generate-anima-audio.ts#log_emitter:610f2f24bde78727:1 is a reviewed log-emitter alarm whose logged argument and structured-field payload classification remains untriaged. | packages/server/scripts/generate-anima-audio.ts#log_emitter:610f2f24bde78727:1 lacks executable evidence identifying the exact emitted fields, redaction contract, and plaintext-safety boundary for this log-emitter alarm. |
 | `debt.source-alarm.log.log_emitter.3f85fdd0f8a31dda` | log | `packages/server/scripts/generate-anima-audio.ts#log_emitter:6bd9728efbf30d95:1` | packages/server | untriaged | blocks_whole_product_claim | packages/server/scripts/generate-anima-audio.ts#log_emitter:6bd9728efbf30d95:1 is a reviewed log-emitter alarm whose logged argument and structured-field payload classification remains untriaged. | packages/server/scripts/generate-anima-audio.ts#log_emitter:6bd9728efbf30d95:1 lacks executable evidence identifying the exact emitted fields, redaction contract, and plaintext-safety boundary for this log-emitter alarm. |
-| `debt.source-alarm.log.log_emitter.c88fa18a0628d1c8` | log | `packages/server/scripts/generate-anima-audio.ts#log_emitter:6eab313eca52a747:1` | packages/server | untriaged | blocks_whole_product_claim | packages/server/scripts/generate-anima-audio.ts#log_emitter:6eab313eca52a747:1 is a reviewed log-emitter alarm whose logged argument and structured-field payload classification remains untriaged. | packages/server/scripts/generate-anima-audio.ts#log_emitter:6eab313eca52a747:1 lacks executable evidence identifying the exact emitted fields, redaction contract, and plaintext-safety boundary for this log-emitter alarm. |
-| `debt.source-alarm.log.log_emitter.d82e88ffd0ae8838` | log | `packages/server/scripts/generate-anima-audio.ts#log_emitter:c6d53eb0eb42455b:1` | packages/server | untriaged | blocks_whole_product_claim | packages/server/scripts/generate-anima-audio.ts#log_emitter:c6d53eb0eb42455b:1 is a reviewed log-emitter alarm whose logged argument and structured-field payload classification remains untriaged. | packages/server/scripts/generate-anima-audio.ts#log_emitter:c6d53eb0eb42455b:1 lacks executable evidence identifying the exact emitted fields, redaction contract, and plaintext-safety boundary for this log-emitter alarm. |
 | `debt.source-alarm.log.log_emitter.db30808b733012d1` | log | `packages/server/src/app.ts#log_emitter:0ae25e725db4e950:1` | packages/server | untriaged | blocks_whole_product_claim | packages/server/src/app.ts#log_emitter:0ae25e725db4e950:1 is a reviewed log-emitter alarm whose logged argument and structured-field payload classification remains untriaged. | packages/server/src/app.ts#log_emitter:0ae25e725db4e950:1 lacks executable evidence identifying the exact emitted fields, redaction contract, and plaintext-safety boundary for this log-emitter alarm. |
 | `debt.source-alarm.log.log_emitter.47bddaf1532fab56` | log | `packages/server/src/app.ts#log_emitter:1b34c036f128de14:1` | packages/server | untriaged | blocks_whole_product_claim | packages/server/src/app.ts#log_emitter:1b34c036f128de14:1 remains a reviewed log-emitter alarm because the Event Feed adapter can forward a caller-produced warning message; this current plaintext diagnostic is not classified as content-free or encrypted. | packages/server/src/app.ts#log_emitter:1b34c036f128de14:1 lacks log-emitter alarm evidence proving redaction of every dynamic field accepted by this exact call and every upstream callback path. |
 | `debt.source-alarm.log.log_emitter.e33b0cc78805e494` | log | `packages/server/src/app.ts#log_emitter:6eb9eabd28674f0a:1` | packages/server | untriaged | blocks_whole_product_claim | packages/server/src/app.ts#log_emitter:6eb9eabd28674f0a:1 remains a reviewed log-emitter alarm because the Event Feed adapter can forward a caller-produced warning message; this current plaintext diagnostic is not classified as content-free or encrypted. | packages/server/src/app.ts#log_emitter:6eb9eabd28674f0a:1 lacks log-emitter alarm evidence proving redaction of every dynamic field accepted by this exact call and every upstream callback path. |

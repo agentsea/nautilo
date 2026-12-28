@@ -1,3 +1,5 @@
+import { RETIRED_JESSICA_ID } from "./curated-voices";
+
 export type VoiceCatalogEntry = {
   voiceId: string;
   name: string;
@@ -39,7 +41,7 @@ export async function fetchElevenLabsCatalog(apiKey: string): Promise<VoiceCatal
     }>;
   };
   const voices = data.voices ?? [];
-  return voices.map((v) => ({
+  return voices.filter(v => v.voice_id !== RETIRED_JESSICA_ID).map((v) => ({
     voiceId: v.voice_id,
     name: v.name,
     labels: normalizeElevenLabsLabels(v.labels),

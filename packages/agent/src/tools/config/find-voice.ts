@@ -2,6 +2,7 @@ import { DynamicStructuredTool } from "@langchain/core/tools";
 import { z } from "zod";
 import {
   ELEVENLABS_CURATED_VOICE_IDS,
+  RETIRED_JESSICA_ID,
   curatedVoiceDisplayName,
   curatedVoiceDisplayNameForId,
   type VoiceCatalogEntry,
@@ -27,7 +28,7 @@ import { readBoundedMediaJson } from "../../providers/media-response";
 /** Curated slug → primary language subtag (matches server catalog metadata). */
 const CURATED_VOICE_LANGUAGE: Record<string, string> = {
   carolyn: "en",
-  jessica: "en",
+  jade: "en",
   beatriz: "es",
   augustin: "fr",
   daniel: "de",
@@ -185,7 +186,7 @@ export function normalizeSharedVoice(voice: ElevenLabsSharedVoiceRaw): CatalogVo
 
 function filterAndNormalizeSharedCatalog(rawVoices: ElevenLabsSharedVoiceRaw[]): CatalogVoice[] {
   return rawVoices
-    .filter((voice) => Boolean(voice.voice_id && voice.name))
+    .filter((voice) => voice.voice_id !== RETIRED_JESSICA_ID && Boolean(voice.voice_id && voice.name))
     .map(normalizeSharedVoice);
 }
 

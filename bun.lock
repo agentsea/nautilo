@@ -47,6 +47,7 @@
         "@nautilo/profile-portability": "workspace:*",
         "@nautilo/railway-hosting": "workspace:*",
         "@nautilo/types": "workspace:*",
+        "@nautilo/voice": "workspace:*",
         "@noble/ciphers": "1.3.0",
         "argon2": "0.44.0",
         "cli-table3": "0.6.5",
