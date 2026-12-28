@@ -118,7 +118,7 @@ function expectAskUser(
   }
 }
 
-describe("routeRoomMessage (M134)", () => {
+describe("routeRoomMessage", () => {
   const NOVA = "actor-nova";
   const ALEPO = "actor-alepo";
 
@@ -478,6 +478,17 @@ describe("routeRoomMessage (M134)", () => {
       expectSilent(decision, "no deterministic route");
     });
 
+    test("an unavailable selection cannot fall through to a different focused Genie", async () => {
+      const decision = await routeRoomMessage(
+        defaultDeps({ loadActiveFoci: async () => [activeFocus(ALEPO, "mention")] }),
+        baseCtx({
+          message: { content: "review this", uiSelectedBotActorId: OBSERVE },
+          members: [user(USER_ACTOR_ID), agent(OBSERVE, observeHandle, "observe"), agent(ALEPO, "alepo", "active")],
+        }),
+      );
+      expectSilent(decision, "no deterministic route");
+    });
+
     test("not by active focus (filtered from candidates)", async () => {
       const decision = await routeRoomMessage(
         defaultDeps({
@@ -601,7 +612,7 @@ describe("routeRoomMessage (M134)", () => {
   });
 });
 
-describe("routeRoomMessage direct-address route (D299 P1)", () => {
+describe("routeRoomMessage direct-address route", () => {
   const JEANNIE = "actor-jeannie";
   const JEANNIE_B = "actor-jeannie-b";
 
@@ -857,7 +868,7 @@ describe("routeRoomMessage direct-address route (D299 P1)", () => {
   });
 });
 
-describe("routeRoomMessage history-evidence route (M135 P7 / D-B)", () => {
+describe("routeRoomMessage history-evidence route", () => {
   const NOVA = "actor-nova";
   const ALEPO = "actor-alepo";
 
@@ -973,7 +984,7 @@ describe("routeRoomMessage history-evidence route (M135 P7 / D-B)", () => {
   });
 });
 
-describe("routeRoomMessage history-intent route (D299 P2)", () => {
+describe("routeRoomMessage history-intent route", () => {
   const NOVA = "actor-nova";
   const ALEPO = "actor-alepo";
 
@@ -1034,7 +1045,7 @@ describe("routeRoomMessage history-intent route (D299 P2)", () => {
     expect(floorCalled).toBe(false);
   });
 
-  test("D302 debug — history event includes hit summaries and owner candidates", async () => {
+  test("history event includes hit summaries and owner candidates", async () => {
     const debugEvents: Array<{ phase: string; detail: Record<string, unknown> }> = [];
     const decision = await routeRoomMessage(
       defaultDeps({
@@ -1287,7 +1298,7 @@ describe("routeRoomMessage history-intent route (D299 P2)", () => {
   });
 });
 
-describe("routeRoomMessage advanced mode (D302 P1)", () => {
+describe("routeRoomMessage advanced mode", () => {
   const JEANNIE = "actor-jeannie";
 
   function jeannie() {
@@ -1362,7 +1373,7 @@ describe("routeRoomMessage advanced mode (D302 P1)", () => {
   });
 });
 
-describe("routeRoomMessage addressivity gate (D302 P3 / R4)", () => {
+describe("routeRoomMessage addressivity gate", () => {
   const JEANNIE = "actor-jeannie";
 
   function jeannie() {
@@ -1453,7 +1464,7 @@ describe("routeRoomMessage addressivity gate (D302 P3 / R4)", () => {
   });
 });
 
-describe("routeRoomMessage routing packet (D302 P6b)", () => {
+describe("routeRoomMessage routing packet", () => {
   const JEANNIE = "actor-jeannie";
 
   function jeannie() {
@@ -1552,7 +1563,7 @@ describe("routeRoomMessage routing packet (D302 P6b)", () => {
   });
 });
 
-describe("routeRoomMessage human-vocative suppression (D302 R13)", () => {
+describe("routeRoomMessage human-vocative suppression", () => {
   const CASEY = "actor-casey";
   const JEANNIE_BOT = "actor-jeannie-bot";
 
@@ -1673,7 +1684,7 @@ describe("routeRoomMessage human-vocative suppression (D302 R13)", () => {
   });
 });
 
-describe("routeRoomMessage explicit human @mention suppression (D454)", () => {
+describe("routeRoomMessage explicit human @mention suppression", () => {
   const CASEY = "actor-casey";
   const JEANNIE_BOT = "actor-jeannie-bot";
 
@@ -1776,12 +1787,12 @@ describe("routeRoomMessage explicit human @mention suppression (D454)", () => {
   });
 });
 
-// Stack 202 / D421 Phase 0 — ordered-trace characterization. These tests
+// ordered-trace characterization. These tests
 // pin the Conductor's evaluation ORDER (direct-address before active
 // focus; single active focus before Floor Manager) by recording the
 // `onTrace` step sequence, not just the final decision. They are
 // characterization tests: no production behavior is changed.
-describe("routeRoomMessage ordered trace (D421 Phase 0)", () => {
+describe("routeRoomMessage ordered trace", () => {
   const NOVA = "actor-nova";
   const JEANNIE = "actor-jeannie";
 
@@ -1882,7 +1893,7 @@ describe("routeRoomMessage ordered trace (D421 Phase 0)", () => {
   });
 });
 
-// Stack 202 / D421 Phase 1 — fixture-backed routing matrix. A compact
+// fixture-backed routing matrix. A compact
 // table-driven runner around the real `routeRoomMessage` with stubbed deps
 // and ordered trace capture. Each fixture declares roster/modes, sender,
 // active foci, silence windows, message shape, the expected terminal
@@ -1891,7 +1902,7 @@ describe("routeRoomMessage ordered trace (D421 Phase 0)", () => {
 // wakeability) rather than a single hand-written phrase. These tests do
 // NOT duplicate the Phase 0 ordered-trace characterization above; they
 // extend coverage to the full deterministic matrix. No production changes.
-describe("routeRoomMessage fixture matrix (D421 Phase 1)", () => {
+describe("routeRoomMessage fixture matrix", () => {
   type FixtureRosterEntry = RoomMemberView;
   interface FixtureSilenceWindow {
     botActorId: string | null;
@@ -2275,13 +2286,13 @@ describe("routeRoomMessage fixture matrix (D421 Phase 1)", () => {
   });
 });
 
-// Stack 202 / D421 Phase 3 — safe observability. The always-on `onTrace`
+// safe observability. The always-on `onTrace`
 // channel must carry counts/booleans/enums only: the raw search query (which
 // may be the user's message content) and raw provider/db error text move to
 // the opt-in `onDebug` channel, and the routing-packet trace gains a
 // recent-counterpart count so a continuation/redirect outcome is diagnosable.
 // No production behavior change beyond the trace payload shape.
-describe("routeRoomMessage safe trace (D421 Phase 3)", () => {
+describe("routeRoomMessage safe trace", () => {
   const NOVA = "actor-nova";
   const ALEPO = "actor-alepo";
 
@@ -2484,7 +2495,7 @@ describe("routeRoomMessage safe trace (D421 Phase 3)", () => {
   });
 });
 
-// D421 Phase 6.1.3 — end-to-end routing characterization for the exact live
+// end-to-end routing characterization for the exact live
 // failure sequence. The 2026-07-21 live run showed a natural Jeannie hail
 // ("And Jeannie are you around?" / "is Jeannie here?") NOT producing a
 // deterministic Jeannie route when Alepo held the active focus or owned the
@@ -2493,7 +2504,7 @@ describe("routeRoomMessage safe trace (D421 Phase 3)", () => {
 // holds the active focus or owns the history baseline. They are the
 // regression gate; the live sequence is represented without baking one
 // literal phrase into production code.
-describe("routeRoomMessage natural named-address regression (D421 6.1.3)", () => {
+describe("routeRoomMessage natural named-address regression", () => {
   const JEANNIE = "actor-jeannie";
   const ALEPO = "actor-alepo";
 

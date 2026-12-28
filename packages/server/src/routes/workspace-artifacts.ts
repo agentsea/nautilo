@@ -5,6 +5,7 @@
  * (§1.8 option b) so subscribers filter without re-querying soft-deleted rows.
  */
 
+import { registerHtmlComments } from "./html-comments";
 import { isOoxmlArtifactName } from "@nautilo/attachments/artifact-upload-policy";
 import { validateOfficeUploadPackage } from "../lib/office-upload-package";
 import { workspaceSharingRoutes, type WorkspaceSharingService } from "./workspace-sharing";
@@ -668,6 +669,12 @@ export function workspaceArtifactsRoutes(
       service.assertCanWriteArtifacts,
     );
   }
+  registerHtmlComments(app, {
+    policy: service.loadEncryptionPolicy ?? currentStrictShadowPolicy,
+    find: resolveEventArtifact,
+    rooms: resolveDiscussionRooms,
+    canWrite: requireWorkspaceArtifactWrite,
+  });
   // PUT …/content accepts raw UTF-8 text bodies (not JSON).
   app.addContentTypeParser(
     /^text\//,

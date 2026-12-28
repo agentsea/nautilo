@@ -29,6 +29,7 @@ the repository.
   [Connected Websites](connected-web-browser-contract.md).
 - **External conversations:** [Bolter connections](bolter-connection-contract.md).
 - **Documents and media:** [Office engines](office-engines/README.md),
+  [HTML editor comments](html-editor-comments.md),
   [Video media browser](video-media-browser.md), and
   [generation recovery](video-generation-recovery.md).
 - **Mobile:** [message times and workspace sharing](mobile-time-and-workspace-sharing.md)

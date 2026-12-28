@@ -3,7 +3,7 @@ import { PgDialect } from "drizzle-orm/pg-core";
 import type { SQL } from "drizzle-orm";
 import { actors } from "../../src/schema/trust";
 import { rooms, roomMembers } from "../../src/schema/rooms";
-import { lockWorkspaceRoomMutationAuthority } from "../../src/queries/artifacts";
+import { lockWorkspaceArtifactForCurrentRoomAuthority, lockWorkspaceRoomMutationAuthority } from "../../src/queries/artifacts";
 import type { WorkspaceDocumentMutationTx } from "../../src/queries/workspace-document-mutations";
 import type { RoomAuthoritySnapshot } from "../../src/queries/room-authority-locks";
 
@@ -76,4 +76,22 @@ describe("Workspace Artifact current-Room writer lock order", () => {
     expect(f.queries.some((query) => query.table === actors || query.table === roomMembers)).toBe(false);
     f.assertConsumed();
   });
+});
+
+
+test("Room-local comments require the exact locked attachment even when peer files are readable", async () => {
+  const authority = [...discovery(), [source, peer],
+    [{ actorId: "human-a" }], [{ id: "agent-actor" }], [{ actorId: "agent-actor" }]];
+  const stale = fixture(authority);
+  expect(await lockWorkspaceArtifactForCurrentRoomAuthority({
+    ...params, internalId: "essay", requiredRoomNamespaceId: peer.namespaceId,
+  }, stale.tx)).toBeNull();
+  stale.assertConsumed();
+  const detached = fixture([...authority, [{ id: "essay" }], []]);
+  expect(await lockWorkspaceArtifactForCurrentRoomAuthority({
+    ...params, internalId: "essay", requiredRoomNamespaceId: source.namespaceId,
+  }, detached.tx)).toBeNull();
+  expect(detached.queries.at(-1)?.params).toEqual(["essay", source.namespaceId]);
+  expect(detached.queries.at(-1)?.lock).toBe("update");
+  detached.assertConsumed();
 });

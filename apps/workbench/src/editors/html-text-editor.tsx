@@ -16,10 +16,14 @@ import { describeHtmlFormatting, emptyHtmlFormattingSelection, mapHtmlSourceOwne
 import { applyHtmlFormatting, htmlFormattingLinkRange, insertHtmlTextAfterAnnotation, normalizeHtmlLinkUrl, pasteHtmlRuns, type HtmlFormattingAction } from "./html-text-formatting";
 import { $htmlTextSelectionOffsets, $htmlTextSelectionAtOffsets, captureHtmlDomSelection, type HtmlTextSelectionOffsets } from "./html-text-selection";
 
+import { HtmlCommentPanel } from "./html-comments";
+import { replaceCommentQuote } from "./html-comment-anchors";
+import type { HtmlCommentClient } from "./html-comment-client";
 import { HtmlDocumentFind } from "./html-document-find";
 import { installHtmlElementPicker } from "./html-element-picker";
 
 export type HtmlTextEditorProps = {
+  comments?: HtmlCommentClient | undefined;
   value: string;
   onChange: (source: string) => void;
   onSave?: () => void;
@@ -31,6 +35,8 @@ export type HtmlTextEditorProps = {
 // Parent-owned editing code can access this frame; authored scripts never can.
 const EDIT_CSP = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 const EDIT_STYLE = `
+::highlight(nautilo-comments) { background-color:#faedb1; color:#272017; text-decoration:underline #cba13f; }
+::highlight(nautilo-comment-current) { background-color:#ffda62; color:#171717; text-decoration:underline #966a0d; }
 ::highlight(nautilo-find) { background-color: #ffcf48; color: #171717; }
 [data-nautilo-html-picking] * { cursor: pointer !important; }
 [data-nautilo-html-picked] { outline: 3px solid #6554eb !important; outline-offset: 2px !important; }
@@ -50,7 +56,7 @@ type TextView = Extract<HtmlTextHistoryView, { kind: "text" }>;
 type EditCoordinates = { regionIndex: number; anchor: number; focus: number; scrollX: number; scrollY: number };
 function createModel(source: string): HtmlTextModel { return buildHtmlTextModel(source, { previewCsp: EDIT_CSP, previewStyle: EDIT_STYLE }); }
 
-export function HtmlTextEditor({ value, onChange, onSave, history: sharedHistory, active = true }: HtmlTextEditorProps) {
+export function HtmlTextEditor({ comments, value, onChange, onSave, history: sharedHistory, active = true }: HtmlTextEditorProps) {
   const ownedHistory = useRef<HtmlTextDocumentHistory | null>(null);
   ownedHistory.current ??= new HtmlTextDocumentHistory(value);
   const history = sharedHistory ?? ownedHistory.current;
@@ -63,6 +69,7 @@ export function HtmlTextEditor({ value, onChange, onSave, history: sharedHistory
   const [choices, setChoices] = useState<HtmlElementTarget[]>([]);
   const [picked, setPicked] = useState<HtmlElementTarget>();
   const [findOpen, setFindOpen] = useState(false);
+  const [commentTools, setCommentTools] = useState<HTMLDivElement | null>(null);
   const [frameDoc, setFrameDoc] = useState<Document | null>(null);
   const container = useRef<HTMLDivElement>(null);
   const scrollOnLoad = useRef<{ x: number; y: number } | null>(null);
@@ -721,6 +728,9 @@ export function HtmlTextEditor({ value, onChange, onSave, history: sharedHistory
       <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2 text-xs text-foreground-muted">
         <button ref={findButton} type="button" className="rounded border border-border px-2 py-1" aria-keyshortcuts="Control+f Meta+f" title="Find in document (⌘/Ctrl+F)" aria-expanded={findOpen} onClick={() => setFindOpen(!findOpen)}>Find</button>
         <button type="button" className="rounded border border-border px-2 py-1 aria-pressed:bg-primary-muted" aria-pressed={picking} onClick={togglePicking}>Select element</button>
+        {!picking && (comments
+          ? <div ref={setCommentTools} className="flex items-center gap-2" />
+          : <span title="Open a Workspace HTML document shared with a Room to add comments.">Comments require a Workspace file.</span>)}
         <span>{picking ? "Click an element to select it." : activeLabel ? `Editing ${activeLabel}. Enter for a paragraph, Shift+Enter for a line break, Esc to finish.` : "Click text to edit. Tab moves between text areas."}</span>
         <span className="ml-auto">Page scripts paused while editing.</span>
       </div>
@@ -744,7 +754,23 @@ export function HtmlTextEditor({ value, onChange, onSave, history: sharedHistory
       {notice ? <p role="status" className="px-3 py-2 text-xs text-foreground-muted">{notice}</p> : null}
       {error ? <p role="alert" className="p-3 text-sm text-[var(--error)]">{error}</p> : null}
       {liveSession.current.model.regions.length === 0 ? <p className="p-3 text-sm text-foreground-muted">No editable text was found. Use Undo to restore deleted text, or Source to add content.</p> : null}
-      <iframe key={session.generation} ref={iframeRef} title="Edit HTML text" sandbox="allow-same-origin" srcDoc={session.model.previewHtml} onLoad={initializeFrame} className="min-h-0 w-full flex-1 border-0 bg-white" />
+      <div className="html-review-layout">
+        <iframe key={session.generation} ref={iframeRef} title="Edit HTML text" sandbox="allow-same-origin" srcDoc={session.model.previewHtml} onLoad={initializeFrame} className="min-h-0 w-full flex-1 border-0 bg-white" />
+        {comments && <HtmlCommentPanel client={comments} doc={active && !picking ? frameDoc : null} toolbar={commentTools}
+          apply={(anchor, proposal) => {
+            const source = emittedSource.current;
+            if (source !== history.getSnapshot().source || !active || picking) return false;
+            const next = replaceCommentQuote(source, anchor, proposal);
+            if (!next || next === source) return false;
+            const win = iframeRef.current?.contentWindow;
+            if (win) scrollOnLoad.current = { x: win.scrollX, y: win.scrollY };
+            emittedSource.current = next;
+            rebuild(next);
+            history.record(next);
+            callbacks.current.onChange(next);
+            return true;
+          }} />}
+      </div>
     </div>
   );
 }

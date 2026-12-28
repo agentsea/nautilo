@@ -12,9 +12,9 @@ const REFLECTION_STORE_EVIDENCE =
 const REFLECTION_ROUTE_EVIDENCE =
   "packages/server/tests/unit/reflection-status-route.test.ts";
 const MEDIA_SCHEMA_EVIDENCE =
-  "packages/db/tests/unit/d525-media-generations-schema.test.ts";
+  "packages/db/tests/unit/media-generations-schema.test.ts";
 const MEDIA_REPOSITORY_EVIDENCE =
-  "packages/db/tests/unit/d525-media-generations-repository.test.ts";
+  "packages/db/tests/unit/media-generations-repository.test.ts";
 const MEDIA_ROUTE_EVIDENCE =
   "packages/server/tests/unit-isolated/media-generations-route.test.ts";
 

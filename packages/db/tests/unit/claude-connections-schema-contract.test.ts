@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
-test("D452 Claude Connections migration is owner-RLS constrained", async () => {
+test("Claude Connections migration is owner-RLS constrained", async () => {
   const sql = await readFile(join(import.meta.dir, "../../src/migrations/0215_nice_madame_hydra.sql"), "utf8");
   expect(sql).toContain('CREATE TABLE "claude_connections"');
   expect(sql).toContain("ALTER TABLE claude_connections ENABLE ROW LEVEL SECURITY");

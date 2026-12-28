@@ -3945,7 +3945,7 @@ const REVIEWED_LINK_INPUTS = [
     ],
     "reason": "The Claude connection projection retains only the Human-owned account identity already represented by frozen User identity debt; credentials, filesystem paths, relay/session identifiers, provider flags, and cost are structurally excluded.",
     "evidence": [
-      "packages/db/tests/unit/d452-claude-connections-schema-contract.test.ts",
+      "packages/db/tests/unit/claude-connections-schema-contract.test.ts",
       "packages/server/tests/unit-isolated/claude-connections-routes.test.ts"
     ]
   },
@@ -3959,7 +3959,7 @@ const REVIEWED_LINK_INPUTS = [
     ],
     "reason": "The Claude connection projection retains only the Human-owned account identity already represented by frozen User identity debt; credentials, filesystem paths, relay/session identifiers, provider flags, and cost are structurally excluded.",
     "evidence": [
-      "packages/db/tests/unit/d452-claude-connections-schema-contract.test.ts",
+      "packages/db/tests/unit/claude-connections-schema-contract.test.ts",
       "packages/server/tests/unit-isolated/claude-connections-routes.test.ts"
     ]
   },
@@ -3975,7 +3975,7 @@ const REVIEWED_LINK_INPUTS = [
     ],
     "reason": "The Claude connection projection retains only the Human-owned account identity already represented by frozen User identity debt; credentials, filesystem paths, relay/session identifiers, provider flags, and cost are structurally excluded.",
     "evidence": [
-      "packages/db/tests/unit/d452-claude-connections-schema-contract.test.ts",
+      "packages/db/tests/unit/claude-connections-schema-contract.test.ts",
       "packages/server/tests/unit-isolated/claude-connections-routes.test.ts"
     ]
   },
@@ -3986,7 +3986,7 @@ const REVIEWED_LINK_INPUTS = [
     ],
     "reason": "The owner-only Claude connection summary projects the same frozen Human account identity exposed by whoami; raw credentials and local paths never enter this response.",
     "evidence": [
-      "packages/db/tests/unit/d452-claude-connections-schema-contract.test.ts",
+      "packages/db/tests/unit/claude-connections-schema-contract.test.ts",
       "packages/server/tests/unit-isolated/claude-connections-routes.test.ts"
     ]
   },

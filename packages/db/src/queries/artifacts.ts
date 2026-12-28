@@ -1,5 +1,5 @@
 /**
- * M088B — Artifact DB query helpers (junction-backed).
+ * Artifact DB query helpers (junction-backed).
  *
  * The `file` tool's `workspace` zone delegates row visibility + identity
  * to these helpers. Bytes still live on disk; the row + its
@@ -10,12 +10,12 @@
  * `MemoryAccessEnvelope` rather than reaching into the envelope itself —
  * keeps the query layer free of the trust-layer type.
  *
- * Post-M127: `artifacts.agent_id` is gone. Row-level access is gated by
+ * `artifacts.agent_id` is gone. Row-level access is gated by
  * Namespace membership only; the helpers no longer accept an `agentId`
  * parameter. Trust-context routing (`withAgentTrustContext`) still uses
  * envelope `agentId` upstream — only the DB predicate is namespace-only.
  *
- * The shape mirrors memory's (M076 + M078) — one artifact row may attach
+ * The shape mirrors memory's — one artifact row may attach
  * to many namespaces via the junction; reads `INNER JOIN` and filter by
  * overlap; `share_artifact` adds a junction row instead of mutating any
  * column on `artifacts`.
@@ -94,7 +94,7 @@ export interface InsertArtifactInput {
   mimeType?: string;
   size?: number;
   /**
-   * M033 Phase 6 — client-generated internal `artifacts.id` UUID. When
+   * client-generated internal `artifacts.id` UUID. When
    * supplied, `insertArtifact` SKIPS the `RETURNING` clause and builds
    * the result object from the input. Required when the caller runs
    * under the narrow `nautilo_agent` role: PostgreSQL evaluates the
@@ -117,7 +117,7 @@ export interface InsertArtifactInput {
  *
  * Two execution paths:
  *   - `internalId` provided  → client-side UUID, no RETURNING (RLS-safe;
- *                              required under `nautilo_agent` per M033).
+ *                              required under `nautilo_agent`).
  *   - `internalId` absent    → DB `defaultRandom` + RETURNING (wide
  *                              handle / superuser path, BYPASSRLS).
  */
@@ -192,7 +192,7 @@ export async function getArtifactNamespaces(
  * Batched sibling of `getArtifactNamespaces` — looks up junction rows
  * for many artifacts in a single SQL round-trip. Returns a Map keyed by
  * artifact internal id; missing keys mean "no junction rows" (artifacts
- * not in the input set are absent from the map). M088C item 7.
+ * not in the input set are absent from the map).
  */
 export async function getNamespacesForArtifactIds(
   artifactIds: string[],
@@ -352,7 +352,7 @@ export async function findArtifactByInternalIdForNamespaces(
 }
 
 /**
- * D448 commit-time Workspace mutation admission.
+ * commit-time Workspace mutation admission.
  *
  * Unlike the ordinary read resolver, this deliberately takes row locks on
  * both the live artifact and one matching mutable Namespace attachment.  The
@@ -600,7 +600,7 @@ export async function lockWorkspaceRoomMutationAuthority(
 }
 
 /**
- * D448/M227 transaction-time Workspace authority proof. This reproduces the
+ * transaction-time Workspace authority proof. This reproduces the
  * PersonalPolicyResolver's effective-audience rule from current trusted rows:
  * a private room can read every Room namespace whose human set is a superset;
  * a public boundary can read only qualifying public boundaries. Both include
@@ -618,12 +618,16 @@ export async function lockWorkspaceArtifactForCurrentRoomAuthority(
     humanActorId: string;
     agentId: string;
     roomId: string;
+    /** Room-local metadata requires the exact attachment even when the file is readable through a superset. */
+    requiredRoomNamespaceId?: string;
   },
   tx: WorkspaceDocumentMutationTx,
 ): Promise<Artifact | null> {
   const roomAuthority = await lockWorkspaceRoomMutationAuthority(params, tx);
   if (!roomAuthority || roomAuthority.readableNamespaceIds.length === 0) return null;
 
+  if (params.requiredRoomNamespaceId !== undefined &&
+      params.requiredRoomNamespaceId !== roomAuthority.createNamespaceId) return null;
   const [artifact] = await tx
     .select()
     .from(artifacts)
@@ -640,7 +644,9 @@ export async function lockWorkspaceArtifactForCurrentRoomAuthority(
     .from(artifactNamespaces)
     .where(and(
       eq(artifactNamespaces.artifactId, artifact.id),
-      inArray(artifactNamespaces.namespaceId, roomAuthority.readableNamespaceIds),
+      params.requiredRoomNamespaceId === undefined
+        ? inArray(artifactNamespaces.namespaceId, roomAuthority.readableNamespaceIds)
+        : eq(artifactNamespaces.namespaceId, roomAuthority.createNamespaceId),
     ))
     .limit(1)
     .for("update");
@@ -685,7 +691,7 @@ export async function lockWorkspaceArtifactIncludingDeletedForCurrentRoomAuthori
 }
 
 /**
- * D448 — trusted restore lookup. This is deliberately narrower than the
+ * trusted restore lookup. This is deliberately narrower than the
  * normal resolver: the caller already has a history row naming the internal
  * artifact id, and needs to revalidate that its Namespace attachment is
  * still mutable even when the artifact is currently soft-deleted. It never
@@ -817,7 +823,7 @@ export type ArtifactListKeyset = Readonly<{
 }>;
 
 /**
- * M322 — opt-in bounded Artifact inventory page. The legacy list above keeps
+ * opt-in bounded Artifact inventory page. The legacy list above keeps
  * its exact ordering and response behavior for frozen Mobile callers. The
  * creation-time cutoff makes one traversal finite; access changes to older
  * rows are reconciled by list invalidation and a fresh traversal, not claimed
@@ -1097,7 +1103,7 @@ export async function markArtifactDeleted(
     id: string;
     /** Workspace deletes opt in; existing callers preserve prior behavior. */
     bumpRevision?: boolean;
-    /** D448 restore/undo caller's authoritative row-drift guard. */
+    /** restore/undo caller's authoritative row-drift guard. */
     expectedRevision?: number;
   },
   conn: Database = db,
@@ -1120,7 +1126,7 @@ export async function markArtifactDeleted(
 }
 
 /**
- * D448 — atomically make a previously soft-deleted Workspace artifact
+ * atomically make a previously soft-deleted Workspace artifact
  * visible again, or restore an active artifact's historical path/size. The
  * expected revision is the authoritative drift guard captured through the
  * existing Namespace resolver immediately before the byte mutation.
@@ -1159,7 +1165,7 @@ export async function restoreArtifactRevision(
 }
 
 /**
- * D442 Phase 4.1 — eligible discussion rooms for a specific readable
+ * eligible discussion rooms for a specific readable
  * artifact, from the requesting viewer's perspective.
  *
  * Returns rooms that satisfy ALL of:

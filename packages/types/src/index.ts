@@ -9,6 +9,7 @@ export * from "./agent-photo-library";
 export * from "./document-patch-helpers";
 export * from "./document-patches";
 export * from "./human-priority-text-merge";
+export * from "./html-comments";
 export * from "./document-mutations";
 export * from "./explainer-catalog";
 export * from "./genie-application-bridge";

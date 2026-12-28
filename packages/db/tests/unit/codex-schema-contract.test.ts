@@ -1,23 +1,23 @@
-/** D453 task 2.1 — migration-only tripwires that do not require a live DB. */
+/** Migration-only tripwires that do not require a live DB. */
 import { expect, test } from "bun:test";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const migrationsDir = join(import.meta.dir, "../../src/migrations");
 
-async function d453Migration(): Promise<string> {
+async function codexMigration(): Promise<string> {
   const files = await readdir(migrationsDir);
   const name = files.find((file) => /^0144_cheerful_young_avengers\.sql$/.test(file));
-  if (!name) throw new Error("D453 migration 0144_cheerful_young_avengers is missing");
+  if (!name) throw new Error("migration 0144_cheerful_young_avengers is missing");
   return readFile(join(migrationsDir, name), "utf8");
 }
 
-async function d453OwnerPreferenceMigration(): Promise<string> {
-  return d453Migration();
+async function codexOwnerPreferenceMigration(): Promise<string> {
+  return codexMigration();
 }
 
-test("D453 migration keeps owner/profile and binding provenance constraints structural", async () => {
-  const sql = await d453Migration();
+test("migration keeps owner/profile and binding provenance constraints structural", async () => {
+  const sql = await codexMigration();
   for (const table of [
     "codex_account_profiles",
     "codex_thread_bindings",
@@ -50,8 +50,8 @@ test("D453 migration keeps owner/profile and binding provenance constraints stru
   );
 });
 
-test("D453 binding RLS requires the exact v8/task provenance tuple", async () => {
-  const sql = await d453Migration();
+test("binding RLS requires the exact v8/task provenance tuple", async () => {
+  const sql = await codexMigration();
   expect(sql).toContain("app_can_access_codex_binding");
   expect(sql).toContain("SECURITY DEFINER");
   expect(sql).toContain("app_current_agent_id() IS NOT NULL");
@@ -68,8 +68,8 @@ test("D453 binding RLS requires the exact v8/task provenance tuple", async () =>
   expect(sql).toContain("'needs_rebind'");
 });
 
-test("D453 usage snapshots are bounded, versioned safe projections", async () => {
-  const sql = await d453Migration();
+test("usage snapshots are bounded, versioned safe projections", async () => {
+  const sql = await codexMigration();
   expect(sql).toContain("app_is_valid_codex_usage_snapshot");
   expect(sql).toContain("app_is_canonical_codex_utc_timestamp");
   expect(sql).toContain("app_is_canonical_codex_date");
@@ -91,8 +91,8 @@ test("D453 usage snapshots are bounded, versioned safe projections", async () =>
   expect(sql).toContain("codex_account_profiles_plan_type_check");
 });
 
-test("D453 owner preference starts disabled and never backfills an arbitrary Genie", async () => {
-  const sql = await d453OwnerPreferenceMigration();
+test("owner preference starts disabled and never backfills an arbitrary Genie", async () => {
+  const sql = await codexOwnerPreferenceMigration();
   expect(sql).toContain('CREATE TABLE "codex_user_preferences"');
   expect(sql).toContain('"enabled" boolean DEFAULT false NOT NULL');
   expect(sql).toContain("codex_user_preferences_profile_owner_fk");
