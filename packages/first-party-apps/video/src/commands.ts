@@ -24,6 +24,7 @@ import {
 } from "./edl";
 import {
   clipTimelineEndSec,
+  isInsideClip,
   clipsOverlappingRange,
   computeSequenceDurationSec,
   detectTrackTimingViolations,
@@ -1000,7 +1001,7 @@ export function splitClip(project: VideoProject, input: SplitClipInput): Command
   if (locked) return locked;
 
   if (!isValidSeconds(input.atSec)) return error("atSec must be a non-negative finite number.");
-  if (input.atSec <= clip.timelineStartSec || input.atSec >= clipTimelineEndSec(clip)) {
+  if (!isInsideClip(clip, input.atSec)) {
     return error("atSec must be strictly inside the clip's timeline range.");
   }
 
@@ -1018,11 +1019,15 @@ export function splitClip(project: VideoProject, input: SplitClipInput): Command
   );
   if (sourceWindowError) return sourceWindowError;
 
-  const firstDuration = input.atSec - normalizedClip.timelineStartSec;
-  const secondDuration = normalizedClip.durationSec - firstDuration;
+  // Adding a duration back to its start can round past a touching cut.
+  // Correct only that excess and keep the exact source cut for both halves.
+  const sourceOffset = input.atSec - normalizedClip.timelineStartSec;
+  const remainder = normalizedClip.durationSec - sourceOffset;
+  const firstDuration = sourceOffset - Math.max(0, normalizedClip.timelineStartSec + sourceOffset - input.atSec);
+  const secondDuration = remainder - Math.max(0, input.atSec + remainder - clipTimelineEndSec(normalizedClip));
 
   const firstSourceIn = normalizedClip.sourceInSec;
-  const firstSourceOut = normalizedClip.sourceInSec !== undefined ? normalizedClip.sourceInSec + firstDuration : undefined;
+  const firstSourceOut = normalizedClip.sourceInSec !== undefined ? normalizedClip.sourceInSec + sourceOffset : undefined;
   const secondSourceIn = firstSourceOut;
   const secondSourceOut = normalizedClip.sourceOutSec;
 
@@ -1064,7 +1069,7 @@ export function splitClip(project: VideoProject, input: SplitClipInput): Command
     if (linkedWindowError) return linkedWindowError;
     const linkedFirstId = generateId("clip");
     const linkedSecondId = generateId("clip");
-    const linkedCutSource = normalizedLinked.sourceInSec !== undefined ? normalizedLinked.sourceInSec + firstDuration : undefined;
+    const linkedCutSource = normalizedLinked.sourceInSec !== undefined ? normalizedLinked.sourceInSec + sourceOffset : undefined;
     linkedSplits.set(linked.id, [{
       ...normalizedLinked,
       id: linkedFirstId,

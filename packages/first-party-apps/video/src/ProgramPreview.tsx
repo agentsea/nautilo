@@ -1,3 +1,5 @@
+import { sameEdge } from "./timing";
+import { retainPreview } from "./media-preview";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactElement } from "react";
 import { getNautiloApp } from "./bridge";
 import { compileSequence, evaluateSequence, type ActiveSequenceEntry, type SequenceEntry } from "./sequence-evaluation";
@@ -12,11 +14,6 @@ type Props = {
   onReadyChange: (ready: boolean) => void;
   clockRef?: { current: (() => number | null) | null };
 };
-
-function sameEdge(a: number, b: number): boolean {
-  // Only arithmetic roundoff is equal. A real one-frame gap is never bridged.
-  return Math.abs(a - b) <= Number.EPSILON * 16 * Math.max(1, Math.abs(a), Math.abs(b));
-}
 
 function resourceKey(entry: SequenceEntry, anchor = entry.clip.id): string {
   return JSON.stringify([entry.track.id, anchor, entry.media?.id, entry.media?.ref, entry.media?.lifecycle, entry.media?.source]);
@@ -49,6 +46,7 @@ function MediaLayer({ entry, attemptKey, playing, frameDurationSec, report, regi
   const { clip, media, sourceTimeSec, visual, gain } = entry;
   const key = attemptKey;
   const retired = useRef(false);
+  const invalidate = useRef<(() => void) | undefined>(undefined);
   const mediaElement = useRef<HTMLVideoElement | null>(null);
   const currentTime = useRef(sourceTimeSec);
   currentTime.current = sourceTimeSec;
@@ -72,7 +70,7 @@ function MediaLayer({ entry, attemptKey, playing, frameDurationSec, report, regi
     report(key, { key, status: "loading" });
     const fail = (message: string) => { if (!controller.signal.aborted) report(key, { key, status: "failed", message }); };
     const resolve = async () => {
-      if (!mediaId || !mediaRef) { fail("Source media is missing. Restore or replace it in the Media Bin."); return; }
+      if (!media || !mediaId || !mediaRef) { fail("Source media is missing. Restore or replace it in the Media Bin."); return; }
       if (image && !durableWorkspace) {
         if (!bridge?.asset) { fail("Image preview is unavailable in this host."); return; }
         const result = await bridge.asset.read({ ref: mediaRef }, { signal: controller.signal });
@@ -83,16 +81,17 @@ function MediaLayer({ entry, attemptKey, playing, frameDurationSec, report, regi
         setUrl(objectUrl);
       } else {
         if (!bridge?.media) { fail("Media preview requires a supported Desktop host."); return; }
-        const request = durableWorkspace ? { mediaId } : { ref: mediaRef };
-        const result = await bridge.media.openPreview(request, { signal: controller.signal });
+        const lease = retainPreview(bridge.media, media);
+        cleanup = lease.release;
+        invalidate.current = lease.invalidate;
+        const result = await lease.ready;
+        if (controller.signal.aborted) return;
         if (result.kind !== "ready") { fail(`Cannot open this media (${result.code}).`); return; }
-        cleanup = () => { void Promise.resolve(bridge.media!.closePreview(result.revokeToken)).catch(() => undefined); };
-        if (controller.signal.aborted) { cleanup(); cleanup = undefined; return; }
         setUrl(result.url);
       }
     };
     void resolve().catch(() => fail("Media could not be opened. Your edit is preserved."));
-    return () => { retired.current = true; controller.abort(); cleanup?.(); };
+    return () => { retired.current = true; invalidate.current = undefined; controller.abort(); cleanup?.(); };
   }, [durableWorkspace, image, key, mediaId, mediaRef, report]);
 
   const wasPlaying = useRef(false);
@@ -127,7 +126,12 @@ function MediaLayer({ entry, attemptKey, playing, frameDurationSec, report, regi
   const reportReady = (element: HTMLVideoElement) => {
     if (!retired.current && !element.seeking && (playing || Math.abs(element.currentTime - currentTime.current) <= frameDurationSec)) report(key, { key, status: "ready" });
   };
-  if (image) return url ? <img style={style} src={url} alt={media?.label ?? "Timeline image"} onLoad={() => { if (!retired.current) report(key, { key, status: "ready" }); }} onError={() => { if (!retired.current) report(key, { key, status: "failed", message: "This image could not be decoded." }); }} /> : <></>;
+  const decodeFailed = (message: string) => {
+    if (retired.current) return;
+    invalidate.current?.();
+    report(key, { key, status: "failed", message });
+  };
+  if (image) return url ? <img style={style} src={url} alt={media?.label ?? "Timeline image"} onLoad={() => { if (!retired.current) report(key, { key, status: "ready" }); }} onError={() => decodeFailed("This image could not be decoded.")} /> : <></>;
   return <video ref={mediaElement} style={style} src={url ?? undefined} preload="auto" playsInline
     aria-label={media?.label ?? "Timeline media"}
     onLoadedMetadata={(event) => { if (!retired.current) { report(key, { key, status: "loading" }); event.currentTarget.currentTime = currentTime.current; } }}
@@ -135,7 +139,7 @@ function MediaLayer({ entry, attemptKey, playing, frameDurationSec, report, regi
     onSeeking={() => { if (!retired.current) report(key, { key, status: "loading" }); }}
     onSeeked={(event) => { if (event.currentTarget.readyState >= 2) reportReady(event.currentTarget); }}
     onWaiting={() => { if (!retired.current) report(key, { key, status: "loading" }); }}
-    onError={() => { if (!retired.current) report(key, { key, status: "failed", message: "This media could not be decoded. Your edit is preserved." }); }}
+    onError={() => decodeFailed("This media could not be decoded. Your edit is preserved.")}
   />;
 }
 

@@ -19,6 +19,7 @@ import {
 } from "./commands";
 import { createDefaultSequence, createEmptyProject, findClip, type VideoProject, type Clip } from "./edl";
 import type { GeneratedTake } from "./generation-takes";
+import { detectTrackTimingViolations } from "./timing";
 import { VideoProjectHistory } from "./project-history";
 
 function sampleGeneratedTake(): GeneratedTake {
@@ -383,10 +384,34 @@ describe("commands.splitClip", () => {
     expect(b.linkedClipIds ?? []).not.toContain(a.id);
   });
 
+  test("frame cuts cannot round past their own cut or the next clip", () => {
+    const project = createEmptyProject();
+    const track = project.sequences[0]!.tracks[0]!;
+    const clip: Clip = { id: "source", trackId: track.id, kind: "video", timelineStartSec: 0,
+      durationSec: 12.06, sourceInSec: 0, sourceOutSec: 12.06, props: {} };
+    track.clips.push(clip, { ...clip, id: "neighbor", timelineStartSec: 12.06 });
+    const atSec = 37 / 30;
+    const result = splitClip(project, { clipId: clip.id, atSec });
+    if (!result.ok) throw new Error(result.error);
+    const sequence = result.project.sequences[0]!;
+    expect(detectTrackTimingViolations(sequence)).toEqual([]);
+    const [first, second] = sequence.tracks[0]!.clips;
+    expect(first!.sourceOutSec).toBe(atSec);
+    expect(second!.timelineStartSec).toBe(atSec);
+    expect(second!.sourceInSec).toBe(atSec);
+    expect(second!.sourceOutSec).toBe(12.06);
+    expect(atSec + second!.durationSec).toBeCloseTo(12.06, 12);
+  });
+
   test("rejects split at boundary", () => {
     const { project, clipId } = projectWithVideoClip();
     expect(splitClip(project, { clipId, atSec: 0 }).ok).toBe(false);
     expect(splitClip(project, { clipId, atSec: 4 }).ok).toBe(false);
+    const clip = project.sequences[0]!.tracks[0]!.clips[0]!;
+    clip.timelineStartSec = 0.1;
+    clip.durationSec = 0.2;
+    clip.sourceOutSec = 0.2;
+    expect(splitClip(project, { clipId, atSec: 0.3 }).ok).toBe(false);
   });
 
   test("normalizes a legacy measured clip and refuses a malformed measured source window", () => {

@@ -1,3 +1,4 @@
+import { previewIdentity, retainPreview } from "./media-preview";
 import { useEffect, useRef, useState, type ReactElement } from "react";
 import { getNautiloApp } from "./bridge";
 import type { MediaAsset } from "./edl";
@@ -18,9 +19,8 @@ export function MediaBinPreview({ asset, reference, enabled, active, timelinePla
   const [retry, setRetry] = useState(0);
   const label = asset ? asset.label ?? asset.id : reference.name;
   const kind = asset?.kind ?? reference?.mediaKind ?? "image";
-  // Autosave replaces parsed objects even when the source is unchanged.
-  // Keep the playback lease stable through prompt/scene edits.
-  const sourceIdentity = JSON.stringify(asset ? [asset.id, asset.kind, asset.ref, asset.lifecycle, asset.source] : [reference.id, reference.mediaKind, reference.source]);
+  const sourceIdentity = previewIdentity(asset ?? reference);
+  const invalidate = useRef<(() => void) | undefined>(undefined);
   useEffect(() => {
     if (!enabled) { setVisible(false); return; }
     if (typeof IntersectionObserver === "undefined") { setVisible(true); return; }
@@ -33,19 +33,16 @@ export function MediaBinPreview({ asset, reference, enabled, active, timelinePla
     if (!enabled || !visible) return;
     const bridge = getNautiloApp()?.media;
     if (!bridge) { setFailed(true); return; }
-    const controller = new AbortController();
+    const lease = retainPreview(bridge, asset ?? reference);
+    invalidate.current = lease.invalidate;
     let disposed = false;
-    let token: string | undefined;
-    const release = (value: string) => { void Promise.resolve(bridge.closePreview(value)).catch(() => undefined); };
-    const request = reference ? { referenceId: reference.id } : asset.lifecycle === "durable" && asset.source?.kind === "workspace-artifact" ? { mediaId: asset.id } : { ref: asset.ref };
-    void bridge.openPreview(request, { signal: controller.signal }).then((result) => {
-      if (result.kind !== "ready") { if (!disposed) setFailed(true); return; }
-      if (disposed) { release(result.revokeToken); return; }
-      token = result.revokeToken;
+    void lease.ready.then((result) => {
+      if (disposed) return;
+      if (result.kind !== "ready") { setFailed(true); return; }
       setPeaks(result.waveform?.peaks ?? null);
       setUrl(result.url);
     }, () => { if (!disposed) setFailed(true); });
-    return () => { disposed = true; controller.abort(); if (token) release(token); };
+    return () => { disposed = true; invalidate.current = undefined; lease.release(); };
   }, [sourceIdentity, enabled, visible, retry]);
   useEffect(() => {
     if (!active || timelinePlaying || !enabled || !visible) {
@@ -64,6 +61,6 @@ export function MediaBinPreview({ asset, reference, enabled, active, timelinePla
       {!active ? <button type="button" className="video-media-bin-preview__play" aria-label={`Play source preview: ${label}`}
         onClick={() => { onPlay(); void video.current?.play().catch(() => setFailed(true)); }}>▶<span>Preview</span></button> : null}
     </> : <span>{failed ? "Preview unavailable" : `${kind === "image" ? "Image" : kind === "audio" ? "Audio" : "Video"} preview`}</span>}
-    {failed ? <button type="button" onClick={() => setRetry((value) => value + 1)}>Retry preview</button> : null}
+    {failed ? <button type="button" onClick={() => { invalidate.current?.(); setRetry((value) => value + 1); }}>Retry preview</button> : null}
   </div>;
 }

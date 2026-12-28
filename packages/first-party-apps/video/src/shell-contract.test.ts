@@ -109,8 +109,10 @@ test("real previews use bounded host bridges and clean up their resources", asyn
   expect(preview).toContain("bridge.asset.read({ ref: mediaRef }");
   expect(preview).toContain("URL.createObjectURL");
   expect(preview).toContain("URL.revokeObjectURL(objectUrl)");
-  expect(preview).toContain("bridge.media.openPreview(request, { signal: controller.signal })");
-  expect(preview).toContain("closePreview(result.revokeToken)");
+  const shared = await Bun.file(`${import.meta.dir}/media-preview.ts`).text();
+  expect(preview).toContain("retainPreview(bridge.media, media)");
+  expect(shared).toContain("host.openPreview(previewRequest(source), { signal: controller.signal })");
+  expect(shared).toContain("closePreview(result.revokeToken)");
   expect(preview).toContain("controller.abort();");
   expect(preview).toContain("evaluateSequence(compiled, timeSec)");
 });
