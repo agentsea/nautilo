@@ -1,7 +1,7 @@
 /**
- * D121-P3 — `artifact_state` query helpers.
+ * `artifact_state` query helpers.
  *
- * Reads apply the M082 subset rule by accepting the resolved
+ * Reads apply the namespace subset rule by accepting the resolved
  * `readableNamespaceIds` set from `MemoryAccessEnvelope` (just like
  * memory + artifact queries). Writes are upserts on the composite
  * primary key.
@@ -11,7 +11,7 @@
  * namespaces (rare today — cross-namespace state sharing isn't a
  * v1 surface) we return the freshest row by `updated_at` desc,
  * mirroring the way memory queries break ties when the same fact
- * is observable from multiple superset namespaces (M082). The
+ * is observable from multiple superset namespaces. The
  * `setArtifactState` path writes to a SPECIFIC namespace, so the
  * tie only appears if a future `share_artifact_state` migration
  * runs; the precedence locks the expected behavior now.
@@ -32,7 +32,7 @@ type Db = Database;
  * row matches — that's a state, not an error.
  *
  * `readableNamespaceIds` MUST be the envelope-resolved set; the
- * helper does not enforce M082 itself.
+ * helper does not enforce the subset rule itself.
  */
 export async function getArtifactStateForNamespaces(
   params: {
@@ -41,7 +41,7 @@ export async function getArtifactStateForNamespaces(
     artifactId: string;
     key: string;
   },
-  conn: Db = db,
+  conn: Pick<Db, "select"> = db,
 ): Promise<ArtifactStateRow | null> {
   if (params.readableNamespaceIds.length === 0) return null;
   const [row] = await conn
@@ -79,7 +79,7 @@ export async function setArtifactState(
     key: string;
     value: unknown;
   },
-  conn: Db = db,
+  conn: Pick<Db, "insert"> = db,
 ): Promise<ArtifactStateRow> {
   // Drizzle/Postgres bind JS `null` as SQL NULL. This column stores JSON
   // and is NOT NULL, so persist JS null as JSON null (`'null'::jsonb`).

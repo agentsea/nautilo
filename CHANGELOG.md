@@ -11,6 +11,12 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
   and player, including during splits. Split explains where to place the
   playhead, and the playhead handle supports stepping one frame with arrow keys.
 
+- Select a passage in the Workspace HTML editor and choose **Comment** to
+  start a Room discussion. Reply, resolve, reopen or reattach comments without
+  changing the HTML. Address a comment to yourself or choose a Genie in the
+  Room. You can ask that Genie for a suggestion and review it before applying it.
+  Comments require a plaintext Workspace document attached to the current Room.
+
 - Fix the unresponsive Export MP4 button in Video. The editor now shows
   export progress, cancellation, and whether the file was saved.
 

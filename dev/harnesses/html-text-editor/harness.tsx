@@ -1,10 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { workspaceComments } from "../../../apps/workbench/src/editors/html-comment-client";
 import { HtmlTextEditor } from "../../../apps/workbench/src/editors/html-text-editor";
 import { HtmlTextDocumentHistory } from "../../../apps/workbench/src/editors/html-text-history";
 import { CodeEditor, type CodeEditorSelection } from "../../../apps/workbench/src/editors/code-editor";
 import { fixture, formattingFixture } from "./fixture";
 
+const comments = location.search === "?comments"
+  ? workspaceComments("00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002")
+  : undefined;
 const storageKey = "nautilo-html-text-prototype";
 function Harness() {
   const [saved, setSaved] = useState(() => localStorage.getItem(storageKey) ?? fixture);
@@ -34,7 +38,7 @@ function Harness() {
     <pre hidden data-testid="canonical-source">{draft}</pre>
     <main>
       <div hidden={mode !== "text"} style={{ display: mode === "text" ? "flex" : "none", height: "100%", minHeight: 0, flexDirection: "column" }}>
-        <HtmlTextEditor key={generation} value={draft} onChange={setDraft} onSave={save} history={history} active={mode === "text"} />
+        <HtmlTextEditor comments={comments} key={generation} value={draft} onChange={setDraft} onSave={save} history={history} active={mode === "text"} />
       </div>
       {mode === "source" ? <section aria-label="HTML source" style={{ display: "flex", flexDirection: "column", height: "100%" }}>
         <div><button disabled={!snapshot.canUndo} onClick={() => history.undo()}>Undo</button><button disabled={!snapshot.canRedo} onClick={() => history.redo()}>Redo</button></div>

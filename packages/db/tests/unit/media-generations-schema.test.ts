@@ -10,7 +10,7 @@ import {
   mediaGenerations,
 } from "../../src/schema";
 
-describe("D525 durable media generation schema", () => {
+describe("durable media generation schema", () => {
   test("holds only receipt-safe durable lifecycle data", () => {
     expect(MEDIA_GENERATION_STATES).toEqual([
       "prequeue", "admitting", "queued", "retrieving", "saving", "ready", "needs_action", "failed", "unknown",

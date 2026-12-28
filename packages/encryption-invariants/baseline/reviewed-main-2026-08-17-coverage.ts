@@ -3,9 +3,9 @@ import type { EncryptionCoverageEntry } from "../src/model";
 const REVIEW_EVIDENCE =
   "packages/encryption-invariants/tests/integration/reviewed-main-2026-08-17-security.test.ts";
 const MEDIA_SCHEMA_EVIDENCE =
-  "packages/db/tests/unit/d525-media-generations-schema.test.ts";
+  "packages/db/tests/unit/media-generations-schema.test.ts";
 const MEDIA_REPOSITORY_EVIDENCE =
-  "packages/db/tests/unit/d525-media-generations-repository.test.ts";
+  "packages/db/tests/unit/media-generations-repository.test.ts";
 const MEDIA_DISPATCH_EVIDENCE =
   "packages/server/tests/unit-isolated/messaging-route-http.test.ts";
 

@@ -8,7 +8,7 @@ import {
   connectedWebOperations,
 } from "../../src/schema";
 
-describe("D568 connected website operation authority", () => {
+describe("connected website operation authority", () => {
   test("requested Genie checks have their own nullable durable due-time column and index", async () => {
     const config = getTableConfig(connectedWebOperations);
     expect(config.columns.find((column) => column.name === "requested_wake_at")?.notNull).toBe(false);

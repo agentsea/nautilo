@@ -18,6 +18,7 @@ import {
 } from "./editor-io";
 import { usePatchDocumentSession, type PatchEditorConflict, type PatchEditorStatus } from "./use-patch-document-session";
 import { deploymentSafeLazy } from "../lib/deployment-safe-lazy";
+import { workspaceComments } from "./html-comment-client";
 import { HtmlTextDocumentHistory } from "./html-text-history";
 import type { CodeEditorChangeSelection, CodeEditorSelection } from "./code-editor";
 
@@ -146,6 +147,9 @@ function LoadedEditorBody({
   onClose,
   onFocus,
 }: LoadedEditorProps & { editor: EditorSession }) {
+  const artifactId = file.kind === "artifact" ? file.id : undefined;
+  const roomId = file.kind === "artifact" ? file.roomId : undefined;
+  const comments = useMemo(() => artifactId ? workspaceComments(artifactId, roomId) : undefined, [artifactId, roomId]);
   const [htmlMode, setHtmlMode] = useState<"text" | "source">("text");
   const [openError, setOpenError] = useState<string | null>(null);
   const [pendingNav, setPendingNav] = useState<PendingNavAction | null>(null);
@@ -497,7 +501,7 @@ function LoadedEditorBody({
             ) : htmlTextCandidate ? (
               <>
                 <div hidden={htmlMode !== "text"} className="h-full min-h-0">
-                  <HtmlTextEditor value={draft} history={htmlHistory} active={htmlMode === "text"}
+                  <HtmlTextEditor key={roomId} comments={comments} value={draft} history={htmlHistory} active={htmlMode === "text"}
                     onChange={setDraftFromEditor} onSave={() => { void saveNow({ checkpoint: true }); }} />
                 </div>
                 {htmlMode === "source" ? (

@@ -169,6 +169,12 @@ export async function routeRoomMessage(
     };
   }
 
+  // A selected recipient may have left or been muted since the picker opened.
+  // Never infer a different speaker for an explicitly addressed request.
+  if (ctx.message.uiSelectedBotActorId) {
+    return { kind: "silent", reason: "no deterministic route" };
+  }
+
   // Structured @everyone targets the current Human roster. Explicit Genie
   // addressing above still wins, but the Human-wide intent must never wake a
   // focused, active, or floor-manager-inferred Genie.

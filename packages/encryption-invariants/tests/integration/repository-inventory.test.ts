@@ -46,7 +46,12 @@ describe("actual repository coverage inventory", () => {
       surface: "db",
       locator: "public.session_messages",
     }]);
-    expect(inventory.dto).toHaveLength(936);
+    expect(inventory.dto).toHaveLength(938);
+    expect(inventory.dto.filter(item => item.locator.endsWith("/:id/html-comments"))
+      .map(item => item.locator).sort()).toEqual([
+      "http:request_response:GET /api/workspace/artifacts/:id/html-comments",
+      "http:request_response:POST /api/workspace/artifacts/:id/html-comments",
+    ]);
     expect(inventory.source.observations).toHaveLength(67);
     expect(inventory.source.alarms.length).toBeGreaterThan(2_000);
     expect(inventory.source.alarmReviews.errors).toEqual([]);

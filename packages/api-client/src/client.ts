@@ -1,3 +1,4 @@
+import { htmlCommentsSchema, type HtmlComments, type HtmlCommentMutation } from "@nautilo/types";
 import type { CheckSummary, KeyReport, TransactionDetail } from "@nautilo/config-guard";
 import { z } from "zod";
 import {
@@ -14059,6 +14060,16 @@ export class NautiloApiClient {
       throw new ApiError(502, `${input.defaultErrorPrefix}: mismatched server response status`);
     }
     return parsed.data;
+  }
+
+  async htmlComments(id: string, roomId?: string, mutation?: HtmlCommentMutation): Promise<HtmlComments> {
+    const scope = roomId ? `?roomId=${encodeURIComponent(roomId)}` : "";
+    const data = await this.request<unknown>({
+      path: `/api/workspace/artifacts/${encodeURIComponent(id)}/html-comments${scope}`,
+      ...(mutation ? { method: "POST" as const, body: mutation } : {}),
+      defaultErrorPrefix: "HTML comments",
+    });
+    return htmlCommentsSchema.parse(data);
   }
 
   /**
