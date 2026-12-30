@@ -103,6 +103,7 @@ import {
 import { modelUsesAnthropicPromptCache } from "../utils/model-context-cache";
 import {
   acceptedForegroundMessages,
+  canRefreshJournal,
   foregroundContextNarrativeAllowanceCharacters,
   preparedContextRefreshRequest,
   foregroundContextReservedMessageTokens,
@@ -1380,7 +1381,7 @@ export async function preModelNode(
   const finalPreparedMessages = finalResearchContext?.messages ?? preparedMessages;
   assertMessageInvariants(finalPreparedMessages, "pre_model.research_context");
   let foregroundContextRefreshUpdate: Partial<NautiloState> = {};
-  if (state.foregroundContextRefreshEligible === true) {
+  if (canRefreshJournal(state)) {
     const acceptedRefreshMessages = acceptedForegroundMessages(
       state.foregroundContextRefreshSource?.acceptedMessages ?? [],
       state.messages,

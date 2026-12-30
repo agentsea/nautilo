@@ -97,7 +97,7 @@ test("background processor does not advertise foreground rebuilding", () => {
 });
 
 describe("resumed foreground Record context", () => {
-  test("ordinary resumes keep using the ordinary Record port", async () => {
+  test.each(["direct", "routed"])("%s resumes keep using the ordinary Record port", async (route) => {
     let ordinarySelections = 0;
     let selectedStatement: string | undefined;
     installForegroundRecordContextPortFactory(() => ({
@@ -136,7 +136,10 @@ describe("resumed foreground Record context", () => {
     });
 
     await processor.rebuildForegroundContext?.(
-      rebuildTransition("foreground.main"),
+      route === "direct" ? rebuildTransition("foreground.main") : {
+        state: { trustedExecutionEntrypoint: null, foregroundContextRefreshSource: { journalOnly: true } },
+        request: { reason: "journal_proof" },
+      } as never,
     );
 
     expect(ordinarySelections).toBe(1);

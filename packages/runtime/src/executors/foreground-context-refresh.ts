@@ -187,7 +187,10 @@ export function createForegroundContextRebuilder(input: Readonly<{
     // Rejected calls and their exact replies are still the live protocol,
     // even after persistence. Read only through the previous history cut
     // and use the parked-segment path so these rows cannot appear twice.
-    const retainFeedback = request.reason === "journal_proof" && request.retainToolFeedback;
+    // Automatically routed turns lack direct-turn progress receipts. Keep
+    // their exact live calls and replies even if the resume persisted rows.
+    const retainFeedback = request.reason === "journal_proof"
+      && (request.retainToolFeedback || source?.journalOnly === true);
     const receiptCut = retainFeedback ? undefined : input.receipts.throughMessageIdInclusive;
     const sourceCut = source?.throughMessageIdInclusive ?? (retainFeedback ? trigger : undefined);
     const through = receiptCut === undefined

@@ -31,6 +31,22 @@ function readyState(): NautiloState {
   });
 }
 
+test("routed requests may recheck history only at a settled Journal boundary", () => {
+  const current = state({
+    trustedExecutionEntrypoint: null,
+    foregroundContextRefreshEligible: false,
+    foregroundContextRefreshSource: { journalOnly: true, triggerMessageId: 10, acceptedMessages: [new HumanMessage("Request")] },
+    messages: [new ToolMessage({ content: "Saved", tool_call_id: "approved" })],
+  });
+  const refresh = (input: NautiloState) => preparedContextRefreshRequest(input, input.messages, "model", 4000, "journal_proof");
+  expect(refresh(current)?.reason).toBe("journal_proof");
+  expect(preparedContextRefreshRequest(current, current.messages, "model", 4000, "context_pressure")).toBeUndefined();
+  expect(refresh({ ...current, foregroundContextRefreshSource: null })).toBeUndefined();
+  expect(refresh({ ...current, trustedExecutionEntrypoint: "background.task" })).toBeUndefined();
+  expect(refresh({ ...current, pendingApproval: [{ name: "read", args: {} }] })).toBeUndefined();
+  expect(refresh({ ...current, approvedToolCalls: [{ name: "read", args: {} }] })).toBeUndefined();
+});
+
 test("Journal refresh preserves rejection feedback only after all tool decisions settle", () => {
   const rejection = new ToolMessage({ content: "Rejected", tool_call_id: "rejected", status: "error" });
   const current = state({ messages: [rejection], modelRejectedToolCallIds: ["rejected"] });

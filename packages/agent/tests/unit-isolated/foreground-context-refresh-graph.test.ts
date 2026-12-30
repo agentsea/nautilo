@@ -1229,7 +1229,7 @@ test("same-model retry checks current Journal authority before reentering the pr
   }
 });
 
-test("approval resume rebuilds Journal bytes from the current source before calling the provider", async () => {
+test.each(["direct", "routed"])("%s approval resume rebuilds Journal bytes from the current source before calling the provider", async (route) => {
   const executionOrder: string[] = [];
   installStepTool(() => {
     executionOrder.push("approved tool");
@@ -1261,6 +1261,9 @@ test("approval resume rebuilds Journal bytes from the current source before call
         }
         expect(messages.some(message => HumanMessage.isInstance(message)
           && message.content === `${ROOM_JOURNAL_CONTEXT_HEADER}rebuilt text`)).toBe(true);
+        const replies = messages.filter(ToolMessage.isInstance);
+        expect(replies).toHaveLength(1);
+        expect(replies[0]?.content).toContain("approved result");
         executionOrder.push("rebuilt prompt");
         return new AIMessage({ id: "journal-final", content: "Approved step completed." });
       },
@@ -1278,6 +1281,11 @@ test("approval resume rebuilds Journal bytes from the current source before call
     for await (const _ of iterateWithForegroundJournalReceipts((async function* () {
       yield await drainGraph(graph, {
         ...graphInput(request),
+        ...(route === "routed" ? {
+          trustedExecutionEntrypoint: null,
+          foregroundContextRefreshEligible: false,
+          foregroundContextRefreshSource: { journalOnly: true, acceptedMessages: [request], triggerMessageId: 10 },
+        } : {}),
         threadId: 1,
         messages: [observedJournal("original text", stamp), request],
       }, config);
@@ -1287,6 +1295,10 @@ test("approval resume rebuilds Journal bytes from the current source before call
     await drainGraph(graph, new Command({ resume: { approved: true, verb: "once" } }), config, {
       async rebuildForegroundContext({ state, request: refresh }) {
         expect(refresh.reason).toBe("journal_proof");
+        if (route === "routed") {
+          expect(state.trustedExecutionEntrypoint).toBeNull();
+          expect(state.foregroundContextRefreshEligible).toBe(false);
+        }
         executionOrder.push("rebuild");
         return [observedJournal("rebuilt text", stamp), ...state.messages.filter(message =>
           message.additional_kwargs["nautilo_transient_context"] !== true)];
