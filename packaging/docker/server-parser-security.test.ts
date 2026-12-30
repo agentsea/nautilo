@@ -226,7 +226,7 @@ for (const architecture of ["linux/amd64", "linux/arm64"] as const) {
   }
 
   test(`${architecture}: accepts only the exact bootstrap scanner addition before original expiry`, () => {
-    const bootstrap = JSON.parse(readFileSync(join(import.meta.dir, "bootstrap-vulnerability-policy.input.json"), "utf8")) as VulnerabilityPolicyExceptionSourceV1;
+    const bootstrap = JSON.parse(readFileSync(join(import.meta.dir, "fixtures/glibc-exceptions-before-december-review.json"), "utf8")).bootstrap as VulnerabilityPolicyExceptionSourceV1;
     const rows: Finding[] = bootstrap.exceptions.map(entry => [
       "scanner" in entry ? entry.scanner : "grype", entry.advisoryId,
       entry.packageName, entry.installedVersion, entry.severity, "",
