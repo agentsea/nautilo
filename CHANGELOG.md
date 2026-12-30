@@ -7,6 +7,12 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- `nautilo setup` and other configuration writes check an OpenAI-compatible
+  gateway key against `GET <NAUTILO_GATEWAY_BASE_URL>/models` instead of
+  rejecting it as an unknown provider. A gateway that serves its model list
+  without authentication accepts any key. A base URL with a query or a
+  fragment, or one that ends in `?` or `#`, is refused.
+
 - Fix a failure after approving tools when a Room automatically chooses a
   Genie. Nautilo now rechecks room history and keeps completed tool results.
   If history cannot be verified, the error points to saved work.
