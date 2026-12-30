@@ -15,6 +15,8 @@ import {
 } from "../lib/provider-catalog-cache";
 import {
   ELEVENLABS_CURATED_VOICE_IDS,
+  RETIRED_JESSICA_ID,
+  resolveElevenLabsVoiceId,
   curatedVoiceDisplayNameForId,
   normalizeElevenLabsLabels,
   voicePreviewPathForCustomText,
@@ -43,7 +45,7 @@ import { ModelFundingError, type ModelFundingErrorCode } from "../lib/model-fund
 /** Featured customization floor — six voices spanning EN / ES / FR / DE / JA. */
 const FEATURED_CUSTOMIZATION_VOICE_IDS: Record<string, string> = {
   amy: "OZxMHsGaBmV5pjMIDIn0",
-  jessica: ELEVENLABS_CURATED_VOICE_IDS["jessica"]!,
+  jade: ELEVENLABS_CURATED_VOICE_IDS["jade"]!,
   beatriz: ELEVENLABS_CURATED_VOICE_IDS["beatriz"]!,
   augustin: ELEVENLABS_CURATED_VOICE_IDS["augustin"]!,
   daniel: ELEVENLABS_CURATED_VOICE_IDS["daniel"]!,
@@ -55,7 +57,7 @@ const CURATED_VOICE_META: Record<
   { language: "en" | "es" | "fr" | "de" | "ja"; label: string; description: string; previewUrl?: string }
 > = {
   amy: { language: "en", label: "Amy", description: "Natural and Sweet" },
-  jessica: { language: "en", label: "Jessica", description: "Playful & Bright" },
+  jade: { language: "en", label: "Jade", description: "Upbeat & Natural" },
   beatriz: { language: "es", label: "Beatriz", description: "Cálida & Guía" },
   augustin: {
     language: "fr",
@@ -249,7 +251,7 @@ const VOICE_CATALOG_CACHE_PROVIDER = "elevenlabs";
 // metadata compatibility semantics changed. `verified_languages` is now
 // a badge signal, not an exclusion filter, so older cache rows contain
 // under-populated result sets (e.g. Spanish female = only 3 v3-verified voices).
-const VOICE_CATALOG_CACHE_SCHEMA_VERSION = "voice-reference-languages-v5";
+const VOICE_CATALOG_CACHE_SCHEMA_VERSION = "voice-reference-languages-v6-jade";
 const PREVIEW_RATE_WINDOW_MS = 60_000;
 const PREVIEW_RATE_MAX = 20;
 const MAX_PREVIEW_TEXT_CHARACTERS = 500;
@@ -1063,7 +1065,7 @@ function refreshLanguageGroupsCache(
 
 export function filterAndNormalizeSharedCatalog(rawVoices: ElevenLabsSharedVoiceRaw[]): CatalogVoice[] {
   return rawVoices
-    .filter((voice) => isEmotionCompatibleVoice(voice))
+    .filter((voice) => voice.voice_id !== RETIRED_JESSICA_ID && isEmotionCompatibleVoice(voice))
     .map(normalizeSharedVoice);
 }
 
@@ -1518,7 +1520,7 @@ export function voiceRoutes(app: FastifyInstance, deps: VoiceRouteDeps = {}): vo
             labels: normalizeElevenLabsLabels(row["labels"] as Record<string, unknown> | undefined),
             description: row["description"] ?? null,
           };
-        });
+        }).filter(voice => voice.voiceId !== RETIRED_JESSICA_ID);
       });
       catalogCache.set(account.fingerprint, { entries, expiresAt: now + CATALOG_TTL_MS, cachedAt: now });
       const response: VoiceCustomizationHydrationResponse = {
@@ -1662,7 +1664,7 @@ export function voiceRoutes(app: FastifyInstance, deps: VoiceRouteDeps = {}): vo
     if (request.policyContext?.actorRole === "guest") {
       return reply.code(403).send({ error: "Forbidden" });
     }
-    const voiceId = request.params.voiceId;
+    const voiceId = resolveElevenLabsVoiceId(request.params.voiceId);
     if (!isValidElevenLabsVoiceId(voiceId)) {
       return reply.code(400).send({ error: "Invalid voice id" });
     }

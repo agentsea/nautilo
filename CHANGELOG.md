@@ -13,11 +13,46 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
   without authentication accepts any key. A base URL with a query or a
   fragment, or one that ends in `?` or `#`, is refused.
 
+- Fix a failure after approving tools when a Room automatically chooses a
+  Genie. Nautilo now rechecks room history and keeps completed tool results.
+  If history cannot be verified, the error points to saved work.
+
+- Keep approval and denial buttons visible while scrolling through video
+  references in Rooms. Enter now respects the focused button or disclosure.
+
+- Video now shares a single preview download across the Media Bin, timeline,
+  and player, including during splits. Split explains where to place the
+  playhead, and the playhead handle supports stepping one frame with arrow keys.
+
+- Select a passage in the Workspace HTML editor and choose **Comment** to
+  start a Room discussion. Reply, resolve, reopen or reattach comments without
+  changing the HTML. Address a comment to yourself or choose a Genie in the
+  Room. You can ask that Genie for a suggestion and review it before applying it.
+  Comments require a plaintext Workspace document attached to the current Room.
+
+- Fix the unresponsive Export MP4 button in Video. The editor now shows
+  export progress, cancellation, and whether the file was saved.
+
+- Genies keep the exact tool rejection when room history changes during a
+  request, so they can explain or correct it without rerunning the tool.
+
+- Update HTML parsing dependencies and track exact open Debian findings for server qualification.
+
+- If room history changes while a Genie runs a tool, Nautilo refreshes the
+  conversation before the next model call. If it cannot verify the history,
+  it asks you to check saved results before continuing.
+
+- Genies can request Seedance videos with Workspace references and see that
+  both text and reference videos support 1080p, including at 4:3. Each paid
+  clip still gets its own price and approval.
+
+- Preserve ordinary links and superscript citations when pasting paragraphs into the HTML editor.
+
 - Genies prepare long Room conversations faster by checking compacted Journal
   history in batches. They recheck access before each model attempt and
   withhold affected Journal entries while edited or deleted messages are rebuilt.
 
-- Update the server's pinned headless Chrome runtime to stable 159.0.8154.59
+- Update the server's pinned headless Chrome runtime to stable 159.0.8154.112
   on Linux AMD64 and ARM64, preserving complete browser payloads and licenses.
 
 - Reflection checks shared Journal history in dependency order and reuses verified evidence. Access changes hide affected memories while permissions are rechecked. Administrators can see how many jobs from the latest recovery finished and which are still waiting.

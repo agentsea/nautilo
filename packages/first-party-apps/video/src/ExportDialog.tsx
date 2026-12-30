@@ -19,9 +19,10 @@ export function ExportDialog({ settings, frameRate, publishToWorkspace, workspac
   const valid = normalizeVideoExportSettings(settings) !== null;
   return <dialog ref={dialog} className="video-rate-dialog video-export-dialog" aria-labelledby="video-export-title"
     onCancel={(event) => { event.preventDefault(); onCancel(); }}>
-    <form onSubmit={(event) => { event.preventDefault(); if (valid) onExport(); }}>
+    {/* The mini-app sandbox blocks form submission before the submit event. */}
+    <div>
       <h2 id="video-export-title">Export video</h2>
-      <p>Save your finished video as an MP4.</p>
+      <p>Nautilo Desktop will ask where to save your MP4.</p>
       <div className="video-export-dialog__fields">
         <label><span id="video-export-resolution">Resolution</span><select aria-labelledby="video-export-resolution" autoFocus value={settings.resolution} onChange={(event) => onChange({ ...settings, resolution: event.currentTarget.value as VideoExportSettings["resolution"] })}>
           <option value="720p">720p · 1280 × 720</option><option value="1080p">1080p · 1920 × 1080</option><option value="4k">4K · 3840 × 2160</option>
@@ -48,7 +49,10 @@ export function ExportDialog({ settings, frameRate, publishToWorkspace, workspac
       <p className="video-export-dialog__hint">{dimensions.width} × {dimensions.height} · {formatFrameRate(frameRate)} (project rate) · H.264 / AAC<br />Keeps the current framing. A larger resolution cannot add missing source detail.</p>
       {workspaceSupported ? <label className="video-export-dialog__workspace"><input type="checkbox" checked={publishToWorkspace} onChange={(event) => onPublishChange(event.currentTarget.checked)} />Also save a copy to Workspace</label> : null}
       {!valid ? <p role="alert">Enter a positive video bitrate.</p> : null}
-      <div className="video-rate-dialog__actions"><button type="button" onClick={onCancel}>Cancel</button><button type="submit" className="video-button--primary" disabled={!valid}>Export MP4</button></div>
-    </form>
+      <div className="video-rate-dialog__actions">
+        <button type="button" onClick={onCancel}>Cancel</button>
+        <button type="button" className="video-button--primary" disabled={!valid} onClick={onExport}>Export MP4</button>
+      </div>
+    </div>
   </dialog>;
 }

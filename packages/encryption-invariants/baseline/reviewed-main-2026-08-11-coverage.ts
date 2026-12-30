@@ -1,7 +1,7 @@
 import type { EncryptionCoverageEntry } from "../src/model";
 import type { ReviewedDebtLink } from "../src/registry";
 
-const CODEX_SCHEMA_EVIDENCE = "packages/db/tests/unit/d453-codex-schema-contract.test.ts";
+const CODEX_SCHEMA_EVIDENCE = "packages/db/tests/unit/codex-schema-contract.test.ts";
 const CODEX_ROUTE_EVIDENCE = "packages/server/tests/unit/codex-connection-routes.test.ts";
 const CODEX_REQUEST_EVIDENCE = "packages/server/tests/unit/codex-requests-routes.test.ts";
 const PUSH_SCHEMA_EVIDENCE = "packages/db/tests/unit/push-notification-schema.test.ts";

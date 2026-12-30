@@ -336,9 +336,14 @@ export function Ruler({
           aria-valuemin={0}
           aria-valuemax={durationSec}
           aria-valuenow={playheadSec}
-          title="Tap to clear selection · Drag playhead · Alt/Option bypasses snap · Escape cancels"
+          title="Tap to clear selection · Drag playhead · Arrow keys step one frame · Alt/Option bypasses snap · Escape cancels"
           onKeyDown={(event) => {
-            if (event.key === "Enter" || event.key === " ") {
+            if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+              event.preventDefault(); event.stopPropagation();
+              const rate = sequenceFrameRate(sequence);
+              const frame = secondsToFrame(playheadSec, rate) + (event.key === "ArrowLeft" ? -1 : 1);
+              onScrub(constrainPlayhead(Math.min(durationSec, frameToSeconds(Math.max(0, frame), rate))));
+            } else if (event.key === "Enter" || event.key === " ") {
               event.preventDefault(); event.stopPropagation();
               onRangeChange?.({ inSec: playheadSec, outSec: playheadSec });
               onScrub(playheadSec);

@@ -50,7 +50,7 @@ function databaseIdentity(grypePath: string, trivyPath: string): VulnerabilityDa
   };
 }
 
-describe("D490 exact-image audit tool pins", () => {
+describe("Exact-image audit tool pins", () => {
   test("accepts the strict pinned manifest", () => {
     expect(manifest().tools.syft.version).toBe("1.50.0");
     expect(manifest().tools.grype.version).toBe("0.116.1");
@@ -73,7 +73,7 @@ describe("D490 exact-image audit tool pins", () => {
   });
 
   test("installs all three through an injected downloader without network access", async () => {
-    const destination = temporaryDirectory("d490-audit-tools-");
+    const destination = temporaryDirectory("exact-image-audit-tools-");
     const calls: Array<{ readonly url: string; readonly destPath: string; readonly member: string | undefined }> = [];
     const result = await installExactImageAuditTools({
       manifest: manifest(),
@@ -100,20 +100,20 @@ describe("D490 exact-image audit tool pins", () => {
   });
 });
 
-describe("D490 vulnerability database identity", () => {
-  test("hash-verifies supplied Grype and Trivy database files", () => {
-    const directory = temporaryDirectory("d490-vulnerability-dbs-");
+describe("Vulnerability database identity", () => {
+  test("hash-verifies supplied Grype and Trivy database files across stream chunks", async () => {
+    const directory = temporaryDirectory("vulnerability-dbs-");
     const grypePath = join(directory, "grype.db");
     const trivyPath = join(directory, "trivy.db");
-    writeFileSync(grypePath, "grype-db-bytes");
+    writeFileSync(grypePath, Buffer.alloc(1024 * 1024 + 7, 0x67));
     writeFileSync(trivyPath, "trivy-db-bytes");
 
-    const verified = verifyVulnerabilityDatabaseIdentity(databaseIdentity(grypePath, trivyPath));
+    const verified = await verifyVulnerabilityDatabaseIdentity(databaseIdentity(grypePath, trivyPath));
     expect(verified.map((database) => database.name)).toEqual(["grype", "trivy"]);
   });
 
-  test("rejects a supplied database whose bytes no longer match its identity", () => {
-    const directory = temporaryDirectory("d490-vulnerability-db-mismatch-");
+  test("rejects a supplied database whose bytes no longer match its identity", async () => {
+    const directory = temporaryDirectory("vulnerability-db-mismatch-");
     const grypePath = join(directory, "grype.db");
     const trivyPath = join(directory, "trivy.db");
     writeFileSync(grypePath, "expected-grype-db");
@@ -121,11 +121,11 @@ describe("D490 vulnerability database identity", () => {
     const identity = databaseIdentity(grypePath, trivyPath);
     writeFileSync(grypePath, "changed-grype-db");
 
-    expect(() => verifyVulnerabilityDatabaseIdentity(identity)).toThrow("sha256 mismatch");
+    await expect(verifyVulnerabilityDatabaseIdentity(identity)).rejects.toThrow("sha256 mismatch");
   });
 
-  test("rejects a missing database file", () => {
-    const directory = temporaryDirectory("d490-vulnerability-db-missing-");
+  test("rejects a missing database file", async () => {
+    const directory = temporaryDirectory("vulnerability-db-missing-");
     const grypePath = join(directory, "grype.db");
     const trivyPath = join(directory, "trivy.db");
     writeFileSync(grypePath, "grype-db");
@@ -133,11 +133,11 @@ describe("D490 vulnerability database identity", () => {
     const identity = databaseIdentity(grypePath, trivyPath);
     unlinkSync(trivyPath);
 
-    expect(() => verifyVulnerabilityDatabaseIdentity(identity)).toThrow("missing or unreadable");
+    await expect(verifyVulnerabilityDatabaseIdentity(identity)).rejects.toThrow("missing or unreadable");
   });
 
   test("rejects malformed identity, including a mutable tag-like field", () => {
-    const directory = temporaryDirectory("d490-vulnerability-db-malformed-");
+    const directory = temporaryDirectory("vulnerability-db-malformed-");
     const grypePath = join(directory, "grype.db");
     const trivyPath = join(directory, "trivy.db");
     writeFileSync(grypePath, "grype-db");

@@ -58,6 +58,7 @@ operate, package, or release the public source tree.
 - [`docs/connected-web-browser-contract.md`](docs/connected-web-browser-contract.md)
 - [`docs/bolter-connection-contract.md`](docs/bolter-connection-contract.md)
 - [`docs/genie-application-bridge.md`](docs/genie-application-bridge.md)
+- [Workspace HTML editor comments](docs/html-editor-comments.md)
 - [`docs/officecli-provisioning.md`](docs/officecli-provisioning.md)
 - [`docs/office-engines/README.md`](docs/office-engines/README.md)
 - [`docs/security-research.md`](docs/security-research.md) — evidence completion,

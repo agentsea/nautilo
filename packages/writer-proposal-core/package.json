@@ -20,7 +20,7 @@
   "dependencies": {
     "@nautilo/types": "0.1.0",
     "@nautilo/office-docs": "0.6.9",
-    "parse5": "8.0.1"
+    "parse5": "8.1.1"
   },
   "devDependencies": {
     "@types/node": "24.10.4",

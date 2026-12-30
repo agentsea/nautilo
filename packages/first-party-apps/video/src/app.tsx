@@ -92,7 +92,8 @@ export type GeneratedTakeElapsedObservation = Readonly<{
 }>;
 type VideoExportState =
   | { kind: "idle" }
-  | { kind: "active"; message: string; processedTimeUs?: number }
+  | { kind: "active"; message: string; percent?: number; cancelling?: boolean }
+  | { kind: "cancelled"; message: string }
   | { kind: "complete"; message: string }
   | { kind: "failed"; message: string };
 type WorkspaceCopyState =
@@ -247,7 +248,7 @@ export function generatedTakeFromArtifactReadyStatus(
   summary: NautiloVideoGenerationTakeSummary,
   status: NautiloVideoGenerationTakeStatus,
 ): GeneratedTake | null {
-  // D525 reaches `cleanup-pending` only after the readable Workspace artifact
+  // A generated take reaches `cleanup-pending` only after the readable Workspace artifact
   // is complete. Its bookkeeping must stay visible, but cannot strand a
   // finished take outside the edit flow.
   if (status.takeId !== summary.takeId || !["ready", "cleanup-pending"].includes(status.state) || !status.artifact) return null;
@@ -834,13 +835,26 @@ export function VideoApp(): ReactElement {
     previewReadyRef.current = ready;
   }, []);
 
+  const cancelExport = useCallback(() => {
+    const controller = exportControllerRef.current;
+    const operation = mediaExportOperationRef.current;
+    if (!controller || !operation || controller.signal.aborted) return;
+    mediaExportOperationRef.current = { ...operation, stage: "cancelling" };
+    setExportState({ kind: "active", message: "Cancelling export…", cancelling: true });
+    controller.abort();
+  }, []);
+
   const handleExportVideo = useCallback(async (workspaceChoice = publishToWorkspace, requestedSettings: VideoExportSettings = exportSettings) => {
     if (exportControllerRef.current) return;
     const settings = normalizeVideoExportSettings(requestedSettings);
     if (!settings) { setExportState({ kind: "failed", message: "Choose valid export settings before exporting." }); return; }
     const bridge = getNautiloApp();
     const document = autosaveRef.current?.getSavedDocumentIdentity();
-    if (!bridge?.media || !document || !documentPathRef.current || autosaveRef.current?.getState().dirty) {
+    if (typeof bridge?.media?.exportVideo !== "function") {
+      setExportState({ kind: "failed", message: "Open this project in the latest Nautilo Desktop to save an MP4." });
+      return;
+    }
+    if (!document || !documentPathRef.current || autosaveRef.current?.getState().dirty) {
       setExportState({ kind: "failed", message: "Save this video before exporting." });
       return;
     }
@@ -850,19 +864,30 @@ export function VideoApp(): ReactElement {
     operation.exportSettings = settings;
     mediaExportOperationRef.current = operation;
     const updateOperation = (patch: Partial<MediaOperation>) => { if (mediaExportOperationRef.current?.id === operation.id) mediaExportOperationRef.current = { ...mediaExportOperationRef.current, ...patch }; };
-    setExportState({ kind: "active", message: "Preparing the saved snapshot for export…" });
+    const preparing = "Preparing the saved snapshot for export… Choose a destination when the Save dialog opens.";
+    setExportState({ kind: "active", message: preparing });
     try {
       const result = await bridge.media.exportVideo({ document, publishToWorkspace: workspaceChoice, exportSettings: settings }, {
         signal: controller.signal,
-        onProgress: (progress) => { updateOperation({ stage: progress.stage, ...(progress.processedTimeUs !== undefined ? { processedTimeUs: progress.processedTimeUs } : {}) }); setExportState({
-          kind: "active",
-          message: progress.stage === "rendering" ? "Rendering the saved snapshot…" : progress.stage === "saving" ? "Saving MP4…" : progress.stage === "publishing" ? "Saving to Workspace…" : "Preparing the saved snapshot for export…",
-          ...(progress.processedTimeUs !== undefined ? { processedTimeUs: progress.processedTimeUs } : {}),
-        }); },
+        onProgress: ({ stage, processedTimeUs }) => {
+          if (controller.signal.aborted || exportControllerRef.current !== controller) return;
+          updateOperation({ stage, ...(processedTimeUs !== undefined ? { processedTimeUs } : {}) });
+          // Keep the original snapshot duration even if the timeline changes during export.
+          const percent = stage === "rendering" && processedTimeUs !== undefined && durationSec > 0
+            ? Math.max(0, Math.min(100, Math.floor(processedTimeUs / (durationSec * 10_000)))) : undefined;
+          setExportState({
+            kind: "active",
+            message: stage === "rendering" ? "Rendering the saved snapshot…" : stage === "saving" ? "Saving MP4…" : stage === "publishing" ? "Saving to Workspace…" : preparing,
+            ...(percent !== undefined ? { percent } : {}),
+          });
+        },
       });
       if (result.kind === "succeeded") {
         updateOperation({ stage: "succeeded", stateChanged: true, label: result.label, sizeBytes: result.sizeBytes, ...(result.workspace ? { workspace: result.workspace } : {}) });
-        const local = `Saved ${result.label} to your computer (${(result.sizeBytes / 1_048_576).toFixed(1)} MB).`;
+        const size = result.sizeBytes < 1_048_576
+          ? `${result.sizeBytes.toLocaleString()} bytes`
+          : `${(result.sizeBytes / 1_048_576).toFixed(1)} MB`;
+        const local = `Saved ${result.label} to your computer (${size}).`;
         const workspace = result.workspace?.status === "published"
           ? ` Also saved to Workspace at ${result.workspace.path}.`
           : result.workspace?.status === "not_published"
@@ -875,11 +900,17 @@ export function VideoApp(): ReactElement {
         setExportState({ kind: "complete", message: `${local}${workspace}` });
       } else if (result.kind === "cancelled") {
         updateOperation({ stage: "cancelled", stateChanged: "unknown" });
-        setExportState({ kind: "idle" });
+        setExportState({ kind: "cancelled", message: "MP4 export cancelled." });
       } else {
         updateOperation({ stage: "failed", code: /^[a-z0-9_]+$/u.test(result.code) ? result.code : "export_unavailable", stateChanged: "unknown" });
-        const message = result.code === "workspace_media_unsupported"
-          ? "This export path does not yet support the project's mix of local and Workspace media. No MP4 was saved."
+        const message = result.code === "empty_sequence"
+          ? "Add a clip to the timeline before exporting an MP4."
+          : result.code === "processing_failed"
+            ? "MP4 export failed. Check your source files and available disk space before trying again."
+          : result.code === "destination_must_be_mp4"
+            ? "Choose a file name ending in .mp4 and export again."
+          : result.code === "workspace_media_unsupported"
+            ? "This export path does not yet support the project's mix of local and Workspace media. No MP4 was saved."
           : result.code === "document_changed"
             ? "The saved video changed while export was starting. Review the latest version and export again."
           : result.code === "source_unavailable" || result.code === "source_changed"
@@ -898,21 +929,20 @@ export function VideoApp(): ReactElement {
             ? "Text does not fit in the frame. Shorten it or split it into more clips, save, and export again. No MP4 was saved."
           : result.code === "unsupported_props"
             ? "A clip uses styling or an effect that export does not support. Remove that property before exporting; no MP4 was saved."
-            : result.code === "destination_exists"
-              ? "That file now exists. Choose a new export name and try again."
-              : result.code === "destination_filesystem_unsupported"
-                ? "This drive cannot safely publish the export without risking an overwrite. Choose another destination."
+          : result.code === "destination_exists"
+            ? "That file now exists. Choose a new export name and try again."
+          : result.code === "destination_filesystem_unsupported"
+            ? "This drive cannot safely publish the export without risking an overwrite. Choose another destination."
             : `Video export is unavailable (${result.code}).`;
         setExportState({ kind: "failed", message });
       }
-    } catch (error) {
+    } catch {
       updateOperation({ stage: "unknown", code: "export_unconfirmed", stateChanged: "unknown" });
-      if (controller.signal.aborted) setExportState({ kind: "idle" });
-      else setExportState({ kind: "failed", message: error instanceof Error ? error.message : "Video export failed." });
+      setExportState({ kind: "failed", message: "Couldn’t confirm whether the MP4 was saved. Check the destination before exporting again." });
     } finally {
       if (exportControllerRef.current === controller) exportControllerRef.current = null;
     }
-  }, [publishToWorkspace, exportSettings]);
+  }, [publishToWorkspace, exportSettings, durationSec]);
 
   const handleSaveWorkspaceCopy = useCallback(async () => {
     if (workspaceCopyControllerRef.current) return;
@@ -2159,8 +2189,7 @@ export function VideoApp(): ReactElement {
     if (mediaCommand?.action === "inspect-media") return mediaSnapshot();
     if (mediaCommand?.action === "cancel-export") {
       if (mediaExportOperationRef.current?.id !== mediaCommand.operationId || !exportControllerRef.current) return reject("invalid_command");
-      mediaExportOperationRef.current = { ...mediaExportOperationRef.current, stage: "cancelling" };
-      exportControllerRef.current.abort();
+      cancelExport();
       return mediaSnapshot();
     }
     if (mediaCommand?.action === "cancel-import") {
@@ -2310,7 +2339,7 @@ export function VideoApp(): ReactElement {
         </div>
         <span className="cutting-room__spacer" />
         <button type="button" onClick={handleImportVideo} disabled={mediaImportBusy || Boolean(pendingVideoImport)} title="Import video, audio, or an image from the bound Current Folder or Workspace">Add media</button>
-        {exportState.kind === "active" ? <button type="button" onClick={() => exportControllerRef.current?.abort()}>Cancel export</button> : <button type="button" disabled={!documentPathRef.current || !autosaveRef.current?.getSavedDocumentIdentity() || autosaveState.dirty} onClick={() => setExportDialogOpen(true)} title="Choose MP4 resolution and quality">Export video</button>}
+        {exportState.kind === "active" ? <button type="button" disabled={exportState.cancelling} onClick={cancelExport}>Cancel export</button> : <button type="button" disabled={!documentPathRef.current || !autosaveRef.current?.getSavedDocumentIdentity() || autosaveState.dirty} onClick={() => setExportDialogOpen(true)} title="Choose MP4 resolution and quality">Export video</button>}
         {workspaceCopyDestinationLabel ? workspaceCopyState.kind === "active" ? <button type="button" onClick={() => workspaceCopyControllerRef.current?.abort()}>Cancel Workspace copy</button> : <button type="button" onClick={() => void handleSaveWorkspaceCopy()} title={`Save a Workspace copy in ${workspaceCopyDestinationLabel}`}>Save a Workspace copy <small>{workspaceCopyDestinationLabel}</small></button> : null}
         <button type="button" aria-pressed={projectPanelOpen} onClick={() => setLayout((current) => togglePanelForViewport(current, "project", isNarrowViewport))}>Project</button>
         <button type="button" aria-pressed={propertiesPanelOpen} onClick={() => setLayout((current) => togglePanelForViewport(current, "properties", isNarrowViewport))}>Properties</button>
@@ -2321,7 +2350,15 @@ export function VideoApp(): ReactElement {
       {autosaveState.status === "conflict" ? <div className="video-banner video-banner--conflict"><span>{autosaveState.errorMessage ?? "This video document changed elsewhere. Your draft is still intact."}</span><button type="button" onClick={() => void autosaveRef.current?.reloadLatest().then((latest) => latest && loadEnvelope(latest))}>Discard draft and reload latest</button></div> : null}
       {commandError ? <div className="video-banner video-banner--error" role="alert"><span>{commandError}</span><button type="button" aria-label="Dismiss error" onClick={() => setCommandError(null)}>×</button></div> : null}
       {mediaImportStatus ? <div className="video-banner video-banner--info" role="status"><span>{mediaImportStatus}</span><button type="button" aria-label="Dismiss media message" onClick={() => setMediaImportStatus(null)}>×</button></div> : null}
-      {exportState.kind !== "idle" ? <div className={`video-banner ${exportState.kind === "failed" ? "video-banner--error" : "video-banner--info"}`} role="status">{exportState.message}{exportState.kind === "active" && exportState.processedTimeUs !== undefined && durationSec > 0 ? ` ${Math.min(100, Math.floor(exportState.processedTimeUs / (durationSec * 10_000)))}%` : ""}</div> : null}
+      {exportState.kind !== "idle" ? (
+        <div className={`video-banner video-export-status ${exportState.kind === "failed" ? "video-banner--error" : "video-banner--info"}`}
+          role={exportState.kind === "failed" ? "alert" : "status"}>
+          <span>{exportState.message}{exportState.kind === "active" && exportState.percent !== undefined ? ` ${exportState.percent}%` : ""}</span>
+          {exportState.kind === "active"
+            ? <progress aria-label="MP4 export progress" max={100} value={exportState.percent} />
+            : <button type="button" aria-label="Dismiss export message" onClick={() => setExportState({ kind: "idle" })}>×</button>}
+        </div>
+      ) : null}
       {workspaceCopyState.kind !== "idle" ? <div className={`video-banner ${workspaceCopyState.kind === "failed" ? "video-banner--error" : "video-banner--info"}`} role="status">{workspaceCopyState.message}{workspaceCopyState.kind === "complete" && workspaceCopyState.canOpen ? <button type="button" onClick={() => void openWorkspaceCopy()}>Open Workspace copy</button> : null}</div> : null}
       {pendingVideoImport ? <FrameRateDialog source={pendingVideoImport.frameRate} project={sequence.frameRate} onChoose={(decision, remember) => { completeVideoImport(pendingVideoImport, decision); if (remember) rememberFirstSourceRate(decision); }} onCancel={cancelMediaImport} /> : null}
       {exportDialogOpen ? <ExportDialog settings={exportSettings} frameRate={sequence.frameRate} publishToWorkspace={publishToWorkspace} workspaceSupported={workspaceExportSupported} onChange={setExportSettings} onPublishChange={setPublishToWorkspace} onCancel={() => setExportDialogOpen(false)} onExport={() => { setExportDialogOpen(false); void handleExportVideo(); }} /> : null}

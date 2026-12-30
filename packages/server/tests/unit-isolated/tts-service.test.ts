@@ -45,6 +45,19 @@ function harness(overrides: Partial<TtsServiceDependencies> = {}, format: VoiceA
 }
 
 describe("turn-owned streaming speech", () => {
+  test("uses Jade for a stale Jessica language slot and keeps a different default", async () => {
+    const h = harness({ voices: async () => ({
+      default: { voiceId: "CustomVoice123", voiceName: "Jessica" },
+      en: { voiceId: "cgSgspJ2msm6clMCkdW9", voiceName: "Old alias" },
+    }) });
+    h.service.enqueue({ ...sentence(), lang: "en" });
+    h.service.enqueue(sentence("owner-a", "turn-a", 1));
+    h.service.finish("owner-a", "turn-a", false);
+    await until(() => h.requests.length === 2);
+    expect(h.requests[0]?.url).toContain("/g7LVvkPWALzPxOQbF6OE/");
+    expect(h.requests[1]?.url).toContain("/CustomVoice123/");
+  });
+
   test("the server Conversational model uses dialogue with the saved voice and its own estimate", async () => {
     let model = ""; let voiceId = "";
     const h = harness({

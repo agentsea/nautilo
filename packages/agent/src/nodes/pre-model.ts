@@ -103,8 +103,9 @@ import {
 import { modelUsesAnthropicPromptCache } from "../utils/model-context-cache";
 import {
   acceptedForegroundMessages,
+  canRefreshJournal,
   foregroundContextNarrativeAllowanceCharacters,
-  foregroundContextProjectionFingerprint,
+  preparedContextRefreshRequest,
   foregroundContextReservedMessageTokens,
 } from "../graph/foreground-context-refresh";
 import { projectSystemMessagesForProvider } from "../utils/provider-system-messages";
@@ -1380,7 +1381,7 @@ export async function preModelNode(
   const finalPreparedMessages = finalResearchContext?.messages ?? preparedMessages;
   assertMessageInvariants(finalPreparedMessages, "pre_model.research_context");
   let foregroundContextRefreshUpdate: Partial<NautiloState> = {};
-  if (state.foregroundContextRefreshEligible === true) {
+  if (canRefreshJournal(state)) {
     const acceptedRefreshMessages = acceptedForegroundMessages(
       state.foregroundContextRefreshSource?.acceptedMessages ?? [],
       state.messages,
@@ -1401,50 +1402,18 @@ export async function preModelNode(
       finalPreparedMessages,
       requiredRefreshMessages,
     );
-    const projectionFingerprint = foregroundContextProjectionFingerprint(
-      finalPreparedMessages,
-      requestedModelId,
-      maximumContextCharacters,
-    );
-    const progressFingerprint = foregroundContextProjectionFingerprint(
-      state.messages,
-      requestedModelId,
-      maximumContextCharacters,
-    );
-    const browserDecisionPhase = currentBrowserDecision(state)?.phase;
     const journalNeedsRebuild = state.foregroundContextRefreshSource != null
       && foregroundJournalNeedsRebuild(state.roomId, finalPreparedMessages);
-    const refresh =
-      state.foregroundContextRefresh == null
-      && state.foregroundContextRefreshLastProjection !== progressFingerprint
-      && (journalNeedsRebuild || estimateTokenCount(finalPreparedMessages) > finalMessageTokens)
-      && state.noProgressPendingCorrection == null
-      && state.noProgressPendingStop == null
-      && state.approvalDenied !== true
-      && !(state.modelRejectedToolCallIds?.length)
-      && !(state.projectionRejectedToolCallIds?.length)
-      && !(state.ordinaryContentAccessRejectedToolCallIds?.length)
-      && state.researchContinuationRequired !== true
-      && browserDecisionPhase !== "waiting"
-      && browserDecisionPhase !== "observe"
-      && browserDecisionPhase !== "decide";
+    const refresh = journalNeedsRebuild || estimateTokenCount(finalPreparedMessages) > finalMessageTokens
+      ? preparedContextRefreshRequest(state, finalPreparedMessages, requestedModelId,
+        maximumContextCharacters, journalNeedsRebuild ? "journal_proof" : "context_pressure")
+      : undefined;
     foregroundContextRefreshUpdate = {
       foregroundContextPreparedModelId: requestedModelId,
       foregroundContextMaximumCharacters: maximumContextCharacters,
       foregroundContextBoundToolTokens: estimateBoundToolTokens(finalTools),
       foregroundContextReservedMessageTokens: reservedMessageTokens,
-      ...(refresh
-        ? {
-            foregroundContextRefresh: {
-              kind: "foreground_context_refresh" as const,
-              reason: journalNeedsRebuild ? "journal_proof" as const : "context_pressure" as const,
-              status: "pending" as const,
-              modelId: requestedModelId,
-              maximumContextCharacters,
-              projectionFingerprint,
-            },
-          }
-        : {}),
+      ...(refresh ? { foregroundContextRefresh: refresh } : {}),
     };
   }
 

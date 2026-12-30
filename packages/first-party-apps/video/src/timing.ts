@@ -33,6 +33,17 @@ export function clipTimelineEndSec(clip: Clip): number {
   return clip.timelineStartSec + clip.durationSec;
 }
 
+export function sameEdge(a: number, b: number): boolean {
+  // Only arithmetic roundoff is equal. A real one-frame gap is never bridged.
+  return Math.abs(a - b) <= Number.EPSILON * 16 * Math.max(1, Math.abs(a), Math.abs(b));
+}
+
+export function isInsideClip(clip: Clip, seconds: number): boolean {
+  const end = clipTimelineEndSec(clip);
+  return seconds > clip.timelineStartSec && seconds < end
+    && !sameEdge(seconds, clip.timelineStartSec) && !sameEdge(seconds, end);
+}
+
 /**
  * Compute the minimum sequence duration covering all clip ends. Returns 0 for
  * empty sequences.

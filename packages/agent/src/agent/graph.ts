@@ -21,6 +21,7 @@ import { NautiloStateAnnotation, type NautiloState } from "./state";
 import { preModelNode } from "../nodes/pre-model";
 import { createBrowserDecisionNode } from "../nodes/browser-decision";
 import { currentBrowserDecision } from "../graph/browser-decision";
+import { canRebuildForegroundJournal, ForegroundJournalAuthorityChangedError } from "../memory/foreground-journal";
 import { agentNode } from "../nodes/agent";
 import {
   createPostModelNode,
@@ -48,7 +49,9 @@ import type {
 } from "../graph/protected-task-node-settlement-scope";
 import { resolvePreparedMessageBudget } from "../utils/chat-model-invocation";
 import {
+  canRefreshJournal,
   foregroundContextProjectionFingerprint,
+  preparedContextRefreshRequest,
   type ForegroundGraph,
 } from "../graph/foreground-context-refresh";
 
@@ -185,10 +188,10 @@ interface CompiledGraph extends ForegroundGraph {
 export function shouldContinueAfterPreModel(
   state: NautiloState,
 ): "agent" | "foreground_context_refresh" {
-  return state.foregroundContextRefreshEligible === true
-    && (state.foregroundContextRefresh?.reason === "context_pressure"
-      || state.foregroundContextRefresh?.reason === "journal_proof")
-    && state.foregroundContextRefresh.status === "pending"
+  const request = state.foregroundContextRefresh;
+  return request?.status === "pending"
+    && ((request.reason === "context_pressure" && state.foregroundContextRefreshEligible === true)
+      || (request.reason === "journal_proof" && canRefreshJournal(state)))
     ? "foreground_context_refresh"
     : "agent";
 }
@@ -428,10 +431,27 @@ export function createNautiloGraph(
   const graphAgentNode = async (
     state: Parameters<typeof draftNodes.agent>[0],
     config: Parameters<typeof draftNodes.agent>[1],
-  ) => await visibleTextRefreshAfterAgent(
-    state,
-    await draftNodes.agent(state, config),
-  );
+  ): Promise<Partial<NautiloState>> => {
+    let update: Partial<NautiloState>;
+    try {
+      update = await draftNodes.agent(state, config);
+    } catch (error) {
+      // The Journal can change after preparation, including while a tool
+      // runs. End this segment without emitting an assistant message or
+      // re-entering tools. Runtime rebuilds from the committed transcript.
+      if (!(error instanceof ForegroundJournalAuthorityChangedError)
+        || error.check === "scope" || !canRebuildForegroundJournal()
+        || state.foregroundContextRefreshSource == null
+        || !state.foregroundContextPreparedModelId
+        || state.foregroundContextMaximumCharacters === undefined) throw error;
+      config?.signal?.throwIfAborted();
+      const refresh = preparedContextRefreshRequest(state, state.preparedMessages,
+        state.foregroundContextPreparedModelId, state.foregroundContextMaximumCharacters, "journal_proof");
+      if (!refresh) throw error;
+      return { foregroundContextRefresh: refresh };
+    }
+    return visibleTextRefreshAfterAgent(state, update);
+  };
   const ordinaryContentAccessPreflightNode =
     createOrdinaryContentAccessPreflightNode(
       deps?.ordinaryContentAccessForState,
@@ -493,7 +513,11 @@ export function createNautiloGraph(
     }))
     .setEntryPoint("pre_model")
     .addConditionalEdges("pre_model", shouldContinueAfterPreModel)
-    .addEdge("agent", "model_output_preflight")
+    .addConditionalEdges("agent", state =>
+      canRefreshJournal(state)
+      && state.foregroundContextRefresh?.reason === "journal_proof"
+      && state.foregroundContextRefresh.status === "pending"
+        ? "foreground_context_refresh" : "model_output_preflight")
     .addEdge("model_output_preflight", "projection_preflight")
     .addEdge("projection_preflight", "ordinary_content_access_preflight")
     .addEdge("ordinary_content_access_preflight", "post_model")

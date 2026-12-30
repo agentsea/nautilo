@@ -255,7 +255,7 @@ export async function runExactImageAudit(input: RunExactImageAuditInput): Promis
   assertExactImageAuditToolManifest(input.toolManifest);
   for (const [label, path] of Object.entries({ toolsDirectory: input.toolsDirectory, grypeCacheDirectory: input.grypeCacheDirectory, trivyCacheDirectory: input.trivyCacheDirectory, outputRoot: input.outputRoot })) requireAbsolute(path, label);
   const databaseDependencies = input.dependencies?.readFile === undefined ? {} : { readFile: input.dependencies.readFile };
-  verifyVulnerabilityDatabaseIdentity(input.databaseIdentity, databaseDependencies);
+  await verifyVulnerabilityDatabaseIdentity(input.databaseIdentity, databaseDependencies);
   assertManifestBindings(input);
 
   const run = input.dependencies?.run ?? defaultRun;

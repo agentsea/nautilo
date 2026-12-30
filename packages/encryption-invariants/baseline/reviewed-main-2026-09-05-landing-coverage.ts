@@ -251,7 +251,7 @@ export const REVIEWED_LANDING_DEBT_LINKS: readonly ReviewedDebtLink[] = [
     owner: "packages/db",
     targetDebtIds: ["debt.db.public.session_messages.content", "debt.db.public.session_messages.tool_calls"],
     reason: "These exact durable operation fields project the existing Agent tool request/result content class: requested website target, postcondition evidence, browser action summaries and terminal read answer/facts. Sanitized or called safe does not mean encrypted. They remain plaintext-content debt, not metadata or a whole-product encryption claim.",
-    testEvidence: [EVIDENCE, "packages/db/tests/unit/d568-connected-web-operation-schema.test.ts"],
+    testEvidence: [EVIDENCE, "packages/db/tests/unit/connected-web-operation-schema.test.ts"],
     crossBoundaryProjection: {
       fields,
       rationale: "The named fields are retained projections of the same Connected Website tool input, progress and result exposed to the Agent and Human, rather than a new semantic entity class. The operation table stores these plaintext projections independently of any protected conversation copy.",

@@ -298,18 +298,38 @@ export function bindForegroundJournalReceipt<Message extends BaseMessage>(
   return message;
 }
 
+/** Missing or altered inputs must never be treated as a live revision
+ * race. Keep their diagnostic separate from provider failures. */
+export class ForegroundJournalInputError extends Error {
+  override readonly name = "ForegroundJournalInputError";
+}
+
 function storedObservations(value: unknown): DurableModelExposureDependency[] {
   if (value === undefined) return [];
-  if (!Array.isArray(value) || !value.length) throw new Error("Invalid Journal observations");
+  if (!Array.isArray(value) || !value.length) throw new ForegroundJournalInputError("Invalid Journal observations");
   return value as DurableModelExposureDependency[];
 }
 
 function parseRecords(inputs: readonly DurableModelExposureDependency[]): RecordReopen[] {
   return inputs.map(prior => {
     if (prior?.kind !== "record" || typeof prior.recordRef !== "string"
-      || !Array.isArray(prior.terminalAuthorityLeafHandles)) throw new Error("Invalid Journal observations");
+      || !Array.isArray(prior.terminalAuthorityLeafHandles)) throw new ForegroundJournalInputError("Invalid Journal observations");
     return { ref: prior.recordRef, prior };
   });
+}
+
+/** Only a failed live recheck can request fresh context at dispatch.
+ * Missing invocation custody and altered provider inputs remain terminal. */
+export class ForegroundJournalAuthorityChangedError extends Error {
+  override readonly name = "ForegroundJournalAuthorityChangedError";
+
+  constructor(readonly check: "scope" | "recall" | "history" | "revision") {
+    super("Foreground Journal authority changed");
+  }
+}
+
+export function canRebuildForegroundJournal(): boolean {
+  return journalInvocation.getStore()?.canRebuild === true;
 }
 
 /** Only a graph with a trusted rebuild callback can recover restored text. */
@@ -317,7 +337,7 @@ export function foregroundJournalNeedsRebuild(
   roomId: string | null | undefined,
   messages: readonly BaseMessage[],
 ): boolean {
-  if (!journalInvocation.getStore()?.canRebuild) return false;
+  if (!canRebuildForegroundJournal()) return false;
   try {
     foregroundJournalDispatchGuard(roomId, messages);
     return false;
@@ -345,7 +365,7 @@ export function foregroundJournalDispatchGuard(
     if (observations.length || selected.length || receipt) {
       if (content === undefined || !receipt || !HumanMessage.isInstance(message) || receipt.roomId !== roomId
         || receipt.observations !== observationIdentity(message)) {
-        throw new Error("Foreground Journal text requires a fresh proof");
+        throw new ForegroundJournalInputError("Foreground Journal text requires a fresh proof");
       }
       if (observations.length || selected.length) {
         requiredMessages.set(content, {
@@ -357,7 +377,7 @@ export function foregroundJournalDispatchGuard(
     } else if (old.length || required !== undefined
       || (message.additional_kwargs?.["nautilo_room_context_budgeted"] === true
         && typeof message.content === "string" && message.content.startsWith(ROOM_JOURNAL_CONTEXT_HEADER))) {
-      throw new Error("Foreground Journal observations unavailable");
+      throw new ForegroundJournalInputError("Foreground Journal observations unavailable");
     }
     recall.push(...parseRecords(selected));
   }
@@ -374,9 +394,9 @@ export function foregroundJournalDispatchGuard(
         if (remaining.count === 1) missing.delete(message.content);
         else missing.set(message.content, { ...remaining, count: remaining.count - 1 });
       }
-      if (missing.size) throw new Error("Foreground Journal provider input changed");
+      if (missing.size) throw new ForegroundJournalInputError("Foreground Journal provider input changed");
       const attemptGuard = foregroundJournalDispatchGuard(roomId, attemptMessages);
-      if (attemptGuard === undefined) throw new Error("Foreground Journal provider input changed");
+      if (attemptGuard === undefined) throw new ForegroundJournalInputError("Foreground Journal provider input changed");
       await attemptGuard();
       return;
     }
@@ -386,7 +406,7 @@ export function foregroundJournalDispatchGuard(
     try {
       if (port?.representation !== "ordinary"
         || journalInvocation.getStore()?.receipts !== receipts || !receipts?.size) {
-        throw new Error("Foreground Journal authority changed");
+        throw new ForegroundJournalAuthorityChangedError("scope");
       }
       if (recall.length) {
         const recallPort = port.beginOrdinaryJournalValidation?.() ?? port;
@@ -395,7 +415,7 @@ export function foregroundJournalDispatchGuard(
           || recall.some(record => !matchJournalRecord(recalled.get(record.ref), record))
           || (recallPort.checkOrdinaryJournalValidationIsCurrent
             && !await recallPort.checkOrdinaryJournalValidationIsCurrent())) {
-          throw new Error("Foreground Journal authority changed");
+          throw new ForegroundJournalAuthorityChangedError("recall");
         }
       }
       for (const { observations, receipt } of journal) {
@@ -410,12 +430,12 @@ export function foregroundJournalDispatchGuard(
           || records.some(({ ref }, index) => {
             const opened = result.records[index];
             return !opened || opened.statement !== receipt.eventStatements.get(ref);
-          })) throw new Error("Foreground Journal authority changed");
+          })) throw new ForegroundJournalAuthorityChangedError("history");
       }
       const stamped = journal.filter(entry => entry.receipt.stamp !== undefined);
       if (stamped.length) {
         const current = await port.readOrdinaryJournalStamp?.();
-        if (stamped.some(entry => entry.receipt.stamp !== current)) throw new Error("Foreground Journal authority changed");
+        if (stamped.some(entry => entry.receipt.stamp !== current)) throw new ForegroundJournalAuthorityChangedError("revision");
       }
       outcome = "current";
     } finally {

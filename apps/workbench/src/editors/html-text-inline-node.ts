@@ -32,6 +32,12 @@ export class HtmlSourceInlineNode extends ElementNode {
   updateDOM(previous: HtmlSourceInlineNode): boolean {
     return previous.__descriptor !== this.__descriptor || previous.__appearance !== this.__appearance;
   }
+  // A selection wholly inside a link or superscript includes only its text
+  // leaf. Keep the semantic wrappers when Lexical exports that selection.
+  extractWithChild(): boolean {
+    const tag = this.getLatest().__descriptor.tagName;
+    return tag === "a" || tag === "sup";
+  }
   isInline(): boolean { return true; }
   canBeEmpty(): boolean { return true; }
   exportJSON(): SerializedHtmlInline {

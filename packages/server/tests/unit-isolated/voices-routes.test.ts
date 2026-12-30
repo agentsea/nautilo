@@ -205,7 +205,15 @@ describe("voice catalog routes", () => {
       const beatriz = body.curated.find((c) => c.slug === "beatriz");
       expect(beatriz?.previewUrl).toBe("/api/onboarding/audio/es/voices/beatriz-sample.mp3");
       expect(beatriz?.language).toBe("es");
-      expect(body.curated.some((c) => c.slug === "jessica")).toBe(true);
+      expect(body.curated.some((c) => c.slug === "jessica")).toBe(false);
+      expect(body.curated.find(c => c.slug === "jade")).toEqual({
+        slug: "jade",
+        label: "Jade",
+        voiceId: "g7LVvkPWALzPxOQbF6OE",
+        description: "Upbeat & Natural",
+        language: "en",
+        previewUrl: "/api/onboarding/audio/en/voices/jade-sample.mp3",
+      });
       expect(body.curated.some((c) => c.slug === "augustin")).toBe(true);
       expect(body.curated.some((c) => c.slug === "daniel")).toBe(true);
       expect(body.curated.some((c) => c.slug === "kana")).toBe(true);
@@ -459,6 +467,10 @@ describe("voice catalog routes", () => {
           return new Response(
             JSON.stringify({
               voices: [
+                {
+                  voice_id: "cgSgspJ2msm6clMCkdW9",
+                  name: "Old provider alias",
+                },
                 {
                   voice_id: "provider-account-voice",
                   name: "Provider Account Voice",

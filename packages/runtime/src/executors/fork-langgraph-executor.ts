@@ -53,6 +53,7 @@ import {
   type StreamProcessorContext,
   resolveForegroundHistoryMessages,
   freshForegroundRecordContextEligible,
+  routedRoomJournalEligible,
   freshForegroundActivationState,
   foregroundContextRefreshEligibleForActivation,
   freshForegroundTurnScopedGraphContext,
@@ -622,11 +623,15 @@ async function* runForkLanggraphExecutor(
 
   const forkMessages = [...historyMessages, ...inFlightMarker, forkUser];
 
+  const journalOnly = foregroundActivationState.trustedExecutionEntrypoint === null
+    && initialRecordContext?.representation === "ordinary" && routedRoomJournalEligible(input);
+  const canRebuildHistory = foregroundContextRefreshEligible || journalOnly;
   const graphInput = {
     foregroundContextRefreshEligible,
     foregroundContextRefresh: null,
     foregroundContextRefreshLastProjection: "",
-    foregroundContextRefreshSource: foregroundContextRefreshEligible ? {
+    foregroundContextRefreshSource: canRebuildHistory ? {
+      ...(journalOnly ? { journalOnly: true as const } : {}),
       executionId: foregroundExecutionId,
       acceptedMessageIds: memoryReviewSourceIds(input),
       acceptedMessages: [...inFlightMarker, forkUser],
@@ -825,7 +830,7 @@ async function* runForkLanggraphExecutor(
   try {
     const eventStream = streamForegroundGraph(graph, graphInput, streamConfig, {
       signal,
-      ...(foregroundContextRefreshEligible ? {
+      ...(canRebuildHistory ? {
         rebuildForegroundContext: (transition) => withMindSwapperModels(
           mindswapperModels,
           () => createForegroundContextRebuilder({

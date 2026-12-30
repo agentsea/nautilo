@@ -6,6 +6,7 @@ import { eventBus } from "@nautilo/runtime";
 import { getVoices, resolveFundedSpeechModel, estimateSpeechCostUsd, type SpeechModel } from "@nautilo/agent";
 import { log, warn } from "@nautilo/logger";
 import { broadcast } from "./ws-publisher";
+import { resolveElevenLabsVoiceId } from "@nautilo/voice";
 import { voiceDelivery, type VoiceAudience } from "./voice-delivery";
 import { SpeechCapacityPool } from "./speech-capacity";
 import { dialogueSpeechResponse, type DialogueSpeechRequest } from "./dialogue-speech";
@@ -249,7 +250,7 @@ export class TtsService {
     if (turn.abort.signal.aborted) return;
     const selected = voices[sentence.lang ?? DEFAULT_VOICE_KEY] ?? voices[DEFAULT_VOICE_KEY];
     const voiceId = selected?.voiceId && /^[a-zA-Z0-9]+$/.test(selected.voiceId)
-      ? selected.voiceId : null;
+      ? resolveElevenLabsVoiceId(selected.voiceId) : null;
     if (!voiceId) throw new Error("The Genie has no usable voice assignment");
     const model = await turn.model;
     const funding = await turn.funding;

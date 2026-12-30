@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { HumanMessage, SystemMessage, type BaseMessage } from "@langchain/core/messages";
+import { HumanMessage, SystemMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages";
 import { GraphRecursionError } from "@langchain/langgraph";
 import type {
   ForegroundContextRefreshRequest,
   ForegroundContextRefreshSource,
   NautiloState,
 } from "../agent/state";
+import { currentBrowserDecision } from "./browser-decision";
 import { estimateTokenCount } from "../utils/history-manager";
 import { iterateWithForegroundJournalReceipts } from "../memory/foreground-journal";
 
@@ -225,6 +226,55 @@ export function foregroundContextProjectionFingerprint(
   return `${messages.length}:${createHash("sha256").update(input).digest("hex")}`;
 }
 
+export function canRefreshJournal(state: NautiloState): boolean {
+  return state.foregroundContextRefreshEligible === true
+    || (state.trustedExecutionEntrypoint === null && state.foregroundContextRefreshSource?.journalOnly === true);
+}
+
+/** Both preparation and the final pre-send check must respect the same
+ * safe boundary and must not refresh again without graph progress. */
+export function preparedContextRefreshRequest(
+  state: NautiloState,
+  preparedMessages: readonly BaseMessage[],
+  modelId: string,
+  maximumContextCharacters: number,
+  reason: "journal_proof" | "context_pressure",
+): ForegroundContextRefreshRequest | undefined {
+  const phase = currentBrowserDecision(state)?.phase;
+  // A refusal must reach the next model call verbatim. A normal refresh
+  // could summarize it away. Journal recovery can instead replace only
+  // history, even if the rejected batch came with visible assistant text.
+  const hasFeedback = Boolean(state.approvalDenied
+    || state.modelRejectedToolCallIds?.length
+    || state.projectionRejectedToolCallIds?.length
+    || state.ordinaryContentAccessRejectedToolCallIds?.length);
+  const last = state.messages.at(-1);
+  const retainToolFeedback = hasFeedback && reason === "journal_proof"
+    && last !== undefined && ToolMessage.isInstance(last);
+  const pending = state.foregroundContextRefresh;
+  const eligible = reason === "journal_proof" ? canRefreshJournal(state) : state.foregroundContextRefreshEligible === true;
+  if (!eligible
+    || state.approvedToolCalls?.length || state.pendingApproval?.length
+    || (hasFeedback && !retainToolFeedback)
+    || (pending != null && !(retainToolFeedback && pending.reason === "visible_assistant_text" && pending.status === "pending"))
+    || state.noProgressPendingCorrection != null
+    || state.noProgressPendingStop != null
+    || state.researchContinuationRequired === true
+    || phase === "waiting" || phase === "observe" || phase === "decide"
+    || state.foregroundContextRefreshLastProjection === foregroundContextProjectionFingerprint(
+      state.messages, modelId, maximumContextCharacters,
+    )) return undefined;
+  return {
+    kind: "foreground_context_refresh",
+    reason,
+    ...(retainToolFeedback ? { retainToolFeedback: true } : {}),
+    status: "pending",
+    modelId,
+    maximumContextCharacters,
+    projectionFingerprint: foregroundContextProjectionFingerprint(preparedMessages, modelId, maximumContextCharacters),
+  };
+}
+
 /** Explicit carry/reset map for a settled internal refresh boundary. */
 export function foregroundContextRefreshInput(
   messages: BaseMessage[],
@@ -244,9 +294,15 @@ export function foregroundContextRefreshInput(
     toolNames: [],
     approvedToolCalls: [],
     pendingApproval: [],
-    approvalDenied: false,
+    // Leave rejection bookkeeping in the checkpoint for the next model
+    // preflight. Never carry any executable approval or access binding.
+    ...(request.retainToolFeedback ? {} : {
+      approvalDenied: false,
+      ordinaryContentAccessRejectedToolCallIds: [],
+      projectionRejectedToolCallIds: [],
+      modelRejectedToolCallIds: [],
+    }),
     ordinaryContentAccessBindings: {},
-    ordinaryContentAccessRejectedToolCallIds: [],
     computerUseInvocationBindings: {},
     fullMacInvocationBindings: {},
     delegatedLocalExecutionBindings: {},
@@ -256,8 +312,6 @@ export function foregroundContextRefreshInput(
     projectionSnapshots: [],
     protectedMemoryAccessSnapshots: [],
     projectionRoomChoices: [],
-    projectionRejectedToolCallIds: [],
-    modelRejectedToolCallIds: [],
     researchContinuationRequired: false,
     awaitResponse: false,
     foregroundContextRefresh: null,

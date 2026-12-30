@@ -217,7 +217,7 @@ describe("Server release evidence gate", () => {
 });
 
 describe("Vulnerability database capture", () => {
-  test("hashes exact provider database files and metadata", () => {
+  test("hashes exact provider database files and metadata", async () => {
     const root = mkdtempSync(join(tmpdir(), "server-db-capture-"));
     const grype = join(root, "grype");
     const trivy = join(root, "trivy");
@@ -227,7 +227,7 @@ describe("Vulnerability database capture", () => {
     writeFileSync(join(grype, "6", "vulnerability.db"), "grype");
     writeFileSync(join(trivy, "db", "metadata.json"), JSON.stringify({ Version: 2, UpdatedAt: "2026-08-05T07:37:03.811Z" }));
     writeFileSync(join(trivy, "db", "trivy.db"), "trivy");
-    const identity = databaseIdentityFromCaches(grype, trivy);
+    const identity = await databaseIdentityFromCaches(grype, trivy);
     expect(identity.databases.grype.schemaVersion).toBe("v6.1.9");
     expect(identity.databases.grype.builtAt).toBe("2026-08-05T00:35:21Z");
     expect(identity.databases.trivy.schemaVersion).toBe("2");

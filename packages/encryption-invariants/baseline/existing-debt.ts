@@ -2040,6 +2040,32 @@ export const BASELINE_REGISTRY: CoverageRegistry = {
     ...REVIEWED_RELAY_DISPATCH_SOURCE_DEBT_LINKS,
     ...REVIEWED_LANDING_DEBT_LINKS,
     ...REVIEWED_M318_DEBT_LINKS,
+    {
+      "id": "workspace.html-comments.get",
+      "surface": "wire",
+      "locator": "http:request_response:GET /api/workspace/artifacts/:id/html-comments",
+      "owner": "packages/server",
+      "targetDebtIds": [
+        "debt.wire.http.request.response.get.api.workspace.artifacts.id.state.key.1ih7mlf"
+      ],
+      "reason": "Room-scoped comments are a typed representation of ordinary plaintext Artifact State, subject to Room membership and document authority. The server denies this surface outside plaintext-only mode.",
+      "testEvidence": [
+        "packages/server/tests/unit/html-comments.test.ts"
+      ]
+    },
+    {
+      "id": "workspace.html-comments.post",
+      "surface": "wire",
+      "locator": "http:request_response:POST /api/workspace/artifacts/:id/html-comments",
+      "owner": "packages/server",
+      "targetDebtIds": [
+        "debt.wire.http.request.response.put.api.workspace.artifacts.id.state.key.1paizfa"
+      ],
+      "reason": "Room-scoped comments are a typed representation of ordinary plaintext Artifact State, subject to Room membership and document authority. The server denies this surface outside plaintext-only mode.",
+      "testEvidence": [
+        "packages/server/tests/unit/html-comments.test.ts"
+      ]
+    },
     ...REVIEWED_MAIN_2026_09_09_DOCUMENTMEDIA_DEBT_LINKS,
     ...REVIEWED_MAIN_2026_09_09_MESSAGEBACKFILL_DEBT_LINKS,
     ...REVIEWED_MAIN_2026_09_09_PLATFORM_DEBT_LINKS,

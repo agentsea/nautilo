@@ -8,7 +8,7 @@ import { candidatesForModelRole } from "@nautilo/config";
 import {
   ELEVENLABS_CURATED_VOICE_IDS,
   curatedVoiceDisplayName,
-} from "../../src/lib/curated-voices.ts";
+} from "@nautilo/voice/curated-voices";
 import type { GenieBlock } from "@nautilo/api-client";
 
 const openaiOnly = [{ key: "OPENAI_API_KEY", value: { value: "sk-test" } }];
@@ -25,7 +25,7 @@ const allProviders = [
 
 const CHAT_CANDIDATES = candidatesForModelRole("chat");
 const TOP_MODEL_VALUES = new Set(CHAT_CANDIDATES);
-/** D118: stale 2024-era ids the pre-fix randomizer used to pick. Listing
+/** stale 2024-era ids the pre-fix randomizer used to pick. Listing
  *  them here so a regression that re-introduces the hardcoded list trips
  *  the test below loudly. */
 const STALE_FORBIDDEN_MODELS = new Set([
@@ -65,6 +65,15 @@ describe("randomizeGenie", () => {
     expect(withElevenLabs.voice?.toLowerCase().startsWith("elevenlabs:")).toBe(true);
   });
 
+  test("resolves Jade and legacy Jessica templates without changing custom IDs", () => {
+    for (const id of ["jade", "Jessica", "cgSgspJ2msm6clMCkdW9"]) {
+      expect(resolveGenieDefaultVoice({ voice: `elevenlabs:${id}` })).toEqual({
+        voiceId: "g7LVvkPWALzPxOQbF6OE", voiceName: "Jade",
+      });
+    }
+    expect(resolveGenieDefaultVoice({ voice: "elevenlabs:CustomId" })?.voiceId).toBe("CustomId");
+  });
+
   test("curated ElevenLabs voice slug maps to voices.default assignment", () => {
     const identity = {
       name: "Nova 1",
@@ -84,7 +93,7 @@ describe("randomizeGenie", () => {
   test("defaultModel comes from the shared chat-role policy, never a stale 2024-era id", () => {
     // Sweep a range of seeds across all-providers and openai-only to make sure
     // we always land in the canonical registry and never re-introduce the
-    // pre-D118 hardcoded list.
+    // old hardcoded list.
     const block: GenieBlock = { mode: "randomize" };
     for (const providers of [allProviders, openaiOnly]) {
       for (const seed of [1, 7, 42, 99, 12345, 9_001_337]) {
@@ -117,7 +126,7 @@ describe("randomizeGenie", () => {
   });
 
   test("randomize stamps a real soulFile with {{NAME}} substituted (Phase 19.6)", () => {
-    // D112 Phase 19.6 — randomized setups must land with `soulFile`
+    // randomized setups must land with `soulFile`
     // populated to a hand-authored archetype, with the chosen name
     // substituted in. Without this, `profiles.soulFile` stays null on
     // fresh installs and the `onboarding_status` tool nudges the model

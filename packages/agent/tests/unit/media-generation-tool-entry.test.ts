@@ -171,6 +171,7 @@ describe("paid media tool entry", () => {
     }));
     expect(exact).toContain('"name": "generate_video"');
     expect(exact).not.toContain('"name": "prepare_video"');
+    expect(exact).toContain("Seedance 2.5 text and reference videos support 1080p");
 
     const broad = String(await createDiscoverToolsTool().invoke({ query: "generate video" }));
     expect(broad).toContain('"name": "generate_video"');
@@ -178,6 +179,28 @@ describe("paid media tool entry", () => {
       families: ["voice_media"],
       reasons: ["explicit_media_generation"],
     });
+  });
+
+  test("shows both Seedance modes and explicit 1080p settings to the model", () => {
+    const { description, parameters } = convertToOpenAITool(createGenerateVideoTool()).function as {
+      description: string; parameters: Schema;
+    };
+    expect(description).toContain("Seedance 2.5 text and reference videos support 1080p");
+    expect(description).toContain("one clip at a time");
+    const resolution = parameters.properties?.["resolution"];
+    expect(typeof resolution === "object" && resolution["description"]).toContain("720p is the default");
+    for (const mode of ["text", "reference"]) {
+      const args = {
+        action: "generate", model: `seedance-2-5-${mode}-to-video-basic`, prompt: "Clouds at sunset",
+        ...(mode === "reference" ? { referenceImages: [{ path: "clouds.png" }] } : {}),
+      };
+      const hd = { ...args, resolution: "1080p", aspectRatio: "4:3" };
+      expect(new Validator(parameters).validate(hd).valid).toBe(true);
+      expect(normalizeMediaGenerationIntent(GenerateVideoSchema.parse(hd))).toMatchObject({
+        model: hd.model, resolution: "1080p", aspectRatio: "4:3",
+      });
+      expect(normalizeMediaGenerationIntent(GenerateVideoSchema.parse(args))).toMatchObject({ resolution: "720p" });
+    }
   });
 
   test("uses one typed provider envelope while canonical intent validation stays model-specific", () => {

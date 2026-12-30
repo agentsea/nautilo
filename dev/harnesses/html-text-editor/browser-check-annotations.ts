@@ -32,7 +32,51 @@ async function paste(text: string) {
   }, text);
 }
 try {
-  await page.goto('http://127.0.0.1:5241'); await load(); await end();
+  await page.goto('http://127.0.0.1:5241');
+  const linked = 'See <a href="https://example.org/a?x=1&amp;y=2">this study</a><sup><a href="#note">[1]</a></sup> and <a href="notes.html"><sup>[2]</sup></a>.';
+  const original = `<p id="copy">${linked}</p><p id="dest">Replace me</p><p id="note">Note</p>`;
+  await load(original);
+  const copy = frame.locator('#copy');
+  await copy.click(); await copy.press('ControlOrMeta+A');
+  const readCopy = () => copy.evaluate(element => {
+    const clipboard = new DataTransfer();
+    element.dispatchEvent(new ClipboardEvent('copy', { clipboardData: clipboard, bubbles: true, cancelable: true }));
+    return { html: clipboard.getData('text/html'), text: clipboard.getData('text/plain') };
+  });
+  const data = await readCopy();
+  assert.match(data.html, /href="#note"/);
+  const dest = frame.locator('#dest');
+  await dest.click(); await dest.press('ControlOrMeta+A');
+  await dest.evaluate((element, data) => {
+    const clipboard = new DataTransfer();
+    clipboard.setData('text/html', data.html);
+    clipboard.setData('text/plain', data.text);
+    element.dispatchEvent(new ClipboardEvent('paste', { clipboardData: clipboard, bubbles: true, cancelable: true }));
+  }, data);
+  const pasted = original.replace('Replace me', linked.replace('<a href="notes.html"><sup>[2]</sup></a>', '<sup><a href="notes.html">[2]</a></sup>'));
+  await waitSource(pasted);
+  assert.equal(await dest.textContent(), 'See this study[1] and [2].');
+  const checkLinks = async () => {
+    await dest.locator('a').first().waitFor();
+    assert.deepEqual(await dest.locator('a').evaluateAll(nodes => nodes.map(node => node.getAttribute('href'))),
+      ['https://example.org/a?x=1&y=2', '#note', 'notes.html']);
+    assert.deepEqual(await dest.locator('sup').allTextContents(), ['[1]', '[2]']);
+  };
+  await checkLinks();
+  await button('Undo').click(); await waitSource(original);
+  await button('Redo').click(); await waitSource(pasted);
+  await button('Save').click();
+  const previous = await page.locator('iframe[title="Edit HTML text"]').elementHandle();
+  await button('Reopen saved').click(); await page.waitForFunction(element => !element.isConnected, previous);
+  await checkLinks();
+
+  await load('<p id="copy">Source<sup><a href="#note">[1]</a></sup></p>'); await end();
+  for (let i = 0; i < 3; i++) await page.keyboard.press('Shift+ArrowLeft');
+  const citation = await readCopy();
+  assert.equal(citation.text, '[1]');
+  assert.match(citation.html, /href="#note"/);
+  assert.match(citation.html, /<sup\b/);
+  await load(); await end();
   await paste(' More & <plain>\ntext');
   const expected = fixture.replace('</a></p>', '</a> More &amp; &lt;plain&gt; text</p>');
   await waitSource(expected);

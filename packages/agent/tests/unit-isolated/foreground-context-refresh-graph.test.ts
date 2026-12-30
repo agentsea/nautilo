@@ -119,11 +119,12 @@ function messageCharacters(messages: readonly unknown[]): number {
 function installStepTool(
   execute: (sequence: number) => Promise<string> | string,
   approval: "none" | "confirm" = "none",
+  name = "fixture_step",
 ): void {
   const catalog = new ToolCatalog();
   const schema = z.object({ sequence: z.number().int().positive() });
   catalog.register({
-    name: "fixture_step",
+    name,
     category: "development",
     trustTier: "standard",
     impact: "read-only",
@@ -132,7 +133,7 @@ function installStepTool(
     ...(approval === "confirm" ? { approvalLevel: "confirm" as const } : {}),
     resultScanPolicy: "never",
     factory: () => new DynamicStructuredTool({
-      name: "fixture_step",
+      name,
       description: "Advance one deterministic test step.",
       schema,
       func: async (input: unknown) => execute(schema.parse(input).sequence),
@@ -997,11 +998,139 @@ test.each(["omit all", "strip observations", "strip one of two"] as const)(
           ...graphInput(request),
           messages: [observedJournal("Original decision", "current"),
             ...(change === "strip one of two" ? [observedJournal("Separate decision", "current")] : []), request],
-        }, { configurable: { thread_id: "foreground-journal-projection" }, recursionLimit: 200, version: "v2" });
+        }, { configurable: { thread_id: "foreground-journal-projection" }, recursionLimit: 200, version: "v2" }, {
+          async rebuildForegroundContext() { throw new Error("Cannot refresh altered provider input"); },
+        });
       })());
       await Promise.resolve(expect(run.next()).rejects.toThrow("Foreground Journal provider input changed"));
       expect(sends).toBe(0);
       expect(stamps).toBe(0);
+    } finally {
+      setForegroundJournalResolver(undefined);
+    }
+  },
+);
+
+test.each(["current", "same text", "stale"] as const)(
+  "a Journal change during tool execution rebuilds before dispatch without replaying the tool (%s rebuild)",
+  async (rebuilt) => {
+    const calls: string[] = [];
+    let stamp = "original";
+    const freshText = rebuilt === "same text" ? "old" : "fresh";
+    installStepTool(() => {
+      calls.push("tool");
+      stamp = "current";
+      return "Saved output";
+    });
+    setForegroundJournalResolver(() => ({
+      representation: "ordinary",
+      async readOrdinaryJournalStamp() { calls.push("check"); return stamp; },
+      async select() { throw new Error("Unexpected passive recall"); },
+    }));
+    try {
+      const model: ChatModel = {
+        bindTools: () => model,
+        invoke: async (messages) => {
+          if (stamp === "original") {
+            calls.push("first send");
+            return providerStepResponse("assistant-journal", "journal-tool", 1, "");
+          }
+          calls.push("continued");
+          const history = messages.filter(message => HumanMessage.isInstance(message)
+            && message.additional_kwargs["nautilo_room_context_budgeted"] === true);
+          expect(history).toHaveLength(1);
+          expect(history[0]).toMatchObject({ content: `${ROOM_JOURNAL_CONTEXT_HEADER}${freshText}` });
+          expect(messages.filter(message => ToolMessage.isInstance(message)
+            && message.content === "Saved output")).toHaveLength(1);
+          return new AIMessage({ content: "Done" });
+        },
+      };
+      setStubModel(model);
+      const graph = createNautiloGraph(new MemorySaver(), policy);
+      const request = new HumanMessage({ id: "journal-request", content: "Save the output." });
+      const run = iterateWithForegroundJournalReceipts((async function* () {
+        yield await drainGraph(graph, {
+          ...graphInput(request), messages: [observedJournal("old", stamp), request],
+        }, { configurable: { thread_id: "journal-tool-change" }, recursionLimit: 200, version: "v2" }, {
+          async rebuildForegroundContext({ state, request: refresh }) {
+            expect(refresh.reason).toBe("journal_proof");
+            calls.push("rebuild");
+            return [observedJournal(freshText, rebuilt === "stale" ? "stale" : stamp), ...state.messages.filter(message =>
+              message.additional_kwargs["nautilo_transient_context"] !== true)];
+          },
+        });
+      })());
+      if (rebuilt !== "stale") {
+        await run.next();
+        await run.return(undefined);
+      } else {
+        await Promise.resolve(expect(run.next()).rejects.toThrow("Foreground Journal authority changed"));
+      }
+      expect(calls).toEqual(["check", "first send", "tool", "check", "rebuild", "check",
+        ...(rebuilt !== "stale" ? ["continued"] : [])]);
+    } finally {
+      setForegroundJournalResolver(undefined);
+    }
+  },
+);
+
+test.each(["", "Checking the requested clips."])(
+  "a rejected paid media batch survives a Journal change without submission (narration: %s)",
+  async (narration) => {
+    installStepTool(() => { throw new Error("Unexpected tool execution"); }, "confirm", "generate_video");
+    let stamp = "original";
+    let sends = 0;
+    let rebuilds = 0;
+    setForegroundJournalResolver(() => ({
+      representation: "ordinary",
+      async readOrdinaryJournalStamp() { return stamp; },
+      async select() { throw new Error("Unexpected passive recall"); },
+    }));
+    try {
+      const model: ChatModel = {
+        bindTools: () => model,
+        invoke: async messages => {
+          if (++sends === 1) {
+            stamp = "updated";
+            return new AIMessage({
+              content: narration,
+              tool_calls: ["first", "second", "third"].map(id => ({
+                id, name: "generate_video", args: { prompt: id },
+              })),
+            });
+          }
+          const replies = messages.filter(ToolMessage.isInstance);
+          expect(replies).toHaveLength(3);
+          expect(new Set(replies.map(reply => reply.tool_call_id)).size).toBe(3);
+          for (const reply of replies) expect(reply.content).toContain("one explicit action");
+          expect(messages.some(message => HumanMessage.isInstance(message)
+            && message.content === `${ROOM_JOURNAL_CONTEXT_HEADER}updated`)).toBe(true);
+          return new AIMessage("Each clip needs its own approval.");
+        },
+      };
+      setStubModel(model);
+      const graph = createNautiloGraph(new MemorySaver(), {
+        ...policy, checkToolAccess: async () => ({
+          type: "require_approval", route: { type: "prove_it", approvers: ["refresh-owner"] },
+        }),
+      });
+      const request = new HumanMessage({ id: "clips", content: "Make three clips." });
+      for await (const _ of iterateWithForegroundJournalReceipts((async function* () {
+        yield await drainGraph(graph, {
+          ...graphInput(request), threadId: 1, messages: [observedJournal("original", stamp), request],
+        }, { configurable: { thread_id: "journal-media" }, recursionLimit: 200, version: "v2" }, {
+          async rebuildForegroundContext({ state, request: refresh }) {
+            rebuilds++;
+            expect(state.approvalDenied).toBe(true);
+            expect(state.approvedToolCalls).toEqual([]);
+            expect(refresh.reason).toBe("journal_proof");
+            expect(refresh.retainToolFeedback).toBe(true);
+            return [observedJournal("updated", stamp), ...state.messages.slice(1)];
+          },
+        });
+      })())) { /* Drain the real approval and continuation nodes. */ }
+      expect(rebuilds).toBe(1);
+      expect(sends).toBe(2);
     } finally {
       setForegroundJournalResolver(undefined);
     }
@@ -1100,7 +1229,7 @@ test("same-model retry checks current Journal authority before reentering the pr
   }
 });
 
-test("approval resume rebuilds Journal bytes from the current source before calling the provider", async () => {
+test.each(["direct", "routed"])("%s approval resume rebuilds Journal bytes from the current source before calling the provider", async (route) => {
   const executionOrder: string[] = [];
   installStepTool(() => {
     executionOrder.push("approved tool");
@@ -1132,6 +1261,9 @@ test("approval resume rebuilds Journal bytes from the current source before call
         }
         expect(messages.some(message => HumanMessage.isInstance(message)
           && message.content === `${ROOM_JOURNAL_CONTEXT_HEADER}rebuilt text`)).toBe(true);
+        const replies = messages.filter(ToolMessage.isInstance);
+        expect(replies).toHaveLength(1);
+        expect(replies[0]?.content).toContain("approved result");
         executionOrder.push("rebuilt prompt");
         return new AIMessage({ id: "journal-final", content: "Approved step completed." });
       },
@@ -1149,6 +1281,11 @@ test("approval resume rebuilds Journal bytes from the current source before call
     for await (const _ of iterateWithForegroundJournalReceipts((async function* () {
       yield await drainGraph(graph, {
         ...graphInput(request),
+        ...(route === "routed" ? {
+          trustedExecutionEntrypoint: null,
+          foregroundContextRefreshEligible: false,
+          foregroundContextRefreshSource: { journalOnly: true, acceptedMessages: [request], triggerMessageId: 10 },
+        } : {}),
         threadId: 1,
         messages: [observedJournal("original text", stamp), request],
       }, config);
@@ -1158,6 +1295,10 @@ test("approval resume rebuilds Journal bytes from the current source before call
     await drainGraph(graph, new Command({ resume: { approved: true, verb: "once" } }), config, {
       async rebuildForegroundContext({ state, request: refresh }) {
         expect(refresh.reason).toBe("journal_proof");
+        if (route === "routed") {
+          expect(state.trustedExecutionEntrypoint).toBeNull();
+          expect(state.foregroundContextRefreshEligible).toBe(false);
+        }
         executionOrder.push("rebuild");
         return [observedJournal("rebuilt text", stamp), ...state.messages.filter(message =>
           message.additional_kwargs["nautilo_transient_context"] !== true)];

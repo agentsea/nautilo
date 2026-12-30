@@ -6170,6 +6170,30 @@ const PRE_M314_DTO_BASELINE_DECLARATIONS: readonly DtoDeclaration[] = [
     && !SUPERSEDED_MAIN_2026_09_09_MESSAGEBACKFILL_DTO_LOCATORS.has(entry.locator)
     && !SUPERSEDED_MAIN_2026_09_09_PLATFORM_DTO_LOCATORS.has(entry.locator)
   ),
+  {
+    "observationId": "wire.http.request.response.get.api.workspace.artifacts.id.html.comments.16ohoki",
+    "locator": "http:request_response:GET /api/workspace/artifacts/:id/html-comments",
+    "structuralSignatures": [
+      "request.params:{id:string}",
+      "request.query:{roomId?:string}",
+      "response.body:{error:string}",
+      "response.body:{genies:{actorId:string;agentId:string;handle:string;name:string}[];roomId:string;roomLabel:string;threads:{anchor:{after:string;before:string;quote:string};id:string;messages:{author:string;body:string;createdAt:string;editedAt?:string;id:string;userId:string}[];recipient?:{actorId:string;kind:\"genie\"}|{kind:\"self\";name:string;userId:string};resolved:boolean}[];version:`${string}-${string}-${string}-${string}-${string}`;viewer:string}",
+      "response.body:{genies:{actorId:string;agentId:string;handle:string;name:string}[];roomId:string;roomLabel:string;threads:{anchor:{after:string;before:string;quote:string};id:string;messages:{author:string;body:string;createdAt:string;editedAt?:string;id:string;userId:string}[];recipient?:{actorId:string;kind:\"genie\"}|{kind:\"self\";name:string;userId:string};resolved:boolean}[];version?:string;viewer:string}"
+    ],
+    "arbitraryPayloads": []
+  },
+  {
+    "observationId": "wire.http.request.response.post.api.workspace.artifacts.id.html.comments.tlnkbw",
+    "locator": "http:request_response:POST /api/workspace/artifacts/:id/html-comments",
+    "structuralSignatures": [
+      "request.params:{id:string}",
+      "request.query:{roomId?:string}",
+      "response.body:{error:string}",
+      "response.body:{genies:{actorId:string;agentId:string;handle:string;name:string}[];roomId:string;roomLabel:string;threads:{anchor:{after:string;before:string;quote:string};id:string;messages:{author:string;body:string;createdAt:string;editedAt?:string;id:string;userId:string}[];recipient?:{actorId:string;kind:\"genie\"}|{kind:\"self\";name:string;userId:string};resolved:boolean}[];version:`${string}-${string}-${string}-${string}-${string}`;viewer:string}",
+      "response.body:{genies:{actorId:string;agentId:string;handle:string;name:string}[];roomId:string;roomLabel:string;threads:{anchor:{after:string;before:string;quote:string};id:string;messages:{author:string;body:string;createdAt:string;editedAt?:string;id:string;userId:string}[];recipient?:{actorId:string;kind:\"genie\"}|{kind:\"self\";name:string;userId:string};resolved:boolean}[];version?:string;viewer:string}"
+    ],
+    "arbitraryPayloads": []
+  },
   ...REVIEWED_MAIN_2026_09_09_DOCUMENTMEDIA_DTO_DECLARATIONS,
   ...REVIEWED_MAIN_2026_09_09_MESSAGEBACKFILL_DTO_DECLARATIONS,
   ...REVIEWED_MAIN_2026_09_09_PLATFORM_DTO_DECLARATIONS,

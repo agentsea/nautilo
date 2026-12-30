@@ -47,7 +47,7 @@ async function captureRejection(operation: Promise<unknown>): Promise<Error> {
   throw new Error("expected operation to reject");
 }
 
-describe("D525 media generation repository", () => {
+describe("media generation repository", () => {
   test("rejects an illegal lifecycle edge before issuing a database write", async () => {
     const error = await captureRejection(transitionMediaGeneration(null as never, {
       ...scope, expectedRevision: 0, from: "ready", to: "saving",

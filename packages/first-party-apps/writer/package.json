@@ -14,7 +14,7 @@
     "@nautilo/types": "file:../../types",
     "@nautilo/writer-proposal-core": "file:../../writer-proposal-core",
     "lucide-react": "1.8.0",
-    "parse5": "8.0.1",
+    "parse5": "8.1.1",
     "react": "19.2.5",
     "react-dom": "19.2.5"
   },
