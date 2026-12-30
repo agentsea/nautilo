@@ -298,16 +298,22 @@ export function bindForegroundJournalReceipt<Message extends BaseMessage>(
   return message;
 }
 
+/** Missing or altered inputs must never be treated as a live revision
+ * race. Keep their diagnostic separate from provider failures. */
+export class ForegroundJournalInputError extends Error {
+  override readonly name = "ForegroundJournalInputError";
+}
+
 function storedObservations(value: unknown): DurableModelExposureDependency[] {
   if (value === undefined) return [];
-  if (!Array.isArray(value) || !value.length) throw new Error("Invalid Journal observations");
+  if (!Array.isArray(value) || !value.length) throw new ForegroundJournalInputError("Invalid Journal observations");
   return value as DurableModelExposureDependency[];
 }
 
 function parseRecords(inputs: readonly DurableModelExposureDependency[]): RecordReopen[] {
   return inputs.map(prior => {
     if (prior?.kind !== "record" || typeof prior.recordRef !== "string"
-      || !Array.isArray(prior.terminalAuthorityLeafHandles)) throw new Error("Invalid Journal observations");
+      || !Array.isArray(prior.terminalAuthorityLeafHandles)) throw new ForegroundJournalInputError("Invalid Journal observations");
     return { ref: prior.recordRef, prior };
   });
 }
@@ -359,7 +365,7 @@ export function foregroundJournalDispatchGuard(
     if (observations.length || selected.length || receipt) {
       if (content === undefined || !receipt || !HumanMessage.isInstance(message) || receipt.roomId !== roomId
         || receipt.observations !== observationIdentity(message)) {
-        throw new Error("Foreground Journal text requires a fresh proof");
+        throw new ForegroundJournalInputError("Foreground Journal text requires a fresh proof");
       }
       if (observations.length || selected.length) {
         requiredMessages.set(content, {
@@ -371,7 +377,7 @@ export function foregroundJournalDispatchGuard(
     } else if (old.length || required !== undefined
       || (message.additional_kwargs?.["nautilo_room_context_budgeted"] === true
         && typeof message.content === "string" && message.content.startsWith(ROOM_JOURNAL_CONTEXT_HEADER))) {
-      throw new Error("Foreground Journal observations unavailable");
+      throw new ForegroundJournalInputError("Foreground Journal observations unavailable");
     }
     recall.push(...parseRecords(selected));
   }
@@ -388,9 +394,9 @@ export function foregroundJournalDispatchGuard(
         if (remaining.count === 1) missing.delete(message.content);
         else missing.set(message.content, { ...remaining, count: remaining.count - 1 });
       }
-      if (missing.size) throw new Error("Foreground Journal provider input changed");
+      if (missing.size) throw new ForegroundJournalInputError("Foreground Journal provider input changed");
       const attemptGuard = foregroundJournalDispatchGuard(roomId, attemptMessages);
-      if (attemptGuard === undefined) throw new Error("Foreground Journal provider input changed");
+      if (attemptGuard === undefined) throw new ForegroundJournalInputError("Foreground Journal provider input changed");
       await attemptGuard();
       return;
     }

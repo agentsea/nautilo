@@ -384,6 +384,17 @@ export function foregroundContextRefreshEligibleForActivation(input: Readonly<{
     && admittedEntrypoint;
 }
 
+/** A persisted Human request routed to a Genie already reads Room history.
+ * Keep its original boundary for revalidation without granting direct-Human
+ * execution provenance, Desktop bindings or general context refresh. */
+export function routedRoomJournalEligible(input: Readonly<Record<string, unknown>>): boolean {
+  const trigger = input["currentMessageId"];
+  return input["humanAlreadyPersisted"] === true && input["explicitlySelected"] === false
+    && typeof input["causalHumanUserId"] === "string" && input["causalHumanUserId"].length > 0
+    && typeof trigger === "number" && Number.isSafeInteger(trigger) && trigger > 0
+    && freshForegroundRecordContextEligible(input);
+}
+
 /** Wave 9 initial context is conversational Room-only, including group wakes. */
 export function freshForegroundRecordContextEligible(
   input: Readonly<Record<string, unknown>>,
@@ -1393,11 +1404,15 @@ async function* runLanggraphExecutor(
 
   const { suppressToolLifecycleEvents } = foregroundActivationState;
 
+  const journalOnly = foregroundActivationState.trustedExecutionEntrypoint === null
+    && initialRecordContext?.representation === "ordinary" && routedRoomJournalEligible(input);
+  const canRebuildHistory = foregroundContextRefreshEligible || journalOnly;
   const graphInput = {
     foregroundContextRefreshEligible,
     foregroundContextRefresh: null,
     foregroundContextRefreshLastProjection: "",
-    foregroundContextRefreshSource: foregroundContextRefreshEligible ? {
+    foregroundContextRefreshSource: canRebuildHistory ? {
+      ...(journalOnly ? { journalOnly: true as const } : {}),
       executionId: foregroundExecutionId,
       acceptedMessageIds: memoryReviewSourceIds(input),
       acceptedMessages: newTurnMessages,
@@ -1671,7 +1686,7 @@ async function* runLanggraphExecutor(
       authoredModelInputExposure,
       streamForegroundGraph(graph, streamInput, streamConfig, {
         signal,
-        ...(foregroundContextRefreshEligible ? {
+        ...(canRebuildHistory ? {
           rebuildForegroundContext: (transition) => withMindSwapperModels(
             mindswapperModels,
             () => createForegroundContextRebuilder({

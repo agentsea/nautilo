@@ -34,7 +34,7 @@
 import { findChatGPTSubscriptionError, type ChatGPTSubscriptionFailure } from "../providers/chatgpt-plan-errors";
 import { OpenRouterCreditError } from "../providers/openrouter-credit-error";
 import { classifyError, type ErrorCategory } from "./errors";
-import { ForegroundJournalAuthorityChangedError } from "../memory/foreground-journal";
+import { ForegroundJournalAuthorityChangedError, ForegroundJournalInputError } from "../memory/foreground-journal";
 import { ModelOutputLimitError } from "../graph/model-output-limit";
 import { formatProviderError } from "../providers/errors";
 import {
@@ -363,12 +363,14 @@ const MIND_SWAPPER_MESSAGES: Record<MindSwapperRequestError["code"], Pick<Friend
 };
 
 export function toFriendlyError(error: unknown): FriendlyError {
-  if (error instanceof ForegroundJournalAuthorityChangedError) {
+  if (error instanceof ForegroundJournalAuthorityChangedError || error instanceof ForegroundJournalInputError) {
     return {
       message: "Nautilo couldn’t verify the latest room history. Check any saved results before asking it to continue.",
       category: "unknown",
       code: "MDL007",
-      detailsForLog: `Foreground Journal authority changed (check=${error.check})`,
+      detailsForLog: error instanceof ForegroundJournalInputError
+        ? "Foreground Journal input verification failed"
+        : `Foreground Journal authority changed (check=${error.check})`,
     };
   }
   if (error instanceof MindSwapperRequestError) {

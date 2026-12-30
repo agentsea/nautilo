@@ -226,6 +226,11 @@ export function foregroundContextProjectionFingerprint(
   return `${messages.length}:${createHash("sha256").update(input).digest("hex")}`;
 }
 
+export function canRefreshJournal(state: NautiloState): boolean {
+  return state.foregroundContextRefreshEligible === true
+    || (state.trustedExecutionEntrypoint === null && state.foregroundContextRefreshSource?.journalOnly === true);
+}
+
 /** Both preparation and the final pre-send check must respect the same
  * safe boundary and must not refresh again without graph progress. */
 export function preparedContextRefreshRequest(
@@ -247,7 +252,8 @@ export function preparedContextRefreshRequest(
   const retainToolFeedback = hasFeedback && reason === "journal_proof"
     && last !== undefined && ToolMessage.isInstance(last);
   const pending = state.foregroundContextRefresh;
-  if (state.foregroundContextRefreshEligible !== true
+  const eligible = reason === "journal_proof" ? canRefreshJournal(state) : state.foregroundContextRefreshEligible === true;
+  if (!eligible
     || state.approvedToolCalls?.length || state.pendingApproval?.length
     || (hasFeedback && !retainToolFeedback)
     || (pending != null && !(retainToolFeedback && pending.reason === "visible_assistant_text" && pending.status === "pending"))

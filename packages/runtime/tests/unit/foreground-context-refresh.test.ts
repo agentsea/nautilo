@@ -162,6 +162,33 @@ describe("foreground narrative continuation", () => {
     expect(result.source.retainedMessages).toBeUndefined();
   });
 
+  test("routed resume keeps exact completed tool replies even after the resume processor commits them", async () => {
+    const input = transition();
+    const receipts = new ForegroundContextReceipts(undefined, false);
+    receipts.recordIds([12]);
+    const rebuild = createForegroundContextRebuilder({ roomId: "room", ownerId: "owner", agentId: "agent", receipts }, {
+      readHistory: async args => {
+        expect(args.throughMessageIdInclusive).toBe(10);
+        expect(args.currentMessageId).toBe(10);
+        return [new HumanMessage("Fresh history")];
+      },
+    });
+    const result = await rebuild({
+      state: {
+        ...input.state, trustedExecutionEntrypoint: null, foregroundContextRefreshEligible: false,
+        foregroundContextRefreshSource: { ...input.state.foregroundContextRefreshSource!, journalOnly: true },
+      },
+      request: { ...input.request, reason: "journal_proof" },
+    });
+    if (Array.isArray(result)) throw new Error("expected source-aware rebuild");
+    expect(result.messages.map(message => message.content)).toEqual([
+      "Fresh history", "Keep working on my request", "Checking", "completed result",
+    ]);
+    expect(result.messages.at(-1)).toBe(input.state.messages.at(-1));
+    expect(result.source.journalOnly).toBe(true);
+    expect(result.source.throughMessageIdInclusive).toBe(10);
+  });
+
   test("Journal recovery keeps persisted refusals exact until the next ordinary rebuild", async () => {
     const input = transition();
     const [accepted, call] = input.state.messages;

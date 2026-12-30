@@ -60,6 +60,8 @@ export interface ForegroundContextRefreshRequest {
 
 /** Runtime-stamped source needed to rebuild the accepted foreground request once. */
 export interface ForegroundContextRefreshSource {
+  /** An automatically routed Room turn can replace stale history only. */
+  readonly journalOnly?: true;
   readonly acceptedMessages: BaseMessage[];
   /** Durable coordinates aligned to exact entries in `acceptedMessages`. */
   readonly acceptedMessageCoordinates?: readonly Readonly<{

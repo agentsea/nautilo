@@ -7,6 +7,10 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
 
 ## [Unreleased]
 
+- Fix a failure after approving tools when a Room automatically chooses a
+  Genie. Nautilo now rechecks room history and keeps completed tool results.
+  If history cannot be verified, the error points to saved work.
+
 - Video now shares a single preview download across the Media Bin, timeline,
   and player, including during splits. Split explains where to place the
   playhead, and the playhead handle supports stepping one frame with arrow keys.

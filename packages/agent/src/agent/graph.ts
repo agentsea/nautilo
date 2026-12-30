@@ -49,6 +49,7 @@ import type {
 } from "../graph/protected-task-node-settlement-scope";
 import { resolvePreparedMessageBudget } from "../utils/chat-model-invocation";
 import {
+  canRefreshJournal,
   foregroundContextProjectionFingerprint,
   preparedContextRefreshRequest,
   type ForegroundGraph,
@@ -187,10 +188,10 @@ interface CompiledGraph extends ForegroundGraph {
 export function shouldContinueAfterPreModel(
   state: NautiloState,
 ): "agent" | "foreground_context_refresh" {
-  return state.foregroundContextRefreshEligible === true
-    && (state.foregroundContextRefresh?.reason === "context_pressure"
-      || state.foregroundContextRefresh?.reason === "journal_proof")
-    && state.foregroundContextRefresh.status === "pending"
+  const request = state.foregroundContextRefresh;
+  return request?.status === "pending"
+    && ((request.reason === "context_pressure" && state.foregroundContextRefreshEligible === true)
+      || (request.reason === "journal_proof" && canRefreshJournal(state)))
     ? "foreground_context_refresh"
     : "agent";
 }
@@ -513,7 +514,7 @@ export function createNautiloGraph(
     .setEntryPoint("pre_model")
     .addConditionalEdges("pre_model", shouldContinueAfterPreModel)
     .addConditionalEdges("agent", state =>
-      state.foregroundContextRefreshEligible === true
+      canRefreshJournal(state)
       && state.foregroundContextRefresh?.reason === "journal_proof"
       && state.foregroundContextRefresh.status === "pending"
         ? "foreground_context_refresh" : "model_output_preflight")

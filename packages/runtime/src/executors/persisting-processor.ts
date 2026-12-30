@@ -69,7 +69,10 @@ export function createPersistingProcessor(
     : (transition: Parameters<ReturnType<typeof createForegroundContextRebuilder>>[0]) => {
       const recordContextEligible =
         transition.state.trustedExecutionEntrypoint === "foreground.main"
-        || transition.state.trustedExecutionEntrypoint === "foreground.fork";
+        || transition.state.trustedExecutionEntrypoint === "foreground.fork"
+        || (transition.state.trustedExecutionEntrypoint === null
+          && transition.state.foregroundContextRefreshSource?.journalOnly === true
+          && transition.request.reason === "journal_proof");
       const ordinaryRecordContext = recordContextEligible
         ? foregroundRecordContextPortForRoom(deps.roomId!)
         : undefined;
