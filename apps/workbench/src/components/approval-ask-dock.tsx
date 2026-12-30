@@ -504,6 +504,9 @@ export function ApprovalAskDock() {
       if (isEditable) return;
 
       if (e.key === "Enter") {
+        // Let the focused control handle activation. In particular, Enter on
+        // Deny, the close button or a disclosure must never approve a charge.
+        if (e.defaultPrevented || target?.closest?.("button, a, summary, select, video, audio, [role=button], [data-approval-details]")) return;
         if (primaryVerb) {
           e.preventDefault();
           handleSubmit(primaryVerb);
@@ -537,114 +540,116 @@ export function ApprovalAskDock() {
       role="dialog"
       aria-live="polite"
       aria-label="Tool approval requested"
-      // UX pass — lock the dock to the container's width and
-      // clip any overflow at the outer boundary. Without this, a long
-      // tool-preview line (e.g. `file.write(content: …)` with ~90
-      // chars) was contributing an intrinsic min-width that expanded
-      // the whole center column and pushed the composer's send button
-      // off-screen. `w-full` + `overflow-hidden` caps the dock width
-      // at its grid-column slot; `min-w-0` on the inner flex allows
-      // `truncate` further down to actually ellipsize.
-      className="w-full overflow-hidden border-t border-[var(--warning)]/40 bg-[var(--warning)]/8 px-4 py-3"
+      // Leave room for conversation history. Scroll the review separately
+      // so even an expanded reference grid cannot push the actions away.
+      className="flex max-h-2/3 w-full min-w-0 flex-col overflow-x-hidden overflow-y-auto border-t border-[var(--warning)]/40 bg-[var(--warning)]/8 px-4 py-3"
     >
-      <div className="flex min-w-0 items-start gap-3">
+      <div className="flex min-h-0 min-w-0 items-start gap-3">
         <AlertTriangle
           className="mt-0.5 h-4 w-4 flex-shrink-0 text-[var(--warning)]"
           aria-hidden="true"
         />
-        <div className="min-w-0 flex-1">
-          <div className="flex items-baseline gap-2">
-            <span className="text-xs font-semibold text-foreground">
-              Needs your approval
-            </span>
-            {/* UX pass — the uppercase reasonCode chip (e.g.
-                "DESTRUCTIVE-TOOL") felt alarmingly technical next to
-                the human-readable reason line. The internal code still
-                flows through for telemetry / keyboard-shortcut
-                addressing, just not rendered as a scare-chip. */}
-          </div>
-          <p className="mt-0.5 text-xs text-foreground-muted">{displayedReason}</p>
-
-          {state.network ? (
-            <div className="mt-2 rounded-md border border-border bg-background-element/70 px-2 py-1.5 text-[11px] text-foreground-muted">
-              <div className="font-medium text-foreground">Network destination</div>
-              <div className="mt-0.5 font-mono">
-                {state.network.host}:{state.network.port}
-              </div>
-              <div className="mt-0.5">
-                {state.network.reason}
-              </div>
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col self-stretch">
+          <div
+            key={state.approvalId}
+            data-approval-details=""
+            role="region"
+            aria-label="Approval details"
+            tabIndex={0}
+            className="min-h-0 overflow-y-auto overscroll-contain [overflow-wrap:anywhere]"
+          >
+            <div className="flex items-baseline gap-2">
+              <span className="text-xs font-semibold text-foreground">
+                Needs your approval
+              </span>
+              {/* UX pass — the uppercase reasonCode chip (e.g.
+                  "DESTRUCTIVE-TOOL") felt alarmingly technical next to
+                  the human-readable reason line. The internal code still
+                  flows through for telemetry / keyboard-shortcut
+                  addressing, just not rendered as a scare-chip. */}
             </div>
-          ) : null}
+            <p className="mt-0.5 text-xs text-foreground-muted">{displayedReason}</p>
 
-          {state.localMcpInstall ? (
-            <LocalMcpInstallApprovalDetail approval={state.localMcpInstall} />
-          ) : null}
-          {mediaGeneration ? (
-            <MediaGenerationApprovalDetail approval={mediaGeneration} roomId={state.roomId} />
-          ) : null}
-          {state.structuredSsh ? (
-            <StructuredSshApprovalDetail approval={state.structuredSsh} />
-          ) : null}
-          {missingExactReview ? (
-            <p role="alert" className="mt-2 text-[11px] text-[var(--error)]">
-              Exact review details are unavailable. This action cannot be approved from this client.
-            </p>
-          ) : null}
+            {state.network ? (
+              <div className="mt-2 rounded-md border border-border bg-background-element/70 px-2 py-1.5 text-[11px] text-foreground-muted">
+                <div className="font-medium text-foreground">Network destination</div>
+                <div className="mt-0.5 font-mono">
+                  {state.network.host}:{state.network.port}
+                </div>
+                <div className="mt-0.5">
+                  {state.network.reason}
+                </div>
+              </div>
+            ) : null}
 
-          {state.tools.length > 0 && !mediaGeneration ? (
-            <ul className="mt-2 min-w-0 space-y-1 text-[11px] text-foreground-muted">
-              {state.tools.map((t, i) =>
-                t.name === "share_memory" && t.shareMemoryPreview ? (
-                  <li key={`${t.name}-${i}`} className="min-w-0">
-                    <div className="truncate font-mono">
-                      → Share memory with @{t.shareMemoryPreview.targetHandle} (
-                      {t.shareMemoryPreview.targetDisplayName})
-                    </div>
-                    <ShareMemoryApprovalDockDetail preview={t.shareMemoryPreview} now={now} />
-                  </li>
-                ) : t.name === "in_private_namespace" ? (
-                  <li key={`${t.name}-${i}`} className="min-w-0">
-                    <div className="truncate font-mono">→ Private-space excursion</div>
-                    <DoInPrivateNamespaceApprovalDockDetail tool={t} />
-                  </li>
-                ) : t.name === "run_shell" && t.runShellTimeout ? (
-                  <li key={`${t.name}-${i}`} className="min-w-0">
-                    <div className="truncate font-mono" title={formatToolPreview(t)}>
-                      → {formatToolPreview(t)}
-                    </div>
-                    <RunShellTimeoutApprovalDetail timeout={t.runShellTimeout} />
-                    {state.scopeInfo[i] ? (
-                      <div
-                        className="mt-0.5 truncate text-[10px] text-foreground-muted"
-                        title={formatScopeGrain(state.scopeInfo[i])}
-                        data-testid="approval-grain"
-                      >
-                        {formatScopeGrain(state.scopeInfo[i])}
+            {state.localMcpInstall ? (
+              <LocalMcpInstallApprovalDetail approval={state.localMcpInstall} />
+            ) : null}
+            {mediaGeneration ? (
+              <MediaGenerationApprovalDetail approval={mediaGeneration} roomId={state.roomId} />
+            ) : null}
+            {state.structuredSsh ? (
+              <StructuredSshApprovalDetail approval={state.structuredSsh} />
+            ) : null}
+            {missingExactReview ? (
+              <p role="alert" className="mt-2 text-[11px] text-[var(--error)]">
+                Exact review details are unavailable. This action cannot be approved from this client.
+              </p>
+            ) : null}
+
+            {state.tools.length > 0 && !mediaGeneration ? (
+              <ul className="mt-2 min-w-0 space-y-1 text-[11px] text-foreground-muted">
+                {state.tools.map((t, i) =>
+                  t.name === "share_memory" && t.shareMemoryPreview ? (
+                    <li key={`${t.name}-${i}`} className="min-w-0">
+                      <div className="truncate font-mono">
+                        → Share memory with @{t.shareMemoryPreview.targetHandle} (
+                        {t.shareMemoryPreview.targetDisplayName})
                       </div>
-                    ) : null}
-                  </li>
-                ) : (
-                  <li key={`${t.name}-${i}`} className="min-w-0">
-                    <div className="truncate font-mono" title={formatToolPreview(t)}>
-                      → {formatToolPreview(t)}
-                    </div>
-                    {state.scopeInfo[i] ? (
-                      <div
-                        className="mt-0.5 truncate text-[10px] text-foreground-muted"
-                        title={formatScopeGrain(state.scopeInfo[i])}
-                        data-testid="approval-grain"
-                      >
-                        {formatScopeGrain(state.scopeInfo[i])}
+                      <ShareMemoryApprovalDockDetail preview={t.shareMemoryPreview} now={now} />
+                    </li>
+                  ) : t.name === "in_private_namespace" ? (
+                    <li key={`${t.name}-${i}`} className="min-w-0">
+                      <div className="truncate font-mono">→ Private-space excursion</div>
+                      <DoInPrivateNamespaceApprovalDockDetail tool={t} />
+                    </li>
+                  ) : t.name === "run_shell" && t.runShellTimeout ? (
+                    <li key={`${t.name}-${i}`} className="min-w-0">
+                      <div className="truncate font-mono" title={formatToolPreview(t)}>
+                        → {formatToolPreview(t)}
                       </div>
-                    ) : null}
-                  </li>
-                ),
-              )}
-            </ul>
-          ) : null}
-
-          <div className="mt-3 flex flex-wrap items-center gap-2">
+                      <RunShellTimeoutApprovalDetail timeout={t.runShellTimeout} />
+                      {state.scopeInfo[i] ? (
+                        <div
+                          className="mt-0.5 truncate text-[10px] text-foreground-muted"
+                          title={formatScopeGrain(state.scopeInfo[i])}
+                          data-testid="approval-grain"
+                        >
+                          {formatScopeGrain(state.scopeInfo[i])}
+                        </div>
+                      ) : null}
+                    </li>
+                  ) : (
+                    <li key={`${t.name}-${i}`} className="min-w-0">
+                      <div className="truncate font-mono" title={formatToolPreview(t)}>
+                        → {formatToolPreview(t)}
+                      </div>
+                      {state.scopeInfo[i] ? (
+                        <div
+                          className="mt-0.5 truncate text-[10px] text-foreground-muted"
+                          title={formatScopeGrain(state.scopeInfo[i])}
+                          data-testid="approval-grain"
+                        >
+                          {formatScopeGrain(state.scopeInfo[i])}
+                        </div>
+                      ) : null}
+                    </li>
+                  ),
+                )}
+              </ul>
+            ) : null}
+          </div>
+          <div className="mt-3 flex shrink-0 flex-wrap items-center gap-2">
             {(["once", "room", "always", "deny"] as const).map((verb) => {
               if (!allowedVerbs.includes(verb)) return null;
               const isDeny = verb === "deny";

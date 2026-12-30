@@ -11,6 +11,9 @@ See [`RELEASE.md`](RELEASE.md) for publication and verification procedures.
   Genie. Nautilo now rechecks room history and keeps completed tool results.
   If history cannot be verified, the error points to saved work.
 
+- Keep approval and denial buttons visible while scrolling through video
+  references in Rooms. Enter now respects the focused button or disclosure.
+
 - Video now shares a single preview download across the Media Bin, timeline,
   and player, including during splits. Split explains where to place the
   playhead, and the playhead handle supports stepping one frame with arrow keys.

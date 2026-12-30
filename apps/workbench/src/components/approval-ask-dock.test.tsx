@@ -504,6 +504,21 @@ describe("ApprovalAskDock (capability scope)", () => {
     expect(host.textContent).toContain("<Audio 1> voice-guide.wav · 2.75s");
     expect(host.textContent).toContain("may reject references containing people");
     expect(host.querySelectorAll('[data-testid="media-generation-reference-list"] li')).toHaveLength(3);
+    const details = host.querySelector('[aria-label="Approval details"]')!;
+    expect(details.tabIndex).toBe(0);
+    expect(details.classList.contains("overflow-y-auto")).toBe(true);
+    expect(details.querySelector('[data-testid="media-generation-reference-list"]')).not.toBeNull();
+    expect(details.querySelector("[data-verb]")).toBeNull();
+    const deny = host.querySelector('[data-verb="deny"]')!;
+    const close = host.querySelector('[aria-label="Deny and close"]')!;
+    for (const control of [details, details.querySelector("summary")!, deny, close]) {
+      const enter = new happyWindow.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+      control.dispatchEvent(enter);
+      expect(enter.defaultPrevented).toBe(false);
+      expect(submitted).toEqual([]);
+    }
+    deny.click();
+    expect(submitted).toEqual(["deny"]);
     act(() => root.unmount()); mountedRoots.delete(root);
     host.remove();
   });
